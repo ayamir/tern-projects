@@ -54,7 +54,7 @@ node bin/tp.mjs open billing --profile claude
 - **工作副本**　`--base REF` 选起始提交。`--kind checkout` 明确使用共享 checkout。省略 `--repo` 会使用独立目录。仓库模式把生成的 `.paseo-project/` 加入 Git 本地排除列表。创建 worktree 和 launch 都先落盘。重试相同的 `--request-id` 会找到原线程，同一个 ID 的输入须一致。
 - **查看和交付**　`tp context` 显示任务、记忆、线程、Next 和 Inbox。`tp board --json` 提供同一份只读数据。报告同步到 `threads/<id>.md`。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
 - **后台和 PR**　`tp open` 启动一份常驻 ticker。即使 Tern 窗口关闭，ticker 仍会同步报告、轮询 PR、处理 Inbox 和例行任务。自有 PR 根据 head 分支及仓库校验。被审 PR 通过 `--reviews URL` 或报告首段的 `Reviewed-PR:` 独立跟踪。`tp ticker tick <slug>` 可强制执行一轮。
-- **结案与回收**　结案先等 Agent 退出，再归档报告及 `library/`，然后尝试回收有明确身份的 Git worktree。分支保留。工作副本包含待保存的更改、未知文件、未证实身份或显式 `keep` 时会留存。原因可在 `thread show` 查看，`thread cleanup --dry-run` 可预览，`thread cleanup` 可重试。
+- **结案与回收**　Agent 退出、报告和 `library/` 归档后，TP 会尝试移除已核实的托管 Git worktree。分支及其提交保留。未提交改动、未跟踪和忽略文件随目录丢弃，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前于线程目录的 `cleanup.json` 写入 `{"keep":[{"path":".","why":"保留原因"}]}`。`thread show` 查看清理结果，`thread cleanup --dry-run` 预览，`thread cleanup` 重试。
 
 关闭 Tern 窗口时会话继续运行。完整重启 daemon 后，用 `tp open <slug>` 恢复协调员，用 `tp thread restart <slug> <id>` 恢复线程。TP 会恢复 Provider 会话及尚未提交的排队消息。`--fresh` 使用新对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
 

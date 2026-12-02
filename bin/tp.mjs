@@ -34,7 +34,8 @@ tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile codex|claude] [--from-task TITLE] [--reviews URL] [--request-id ID]
 tp thread list <slug> [--json]
-tp thread show|focus|stop|restart|ack|resolve|cleanup <slug> <id>
+tp thread show|focus|stop|restart|ack|resolve <slug> <id>
+tp thread cleanup <slug> <id> [--dry-run]
 tp thread prompt <slug> <id> --text TEXT
 tp thread next <slug> <id> [--add TEXT | --line N]
 tp report --thread <slug>/<id> --percent N --activity TEXT
@@ -110,6 +111,7 @@ function threadCommand(project, action, id, args) {
       console.log(`${id} report acknowledged`);
       break;
     case "resolve": {
+      if (args["dry-run"]) throw new Error("use thread cleanup --dry-run to preview worktree removal");
       const result = threads.resolveThread(project, id);
       showThread(result, args.json);
       if (!args.json && result.cleanup) nice(result.cleanup);

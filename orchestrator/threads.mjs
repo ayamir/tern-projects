@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
 import { agentAdapter, agentExecutable, agentProfile, agentProfiles } from "./config.mjs";
-import { prefix, repoPath } from "./project.mjs";
+import { listSlugs, prefix, Project, repoPath } from "./project.mjs";
 import { validPrUrl } from "./pr.mjs";
 import * as tasks from "./tasks.mjs";
 import * as tern from "./tern.mjs";
 import * as worktree from "./working-copy.mjs";
 import * as inbox from "./inbox.mjs";
 import { worktreeDisposal } from "./git-disposal.cjs";
+import { lifecycleStdio } from "./lifecycle-lock.mjs";
 
 const idPattern = /^t-\d{4,}$/;
 const pathExists = (path) => lstatSync(path, { throwIfNoEntry: false });
@@ -321,6 +322,23 @@ export function sync(project, thread, final = false) {
   return thread;
 }
 
+function cleanupDependencies(project, thread) {
+  const dependencies = new Set([project.root]);
+  for (const slug of listSlugs(project.root)) {
+    const candidate = slug === project.slug ? project : new Project(project.root, slug);
+    if (candidate.state().backend !== "tern") continue;
+    for (const repo of candidate.read().settings.repos) dependencies.add(repo.path);
+    for (const other of list(candidate)) {
+      if ((candidate === project && other.id === thread.id) || other.cleanup?.gone) continue;
+      if (!other.working_copy && !isOpen(other)) continue;
+      dependencies.add(other.cwd);
+      const source = other.working_copy?.source ?? other.repo;
+      if (source) dependencies.add(source);
+    }
+  }
+  return [...dependencies];
+}
+
 export function cleanup(project, id, preview = false) {
   return project.lock(() => {
     const thread = load(project, id);
@@ -335,23 +353,16 @@ export function cleanup(project, id, preview = false) {
         if (!live.ended) throw new Error("the Agent may still be running");
       }
       if (copy.phase !== "ready") throw new Error("Git worktree registration is unconfirmed");
-      const absent = worktreeDisposal({ action: "check-resolved", w: copy, dependencies: [] });
-      if (absent.gone) outcome = absent;
+      const stdio = lifecycleStdio();
+      const absent = worktreeDisposal({ action: "check-resolved", w: copy, dependencies: [] }, { stdio });
+      if (absent.gone || absent.blocked) outcome = absent;
       else {
         verify(thread);
         const hold = join(metadata(thread), "cleanup.json");
         if (pathExists(hold) && !pathExists(hold)?.isFile()) throw new Error("cleanup.json is not a regular file");
         if (readJson(hold)?.keep?.length) throw new Error("thread requested retention in cleanup.json");
-        const changed = git(thread.cwd, "status", "--porcelain=v1", "-z", "--ignored=traditional", "--untracked-files=all", "--ignore-submodules=none");
-        const generated = relative(thread.cwd, thread.thread_dir);
-        const known = (name) => ["brief.md", "report.md", "progress.json", "cleanup.json"].includes(name)
-          || (name.startsWith("library/") && thread.archived_at);
-        const safe = (entry) => ["?? ", "!! "].includes(entry.slice(0, 3)) && entry.slice(3).startsWith(`${generated}/`) && known(entry.slice(generated.length + 4));
-        if (changed.split("\0").filter(Boolean).some((entry) => !safe(entry))) throw new Error("worktree contains tracked changes, unarchived files, or unknown ignored files");
-        const reflog = worktree.linkedHeadReflogBlocker(thread.cwd, copy.identity);
-        if (reflog) throw new Error(reflog);
         outcome = worktreeDisposal({ action: preview ? "preview-resolved" : "remove-resolved", w: copy,
-          dependencies: [...project.read().settings.repos.map((repo) => repo.path), project.root] });
+          dependencies: cleanupDependencies(project, thread) }, { stdio });
       }
     } catch (error) { outcome = { blocked: error.message }; }
     if (!preview) {

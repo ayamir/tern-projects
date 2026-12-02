@@ -209,6 +209,7 @@ exec ${quote(ternBinary)} "$@"
   assert.equal(readJson(join(stateDir, coordinator.launch.id, "launch.json")).resume, undefined);
   tp(["coordinator", "prompt", "demo", "--text", "fixture follow-up"]);
   await eventually(() => prompts(coordinator).includes("fixture follow-up"));
+  tp(["ticker", "stop"]);
 
   const ownUrl = "https://github.com/fixtures/example/pull/1";
   const own = { state: "OPEN", reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: [{ conclusion: "FAILURE", name: "CI" }],
@@ -234,24 +235,51 @@ exec ${quote(ternBinary)} "$@"
   assert.equal(board.threads.find((thread) => thread.id === first.id).group, "landing");
   assert.equal(board.inbox.filter((item) => item.event === "reviewed PR closed").length, 1);
   assert.equal(board.threads.find((thread) => thread.id === review.id).reviewed_pr.state, "CLOSED");
+  const keep = join(review.thread_dir, "cleanup.json");
+  writeJson(keep, { keep: [{ path: ".", why: "fixture hold" }] });
+  writeFileSync(join(review.thread_dir, "unarchived.log"), "ignored worktree file");
   writeJson(join(temp, "reviewed.json"), { state: "MERGED" });
   writeFileSync(outage, "");
   tp(["ticker", "tick", "demo"]);
   assert.equal(JSON.parse(tp(["thread", "show", "demo", review.id, "--json"])).status, "open");
   rmSync(outage);
   tp(["ticker", "tick", "demo"]);
-  assert.equal(JSON.parse(tp(["thread", "show", "demo", review.id, "--json"])).status, "resolved");
+  const resolvedReview = show(review);
+  assert.equal(resolvedReview.status, "resolved");
+  assert.match(resolvedReview.cleanup.blocked, /requested retention/);
+  tp(["new", "dependent", "--repo", review.cwd]);
+  rmSync(keep);
+  const cleanupReview = ["thread", "cleanup", "demo", review.id];
+  assert.match(JSON.parse(tp(cleanupReview)).blocked, /dependency uses this worktree/);
+  tp(["set", "dependent", "repos.remove", review.cwd]);
+  assert.equal(JSON.parse(tp([...cleanupReview, "--dry-run"])).gone, false);
+  assert.ok(existsSync(review.cwd));
+  tp(["ticker", "tick", "demo"]);
+  assert.equal(show(review).cleanup.gone, true);
   assert.equal(existsSync(review.cwd), false);
-  writeFileSync(join(first.cwd, "local-only.txt"), "keep me");
-  const resolved = JSON.parse(tp(["thread", "resolve", "demo", first.id, "--json"]));
+
+  git("-C", first.cwd, "commit", "--allow-empty", "-qm", "Retained branch commit");
+  const branchTip = git("rev-parse", first.branch);
+  git("-C", first.cwd, "switch", "--quiet", "--detach");
+  git("-C", first.cwd, "commit", "--allow-empty", "-qm", "Worktree-only commit");
+  git("-C", first.cwd, "switch", "--quiet", first.branch);
+  writeFileSync(join(first.cwd, "start.txt"), "uncommitted tracked edit");
+  writeFileSync(join(first.cwd, "local-only.txt"), "untracked worktree file");
+  const resolveFirst = ["thread", "resolve", "demo", first.id, "--json"];
+  const cleanupFirst = ["thread", "cleanup", "demo", first.id];
+  assert.match(tp(cleanupFirst, undefined, true), /resolve the thread before cleanup/);
+  assert.match(tp([...resolveFirst, "--dry-run"], undefined, true), /thread cleanup --dry-run/);
+  assert.equal(show(first).status, "open");
+  assert.ok(existsSync(first.cwd));
+  const resolved = JSON.parse(tp(resolveFirst));
   assert.equal(resolved.status, "resolved");
-  assert.match(resolved.cleanup.blocked, /unknown|unarchived|tracked/);
-  assert.equal(readFileSync(join(root, "demo", "library", first.id, "result.txt"), "utf8"), "fixture output\n");
-  rmSync(join(first.cwd, "local-only.txt"));
-  assert.equal(JSON.parse(tp(["thread", "cleanup", "demo", first.id])).gone, true);
+  assert.equal(resolved.cleanup.gone, true);
   assert.equal(existsSync(first.cwd), false);
+  assert.match(readFileSync(join(root, "demo", "threads", `${first.id}.md`), "utf8"), /PR: https:\/\/github\.com\/fixtures\/example\/pull\/1/);
+  assert.equal(readFileSync(join(root, "demo", "library", first.id, "result.txt"), "utf8"), "fixture output\n");
+  assert.equal(JSON.parse(tp(cleanupFirst)).gone, true);
   assert.equal(readFileSync(join(repo, "start.txt"), "utf8"), "base");
-  assert.match(git("branch", "--list", first.branch), new RegExp(first.branch));
+  assert.equal(git("rev-parse", first.branch), branchTip);
 
   const bad = join(temp, "bad-cwd"), id = "missing-cwd-test";
   mkdirSync(bad);

@@ -1,17 +1,16 @@
 // The Git backend owns the linked worktree before an agent is started in it.
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { sh } from "./lib.mjs";
 import { sameCreatedIdentity } from "./git-disposal.cjs";
 
 export const commitOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 export const preserveUnmanagedGit = "preserve the work independently and leave this Git resource unmanaged";
 
-const readGit = (path, ...args) => readGitWithInput(path, args);
-function readGitWithInput(path, args, input) {
+function readGit(path, ...args) {
   const env = Object.fromEntries(Object.keys(process.env).filter((k) => k.startsWith("GIT_")).map((k) => [k, undefined]));
-  const r = sh(["git", "--no-replace-objects", "-C", path, ...args], undefined, input, {
+  const r = sh(["git", "--no-replace-objects", "-C", path, ...args], undefined, undefined, {
     env: { ...env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" }, timeout: 5000,
   });
   if (!r.ok || r.stderr || r.stdout.includes("�")) throw new Error("could not read Git registration or origin");
@@ -65,48 +64,6 @@ function reflogEntry(line) {
   const match = /^(\S+) (\S+) .+ (-?\d+) [+-]\d{4}$/.exec(meta);
   if (!match || !commitOid.test(match[1]) || !commitOid.test(match[2])) throw new Error("invalid Git reflog entry");
   return [match[1], match[2], action, BigInt(match[3])];
-}
-
-export function reflogTips(log, size) {
-  try {
-    const id = birthId(log, false);
-    const fd = openSync(log, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const before = fstatSync(fd, { bigint: true });
-      if (!before.isFile() || `${before.dev}:${before.ino}:${before.birthtimeNs}` !== id || before.size <= 0n || before.size > 1024n * 1024n) throw new Error();
-      const bytes = Buffer.alloc(Number(before.size));
-      let read = 0;
-      while (read < bytes.length) {
-        const n = readSync(fd, bytes, read, bytes.length - read, read);
-        if (!n) throw new Error();
-        read += n;
-      }
-      const after = fstatSync(fd, { bigint: true });
-      if (after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs || birthId(log, false) !== id || bytes.at(-1) !== 10) throw new Error();
-      const tips = new Set();
-      for (const line of bytes.toString("utf8").slice(0, -1).split("\n")) {
-        const [old, next] = reflogEntry(line);
-        for (const oid of [old, next]) {
-          if (!commitOid.test(oid) || oid.length !== size) throw new Error();
-          if (!/^0+$/.test(oid)) tips.add(oid);
-        }
-      }
-      if (!tips.size) throw new Error();
-      return [...tips];
-    } finally { closeSync(fd); }
-  } catch (e) { throw new Error(`Git reflog could not be verified: ${log}`, { cause: e }); }
-}
-
-// Plain `git worktree remove` drops this registration's HEAD log. Check both sides of
-// every entry (including the oldest predecessor), and discount only shared, retained refs.
-export function linkedHeadReflogBlocker(path, identity) {
-  try {
-    const size = readGit(path, "rev-parse", "--show-object-format") === "sha256" ? 64 : 40;
-    const input = reflogTips(join(identity.git_dir, "logs", "HEAD"), size).join("\n") + "\n";
-    const privateCommit = readGitWithInput(path, ["rev-list", "--max-count=1", "--single-worktree", "--not",
-      "--exclude=refs/bisect/*", "--exclude=refs/rewritten/*", "--exclude=refs/worktree/*", "--glob=refs/*", "--not", "--stdin"], input);
-    return privateCommit ? "the linked worktree HEAD reflog contains commits not reachable from any retained ref; preserve the work independently before retrying" : "";
-  } catch { return `the linked worktree HEAD reflog could not be verified; ${preserveUnmanagedGit}`; }
 }
 
 function reflogPrefix(log, count) {
