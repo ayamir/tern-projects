@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+
+const profile = process.argv[2];
+const autoComplete = process.argv.includes("--auto-complete");
+const state = dirname(process.env.TERN_CONFIG_DIR);
+const initialMode = profile === "claude" ? "default" : "workspace-write";
+const output = profile === "claude" ? "Claude fixture output\n" : "fixture output\n";
+const initialLabel = profile === "claude" ? "Manual" : "Workspace access";
+let sessionId, promptId, pending, detail, counter = 0, mode = initialMode, model = "fixture-model";
+
+const emit = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+const reply = (id, result) => emit({ id, result });
+const update = (fields) => emit({ method: "session/update", params: { sessionId, update: fields } });
+const chunk = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const select = (id, name, currentValue, options) => ({
+  id, name, category: id, type: "select", currentValue,
+  options: options.map(([value, name]) => ({ value, name })),
+});
+const configOptions = () => [
+  select("mode", "Mode", mode, [[initialMode, initialLabel], ["plan", "Plan"]]),
+  select("model", "Model", model, [["fixture-model", "Fixture model"], ["another-model", "Another model"]]),
+];
+
+function complete(stopReason = "end_turn") {
+  chunk(stopReason === "cancelled" ? "Fixture interrupted" : "Fixture done");
+  reply(promptId, { stopReason });
+  promptId = undefined;
+  pending = undefined;
+}
+
+function askPermission() {
+  const id = `permission-${++counter}`;
+  const toolCall = { toolCallId: id, title: "Write fixture output", kind: "execute", status: "pending" };
+  pending = { id, toolCall };
+  update({ sessionUpdate: "tool_call", ...toolCall });
+  emit({ id, method: "session/request_permission", params: { sessionId, toolCall, options: [
+    { optionId: "allow", kind: "allow_once", name: "Allow once" },
+    { optionId: "reject", kind: "reject_once", name: "Deny" },
+  ] } });
+}
+
+function report(allowed) {
+  if (allowed) writeFileSync(join(detail, "library", "result.txt"), output);
+  writeFileSync(join(detail, "report.md"), `## Report\n\n${allowed ? "Approved" : "Denied"} in fixture.\n\n## Next\n\n- Review the result\n\n## Remember\n\nKeep this lesson.\n`);
+}
+
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { method, params, id, result } = JSON.parse(line);
+  if (method === "initialize") {
+    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] });
+  } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
+    assert.equal(params.cwd, process.cwd());
+    if (profile === "claude") assert.equal(params.configOptions.find(({ configId }) => configId === "mode")?.value, initialMode);
+    else assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
+    sessionId = params.sessionId ?? randomUUID();
+    if (params.sessionId) chunk("Replayed fixture history");
+    reply(id, { sessionId, configOptions: configOptions() });
+  } else if (method === "session/prompt") {
+    assert.equal(params.sessionId, sessionId);
+    assert.equal(promptId, undefined);
+    promptId = id;
+    const text = params.prompt.find(({ type }) => type === "text").text;
+    appendFileSync(join(state, "prompts.jsonl"), `${JSON.stringify(text)}\n`);
+    const brief = /^Read ("(?:[^"\\]|\\.)+") and (perform|continue) the task/.exec(text);
+    if (brief) detail = dirname(JSON.parse(brief[1]));
+    if (brief?.[2] === "perform" && autoComplete) {
+      report(true);
+      complete();
+    } else if (brief?.[2] === "perform" || text === "wait for permission") askPermission();
+    else if (text !== "wait for interrupt") {
+      if (text === "ask a question") chunk("Which format?");
+      if (text === "Summary") chunk("Question answered");
+      complete();
+    }
+  } else if (method === "session/set_config_option" || method === "session/set_mode") {
+    if (params.configId === "model") model = params.value;
+    else mode = params.modeId ?? params.value;
+    reply(id, { configOptions: configOptions() });
+  } else if (method === "session/cancel" && promptId !== undefined) {
+    if (pending) emit({ method: "$/cancel_request", params: { requestId: pending.id } });
+    complete("cancelled");
+  } else if (!method && pending && id === pending.id) {
+    const allowed = result?.outcome?.optionId === "allow";
+    report(allowed);
+    update({ sessionUpdate: "tool_call_update", toolCallId: pending.id, status: allowed ? "completed" : "failed" });
+    complete();
+  }
+});

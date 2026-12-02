@@ -1,0 +1,279 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { REPO, now, readJson, readText, secondsSince, sha256, sh, writeJson } from "./lib.mjs";
+import { withLifecycleLock } from "./lifecycle-lock.mjs";
+import { Project, listSlugs, prefix } from "./project.mjs";
+import * as tern from "./tern.mjs";
+import * as threads from "./threads.mjs";
+import * as inbox from "./inbox.mjs";
+import * as pr from "./pr.mjs";
+import * as routines from "./routines.mjs";
+
+const tickerPath = (root, suffix) => join(root, `.ticker.${suffix}`);
+const states = new Set(["starting", "working", "blocked", "unknown", "uncertain"]);
+const routineState = (project) => project.path(".state", "routines-approved.json");
+
+export function status(root) {
+  const record = readJson(tickerPath(root, "json"));
+  if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return null;
+  const result = sh(["ps", "-p", String(record.pid), "-o", "command="], undefined, undefined, { timeout: 2000 });
+  return result.ok && result.stdout.includes(`--ticker-token ${record.token}`) ? record : null;
+}
+
+export async function start(root) {
+  mkdirSync(root, { recursive: true });
+  const prior = status(root);
+  if (prior) return prior;
+  const token = randomUUID(), fd = openSync(tickerPath(root, "log"), "a", 0o600);
+  let child;
+  try {
+    child = spawn(process.execPath, [join(REPO, "bin", "tp.mjs"), "--root", root, "--ticker-token", token, "ticker", "run"], {
+      cwd: root, detached: true, stdio: ["ignore", fd, fd],
+    });
+    child.unref();
+  } finally { closeSync(fd); }
+  for (let tries = 0; tries < 30; tries++) {
+    const running = status(root);
+    if (running) return running;
+    await sleep(50);
+  }
+  throw new Error(`ticker could not start; see ${tickerPath(root, "log")}`);
+}
+
+export async function stop(root) {
+  const prior = status(root);
+  if (!prior) return false;
+  writeJson(tickerPath(root, "stop"), prior.token);
+  for (let tries = 0; tries < 20 && status(root)?.token === prior.token; tries++) await sleep(100);
+  return true;
+}
+
+export async function run(root, token) {
+  mkdirSync(root, { recursive: true });
+  return withLifecycleLock({ root }, async () => {
+    const pidFile = tickerPath(root, "json");
+    const started = now();
+    let stopping = false;
+    const onSignal = () => { stopping = true; };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    writeJson(pidFile, { pid: process.pid, token, started }, true);
+    try {
+      while (!stopping && readJson(tickerPath(root, "stop")) !== token) {
+        for (const slug of listSlugs(root)) {
+          try { tick(Project.open(root, slug), { started }); }
+          catch (error) { console.error(`${now()} ${slug}: ${error.message}`); }
+        }
+        for (let interval = 0; interval < 60 && !stopping && readJson(tickerPath(root, "stop")) !== token; interval++) await sleep(250);
+      }
+    } finally {
+      if (readJson(pidFile)?.token === token) rmSync(pidFile, { force: true });
+      process.off("SIGTERM", onSignal);
+      process.off("SIGINT", onSignal);
+    }
+  }, ".ticker.lock");
+}
+
+export function approveRoutine(project, name, command) {
+  return project.lock(() => {
+    const routine = routines.loadAll(project).routines.find((entry) => entry.name === name);
+    if (!routine?.command || routine.command !== command) throw new Error("routine command changed during confirmation");
+    const path = routineState(project);
+    writeJson(path, { ...readJson(path, {}), [name]: sha256(command) }, true);
+  });
+}
+
+function runRoutines(project, state, at) {
+  const { routines: scheduled, broken } = routines.loadAll(project);
+  for (const item of broken) inbox.write(project, "routine", item.file, "config error", item.error, "", item.hash);
+  for (const routine of scheduled) {
+    if (!routine.enabled || !routine.trigger.schedule) continue;
+    const prior = state.routines[routine.name] ??= { last_run: new Date(at).toISOString() };
+    if (!routines.isDue(routine.trigger.schedule, new Date(prior.last_run), new Date(at))) continue;
+    const due = prior.last_run;
+    prior.last_run = new Date(at).toISOString();
+    if (routine.command) {
+      if (readJson(routineState(project), {})[routine.name] !== sha256(routine.command)) {
+        inbox.write(project, "routine-approval", routine.name, "needs approval",
+          `Approve the command with ${prefix(project.root)} routine approve ${project.slug} ${routine.name}`,
+          "", `command:${sha256(routine.command)}`);
+        continue;
+      }
+      writeJson(project.path(".state", "ticker.json"), state, true);
+      const output = routines.runCommand(project, routine);
+      inbox.write(project, "routine", routine.name, "output", `${routine.name}: ${output.exit}`, `${routine.prompt}\n\n${output.block}`, output.outputHash);
+    } else if (!prior.item || !inbox.unhandled(project).some((item) => item.id === prior.item)) {
+      prior.item = inbox.write(project, "routine", routine.name, "due", `${routine.name} is due`, routine.prompt, `due:${due}`);
+    }
+  }
+}
+
+function otherPrs(project, thread, ...excluded) {
+  const report = readText(threads.homeReportPath(project, thread.id));
+  for (const [repo, numbers] of pr.reportRefs(report, thread.origin, ...excluded)) {
+    const opened = pr.openOwnNumbers(repo, pr.hostOf(thread.origin));
+    if ([...numbers].some((number) => opened.has(number))) return true;
+  }
+  return false;
+}
+
+function followOwnPr(project, thread, settings, active) {
+  const report = readText(threads.homeReportPath(project, thread.id));
+  const declared = pr.prLine(report);
+  if (declared.note) inbox.write(project, "pr", thread.id, "bad PR line", declared.note, "", `invalid:${thread.report_hash}`);
+  const url = declared.url || thread.pr || (thread.branch && pr.findByBranch(thread.origin, thread.branch));
+  if (!url) return thread;
+  const reduced = pr.reduce(pr.view(url, thread.origin), thread.branch, thread.origin);
+  if (reduced.ignored) {
+    inbox.write(project, "pr", thread.id, "PR ignored", reduced.ignored, "", `ignored:${url}:${reduced.ignored}`);
+    return thread;
+  }
+  const summary = pr.withChecks(reduced.summary, settings.pr_checks);
+  const previous = thread.pr === url ? thread.pr_summary : undefined;
+  if (JSON.stringify(summary) === JSON.stringify(previous)) return thread;
+  const events = pr.prEvents(previous, summary, pr.ownLogin(thread.origin));
+  const sequence = (thread.pr_sequence ?? 0) + 1;
+  const followups = [...(thread.pr_followups ?? [])];
+  if (active && events.length) {
+    for (const routine of routines.loadAll(project).routines) {
+      if (!routine.enabled || !routine.trigger.pr) continue;
+      const fired = events.filter((event) => routine.trigger.pr.includes(event));
+      if (fired.length) followups.push({
+        key: `pr:${thread.id}:${sequence}:${routine.name}`, name: routine.name,
+        text: pr.prRoutinePrompt(routine.name, routine.prompt, url, fired, summary),
+      });
+    }
+  }
+  inbox.write(project, "pr", thread.id, pr.prEventPhrase(events, summary), `${url}: ${pr.describeChange(previous, summary)}`, "", `own:${sequence}`);
+  return threads.save(project, thread, {
+    pr: url, pr_state: summary.state, pr_review: summary.review_decision, pr_summary: summary,
+    merged_at: summary.state === "MERGED" ? thread.merged_at || now() : "",
+    pr_sequence: sequence, pr_followups: followups,
+  });
+}
+
+function followReviewedPr(project, thread) {
+  const declared = pr.reviewedPrLine(readText(threads.homeReportPath(project, thread.id)));
+  if (declared.note && !thread.reviews) inbox.write(project, "pr", thread.id, "bad Reviewed-PR line", declared.note, "", `invalid-reviewed:${thread.report_hash}`);
+  const url = thread.reviews || declared.url;
+  if (!url) return thread;
+  const state = pr.reviewedState(url);
+  const key = url.toLowerCase().replace(/\/0+(?=\d+$)/, "/");
+  if (state === "CLOSED") inbox.write(project, "pr", thread.id, "reviewed PR closed", `${url} closed without merging`, "", `review-closed:${key}`);
+  if (thread.reviewed_pr?.url === url && thread.reviewed_pr.state === state) return thread;
+  return threads.save(project, thread, { reviewed_pr: { url, state, merged_at: state === "MERGED" ? now() : "" } });
+}
+
+function followups(project, thread, view) {
+  if (!thread.pr_followups?.length || tern.live(project, thread.launch, view).state !== "idle") return thread;
+  for (const entry of thread.pr_followups) {
+    threads.prompt(project, thread.id, entry.text, entry.key, view);
+    inbox.write(project, "routine", entry.name, "sent to thread", `${entry.name} queued a follow-up for ${thread.id}`, "", entry.key);
+  }
+  return threads.save(project, threads.load(project, thread.id), { pr_followups: [] });
+}
+
+function updateThread(project, thread, view, { pollPrs, settings, at, started, active }) {
+  if (thread.status !== "open" && thread.launch) {
+    const state = tern.live(project, thread.launch, view);
+    if (state.block && ["starting", "working", "blocked", "idle"].includes(state.state)) {
+      thread = threads.save(project, thread, { status: "open", error: "", launch: { ...thread.launch, confirmed: true, block: state.block } });
+    }
+  }
+  if (thread.status === "open") {
+    try {
+      thread = threads.sync(project, thread);
+      if (thread.sync_error) thread = threads.save(project, thread, { sync_error: "" });
+    }
+    catch (error) {
+      inbox.write(project, "thread-state", thread.id, "report sync blocked", error.message, "", `sync:${error.message}`);
+      if (thread.sync_error !== error.message) threads.save(project, thread, { sync_error: error.message });
+      return;
+    }
+  }
+  const row = threads.row(project, thread, view);
+  const state = row.live.state;
+  if (thread.last_state !== state || thread.last_group !== row.group) {
+    const change = (thread.state_sequence ?? 0) + 1;
+    if (row.group === "waiting-on-you" || row.group === "landing") {
+      const locator = row.live.block ? ` · Tern block ${row.live.block}` : "";
+      inbox.write(project, "thread-state", thread.id, row.group === "landing" ? "landing" : "waiting on you",
+        `${thread.id} ${thread.title}: ${state}${locator}`, "", `state:${change}`);
+    }
+    thread = threads.save(project, thread, { last_state: state, last_group: row.group, state_sequence: change, last_state_change: now() });
+  }
+  if (thread.report_hash && thread.report_hash !== thread.last_review_item_hash && !["working", "starting"].includes(state)) {
+    inbox.write(project, "thread-state", thread.id, "new report", `${thread.id} has a new report at threads/${thread.id}.md`, "", `report:${thread.report_hash}`);
+    thread = threads.save(project, thread, { last_review_item_hash: thread.report_hash });
+  }
+  let prUnknown = false;
+  if (pollPrs) {
+    for (const update of [
+      (record) => followOwnPr(project, record, settings, active),
+      (record) => followReviewedPr(project, record),
+    ]) {
+      try { thread = update(thread); }
+      catch (error) {
+        prUnknown = true;
+        inbox.write(project, "pr", thread.id, "PR status unavailable", error.message, "", `pr-fail:${error.message}`);
+      }
+    }
+    if (Boolean(thread.pr_unknown) !== prUnknown) thread = threads.save(project, thread, { pr_unknown: prUnknown });
+  }
+  const requested = thread.pr_followups?.length;
+  if (view && active) thread = followups(project, thread, view);
+  if (!view || thread.pr_unknown || states.has(state) || row.group === "waiting-on-you" || requested || thread.status !== "open") return;
+  const ownMerged = thread.pr_state === "MERGED";
+  const reviewedMerged = thread.reviewed_pr?.state === "MERGED" && (!thread.pr || ownMerged);
+  const mergedAt = ownMerged ? thread.merged_at : reviewedMerged ? thread.reviewed_pr.merged_at : "";
+  if (mergedAt && thread.report_hash && (row.progress?.percent === 100 || secondsSince(mergedAt, at) >= 600)
+      && !otherPrs(project, thread, thread.pr, thread.reviewed_pr?.url)) {
+    threads.resolveThread(project, thread.id, ownMerged ? "merged" : "reviewed PR merged");
+  } else if (settings.auto_resolve_days && row.group === "idle" && thread.report_hash
+      && Math.min(threads.idleFor(thread, at), secondsSince(started, at)) >= settings.auto_resolve_days * 86400) {
+    threads.resolveThread(project, thread.id, "auto");
+  }
+}
+
+export function tick(project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() } = {}) {
+  return project.lock(() => {
+    if (project.status === "archived") return;
+    const path = project.path(".state", "ticker.json");
+    const state = readJson(path, { routines: {} });
+    const { settings } = project.read();
+    const active = project.status === "active";
+    const pollPrs = forcePr || !state.last_pr_poll || secondsSince(state.last_pr_poll, at) >= 120;
+    let view;
+    try {
+      view = tern.inspect(project);
+      if (state.outage) inbox.write(project, "outage", "local", "working again", "Tern daemon responds again", "", `up:${state.outage}`);
+      delete state.outage;
+    } catch (error) {
+      state.outage ??= now();
+      inbox.write(project, "outage", "local", "unreachable", error.message, "", `down:${state.outage}`);
+    }
+    for (const thread of threads.list(project)) {
+      try {
+        if (threads.isOpen(thread)) updateThread(project, thread, view, { pollPrs, settings, at, started, active });
+        else if (view && thread.working_copy && !thread.cleanup?.gone) threads.cleanup(project, thread.id);
+      } catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${error.message}`); }
+    }
+    if (active) runRoutines(project, state, at);
+    const messages = settings.nudge && active && view ? inbox.pendingNudges(project) : [];
+    const coordinator = project.coordinator();
+    if (messages.length && tern.live(project, coordinator?.launch, view).state === "idle") {
+      const key = `inbox:${inbox.hashIds(messages.map((item) => item.id))}`;
+      if (!tern.promptReceipt(tern.panePath(project, coordinator.launch.id), key)) {
+        tern.queue(project, coordinator.launch, `${inbox.nudgeText(messages)}\nRun ${prefix(project.root)} context ${project.slug} to read the inbox.`, key, view);
+      }
+    }
+    if (pollPrs) {
+      state.last_pr_poll = new Date(at).toISOString();
+      inbox.pruneDone(project, 30);
+    }
+    writeJson(path, state, true);
+  });
+}

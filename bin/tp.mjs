@@ -1,0 +1,270 @@
+#!/usr/bin/env node
+import { randomUUID } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { parseArgs } from "node:util";
+import { agentAdapter, agentExecutable, executable } from "../orchestrator/config.mjs";
+import { REPO, readText, sh } from "../orchestrator/lib.mjs";
+import { Project, create, listSlugs, rootOf, set } from "../orchestrator/project.mjs";
+import * as coordinator from "../orchestrator/coordinator.mjs";
+import * as threads from "../orchestrator/threads.mjs";
+import * as tern from "../orchestrator/tern.mjs";
+import * as ticker from "../orchestrator/ticker.mjs";
+import * as inbox from "../orchestrator/inbox.mjs";
+import * as routines from "../orchestrator/routines.mjs";
+
+const text = { type: "string" }, flag = { type: "boolean" };
+const options = {
+  root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
+  title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
+  reviews: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
+  add: text, line: text, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
+};
+const help = `TP (Tern Project)
+
+tp new <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
+    [--coordinator-profile codex|claude] [--thread-profile codex|claude]
+tp open <slug> [--profile codex|claude] [--fresh] [--no-ticker]
+tp list [--json]
+tp context|board <slug> [--json]
+tp coordinator prompt <slug> --text TEXT
+tp set <slug> KEY VALUE
+tp pause|resume|archive|unarchive <slug>
+tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
+    [--kind worktree|tab|checkout] [--profile codex|claude] [--from-task TITLE] [--reviews URL] [--request-id ID]
+tp thread list <slug> [--json]
+tp thread show|focus|stop|restart|ack|resolve|cleanup <slug> <id>
+tp thread prompt <slug> <id> --text TEXT
+tp thread next <slug> <id> [--add TEXT | --line N]
+tp report --thread <slug>/<id> --percent N --activity TEXT
+tp inbox list|done <slug> [id ... | --all]
+tp routine list|approve <slug> [name]
+tp ticker start|status|stop|run
+tp ticker tick <slug>
+tp doctor [slug] [--profile codex|claude]
+
+Use --root PATH to select a TP root. Use --task-file - or --text-file -
+to pass multiline text on standard input. Approvals appear in the Tern block.`;
+
+const nice = (value) => console.log(JSON.stringify(value, null, 2));
+const requireOne = (value, name) => {
+  if (!value) throw new Error(`${name} is required`);
+  return value;
+};
+const contents = (file) => file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8");
+const message = (args) => args["text-file"] ? contents(args["text-file"]) : requireOne(args.text, "--text or --text-file");
+
+function showThread(thread, json) {
+  if (json) nice(thread);
+  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${thread.launch?.block ? ` · Tern block ${thread.launch.block}` : ""}\n${thread.cwd}`);
+}
+
+function threadCommand(project, action, id, args) {
+  if (action === "start") {
+    if (args.repo?.length > 1) throw new Error("a thread takes one --repo");
+    return showThread(threads.start(project, {
+      title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
+      task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
+      requestId: args["request-id"], reviews: args.reviews, fromTask: args["from-task"],
+    }), args.json);
+  }
+  if (action === "list") {
+    const data = coordinator.board(project);
+    if (args.json) nice(data.threads);
+    else console.log(coordinator.renderBoard({ ...data, inbox: [] }));
+    return;
+  }
+  const thread = threads.load(project, id);
+  switch (action) {
+    case "show": {
+      let view;
+      try { view = tern.inspect(project); } catch {}
+      const row = threads.row(project, thread, view);
+      if (args.json) nice(row);
+      else {
+        showThread(row, false);
+        console.log(`${threads.GROUPS[row.group]} · ${row.live.state}`);
+        if (row.live.error || row.error) console.log(row.live.error || row.error);
+        if (row.pr) console.log(`${row.pr_state}: ${row.pr}`);
+        if (row.cleanup) nice(row.cleanup);
+        console.log(readText(threads.homeReportPath(project, id)).trim());
+      }
+      break;
+    }
+    case "prompt":
+      threads.prompt(project, id, message(args), args["request-id"]);
+      console.log(`${id} follow-up queued`);
+      break;
+    case "focus": console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;
+    case "stop":
+      project.lock(() => tern.interrupt(project, threads.load(project, id).launch));
+      console.log(`${id} interrupt requested`);
+      break;
+    case "restart": showThread(threads.restart(project, id, args.fresh), args.json); break;
+    case "ack":
+      project.lock(() => {
+        const current = threads.load(project, id);
+        threads.save(project, current, { acked_report_hash: current.report_hash });
+      });
+      console.log(`${id} report acknowledged`);
+      break;
+    case "resolve": {
+      const result = threads.resolveThread(project, id);
+      showThread(result, args.json);
+      if (!args.json && result.cleanup) nice(result.cleanup);
+      break;
+    }
+    case "cleanup": nice(threads.cleanup(project, id, args["dry-run"])); break;
+    case "next": {
+      if (args.add !== undefined) threads.addNext(project, id, args.add);
+      const next = threads.nextLines(project, id);
+      if (args.line !== undefined) {
+        const selected = next[Number(args.line) - 1];
+        if (!selected) throw new Error("no such Next action");
+        threads.prompt(project, id, selected);
+        console.log(`${id} Next action queued`);
+      } else console.log(next.map((line, index) => `${index + 1}. ${line}`).join("\n"));
+      break;
+    }
+    default: throw new Error(`unknown thread action ${action}`);
+  }
+}
+
+function archive(project) {
+  return project.lock(() => {
+    for (const launch of [project.coordinator()?.launch, ...threads.list(project).filter(threads.isOpen).map((item) => item.launch)]) {
+      tern.close(project, launch);
+    }
+    project.setState({ status: "archived" });
+  });
+}
+
+async function approve(project, name) {
+  const routine = routines.loadAll(project).routines.find((item) => item.name === name);
+  if (!routine?.command) throw new Error("no matching routine command");
+  if (!process.stdin.isTTY) throw new Error("approve a routine at your terminal");
+  const input = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await input.question(`Approve this scheduled command?\n${routine.command}\nType approve to confirm: `);
+    if (answer !== "approve") throw new Error("routine approval cancelled");
+    ticker.approveRoutine(project, name, routine.command);
+  } finally { input.close(); }
+  console.log(`approved ${name}`);
+}
+
+async function main() {
+  const { positionals, values: args } = parseArgs({ options, allowPositionals: true, strict: true });
+  const [command, ...rest] = positionals;
+  const root = rootOf(args.root);
+  const openProject = (slug) => Project.open(root, requireOne(slug, "project slug"));
+  if (!command || command === "help") { console.log(help); return; }
+  if (command === "skill") { console.log(readText(join(REPO, "skill", "COORDINATOR.md"))); return; }
+  if (command === "new") {
+    const created = create(root, requireOne(rest[0], "project slug"), {
+      name: args.name, goal: args.goal, repos: args.repo, coordinatorProfile: args["coordinator-profile"], threadProfile: args["thread-profile"],
+    });
+    console.log(realpathSync(created.dir));
+    return;
+  }
+  if (command === "list") {
+    const projects = [];
+    for (const slug of listSlugs(root)) {
+      const project = openProject(slug);
+      if (project.status === "archived" && !args.all) continue;
+      projects.push({ slug, name: project.displayName(), status: project.status });
+    }
+    if (args.json) nice(projects);
+    else for (const project of projects) console.log(`${project.slug} · ${project.name} · ${project.status}`);
+    return;
+  }
+  if (command === "ticker") {
+    switch (rest[0]) {
+      case "start": nice(await ticker.start(root)); break;
+      case "status": nice(ticker.status(root)); break;
+      case "stop": console.log(await ticker.stop(root) ? "ticker stop requested" : "ticker is stopped"); break;
+      case "tick": ticker.tick(openProject(rest[1]), { forcePr: true }); break;
+      case "run": {
+        const token = args["ticker-token"] || randomUUID();
+        if (!args["ticker-token"]) process.title = `tp --ticker-token ${token}`;
+        await ticker.run(root, token);
+        break;
+      }
+      default: throw new Error("ticker takes start, status, stop, run or tick");
+    }
+    return;
+  }
+  if (command === "doctor") {
+    const project = rest[0] ? openProject(rest[0]) : undefined;
+    const settings = project?.read().settings;
+    const profiles = args.profile !== undefined ? [args.profile] : settings ? [settings.coordinator_profile, settings.thread_profile] : ["codex"];
+    for (const program of [process.env.TP_TERN || "tern", "git", "perl", "rsync", "gh"]) {
+      console.log(`${program} · ${executable(program)}`);
+    }
+    for (const profile of new Set(profiles)) {
+      const program = agentExecutable(profile);
+      agentAdapter(profile, program);
+      console.log(`${profile} · ${program}`);
+    }
+    const version = sh([process.env.TP_TERN || "tern", "--version"]);
+    if (!version.ok) throw new Error(version.out);
+    console.log(version.stdout.trim());
+    if (project) console.log(`${tern.inspect(project).panes.length} Tern panes visible`);
+    return;
+  }
+  if (command === "report") {
+    const [slug, id, extra] = requireOne(args.thread, "--thread <slug>/<id>").split("/");
+    if (extra !== undefined) throw new Error("--thread expects <slug>/<id>");
+    threads.progress(openProject(slug), id, args.percent, args.activity);
+    return;
+  }
+  if (command === "thread") return threadCommand(openProject(rest[1]), rest[0], rest[2], args);
+  if (command === "coordinator" && rest[0] === "prompt") {
+    coordinator.prompt(openProject(rest[1]), message(args));
+    console.log("coordinator follow-up queued");
+    return;
+  }
+  if (command === "inbox") {
+    const project = openProject(rest[1]);
+    if (rest[0] === "done") console.log(inbox.done(project, rest.slice(2), args.all));
+    else if (rest[0] === "list") nice(inbox.unhandled(project));
+    else throw new Error("inbox takes list or done");
+    return;
+  }
+  if (command === "routine") {
+    const project = openProject(rest[1]);
+    if (rest[0] === "list") nice(routines.loadAll(project));
+    else if (rest[0] === "approve") await approve(project, rest[2]);
+    else throw new Error("routine takes list or approve");
+    return;
+  }
+  const project = openProject(rest[0]);
+  switch (command) {
+    case "open": {
+      const opened = coordinator.open(project, args.fresh, args.profile);
+      if (!args["no-ticker"]) await ticker.start(root);
+      const block = opened.status.block || opened.record.launch.block;
+      console.log(`${project.slug} coordinator · Tern block ${block}`);
+      break;
+    }
+    case "context":
+    case "board": {
+      const data = coordinator.board(project, { seen: command === "context" });
+      if (args.json) nice(data);
+      else console.log(coordinator.renderBoard(data, command === "context"));
+      break;
+    }
+    case "set": set(project, requireOne(rest[1], "setting"), rest.slice(2).join(" ")); break;
+    case "pause": project.setState({ status: "paused" }); break;
+    case "resume":
+    case "unarchive": project.setState({ status: "active" }); break;
+    case "archive": archive(project); break;
+    default: throw new Error(`unknown command ${command}`);
+  }
+}
+
+try { await main(); }
+catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}

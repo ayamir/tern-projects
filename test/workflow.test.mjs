@@ -1,0 +1,450 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
+import { hashIds, write as writeInbox } from "../orchestrator/inbox.mjs";
+import { dirIdentity, queuePrompt } from "../orchestrator/tern.mjs";
+import { tick } from "../orchestrator/ticker.mjs";
+import { Project } from "../orchestrator/project.mjs";
+
+const base = fileURLToPath(new URL("..", import.meta.url));
+const command = join(base, "bin", "tp.mjs");
+const legacyFixture = fileURLToPath(new URL("fixtures/claude.mjs", import.meta.url));
+const acpFixture = fileURLToPath(new URL("fixtures/acp.mjs", import.meta.url));
+const useTern = process.env.TP_REAL_TERN === "1";
+
+function run(program, args, { env = process.env, input, fail = false } = {}) {
+  const result = spawnSync(program, args, { env, input, encoding: "utf8", timeout: 30_000 });
+  assert.equal(result.status === 0, !fail, `${program} ${args.join(" ")}\n${result.stdout}${result.stderr}${result.error ?? ""}`);
+  if (!fail && result.stderr.includes(" demo/")) console.error(result.stderr.trim());
+  return fail ? result.stderr : result.stdout.trim();
+}
+
+async function eventually(check, timeout = 9000) {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    const result = check();
+    if (result) return result;
+    await sleep(100);
+  }
+  assert.fail(`timed out waiting for ${check.name || check.toString()}`);
+}
+
+test("project layout and canonical entry point have no daemon dependency", (context) => {
+  const temp = realpathSync(mkdtempSync("/tmp/tp-layout-"));
+  context.after(() => rmSync(temp, { recursive: true, force: true }));
+  const root = join(temp, "workspace");
+  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args]);
+  assert.match(tp("help"), /^TP \(Tern Project\)\n\ntp new /);
+  assert.equal(tp("new", "sample", "--goal", "A goal containing # and ["), join(root, "sample"));
+  const listing = tp("list", "--json");
+  assert.deepEqual(JSON.parse(listing), [{ slug: "sample", name: "Sample", status: "active" }]);
+  assert.equal(run(process.execPath, [join(base, "bin", "pp.mjs"), "--root", root, "list", "--json"]), listing);
+  assert.ok(readFileSync(join(root, "sample", "AGENTS.md"), "utf8").includes(quote(command)));
+  assert.equal(readJson(join(root, "sample", ".state", "project.json")).backend, "tern");
+  assert.match(readFileSync(join(root, "sample", "PROJECT.md"), "utf8"), /^goal = "A goal containing # and \["$/m);
+  assert.match(run(process.execPath, [command, "--root", root, "new", "sample"], { fail: true }), /exists/i);
+  assert.equal(tp("new", "claude-only", "--coordinator-profile", "claude", "--thread-profile", "claude"), join(root, "claude-only"));
+  const project = Project.open(root, "claude-only");
+  assert.equal(project.read().settings.coordinator_profile, "claude");
+  assert.equal(project.read().settings.thread_profile, "claude");
+  tp("set", "claude-only", "thread_profile", "codex");
+  assert.equal(project.read().settings.thread_profile, "codex");
+  assert.match(run(process.execPath, [command, "--root", root, "set", "claude-only", "thread_profile", "unknown"], { fail: true }), /unknown local profile/);
+});
+
+test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and resolution", { skip: !useTern, timeout: 120_000 }, async (context) => {
+  const temp = realpathSync(mkdtempSync("/tmp/tp-flow-"));
+  const root = join(temp, "projects"), socket = join(temp, "sock"), config = join(temp, "config");
+  const codex = join(temp, "codex-fixture"), gh = join(temp, "gh"), ghState = join(temp, "gh.json");
+  const claude = join(temp, "claude-fixture");
+  const codexAcp = join(temp, "codex-acp-fixture"), claudeAcp = join(temp, "claude-acp-fixture");
+  const shim = join(temp, "tern-shim"), dropReply = join(temp, "drop-reply"), outage = join(temp, "outage");
+  const ternBinary = run("/usr/bin/which", ["tern"]);
+  const repo = join(temp, "repo with ' spaces");
+  mkdirSync(config);
+  mkdirSync(repo);
+  writeFileSync(codex, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  writeFileSync(claude, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(legacyFixture)} "$@"\n`, { mode: 0o700 });
+  for (const [profile, program] of [["codex", codexAcp], ["claude", claudeAcp]]) {
+    writeFileSync(program, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(acpFixture)} ${profile} --auto-complete\n`, { mode: 0o700 });
+  }
+  writeFileSync(gh, `#!/bin/sh
+case "$*" in
+  'api user --jq .login') printf 'fixture\\n' ;;
+  *'--json state -- '*) cat ${quote(join(temp, "reviewed.json"))} ;;
+  'pr view '* ) cat ${quote(ghState)} ;;
+  'pr list '* ) printf '[]\\n' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  writeFileSync(shim, `#!/bin/sh
+if [ "$1" = inspect ] && [ -f ${quote(outage)} ]; then
+  echo 'fixture: daemon unavailable' >&2
+  exit 1
+fi
+if [ "$1" = new ] && [ -f ${quote(dropReply)} ]; then
+  rm ${quote(dropReply)}
+  ${quote(ternBinary)} "$@" >/dev/null || exit "$?"
+  echo 'fixture: launch reply lost' >&2
+  exit 123
+fi
+exec ${quote(ternBinary)} "$@"
+`, { mode: 0o700 });
+  const env = {
+    ...process.env, TERN_DAEMON_SOCKET: socket, TERN_CONFIG_DIR: config, STENCIL_LOG_DIR: join(temp, "logs"),
+    TERN_PANE: undefined, TERN_WINDOW_KEY: undefined,
+    TP_CODEX: codex, TP_CLAUDE: claude, TP_CODEX_ACP: codexAcp, TP_CLAUDE_ACP: claudeAcp, TP_TERN: shim, PATH: `${temp}:${process.env.PATH}`,
+  };
+  const tern = (...args) => run("tern", args, { env });
+  const tp = (args, input, fail) => run(process.execPath, [command, "--root", root, ...args], { env, input, fail });
+  let daemon;
+  async function startDaemon() {
+    daemon = spawn("tern", ["daemon", "--socket", socket], { env, stdio: ["ignore", "ignore", "pipe"] });
+    let daemonError = "";
+    daemon.stderr.on("data", (chunk) => { daemonError += chunk; });
+    await eventually(function daemonSocket() {
+      if (daemon.exitCode !== null) assert.fail(daemonError);
+      return existsSync(socket);
+    });
+  }
+  context.after(async () => {
+    if (existsSync(root)) spawnSync(process.execPath, [command, "--root", root, "ticker", "stop"], { env, timeout: 4000 });
+    spawnSync("tern", ["daemon", "stop", "--socket", socket], { env, timeout: 4000 });
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      daemon.kill("SIGTERM");
+      await once(daemon, "exit");
+    }
+    rmSync(temp, { force: true, recursive: true, maxRetries: 5 });
+  });
+  await startDaemon();
+  const git = (...args) => run("git", ["-C", repo, ...args], { env });
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  writeFileSync(join(repo, "start.txt"), "base");
+  git("add", "start.txt");
+  git("commit", "-qm", "base");
+  git("remote", "add", "origin", "https://github.com/fixtures/example.git");
+  writeJson(join(temp, "reviewed.json"), { state: "OPEN" });
+  tp(["new", "demo", "--repo", repo, "--goal", "Fixture goals"]);
+  const opened = tp(["open", "demo"]);
+  const coordinatorId = Number(/block (\d+)/.exec(opened)[1]);
+  assert.ok(JSON.parse(tern("inspect", "--json")).sessions.some((session) => session.name.startsWith("tp-demo-")));
+  assert.equal(tp(["open", "demo"]), opened);
+  assert.ok(JSON.parse(tp(["ticker", "status"])).pid);
+  const stateDir = join(root, "demo", ".state", "panes");
+  assert.match(tp(["doctor", "demo", "--profile", "claude"]), /claude · .*claude-fixture/);
+  const start = (title, key, extras = []) => JSON.parse(tp([
+    "thread", "start", "demo", "--title", title, "--repo", repo, "--task-file", "-", "--request-id", key, "--json", ...extras,
+  ], "Fixture task."));
+  const first = start("First", "first");
+  assert.match(first.branch, /^tp-demo-/);
+  const retried = start("First", "first");
+  assert.equal(first.cwd, retried.cwd);
+  assert.equal(first.launch.block, retried.launch.block);
+  assert.match(tp(["thread", "start", "demo", "--title", "Another", "--repo", repo, "--task-file", "-", "--request-id", "first"], "Changed", true), /different inputs/);
+  assert.match(tp(["thread", "start", "demo", "--title", "First", "--repo", repo, "--task-file", "-", "--request-id", "first", "--profile", "claude"], "Fixture task.", true), /different inputs/);
+  writeFileSync(join(root, "demo", "TASKS.md"), "# Tasks\n\n## Backlog\n\n- [ ] Review (claude)\n");
+  writeFileSync(dropReply, "");
+  const reviewArgs = ["--from-task", "Review", "--reviews", "https://github.com/fixtures/example/pull/2"];
+  let review = start("Review", "review", reviewArgs);
+  assert.equal(review.profile, "claude");
+  assert.equal(start("Review", "review", reviewArgs).launch.block, review.launch.block);
+  tp(["set", "demo", "thread_profile", "claude"]);
+  assert.equal(start("First", "first").launch.block, first.launch.block);
+  tp(["set", "demo", "thread_profile", "codex"]);
+  assert.notEqual(first.cwd, review.cwd);
+  assert.notEqual(first.launch.block, review.launch.block);
+  assert.notEqual(coordinatorId, review.launch.block);
+  const runtime = (thread) => readJson(join(stateDir, thread.launch.id, "runtime.json"));
+  const prompts = (thread) => {
+    const file = join(stateDir, thread.launch.id, "prompts.jsonl");
+    return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+  };
+  await eventually(() => [first, review].every((thread) => prompts(thread).length === 1 && runtime(thread)?.state === "idle"));
+  assert.equal(runtime(first).ui, "acp");
+  assert.equal(runtime(review).ui, "acp");
+  const pane = (thread) => String(thread.launch.block);
+  for (const thread of [first, review]) {
+    tp(["report", "--thread", `demo/${thread.id}`, "--percent", "100", "--activity", "Done"]);
+  }
+  assert.equal(readFileSync(join(review.thread_dir, "library", "result.txt"), "utf8"), "Claude fixture output\n");
+  tp(["thread", "prompt", "demo", review.id, "--text", "wait for permission"]);
+  await eventually(() => runtime(review)?.state === "blocked");
+  const multiline = "第一行\n\n第二行";
+  tp(["thread", "prompt", "demo", review.id, "--request-id", "multiline", "--text", multiline]);
+  assert.equal(prompts(review).includes(multiline), false);
+  tp(["thread", "stop", "demo", review.id]);
+  await eventually(() => runtime(review)?.state === "idle" && prompts(review).includes(multiline));
+  assert.equal(prompts(review).filter((text) => text === multiline).length, 1);
+
+  const oldSession = runtime(review).session;
+  const show = (thread) => JSON.parse(tp(["thread", "show", "demo", thread.id, "--json"]));
+  tern("close", pane(review));
+  await eventually(() => show(review).live.ended);
+  const restarted = JSON.parse(tp(["thread", "restart", "demo", review.id, "--json"]));
+  assert.equal(restarted.cwd, review.cwd);
+  assert.equal(restarted.profile, "claude");
+  await eventually(() => runtime(restarted)?.state === "idle" && runtime(restarted)?.session);
+  assert.equal(runtime(restarted).session, oldSession);
+  assert.equal(readJson(join(stateDir, restarted.launch.id, "launch.json")).resume, oldSession);
+  tern("close", pane(restarted));
+  await eventually(() => show(restarted).live.ended);
+  review = JSON.parse(tp(["thread", "restart", "demo", review.id, "--fresh", "--json"]));
+  await eventually(() => runtime(review)?.state === "idle" && runtime(review)?.session);
+  assert.notEqual(runtime(review).session, oldSession);
+
+  const switched = tp(["open", "demo", "--profile", "claude"]);
+  assert.notEqual(switched, opened);
+  assert.equal(tp(["open", "demo"]), switched);
+  const coordinator = readJson(join(root, "demo", ".state", "coordinator.json"));
+  assert.equal(coordinator.profile, "claude");
+  await eventually(() => runtime(coordinator)?.state === "idle" && runtime(coordinator)?.session);
+  assert.equal(readJson(join(stateDir, coordinator.launch.id, "launch.json")).resume, undefined);
+  tp(["coordinator", "prompt", "demo", "--text", "fixture follow-up"]);
+  await eventually(() => prompts(coordinator).includes("fixture follow-up"));
+
+  const ownUrl = "https://github.com/fixtures/example/pull/1";
+  const own = { state: "OPEN", reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: [{ conclusion: "FAILURE", name: "CI" }],
+    headRefName: first.branch, headRefOid: first.base, headRepository: { name: "example" }, headRepositoryOwner: { login: "fixtures" } };
+  writeJson(ghState, own);
+  const report = join(first.thread_dir, "report.md");
+  writeFileSync(report, `PR: ${ownUrl}\n\n${readFileSync(report, "utf8")}`);
+  tp(["ticker", "tick", "demo"]);
+  await eventually(() => readFileSync(join(root, "demo", "threads", `${first.id}.task.md`), "utf8").includes("gh pr checks"));
+  const queued = ["thread", "prompt", "demo", first.id, "--request-id", "followup", "--text", "wait for interrupt"];
+  tp(queued);
+  tp(queued);
+  await eventually(() => runtime(first)?.turn && prompts(first).includes("wait for interrupt"));
+  tp(["thread", "stop", "demo", first.id]);
+  await eventually(() => runtime(first)?.state === "idle");
+  assert.equal(prompts(first).filter((text) => text === "wait for interrupt").length, 1);
+  assert.equal(readFileSync(join(root, "demo", "threads", `${first.id}.task.md`), "utf8").match(/wait for interrupt/g).length, 1);
+  writeJson(ghState, { ...own, reviewDecision: "APPROVED", statusCheckRollup: [] });
+  writeJson(join(temp, "reviewed.json"), { state: "CLOSED" });
+  tp(["ticker", "tick", "demo"]);
+  tp(["ticker", "tick", "demo"]);
+  const board = JSON.parse(tp(["board", "demo", "--json"]));
+  assert.equal(board.threads.find((thread) => thread.id === first.id).group, "landing");
+  assert.equal(board.inbox.filter((item) => item.event === "reviewed PR closed").length, 1);
+  assert.equal(board.threads.find((thread) => thread.id === review.id).reviewed_pr.state, "CLOSED");
+  writeJson(join(temp, "reviewed.json"), { state: "MERGED" });
+  writeFileSync(outage, "");
+  tp(["ticker", "tick", "demo"]);
+  assert.equal(JSON.parse(tp(["thread", "show", "demo", review.id, "--json"])).status, "open");
+  rmSync(outage);
+  tp(["ticker", "tick", "demo"]);
+  assert.equal(JSON.parse(tp(["thread", "show", "demo", review.id, "--json"])).status, "resolved");
+  assert.equal(existsSync(review.cwd), false);
+  writeFileSync(join(first.cwd, "local-only.txt"), "keep me");
+  const resolved = JSON.parse(tp(["thread", "resolve", "demo", first.id, "--json"]));
+  assert.equal(resolved.status, "resolved");
+  assert.match(resolved.cleanup.blocked, /unknown|unarchived|tracked/);
+  assert.equal(readFileSync(join(root, "demo", "library", first.id, "result.txt"), "utf8"), "fixture output\n");
+  rmSync(join(first.cwd, "local-only.txt"));
+  assert.equal(JSON.parse(tp(["thread", "cleanup", "demo", first.id])).gone, true);
+  assert.equal(existsSync(first.cwd), false);
+  assert.equal(readFileSync(join(repo, "start.txt"), "utf8"), "base");
+  assert.match(git("branch", "--list", first.branch), new RegExp(first.branch));
+
+  const bad = join(temp, "bad-cwd"), id = "missing-cwd-test";
+  mkdirSync(bad);
+  const launch = join(bad, "launch.json");
+  writeJson(launch, { id, cwd: repo, identity: dirIdentity(repo), profile: "codex" });
+  const result = JSON.parse(tern("new", "session", "bad-cwd", "--cwd", join(temp, "missing"), "--json", "--keep-open", "--",
+    process.execPath, join(base, "bin", "acp-agent.mjs"), launch, `tp-launch-${id}`));
+  await eventually(() => readJson(join(bad, "runtime.json"))?.ended);
+  const denied = readJson(join(bad, "runtime.json"));
+  assert.equal(denied.state, "error");
+  assert.match(denied.error, /unexpected working directory/);
+  assert.notEqual(result.block, first.launch.block);
+
+  const project = Project.open(root, "demo");
+  writeFileSync(project.path("routines", "test-reminder.md"), '+++\nschedule = "every 1m"\n+++\n\nTest reminder.\n');
+  const at = Date.now();
+  tick(project, { at });
+  tick(project, { at: at + 60_001 });
+  assert.equal(JSON.parse(tp(["inbox", "list", "demo"])).filter((item) => item.subject === "test-reminder").length, 1);
+
+  tp(["new", "legacy"]);
+  const legacy = Project.open(root, "legacy");
+  const suffix = `legacy-${sha256(legacy.dir).slice(0, 10)}`;
+  const legacySession = `pp-${suffix}`;
+  const legacyId = "legacy-coordinator";
+  const legacyLocation = legacy.path(".state", "panes", legacyId);
+  for (const dir of ["queue", "sent"]) mkdirSync(join(legacyLocation, dir), { recursive: true });
+  const legacyConfig = join(legacyLocation, "launch.json");
+  writeJson(legacyConfig, { id: legacyId, cwd: legacy.dir, identity: dirIdentity(legacy.dir), program: claude, profile: "claude", title: "Legacy coordinator" });
+  queuePrompt(legacyLocation, "Fixture legacy prompt", "launch");
+  const legacyBlock = JSON.parse(tern("new", "session", legacySession, "--keep-open", "--cwd", legacy.dir, "--json", "--",
+    "/usr/bin/env", "TERN_TSP=0", process.execPath, join(base, "bin", "agent.mjs"), legacyConfig, `tp-launch-${legacyId}`)).block;
+  legacy.setCoordinator({ profile: "claude", launch: { id: legacyId, confirmed: true, block: legacyBlock } });
+  const legacyRuntime = () => readJson(join(legacyLocation, "runtime.json"));
+  const legacyProviderSession = await eventually(() => legacyRuntime()?.state === "idle" && legacyRuntime()?.session);
+  tp(["open", "legacy", "--no-ticker"]);
+  const legacySessions = JSON.parse(tern("inspect", "--json")).sessions.filter((session) => session.name.endsWith(suffix));
+  assert.deepEqual(legacySessions.map((session) => session.name), [legacySession]);
+  const legacyPane = legacy.path(".state", "panes", legacy.coordinator().launch.id);
+  await eventually(() => readJson(join(legacyPane, "runtime.json"))?.state === "idle");
+  assert.equal(legacy.coordinator().profile, "claude");
+  assert.equal(readJson(join(legacyPane, "runtime.json")).session, legacyProviderSession);
+  assert.equal(readJson(join(legacyPane, "runtime.json")).ui, "acp");
+  legacy.lock(() => {
+    const item = writeInbox(legacy, "routine", "reminder", "due", "Fixture reminder");
+    const key = `inbox:${hashIds([item])}`;
+    writeJson(join(legacyPane, "sent", `${sha256(key)}.json`), {
+      text: "[pp inbox] routine reminder due\nRun pp context to read the inbox.", at: Date.now(),
+    });
+  });
+  tp(["ticker", "tick", "legacy"]);
+
+  const oldCoordinatorSession = runtime(coordinator).session;
+  tp(["coordinator", "prompt", "demo", "--text", "wait for interrupt"]);
+  await eventually(() => runtime(coordinator)?.turn && prompts(coordinator).includes("wait for interrupt"));
+  const pending = "deliver after daemon restart";
+  tp(["coordinator", "prompt", "demo", "--text", pending]);
+  assert.equal(prompts(coordinator).includes(pending), false);
+  const stopped = once(daemon, "exit");
+  tern("daemon", "stop", "--socket", socket);
+  await stopped;
+  await startDaemon();
+  assert.notEqual(tp(["open", "demo", "--no-ticker"]), switched);
+  const recovered = readJson(join(root, "demo", ".state", "coordinator.json"));
+  await eventually(() => runtime(recovered)?.state === "idle" && prompts(recovered).includes(pending));
+  assert.equal(runtime(recovered).session, oldCoordinatorSession);
+  assert.equal(recovered.profile, "claude");
+  assert.equal(prompts(recovered).filter((text) => text === pending).length, 1);
+});
+
+test("Tern's built-in chat controls for Claude and Codex", {
+  skip: !useTern, timeout: 60_000,
+}, async (context) => {
+  const temp = realpathSync(mkdtempSync("/tmp/tp-chat-"));
+  const control = join(temp, "control.sock");
+  const ternBinary = run("/usr/bin/which", ["tern"]);
+  const env = { ...process.env, TERN_CONFIG_DIR: join(temp, "config"), TERN_DAEMON_SOCKET: join(temp, "daemon.sock"),
+    STENCIL_LOG_DIR: join(temp, "logs"), TERN_PANE: "", TERN_WINDOW_KEY: "", TMUX: "", STY: "", ZELLIJ: "",
+  };
+  const server = spawn("tern", ["serve", "--control", control], { env, cwd: temp, stdio: ["ignore", "ignore", "pipe"] });
+  let serverError = "";
+  server.stderr.on("data", (chunk) => { serverError += chunk; });
+  context.after(async () => {
+    if (existsSync(control)) spawnSync("tern", ["ctl", "--control", control, "quit"], { env, timeout: 5000 });
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill("SIGTERM");
+      await once(server, "exit");
+    }
+    rmSync(temp, { force: true, recursive: true, maxRetries: 5 });
+  });
+  await eventually(function controlSocket() {
+    if (server.exitCode !== null) assert.fail(serverError);
+    return existsSync(control);
+  });
+  const ctl = (...args) => {
+    const result = JSON.parse(run("tern", ["ctl", "--control", control, ...args], { env }));
+    assert.equal(result.ok, true, `${args.join(" ")}: ${result.error}`);
+    return result;
+  };
+  const tree = (selector) => ctl("tree", selector).nodes ?? [];
+  const text = (selector) => tree(selector).map((node) => node.text).join("\n");
+  const type = (value) => ctl("type", JSON.stringify(value));
+  const findNamed = (node, name) => {
+    if (!node || typeof node !== "object") return;
+    if (name.test(node.name ?? "")) return node;
+    for (const child of Object.values(node)) {
+      const found = findNamed(child, name);
+      if (found) return found;
+    }
+  };
+  const accessible = (name) => findNamed(ctl("a11y"), name);
+  const clickNamed = (name) => {
+    const node = accessible(name);
+    assert.ok(node, `missing native control ${name}`);
+    const [left, top, width, height] = node.bounds;
+    ctl("click", String(left + width / 2), String(top + height / 2));
+  };
+  ctl("size", "1280", "1200");
+  async function ready(state, selector, word) {
+    try {
+      await eventually(() => {
+        assert.notEqual(state(), "error");
+        return state() === "idle" && text(selector).includes(word);
+      });
+    } catch (error) {
+      throw new Error(`${state()} waiting for ${word}\n${text(selector)}\n${text(".sf-dock")}`, { cause: error });
+    }
+  }
+
+  async function launch(profile, name, initialMode) {
+    const cwd = join(temp, profile), native = join(cwd, "tern");
+    const file = join(cwd, "launch.json"), id = `tp-launch-${profile}`;
+    for (const dir of ["queue", "sent", "library", "tern"]) mkdirSync(join(cwd, dir), { recursive: true });
+    writeJson(file, {
+      id: profile, cwd, profile, identity: dirIdentity(cwd),
+      adapter: { command: process.execPath, args: [acpFixture, profile], env: { INITIAL_AGENT_MODE: "workspace-write" } },
+      tern: { command: ternBinary },
+    });
+    writeJson(join(native, "settings.json"), { agents: {
+      custom: [{ id, name, command: process.execPath, args: [join(base, "bin", "acp-agent.mjs"), file, id] }],
+      own_tools: [id],
+    } });
+    ctl("ready");
+    const pane = ctl("state").focused.id;
+    type(`cd ${quote(cwd)} && TERN_PANE=${pane} TERN_TSP=1 TERN_CONFIG_DIR=${quote(native)} exec ${quote(ternBinary)} acp ${id}`);
+    ctl("key", "Enter");
+    const runtime = () => readJson(join(cwd, "runtime.json"));
+    const state = () => runtime()?.state;
+    await ready(state, ".sf-dock", initialMode);
+    assert.ok(text(".sf-dock").includes("Fixture model"));
+    assert.equal(runtime().ui, "acp");
+    type(`Read ${JSON.stringify(join(cwd, "brief.md"))} and perform the task.`);
+    ctl("key", "Enter");
+    await eventually(() => state() === "blocked" && accessible(/^Allow once$/) && accessible(/^Deny escape$/));
+    return { cwd, state };
+  }
+
+  const claude = await launch("claude", "Claude Code", "Manual");
+  clickNamed(/^Choose enter\b/);
+  await eventually(() => claude.state() === "idle");
+  assert.equal(readFileSync(join(claude.cwd, "library", "result.txt"), "utf8"), "Claude fixture output\n");
+  type("消息第一行");
+  ctl("key", "Shift+Enter");
+  type("消息第二行");
+  await eventually(() => text(".sf-editor").includes("消息第二行"));
+  ctl("key", "Enter");
+  const delivered = (cwd, expected) => readFileSync(join(cwd, "prompts.jsonl"), "utf8")
+    .split("\n").includes(JSON.stringify(expected));
+  await eventually(() => claude.state() === "idle" && delivered(claude.cwd, "消息第一行\n消息第二行"));
+  type("ask a question");
+  ctl("key", "Enter");
+  await ready(claude.state, ".sf-main p", "Which format?");
+  type("Summary");
+  ctl("key", "Enter");
+  await ready(claude.state, ".sf-main p", "Question answered");
+  type("wait for interrupt");
+  ctl("key", "Enter");
+  await eventually(() => claude.state() === "working" && accessible(/^Stop esc$/));
+  clickNamed(/^Stop esc$/);
+  await ready(claude.state, ".sf-main p", "Fixture interrupted");
+  assert.equal(accessible(/^Stop esc$/), undefined);
+
+  ctl("tab", "new");
+  const codex = await launch("codex", "Codex", "Workspace access");
+  clickNamed(/^Deny escape$/);
+  await eventually(() => codex.state() === "idle");
+  assert.equal(existsSync(join(codex.cwd, "library", "result.txt")), false);
+  assert.match(readFileSync(join(codex.cwd, "report.md"), "utf8"), /Denied in fixture/);
+  clickNamed(/^Model: Fixture model\b/);
+  await eventually(() => accessible(/^Another model$/));
+  clickNamed(/^Another model$/);
+  ctl("key", "Enter");
+  await ready(codex.state, ".sf-dock", "Another model");
+  ctl("key", "Shift+Tab");
+  await ready(codex.state, ".sf-dock", "Plan");
+});

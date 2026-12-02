@@ -1,0 +1,223 @@
+import { randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { agentAdapter, agentProfile, executable } from "./config.mjs";
+import { REPO, git, host, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
+import { LifecycleBusy, withLifecycleLock } from "./lifecycle-lock.mjs";
+import * as gitCopy from "./working-copy.mjs";
+
+const runner = join(REPO, "bin", "acp-agent.mjs");
+const promptFiles = (dir) => readdirSync(dir).filter((file) => /^[a-f0-9]{64}\.json$/.test(file));
+const bootstrapFile = `${sha256("launch")}.json`;
+
+export const panePath = (project, id, ...parts) => project.path(".state", "panes", id, ...parts);
+export const dirIdentity = (path) => {
+  const stat = statSync(path, { bigint: true });
+  if (!stat.isDirectory()) throw new Error(`${path} is not a directory`);
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+};
+
+export function verifyLaunch(config) {
+  if (realpathSync(process.cwd()) !== config.cwd || dirIdentity(config.cwd) !== config.identity) {
+    throw new Error("Tern started in an unexpected working directory");
+  }
+  if (config.workingCopy) {
+    gitCopy.verify(host, config.workingCopy);
+    if (git(config.cwd, "symbolic-ref", "HEAD") !== `refs/heads/${config.workingCopy.branch}`) throw new Error("worktree branch changed");
+  }
+  if (config.brief && (!lstatSync(config.brief).isFile() || realpathSync(config.brief) !== config.brief)) {
+    throw new Error("thread brief is missing or replaced");
+  }
+}
+
+function tern(project, args) {
+  const { socket, tern_config: config } = project.state();
+  const result = sh([process.env.TP_TERN || "tern", ...args], undefined, undefined, {
+    timeout: 8000,
+    env: { TERN_DAEMON_SOCKET: socket || undefined, TERN_CONFIG_DIR: config || undefined, TERN_PANE: undefined, TERN_WINDOW_KEY: undefined },
+  });
+  if (!result.ok) throw new Error(`tern ${args[0]}: ${result.out}`);
+  return result.stdout;
+}
+
+export function inspect(project) {
+  const view = JSON.parse(tern(project, ["inspect", "--json"]));
+  if (!Array.isArray(view.panes) || !Array.isArray(view.sessions)) throw new Error("Tern did not return pane inventory");
+  return view;
+}
+
+const launchMarker = (id) => `tp-launch-${id}`;
+
+function matching(view, id) {
+  const marker = launchMarker(id);
+  const panes = view.panes.filter((pane) => pane.args?.some((arg) =>
+    arg.split(/[\s'"]+/).some((part) => part === marker || part === `TP_LAUNCH=${marker}` || part.startsWith(`${marker}:`))));
+  if (panes.length > 1 || panes.some((pane) => !Number.isSafeInteger(pane.pane) || pane.pane <= 0)) {
+    throw new Error(`ambiguous Tern pane for ${marker}`);
+  }
+  return panes[0];
+}
+
+function stopped(location) {
+  try { return withLifecycleLock({ root: location }, () => true, ".agent.lock"); }
+  catch (error) { if (error instanceof LifecycleBusy) return false; throw error; }
+}
+
+export function live(project, launch, view) {
+  if (!launch) return { state: "unstarted" };
+  if (!view) return { state: "unknown" };
+  const pane = matching(view, launch.id);
+  const location = panePath(project, launch.id);
+  const state = readJson(join(location, "runtime.json"), {});
+  if (!pane && !state.ended && !launch.confirmed) return { ...state, state: "uncertain" };
+  if (!pane || pane.exited != null) {
+    const ended = Boolean(state.ended || stopped(location));
+    return { ...state, ended, state: state.state === "error" ? "error" : ended ? "exited" : "gone", block: pane?.pane };
+  }
+  const queued = promptFiles(join(location, "queue")).length;
+  return {
+    ...state, queued, block: pane.pane,
+    state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && queued ? "working" : state.state ?? "starting",
+  };
+}
+
+export function dispatch(project, existing, record, options) {
+  let view = inspect(project);
+  if (existing) {
+    const pane = matching(view, existing.id);
+    if (pane) {
+      const found = { ...existing, confirmed: true, block: pane.pane };
+      record(found);
+      return found;
+    }
+    throw new Error(`no pane for launch ${existing.id}; use restart after checking its status. The original launch was retained.`);
+  }
+  const suffix = `${project.slug}-${sha256(project.dir).slice(0, 10)}`;
+  const session = `tp-${suffix}`;
+  const existingSession = view.sessions.find((item) => item.name === session)
+    ?? view.sessions.find((item) => item.name === `pp-${suffix}`);
+  const profile = agentProfile(options.profile ?? "codex");
+  const adapter = agentAdapter(profile, options.program);
+  const command = executable(process.env.TP_TERN || "tern");
+  const { socket, tern_config: configDir } = project.state();
+  const id = randomUUID();
+  const location = panePath(project, id);
+  const nativeConfig = join(location, "tern");
+  const agent = launchMarker(id);
+  mkdirSync(join(location, "queue"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(location, "sent"), { mode: 0o700 });
+  mkdirSync(nativeConfig, { mode: 0o700 });
+  const { previous, ...launchConfig } = options;
+  if (previous) {
+    for (const folder of ["queue", "sent"]) {
+      const prior = panePath(project, previous.id, folder);
+      for (const file of promptFiles(prior)) {
+        if (file !== bootstrapFile) writeJson(join(location, folder, file), readJson(join(prior, file)), true);
+      }
+    }
+  }
+  const file = join(location, "launch.json");
+  writeJson(file, { ...launchConfig, identity: dirIdentity(options.cwd), id, adapter, tern: { command, socket, configDir } }, true);
+  writeJson(join(nativeConfig, "settings.json"), {
+    agents: {
+      custom: [{ id: agent, name: profile === "claude" ? "Claude Code" : "Codex", command: process.execPath, args: [runner, file, launchMarker(id)] }],
+      own_tools: [agent],
+    },
+  }, true);
+  if (options.prompt) queuePrompt(location, options.prompt, "launch");
+  const launch = { id, at: now(), confirmed: false, ui: "acp" };
+  record(launch);
+  try {
+    const result = JSON.parse(tern(project, [
+      "new", existingSession ? "tab" : "session", existingSession?.name ?? session, "--json", "--keep-open", "--cwd", options.cwd,
+      "--", "/usr/bin/env", `TERN_CONFIG_DIR=${nativeConfig}`,
+      command, "acp", agent, ...(options.resume ? ["--resume", options.resume] : []),
+    ]));
+    if (!Number.isSafeInteger(result.block) || result.block <= 0) throw new Error("Tern did not return a block ID");
+    const confirmed = { ...launch, confirmed: true, block: result.block };
+    record(confirmed);
+    const label = options.title.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100);
+    try { tern(project, ["rename", String(result.block), label]); } catch {}
+    return confirmed;
+  } catch (error) {
+    view = inspect(project);
+    const pane = matching(view, id);
+    if (!pane) throw new Error(`launch ${id} could not be confirmed: ${error.message}`, { cause: error });
+    const confirmed = { ...launch, confirmed: true, block: pane.pane };
+    record(confirmed);
+    return confirmed;
+  }
+}
+
+export function queue(project, launch, text, key = randomUUID(), view = inspect(project)) {
+  const status = live(project, launch, view);
+  if (!["starting", "idle", "working", "blocked"].includes(status.state)) throw new Error(`pane is ${status.state}; restart it before prompting`);
+  queuePrompt(panePath(project, launch.id), text, key);
+}
+
+export function promptReceipt(location, key) {
+  const file = `${sha256(key)}.json`;
+  return readJson(join(location, "queue", file)) || readJson(join(location, "sent", file));
+}
+
+export function queuePrompt(location, text, key) {
+  const clean = text.trim();
+  if (!clean || Buffer.byteLength(clean) > 128 * 1024 || clean.includes("\0")) throw new Error("prompt must be nonempty text under 128 KiB");
+  const prior = promptReceipt(location, key);
+  if (prior) {
+    if (prior.text !== clean) throw new Error("prompt request ID already has different text");
+    return;
+  }
+  writeJson(join(location, "queue", `${sha256(key)}.json`), { text: clean, at: Date.now() }, true);
+}
+
+export function claimPrompt(location, file) {
+  renameSync(join(location, "queue", file), join(location, "sent", file));
+}
+
+export function nextPrompt(location) {
+  const queue = join(location, "queue");
+  return promptFiles(queue)
+    .map((file) => ({ file, ...readJson(join(queue, file), {}) }))
+    .filter((item) => item.text)
+    .sort((first, second) => Number(second.file === bootstrapFile) - Number(first.file === bootstrapFile)
+      || first.at - second.at || first.file.localeCompare(second.file))[0];
+}
+
+export function focus(project, launch) {
+  const state = live(project, launch, inspect(project));
+  if (!state.block) throw new Error(`pane is ${state.state}`);
+  tern(project, ["focus", String(state.block)]);
+  return state.block;
+}
+
+export function interrupt(project, launch) {
+  const state = live(project, launch, inspect(project));
+  if (!state.turn || !["working", "blocked"].includes(state.state)) throw new Error(`there is no active turn (${state.state})`);
+  interruptTurn(panePath(project, launch.id), state.turn);
+}
+
+export function interruptTurn(location, turn) {
+  writeJson(join(location, "interrupt.json"), { turn, at: now() });
+}
+
+export function close(project, launch) {
+  if (!launch) return;
+  const state = live(project, launch, inspect(project));
+  if (state.state === "uncertain") throw new Error("cannot close an unconfirmed launch");
+  const location = panePath(project, launch.id);
+  if (state.block && !state.ended && ["starting", "working", "blocked", "idle"].includes(state.state)) {
+    writeJson(join(location, "shutdown.json"), { at: now() }, true);
+    const delay = new Int32Array(new SharedArrayBuffer(4));
+    for (let attempt = 0; attempt < 50; attempt++) {
+      if (readJson(join(location, "runtime.json"))?.ended) break;
+      if (launch.ui === "acp" && stopped(location)) break;
+      Atomics.wait(delay, 0, 0, 50);
+    }
+  }
+  const final = live(project, launch, inspect(project));
+  if (!final.ended && !(launch.ui === "acp" && stopped(location))) {
+    throw new Error("Agent stop could not be confirmed; retry after it exits");
+  }
+  if (final.block) tern(project, ["close", String(final.block)]);
+}

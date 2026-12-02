@@ -1,0 +1,115 @@
+import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { agentProfile, defaultRoot } from "./config.mjs";
+import { REPO, git, humanize, now, parseToml, quote, readJson, readText, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
+import { withLifecycleLock } from "./lifecycle-lock.mjs";
+
+const DEFAULTS = { name: "", goal: "", coordinator_profile: "codex", thread_profile: "codex", max_parallel_threads: 10, auto_resolve_days: 7, nudge: true, mute: false, pr_checks: true };
+const SUBDIRS = ["memory", "scratch", "routines", "threads", "inbox/done", "library", "uploads", ".state"];
+const INSTRUCTIONS = "# Instructions\n\nWrite the project's standing instructions here.\n";
+const PR_FOLLOWUP = '+++\non = "pr"\nevents = ["checks-failed", "review"]\nenabled = true\n+++\n\nCheck the new findings on your PR and update your report. Follow the project instructions for any changes or publishing.\n';
+
+export function rootOf(value = defaultRoot()) {
+  const root = resolve(value);
+  try { return realpathSync(root); }
+  catch (error) { if (error.code === "ENOENT") return root; throw error; }
+}
+
+export const prefix = (root) => `${quote(process.execPath)} ${quote(join(REPO, "bin", "tp.mjs"))} --root ${quote(root)}`;
+
+export class Project {
+  constructor(root, slug) {
+    validateSlug(slug);
+    this.root = root;
+    this.slug = slug;
+    this.dir = join(root, slug);
+  }
+
+  static open(root, slug) {
+    const project = new Project(root, slug);
+    if (!lstatSync(project.path("PROJECT.md"), { throwIfNoEntry: false })?.isFile()) throw new Error(`no project ${slug}`);
+    if (project.state().backend !== "tern") throw new Error(`${slug} belongs to another project backend`);
+    return project;
+  }
+
+  path(...parts) { return join(this.dir, ...parts); }
+  lock(fn) { return withLifecycleLock(this, fn); }
+  state() { return readJson(this.path(".state", "project.json"), {}); }
+  get status() { return this.state().status; }
+  setState(change) { this.lock(() => writeJson(this.path(".state", "project.json"), { ...this.state(), ...change }, true)); }
+  coordinator() { return readJson(this.path(".state", "coordinator.json")); }
+  setCoordinator(record) { this.lock(() => writeJson(this.path(".state", "coordinator.json"), record, true)); }
+
+  read() {
+    const split = splitFront(readText(this.path("PROJECT.md")));
+    if (!split) throw new Error(`${this.slug}: PROJECT.md has no front matter`);
+    const front = parseToml(split.front, this.path("PROJECT.md"));
+    return { settings: { ...DEFAULTS, ...front, repos: front.repos ?? [] }, instructions: split.body.trim() };
+  }
+
+  displayName(settings = this.read().settings) { return settings.name || humanize(this.slug); }
+}
+
+export function listSlugs(root) {
+  try {
+    return readdirSync(root, { withFileTypes: true }).filter((entry) =>
+      entry.isDirectory() && /^[a-z0-9][a-z0-9-]{0,39}$/.test(entry.name)
+      && lstatSync(join(root, entry.name, "PROJECT.md"), { throwIfNoEntry: false })?.isFile())
+      .map((entry) => entry.name).sort();
+  } catch (error) { if (error.code === "ENOENT") return []; throw error; }
+}
+
+export function repoPath(path) {
+  const resolved = realpathSync(resolve(path));
+  if (/[\x00-\x1f\x7f]/.test(resolved) || !isAbsolute(resolved) || realpathSync(git(resolved, "rev-parse", "--show-toplevel")) !== resolved) {
+    throw new Error(`${path} must be the root of a local Git working tree`);
+  }
+  return resolved;
+}
+
+export function writeSettings(project, settings, instructions) {
+  const fields = Object.keys(DEFAULTS).map((key) => tomlLine(key, settings[key] ?? DEFAULTS[key]));
+  for (const repo of settings.repos) fields.push("", "[[repos]]", tomlLine("path", repo.path));
+  writeAtomic(project.path("PROJECT.md"), `+++\n${fields.join("\n")}\n+++\n\n${instructions.trim()}\n`, true);
+}
+
+export function create(root, slug, {
+  name = "", goal = "", repos = [], coordinatorProfile = DEFAULTS.coordinator_profile, threadProfile = DEFAULTS.thread_profile,
+} = {}) {
+  const project = new Project(root, slug);
+  const settings = {
+    ...DEFAULTS, name, goal, repos: [...new Set(repos.map(repoPath))].map((path) => ({ path })),
+    coordinator_profile: agentProfile(coordinatorProfile), thread_profile: agentProfile(threadProfile),
+  };
+  mkdirSync(root, { recursive: true });
+  mkdirSync(project.dir);
+  for (const dir of SUBDIRS) mkdirSync(project.path(dir), { recursive: true });
+  writeAtomic(project.path("TASKS.md"), "# Tasks\n\n## Backlog\n");
+  writeAtomic(project.path("MEMORY.md"), "# Memory\n\nIndex project facts and preferences here.\n");
+  writeAtomic(project.path("routines", "pr-followup.md"), PR_FOLLOWUP);
+  writeAtomic(project.path("AGENTS.md"), `# ${project.displayName(settings)}\n\nYou are the coordinator. Run \`${prefix(root)} skill\` and follow the instructions. Start each turn with \`${prefix(root)} context ${slug}\`.\n`);
+  writeJson(project.path(".state", "project.json"), {
+    backend: "tern", status: "active", created: now(),
+    socket: process.env.TERN_DAEMON_SOCKET ? resolve(process.env.TERN_DAEMON_SOCKET) : "",
+    tern_config: process.env.TERN_CONFIG_DIR ? resolve(process.env.TERN_CONFIG_DIR) : "",
+  }, true);
+  writeSettings(project, settings, INSTRUCTIONS);
+  return project;
+}
+
+export function set(project, key, value) {
+  return project.lock(() => {
+    const { settings, instructions } = project.read();
+    if (["name", "goal"].includes(key)) settings[key] = value;
+    else if (["coordinator_profile", "thread_profile"].includes(key)) settings[key] = agentProfile(value);
+    else if (["nudge", "mute", "pr_checks"].includes(key) && ["true", "false"].includes(value)) settings[key] = value === "true";
+    else if (["max_parallel_threads", "auto_resolve_days"].includes(key) && /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) {
+      settings[key] = key === "max_parallel_threads" ? Math.max(1, Number(value)) : Number(value);
+    } else if (key === "repos.add") {
+      const path = repoPath(value);
+      if (!settings.repos.some((repo) => repo.path === path)) settings.repos.push({ path });
+    } else if (key === "repos.remove") settings.repos = settings.repos.filter((repo) => repo.path !== resolve(value));
+    else throw new Error(`invalid project setting ${key}=${value}`);
+    writeSettings(project, settings, instructions);
+  });
+}

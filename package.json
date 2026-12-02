@@ -1,0 +1,18 @@
+{
+  "name": "tern-project",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "tp": "bin/tp.mjs" },
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.113.0",
+    "@agentclientprotocol/codex-acp": "2.12.1",
+    "@stencil-hq/tern": "0.2.0"
+  },
+  "scripts": {
+    "tp": "node bin/tp.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:tern": "TP_REAL_TERN=1 node --test test/workflow.test.mjs"
+  }
+}
