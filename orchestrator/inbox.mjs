@@ -56,13 +56,18 @@ export function unhandled(project) {
 
 export const seen = (project) => new Set(readJson(project.path(".state", "inbox-seen.json"), []) ?? []);
 
-/** Silent items stay in the inbox but never trigger or appear in a nudge. */
-export function pendingNudges(project) {
-  const read = seen(project);
-  return unhandled(project).filter((i) => i.silent !== true && !read.has(i.id));
+function needsNudge({ kind, event }) {
+  if (kind === "routine") return ["due", "output", "config error"].includes(event);
+  if (kind === "thread-state") return ["waiting on you", "report sync blocked"].includes(event);
+  return kind === "thread-completion" || kind === "routine-approval" || (kind === "cleanup" && event === "resource blocked");
 }
 
-/** Records that `context` showed these items, so each is nudged once. */
+export function pendingNudges(project) {
+  const read = seen(project);
+  return unhandled(project).filter((item) => item.silent !== true && !read.has(item.id) && needsNudge(item));
+}
+
+/** Records items shown by `context` or a delivered completion reminder. */
 export function markSeen(project, ids) {
   if (!ids.length) return;
   project.lock(() => {
@@ -96,8 +101,7 @@ export function pruneDone(project, days) {
   let names = [];
   try { names = readdirSync(d); } catch { return; }
   for (const n of names) {
-    // A handled cleanup exception is the durable receipt for its deduplication key.
-    if (/-cleanup-t-\d{4,}-[a-f0-9]{64}\.md$/.test(n)) continue;
+    if (/-(?:cleanup|thread-completion)-t-\d{4,}-[a-f0-9]{64}\.md$/.test(n)) continue;
     try { if (Date.now() - statSync(join(d, n)).mtimeMs > days * 86_400_000) rmSync(join(d, n)); } catch {}
   }
 }

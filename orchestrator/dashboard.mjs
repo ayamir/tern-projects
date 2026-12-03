@@ -15,30 +15,37 @@ function pullRequest(url, state, review) {
   if (validPrUrl(url)) return { url, state, review };
 }
 
-export function snapshot(root) {
+function projectSnapshot(project) {
+  const data = board(project);
+  const { state, profile, block } = data.coordinator;
+  return {
+    slug: project.slug, name: project.displayName(data.settings), status: data.status,
+    coordinator: { state, profile, block },
+    warning: data.ternError || data.coordinator.error || undefined,
+    threads: data.threads.filter(isOpen).map((thread) => ({
+      id: thread.id, title: thread.title, profile: thread.profile,
+      group: thread.group, state: thread.live.state, block: thread.live.block,
+      progress: thread.progress && { percent: thread.progress.percent, activity: thread.progress.activity },
+      error: thread.error || thread.live.error || thread.sync_error,
+      pr: pullRequest(thread.pr, thread.pr_state, thread.pr_review),
+      reviewedPr: pullRequest(thread.reviewed_pr?.url || thread.reviews, thread.reviewed_pr?.state),
+    })),
+    inbox: data.inbox.map(({ id, summary }) => ({ id, summary })),
+    activity: data.activity,
+  };
+}
+
+export function snapshot(root, slug) {
+  if (slug !== undefined) return { project: projectSnapshot(Project.open(root, slug)), updated: now() };
+
   const projects = [];
   for (const slug of listSlugs(root)) {
     try {
       const project = Project.open(root, slug);
       if (project.status === "archived") continue;
-      const data = board(project);
-      const { state, profile, block } = data.coordinator;
-      projects.push({
-        slug, name: project.displayName(data.settings), status: data.status,
-        coordinator: { state, profile, block },
-        warning: data.ternError || data.coordinator.error || undefined,
-        threads: data.threads.filter(isOpen).map((thread) => ({
-          id: thread.id, title: thread.title, profile: thread.profile,
-          group: thread.group, state: thread.live.state, block: thread.live.block,
-          progress: thread.progress && { percent: thread.progress.percent, activity: thread.progress.activity },
-          error: thread.error || thread.live.error || thread.sync_error,
-          pr: pullRequest(thread.pr, thread.pr_state, thread.pr_review),
-          reviewedPr: pullRequest(thread.reviewed_pr?.url || thread.reviews, thread.reviewed_pr?.state),
-        })),
-        inbox: data.inbox.map(({ id, summary }) => ({ id, summary })),
-      });
+      projects.push(projectSnapshot(project));
     } catch (error) {
-      projects.push({ slug, name: slug, error: error.message, threads: [], inbox: [] });
+      projects.push({ slug, name: slug, error: error.message, threads: [], inbox: [], activity: [] });
     }
   }
   return { projects, updated: now() };

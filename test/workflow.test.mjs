@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
-import { hashIds, write as writeInbox } from "../orchestrator/inbox.mjs";
-import { dirIdentity, queuePrompt } from "../orchestrator/tern.mjs";
+import { hashIds, pendingNudges, write as writeInbox } from "../orchestrator/inbox.mjs";
+import { dirIdentity, interruptTurn, queuePrompt } from "../orchestrator/tern.mjs";
 import { tick } from "../orchestrator/ticker.mjs";
 import { Project } from "../orchestrator/project.mjs";
 
@@ -58,7 +58,7 @@ test("project layout and canonical entry point have no daemon dependency", (cont
   assert.match(run(process.execPath, [command, "--root", root, "set", "claude-only", "thread_profile", "unknown"], { fail: true }), /unknown local profile/);
 });
 
-test("dashboard aggregates current projects and leaves Inbox unread", (context) => {
+test("dashboard scopes threads, activity and Inbox to one project and leaves Inbox unread", (context) => {
   const root = realpathSync(mkdtempSync("/tmp/tp-dashboard-"));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const env = { ...process.env, TP_TERN: "/usr/bin/false" };
@@ -74,6 +74,11 @@ test("dashboard aggregates current projects and leaves Inbox unread", (context) 
   writeJson(project.path("threads", "t-0001.json"), { id: "t-0001", title: "Open", profile: "research-gpt", status: "open", pr, pr_state: "OPEN" });
   writeJson(project.path("threads", "t-0002.json"), { id: "t-0002", title: "Done", status: "resolved" });
   const item = writeInbox(project, "report", "t-0001", "new report", "Review the report", "Report contents");
+  const other = Project.open(root, "paused");
+  writeJson(other.path("threads", "t-0001.json"), { id: "t-0001", title: "Other project", status: "open" });
+  const otherItem = writeInbox(other, "report", "t-0001", "new report", "Other project's report", "Report contents");
+  tp("activity", "note", "sample", "t-0001", "--text", "Sample conclusion");
+  tp("activity", "note", "paused", "t-0001", "--text", "Other conclusion");
   const { projects } = JSON.parse(tp("dashboard", "--json"));
   assert.deepEqual(projects.map(({ slug }) => slug), ["broken", "paused", "sample"]);
   assert.match(projects[0].error, /no front matter/);
@@ -82,7 +87,73 @@ test("dashboard aggregates current projects and leaves Inbox unread", (context) 
     { id: "t-0001", title: "Open", profile: "research-gpt", group: "waiting-on-you", state: "unstarted", pr: { url: pr, state: "OPEN" } },
   ]);
   assert.deepEqual(projects[2].inbox, [{ id: item, summary: "Review the report" }]);
+  assert.deepEqual(projects[2].activity.map(({ latest }) => latest.text), ["Sample conclusion"]);
+  assert.deepEqual(JSON.parse(tp("dashboard", "sample", "--json")).project, projects[2]);
+  const scoped = JSON.parse(tp("dashboard", "paused", "--json")).project;
+  assert.equal(scoped.threads[0].title, "Other project");
+  assert.deepEqual(scoped.inbox, [{ id: otherItem, summary: "Other project's report" }]);
+  assert.deepEqual(scoped.activity.map(({ latest }) => latest.text), ["Other conclusion"]);
   assert.equal(existsSync(project.path(".state", "inbox-seen.json")), false);
+  assert.equal(existsSync(other.path(".state", "inbox-seen.json")), false);
+});
+
+test("project activity files report versions and keeps questions and decisions after resolution", (context) => {
+  const root = realpathSync(mkdtempSync("/tmp/tp-activity-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, TP_TERN: "/usr/bin/false" };
+  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args], { env });
+  tp("new", "demo");
+  const project = Project.open(root, "demo");
+  const setReport = (id, title, report, date) => {
+    const path = project.path("threads", `${id}.json`);
+    writeFileSync(project.path("threads", `${id}.md`), report);
+    writeJson(path, { ...readJson(path), id, title, status: "open", report_hash: sha256(report), last_report_change: date });
+  };
+  const first = "t-0001", second = "t-0002";
+  const original = "## Report\n\nThe first check passed.\n\n## Next\n\n- Extend the check.";
+  setReport(first, "First", original, "2026-01-01T12:00:00.000Z");
+  setReport(second, "Second", "## Report\n\nThe second check passed.", "2026-01-01T12:01:00.000Z");
+  const filed = writeInbox(project, "thread-state", first, "new report", "First check",
+    "", `report:${sha256(original)}`);
+  const replaced = writeInbox(project, "thread-state", first, "new report", "Prior report",
+    "", `report:${sha256("Prior version")}`);
+  const pr = writeInbox(project, "pr", second, "PR merged", "Merged");
+  const urgent = writeInbox(project, "thread-state", first, "waiting on you", "Needs a decision");
+
+  tp("ticker", "tick", "demo");
+  tp("ticker", "tick", "demo");
+  assert.deepEqual(pendingNudges(project).map(({ id }) => id), [urgent]);
+  assert.equal(existsSync(project.path("inbox", "done", `${filed}.md`)), true);
+  assert.equal(existsSync(project.path("inbox", `${replaced}.md`)), true);
+  assert.equal(existsSync(project.path("inbox", `${pr}.md`)), true);
+  assert.deepEqual(JSON.parse(tp("activity", "list", "demo")).map(({ id, latest, count }) => [id, latest.text, count]), [
+    [second, "The second check passed.", 1], [first, "The first check passed.", 1],
+  ]);
+
+  setReport(first, "First", "## Report\n\nThe extended check passed.", "2026-01-01T12:02:00.000Z");
+  tp("ticker", "tick", "demo");
+  tp("activity", "pin", "demo", first, "--text", "Keep track of the rollout");
+  tp("activity", "ask", "demo", first, "--text", "Should we roll it out?");
+  const pinned = JSON.parse(tp("dashboard", "demo", "--json")).project.activity[0];
+  assert.equal(pinned.id, first);
+  assert.equal(pinned.focus, "Keep track of the rollout");
+  assert.equal(pinned.question, "Should we roll it out?");
+
+  const decision = ["activity", "decide", "demo", first, "--request-id", "rollout", "--text", "Roll it out on Monday."];
+  tp(...decision);
+  tp(...decision);
+  tp("inbox", "done", "demo", urgent);
+  tp("thread", "resolve", "demo", first);
+  const history = JSON.parse(tp("activity", "show", "demo", first));
+  assert.equal(history.status, "resolved");
+  assert.equal(history.question, undefined);
+  assert.equal(history.pinned, true);
+  assert.deepEqual(history.entries.map(({ kind }) => kind), ["decision", "question", "report", "report"]);
+  assert.equal(readFileSync(history.entries.at(-1).source, "utf8"), original);
+  tp("activity", "unpin", "demo", first);
+  const unpinned = JSON.parse(tp("activity", "show", "demo", first));
+  assert.equal(unpinned.pinned, false);
+  assert.equal(unpinned.focus, pinned.focus);
 });
 
 test("named profiles and Magpie quota selection through the CLI", (context) => {
@@ -219,8 +290,9 @@ exec ${quote(ternBinary)} "$@"
   const opened = tp(["open", "demo"]);
   const coordinatorId = Number(/block (\d+)/.exec(opened)[1]);
   assert.ok(JSON.parse(tern("inspect", "--json")).sessions.some((session) => session.name.startsWith("tp-demo-")));
-  assert.equal(tp(["open", "demo"]), opened);
   assert.ok(JSON.parse(tp(["ticker", "status"])).pid);
+  tp(["ticker", "stop"]);
+  assert.equal(tp(["open", "demo", "--no-ticker"]), opened);
   const stateDir = join(root, "demo", ".state", "panes");
   assert.match(tp(["doctor", "demo", "--profile", "claude"]), /claude · .*claude-fixture/);
   const start = (title, key, extras = []) => JSON.parse(tp([
@@ -271,7 +343,7 @@ exec ${quote(ternBinary)} "$@"
   assert.equal(runtime(review).ui, "acp");
   const pane = (thread) => String(thread.launch.block);
   for (const thread of [first, review]) {
-    tp(["report", "--thread", `demo/${thread.id}`, "--percent", "100", "--activity", "Done"]);
+    tp(["report", "--thread", `demo/${thread.id}`, "--percent", "90", "--activity", "Checking"]);
   }
   assert.equal(readFileSync(join(review.thread_dir, "library", "result.txt"), "utf8"), "Claude fixture output\n");
   tp(["thread", "prompt", "demo", review.id, "--text", "wait for permission"]);
@@ -300,16 +372,15 @@ exec ${quote(ternBinary)} "$@"
   await eventually(() => runtime(review)?.state === "idle" && runtime(review)?.session);
   assert.notEqual(runtime(review).session, oldSession);
 
-  const switched = tp(["open", "demo", "--profile", "claude"]);
+  const switched = tp(["open", "demo", "--profile", "claude", "--no-ticker"]);
   assert.notEqual(switched, opened);
-  assert.equal(tp(["open", "demo"]), switched);
+  assert.equal(tp(["open", "demo", "--no-ticker"]), switched);
   const coordinator = readJson(join(root, "demo", ".state", "coordinator.json"));
   assert.equal(coordinator.profile, "claude");
   await eventually(() => runtime(coordinator)?.state === "idle" && runtime(coordinator)?.session);
   assert.equal(readJson(join(stateDir, coordinator.launch.id, "launch.json")).resume, undefined);
   tp(["coordinator", "prompt", "demo", "--text", "fixture follow-up"]);
-  await eventually(() => prompts(coordinator).includes("fixture follow-up"));
-  tp(["ticker", "stop"]);
+  await eventually(() => prompts(coordinator).includes("fixture follow-up") && runtime(coordinator)?.state === "idle");
 
   const ownUrl = "https://github.com/fixtures/example/pull/1";
   const own = { state: "OPEN", reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: [{ conclusion: "FAILURE", name: "CI" }],
@@ -317,8 +388,40 @@ exec ${quote(ternBinary)} "$@"
   writeJson(ghState, own);
   const report = join(first.thread_dir, "report.md");
   writeFileSync(report, `PR: ${ownUrl}\n\n${readFileSync(report, "utf8")}`);
+  const received = new Set(prompts(coordinator));
+  const nudges = () => prompts(coordinator).filter((text) => text.startsWith("[tp inbox] ") && !received.has(text));
   tp(["ticker", "tick", "demo"]);
-  const nudge = await eventually(() => prompts(coordinator).find((text) => text.startsWith("[tp inbox] ")));
+  const reportBoard = JSON.parse(tp(["board", "demo", "--json"]));
+  assert.equal(reportBoard.coordinator.queued, 0);
+  assert.ok(reportBoard.activity.some((card) => card.id === first.id && card.latest.kind === "report"));
+  assert.ok(reportBoard.activity.some((card) => card.id === review.id && card.latest.kind === "report"));
+  assert.deepEqual(nudges(), []);
+
+  tp(["coordinator", "prompt", "demo", "--text", "wait for interrupt"]);
+  await eventually(() => runtime(coordinator)?.turn && prompts(coordinator).includes("wait for interrupt"));
+  const turn = runtime(coordinator).turn;
+  for (const thread of [first, review]) {
+    assert.equal(reportBoard.threads.find(({ id }) => id === thread.id).last_group, "ready-for-review");
+    tp(["report", "--thread", `demo/${thread.id}`, "--percent", "100", "--activity", "Done"]);
+  }
+  tp(["ticker", "tick", "demo"]);
+  tp(["ticker", "tick", "demo"]);
+  const busy = JSON.parse(tp(["board", "demo", "--json"])).coordinator;
+  assert.equal(busy.state, "working");
+  assert.equal(busy.queued, 0);
+  assert.deepEqual(nudges(), []);
+  interruptTurn(join(stateDir, coordinator.launch.id), turn);
+  await eventually(() => runtime(coordinator)?.state === "idle");
+  tp(["ticker", "tick", "demo"]);
+  const completion = await eventually(() => nudges()[0]);
+  for (const { id } of [first, review]) assert.ok(completion.split("\n")[0].includes(`${id} completed`), completion);
+  await eventually(() => runtime(coordinator)?.state === "idle");
+
+  const project = Project.open(root, "demo");
+  writeInbox(project, "thread-state", review.id, "waiting on you", "Fixture approval");
+  tp(["ticker", "tick", "demo"]);
+  const nudge = await eventually(() => nudges()[1]);
+  assert.equal(nudge.split("\n")[0], `[tp inbox] ${review.id} waiting on you`);
   const reminder = nudge.split("\n").at(-1);
   assert.match(reminder, /^Run .+ context$/);
   assert.doesNotMatch(reminder, / --root /);
@@ -382,6 +485,9 @@ exec ${quote(ternBinary)} "$@"
   assert.equal(resolved.status, "resolved");
   assert.equal(resolved.cleanup.gone, true);
   assert.equal(existsSync(first.cwd), false);
+  const history = JSON.parse(tp(["activity", "show", "demo", first.id]));
+  assert.equal(history.status, "resolved");
+  assert.match(readFileSync(history.entries[0].source, "utf8"), /PR: https:\/\/github\.com\/fixtures\/example\/pull\/1/);
   assert.match(readFileSync(join(root, "demo", "threads", `${first.id}.md`), "utf8"), /PR: https:\/\/github\.com\/fixtures\/example\/pull\/1/);
   assert.equal(readFileSync(join(root, "demo", "library", first.id, "result.txt"), "utf8"), "fixture output\n");
   assert.equal(JSON.parse(tp(cleanupFirst)).gone, true);
@@ -400,7 +506,6 @@ exec ${quote(ternBinary)} "$@"
   assert.match(denied.error, /unexpected working directory/);
   assert.notEqual(result.block, first.launch.block);
 
-  const project = Project.open(root, "demo");
   writeFileSync(project.path("routines", "test-reminder.md"), '+++\nschedule = "every 1m"\n+++\n\nTest reminder.\n');
   const at = Date.now();
   tick(project, { at });

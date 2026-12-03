@@ -9,6 +9,7 @@ import * as tasks from "./tasks.mjs";
 import * as tern from "./tern.mjs";
 import * as worktree from "./working-copy.mjs";
 import * as inbox from "./inbox.mjs";
+import * as activity from "./activity.mjs";
 import { worktreeDisposal } from "./git-disposal.cjs";
 import { lifecycleStdio } from "./lifecycle-lock.mjs";
 
@@ -334,6 +335,14 @@ export function sync(project, thread, final = false) {
   return thread;
 }
 
+export function captureReport(project, thread) {
+  if (!thread.report_hash || thread.activity_report_hash === thread.report_hash) return thread;
+  const text = readText(homeReportPath(project, thread.id));
+  if (!text || sha256(text) !== thread.report_hash) return thread;
+  activity.capture(project, thread.id, thread.report_hash, text, thread.last_report_change || thread.archived_at);
+  return save(project, thread, { activity_report_hash: thread.report_hash });
+}
+
 function cleanupDependencies(project, thread) {
   const dependencies = new Set([project.root]);
   for (const slug of listSlugs(project.root)) {
@@ -393,6 +402,7 @@ export function resolveThread(project, id, reason = "manual") {
       if (thread.directory) thread = sync(project, thread);
       tern.close(project, thread.launch);
       if (thread.directory) thread = sync(project, thread, true);
+      thread = captureReport(project, thread);
       thread = save(project, thread, { status: "resolved", archived_at: now(), resolved_reason: reason });
     }
     inbox.write(project, "thread-state", id, "resolved", `${id} ${thread.title} was resolved (${thread.resolved_reason})`,

@@ -14,6 +14,7 @@ import * as ticker from "../orchestrator/ticker.mjs";
 import * as inbox from "../orchestrator/inbox.mjs";
 import * as routines from "../orchestrator/routines.mjs";
 import * as dashboard from "../orchestrator/dashboard.mjs";
+import * as activity from "../orchestrator/activity.mjs";
 import { chooseProfile } from "../orchestrator/quota.mjs";
 
 const text = { type: "string" }, flag = { type: "boolean" };
@@ -32,7 +33,7 @@ tp recover <slug> [--json]
 tp list [--json]
 tp context [<slug>] [--json]
 tp board <slug> [--json]
-tp dashboard --json
+tp dashboard [<slug>] --json
 tp dashboard install [<slug>]
 tp profile choose <slug> <name> [name ...]
 tp coordinator prompt <slug> --text TEXT
@@ -46,6 +47,11 @@ tp thread cleanup <slug> <id> [--dry-run]
 tp thread prompt <slug> <id> --text TEXT
 tp thread next <slug> <id> [--add TEXT | --line N]
 tp report --thread <slug>/<id> --percent N --activity TEXT
+tp activity list <slug>
+tp activity show <slug> <id>
+tp activity note|ask|decide <slug> <id> --text TEXT [--request-id ID]
+tp activity pin <slug> <id> [--text FOCUS]
+tp activity unpin <slug> <id>
 tp inbox list|done <slug> [id ... | --all]
 tp routine list|approve <slug> [name]
 tp ticker start|status|stop|run
@@ -141,6 +147,31 @@ function threadCommand(project, action, id, args) {
   }
 }
 
+function activityCommand(project, action, id, args) {
+  if (action === "list") return nice(activity.list(project, threads.list(project)));
+  const thread = threads.load(project, id);
+  if (action === "show") return nice(activity.detail(project, thread));
+  let result;
+  switch (action) {
+    case "note":
+    case "ask":
+    case "decide": {
+      const kind = { note: "conclusion", ask: "question", decide: "decision" }[action];
+      result = activity.note(project, thread, kind, message(args), args["request-id"]);
+      break;
+    }
+    case "pin": {
+      const focus = args.text !== undefined || args["text-file"] !== undefined ? message(args) : undefined;
+      result = activity.pin(project, thread, true, focus);
+      break;
+    }
+    case "unpin": result = activity.pin(project, thread, false); break;
+    default: throw new Error(`unknown activity action ${action}`);
+  }
+  if (args.json) nice(result);
+  else console.log(`${id} activity updated`);
+}
+
 function archive(project) {
   return project.lock(() => {
     for (const launch of [project.coordinator()?.launch, ...threads.list(project).filter(threads.isOpen).map((item) => item.launch)]) {
@@ -189,11 +220,11 @@ async function main() {
     return;
   }
   if (command === "dashboard") {
-    if (rest.length === 0 && args.json) nice(dashboard.snapshot(root));
+    if (rest.length <= 1 && args.json) nice(dashboard.snapshot(root, rest[0]));
     else if (rest[0] === "install" && rest.length <= 2) {
       dashboard.install(root, rest[1]);
       console.log("Open TP 项目看板 in the Tern command palette.");
-    } else throw new Error("use tp dashboard --json or tp dashboard install [<slug>]");
+    } else throw new Error("use tp dashboard [<slug>] --json or tp dashboard install [<slug>]");
     return;
   }
   if (command === "profile" && rest[0] === "choose") {
@@ -245,6 +276,7 @@ async function main() {
     return;
   }
   if (command === "thread") return threadCommand(openProject(rest[1]), rest[0], rest[2], args);
+  if (command === "activity") return activityCommand(openProject(rest[1]), rest[0], rest[2], args);
   if (command === "coordinator" && rest[0] === "prompt") {
     coordinator.prompt(openProject(rest[1]), message(args));
     console.log("coordinator follow-up queued");

@@ -1,7 +1,7 @@
 local snapshot = require("./snapshot")
 local block = "tp-dashboard.board"
 local quick_window = "quick"
-local open_path = tern.plugin.data .. "/open-board"
+local open_prefix = tern.plugin.data .. "/open-board/"
 local color_priority = { red = 4, green = 3, purple = 2, blue = 1 }
 local thread_tabs = {}
 local opening_quick = false
@@ -58,7 +58,7 @@ local function refresh_thread_tabs(cx)
 	if cx:window_key() == quick_window then
 		return
 	end
-	snapshot.load(function(data, _, fresh_cx)
+	snapshot.load_all(function(data, _, fresh_cx)
 		if data then
 			update_tabs(data, fresh_cx)
 		end
@@ -80,43 +80,95 @@ local function read_config(cx)
 	cx:toast("error", "无法读取 TP 看板配置", tostring(config))
 end
 
-local function open_board(cx, config)
+local function project_for_window(cx, config)
+	local session = cx.sessions:current()
+	local slug, hash = (session and session.name or ""):match("^[tp]p%-([a-z0-9][a-z0-9-]*)%-([a-f0-9]+)$")
+	if slug and #hash == 10 then
+		local cwd = snapshot.project_dir(config, slug)
+		if cwd and tern.sha256(cwd):sub(1, 10) == hash then
+			return slug
+		end
+		return nil
+	end
+	local focused = cx.session:pane("@focused")
+	if focused and focused.block == block then
+		return snapshot.project_slug(config, focused.cwd)
+	end
+	local fallback = config.quickProject
+	if fallback then
+		return snapshot.project_slug(config, fallback.dir), fallback.sessions
+	end
+end
+
+local function open_board(cx, cwd)
 	for _, pane in cx.session:panes() do
-		if pane.block == block then
+		if pane.block == block and pane.cwd == cwd then
 			cx.layout:focus(pane.pane)
 			return
 		end
 	end
-	local cwd = config.quickProject and config.quickProject.dir
 	if not cx.layout:new_tab({ block = block, cwd = cwd }) then
 		cx:toast("error", "无法打开 TP 项目看板", "当前 Tern 主机尚未加载 TP 看板插件。")
 	end
 end
 
-local function toggle_quick_then(cx, argv, failure, done)
-	local command = { "/bin/sh", "-c", [["$1" quick && exec "$@"]], "tp-dashboard", table.unpack(argv) }
-	local ok, err = pcall(tern.process.run, command, { timeout_ms = 8000 }, function(result, fresh_cx)
-		if result.status ~= 0 then
+local function run_command(cx, argv, failure, done)
+	local function complete(result, fresh_cx)
+		if failure and result.status ~= 0 then
 			local detail = result.timed_out and "Tern 响应超时。" or result.stderr:gsub("%s+$", "")
 			fresh_cx:toast("error", failure, detail)
 		end
 		if done then
-			done()
+			done(result, fresh_cx)
 		end
-	end)
+	end
+	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 8000 }, complete)
 	if not ok then
-		cx:toast("error", failure, tostring(err))
-		if done then
-			done()
-		end
+		complete({ stderr = tostring(err) }, cx)
 	end
 end
 
+local function open_in_quick(cx, config, slug)
+	local failure = "无法打开 TP 项目看板"
+	local function finished()
+		opening_quick = false
+	end
+	run_command(cx, { config.tern, "quick" }, failure, function(result, fresh_cx)
+		if result.status ~= 0 then
+			finished()
+			return
+		end
+		local deadline = tern.now() + 5000
+		local function wait_for_window(context)
+			run_command(context, { config.tern, "inspect", "--window", quick_window, "--json" }, nil, function(info, current_cx)
+				local decoded, inventory = pcall(tern.json.decode, info.stdout or "")
+				if decoded and type(inventory) == "table" then
+					for _, client in inventory.clients or {} do
+						if client.kind == "window" and client.window == quick_window then
+							run_command(current_cx, { config.tern, "open", "--window", quick_window, "--tab", open_prefix .. slug }, failure, finished)
+							return
+						end
+					end
+				end
+				if tern.now() < deadline then
+					tern.timer(150, wait_for_window)
+				else
+					finished()
+					current_cx:toast("error", failure, "快捷终端未能就绪。")
+				end
+			end)
+		end
+		wait_for_window(fresh_cx)
+	end)
+end
+
 tern.route.open(function(request, cx)
-	if request.origin == "cli" and request.path == open_path and cx:window_key() == quick_window then
+	if request.origin == "cli" and cx:window_key() == quick_window
+		and request.path:sub(1, #open_prefix) == open_prefix then
 		local config = read_config(cx)
-		if config then
-			open_board(cx, config)
+		local cwd = config and snapshot.project_dir(config, request.path:sub(#open_prefix + 1))
+		if cwd then
+			open_board(cx, cwd)
 		end
 		return { handled = true }
 	end
@@ -131,10 +183,11 @@ tern.route.link(function(link, cx)
 	if source and source.block == block then
 		if cx:window_key() == quick_window then
 			local config = read_config(cx)
-			if config then
-				local window = tern.kv.get("board_window") or ""
-				toggle_quick_then(cx, { config.tern, "focus", string.format("%.0f", pane), "--window", window },
-					"无法定位 TP 会话")
+			local slug = config and snapshot.project_slug(config, source.cwd)
+			if slug then
+				local window = tern.kv.get("board_window:" .. slug) or ""
+				run_command(cx, { "/bin/sh", "-c", [["$1" quick && exec "$@"]], "tp-dashboard",
+					config.tern, "focus", string.format("%.0f", pane), "--window", window }, "无法定位 TP 会话")
 			end
 		elseif cx.session:pane(pane) then
 			cx.layout:focus(pane)
@@ -154,24 +207,27 @@ tern.command({
 		if not config then
 			return
 		end
-		if not config.quickProject or cx:window_key() == quick_window then
-			open_board(cx, config)
+		local slug, fallback_sessions = project_for_window(cx, config)
+		local cwd = snapshot.project_dir(config, slug)
+		if not cwd then
+			cx:toast("error", "无法打开 TP 项目看板", "请先切到此 TP 数据目录中的项目会话。")
+			return
+		end
+		if cx:window_key() == quick_window then
+			open_board(cx, cwd)
 			return
 		end
 		if opening_quick then
 			return
 		end
-		for _, name in config.quickProject.sessions do
+		for _, name in fallback_sessions or {} do
 			if cx.session:find_session(name) then
 				cx.sessions:switch(name)
 				break
 			end
 		end
-		tern.kv.set("board_window", cx:window_key())
+		tern.kv.set("board_window:" .. slug, cx:window_key())
 		opening_quick = true
-		toggle_quick_then(cx, { config.tern, "open", "--window", quick_window, "--tab", open_path },
-			"无法打开 TP 项目看板", function()
-				opening_quick = false
-			end)
+		open_in_quick(cx, config, slug)
 	end,
 })

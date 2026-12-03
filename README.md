@@ -33,9 +33,13 @@ node bin/tp.mjs thread resolve billing t-0001
 
 ## Tern 项目看板
 
-在 TP 仓库运行 `node bin/tp.mjs dashboard install`，然后从 Tern 的命令面板打开 **TP 项目看板**。看板汇总活跃和暂停项目、未结案线程、PR 和待处理 Inbox，可跳转到现有协调者和线程会话。
+在 TP 仓库运行一次 `node bin/tp.mjs dashboard install`。切到某个 TP 项目的 Tern 会话，从命令面板选择 **TP 项目看板**，即可在快捷终端打开该项目自己的看板。概览显示该项目的协调者、未结案线程、PR 和待处理 Inbox。点击 **协调者** 或 **会话** 可跳回对应标签。
 
-用 `node bin/tp.mjs dashboard install chipos-fullstack` 将入口关联到指定项目。命令面板先切到该项目的 Tern 会话，再在快捷终端中打开看板。从看板点击 **协调者** 或 **会话** 可跳回对应标签。
+可用 `node bin/tp.mjs dashboard install chipos-fullstack` 设置默认项目，供在普通 Tern 会话中打开看板时使用。
+
+切到 **项目动态** 查看各线程的最新结论和待决定问题。点 **历史** 展开历次报告、协调者结论和决定，也可以打开原始报告或置顶该线程。置顶线程排在列表顶部，可以用线程编号、标题或关注的问题搜索。报告和决定保存在项目的 `activity/` 下，结案及移除 WorkTree 后仍可查看。
+
+Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归档后，Ticker 会在协调者空闲时合并发送待提醒的线程编号。同一线程的同一份报告只提醒一次。协调者对话也会收到线程阻塞、审批和已配置的例行任务提醒。对话里可以请协调者汇总近况、记录决定或置顶一个问题，也可用 `tp activity list <slug>` 和 `tp activity show <slug> <id>` 查阅。
 
 打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。更换 Node 或 TP 安装位置后重新运行安装命令。
 

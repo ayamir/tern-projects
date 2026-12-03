@@ -12,6 +12,7 @@ import * as threads from "./threads.mjs";
 import * as inbox from "./inbox.mjs";
 import * as pr from "./pr.mjs";
 import * as routines from "./routines.mjs";
+import * as activity from "./activity.mjs";
 
 const tickerPath = (root, suffix) => join(root, `.ticker.${suffix}`);
 const states = new Set(["starting", "working", "blocked", "unknown", "uncertain"]);
@@ -204,20 +205,23 @@ function updateThread(project, thread, view, { pollPrs, settings, at, started, a
       return;
     }
   }
+  thread = threads.captureReport(project, thread);
   const row = threads.row(project, thread, view);
   const state = row.live.state;
   if (thread.last_state !== state || thread.last_group !== row.group) {
     const change = (thread.state_sequence ?? 0) + 1;
-    if (row.group === "waiting-on-you" || row.group === "landing") {
+    if ((view && row.group === "waiting-on-you") || row.group === "landing") {
       const locator = row.live.block ? ` · Tern block ${row.live.block}` : "";
       inbox.write(project, "thread-state", thread.id, row.group === "landing" ? "landing" : "waiting on you",
         `${thread.id} ${thread.title}: ${state}${locator}`, "", `state:${change}`);
     }
     thread = threads.save(project, thread, { last_state: state, last_group: row.group, state_sequence: change, last_state_change: now() });
   }
-  if (thread.report_hash && thread.report_hash !== thread.last_review_item_hash && !["working", "starting"].includes(state)) {
-    inbox.write(project, "thread-state", thread.id, "new report", `${thread.id} has a new report at threads/${thread.id}.md`, "", `report:${thread.report_hash}`);
-    thread = threads.save(project, thread, { last_review_item_hash: thread.report_hash });
+  if (thread.status === "open" && ["idle", "exited"].includes(state) && ["ready-for-review", "landing"].includes(row.group)
+      && row.progress?.percent === 100 && thread.report_hash && thread.activity_report_hash === thread.report_hash
+      && thread.acked_report_hash !== thread.report_hash) {
+    inbox.write(project, "thread-completion", thread.id, "completed",
+      `${thread.id} completed. Review threads/${thread.id}.md.`, "", `completed:${thread.report_hash}`);
   }
   let prUnknown = false;
   if (pollPrs) {
@@ -248,6 +252,16 @@ function updateThread(project, thread, view, { pollPrs, settings, at, started, a
   }
 }
 
+function completionNudgePending(project, batch, activeLaunch) {
+  for (const launch of new Set([batch.launch, activeLaunch].filter(Boolean))) {
+    if (tern.promptReceipt(tern.panePath(project, launch), batch.key, { sentOnly: true })) {
+      inbox.markSeen(project, batch.ids);
+      return false;
+    }
+  }
+  return Boolean(activeLaunch && tern.promptReceipt(tern.panePath(project, activeLaunch), batch.key));
+}
+
 export function tick(project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() } = {}) {
   return project.lock(() => {
     if (project.status === "archived") return;
@@ -268,14 +282,27 @@ export function tick(project, { forcePr = false, at = Date.now(), started = new 
     for (const thread of threads.list(project)) {
       try {
         if (threads.isOpen(thread)) updateThread(project, thread, view, { pollPrs, settings, at, started, active });
-        else if (view && thread.working_copy && !thread.cleanup?.gone) threads.cleanup(project, thread.id);
+        else {
+          threads.captureReport(project, thread);
+          if (view && thread.working_copy && !thread.cleanup?.gone) threads.cleanup(project, thread.id);
+        }
       } catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${error.message}`); }
     }
+    const filedReports = activity.fileReports(project, inbox.unhandled(project));
+    if (filedReports.length) inbox.done(project, filedReports);
     if (active) runRoutines(project, state, at);
-    const messages = settings.nudge && active && view ? inbox.pendingNudges(project) : [];
     const coordinator = project.coordinator();
+    if (state.completion_nudge && !completionNudgePending(project, state.completion_nudge, coordinator?.launch?.id)) {
+      delete state.completion_nudge;
+    }
+    const messages = settings.nudge && active && view && !state.completion_nudge ? inbox.pendingNudges(project) : [];
     if (messages.length && tern.live(project, coordinator?.launch, view).state === "idle") {
       const key = `inbox:${inbox.hashIds(messages.map((item) => item.id))}`;
+      const completionIds = messages.filter(({ kind }) => kind === "thread-completion").map(({ id }) => id);
+      if (completionIds.length) {
+        state.completion_nudge = { launch: coordinator.launch.id, key, ids: completionIds };
+        writeJson(path, state, true);
+      }
       if (!tern.promptReceipt(tern.panePath(project, coordinator.launch.id), key)) {
         tern.queue(project, coordinator.launch, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key, view);
       }

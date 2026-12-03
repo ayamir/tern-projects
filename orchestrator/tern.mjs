@@ -165,9 +165,13 @@ export function queue(project, launch, text, key = randomUUID(), view = inspect(
   queuePrompt(panePath(project, launch.id), text, key);
 }
 
-export function promptReceipt(location, key) {
+export function promptReceipt(location, key, { sentOnly = false } = {}) {
   const file = `${sha256(key)}.json`;
-  return readJson(join(location, "queue", file)) || readJson(join(location, "sent", file));
+  if (!sentOnly) {
+    const queued = readJson(join(location, "queue", file));
+    if (queued) return queued;
+  }
+  return readJson(join(location, "sent", file));
 }
 
 export function queuePrompt(location, text, key) {

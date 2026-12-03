@@ -8,6 +8,7 @@ import * as threads from "./threads.mjs";
 import * as inbox from "./inbox.mjs";
 import * as tasks from "./tasks.mjs";
 import * as routines from "./routines.mjs";
+import * as activity from "./activity.mjs";
 
 const active = ["starting", "working", "blocked", "idle"];
 
@@ -116,11 +117,13 @@ export function board(project, { seen = false } = {}) {
   const messages = inbox.unhandled(project);
   if (seen) inbox.markSeen(project, messages.map((message) => message.id));
   const record = project.coordinator();
+  const records = threads.list(project);
   const assignable = [...profiles.values()].filter(({ name }) => !settings.thread_profiles.length || settings.thread_profiles.includes(name));
   return {
     slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
     coordinator: { ...tern.live(project, record?.launch, view), profile: record ? record.profile ?? "codex" : settings.coordinator_profile }, ternError,
-    threads: threads.list(project).map((thread) => threads.row(project, thread, view)),
+    threads: records.map((thread) => threads.row(project, thread, view)),
+    activity: activity.list(project, records),
     tasks: tasks.compact(readText(project.path("TASKS.md"))).trim(),
     memory: readText(project.path("MEMORY.md")).trim(), inbox: messages, routines: routines.loadAll(project),
   };
@@ -160,6 +163,15 @@ export function renderBoard(data, details = false) {
   lines.push("", "## Inbox");
   for (const item of data.inbox) lines.push(`- ${item.id} ${item.summary}${details && item.body ? `\n${item.body}` : ""}`);
   if (details) {
+    lines.push("", "## Project activity",
+      `Stay on the user's current question. Use \`${data.command} activity list ${data.slug}\` when they ask for recent updates.`,
+      `Use \`activity show ${data.slug} THREAD\` for history. Record new conclusions, open questions and user decisions with \`activity note\`, \`activity ask\` and \`activity decide\` before replying.`,
+      `When the user wants to keep a question visible, use \`activity pin ${data.slug} THREAD --text QUESTION\`.`);
+    for (const card of data.activity.filter((card) => card.pinned || card.question)) {
+      lines.push(`- ${card.id} ${card.title}${card.pinned ? " (pinned)" : ""}`);
+      if (card.focus) lines.push(`  Focus: ${card.focus}`);
+      if (card.question) lines.push(`  Pending decision: ${card.question}`);
+    }
     lines.push("", "## Routines");
     for (const routine of data.routines.routines) lines.push(`- ${routine.name} · ${routine.scheduleText}${routine.enabled ? "" : " · disabled"}`);
   }
