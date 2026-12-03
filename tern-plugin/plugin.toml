@@ -9,6 +9,6 @@ window = "window.luau"
 
 [[blocks]]
 id = "board"
-title = "TP 项目看板"
+title = "TP Project Dashboard"
 palette = false
 fullscreen = true

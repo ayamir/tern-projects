@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -58,6 +58,48 @@ test("project layout and canonical entry point have no daemon dependency", (cont
   assert.match(run(process.execPath, [command, "--root", root, "set", "claude-only", "thread_profile", "unknown"], { fail: true }), /unknown local profile/);
 });
 
+test("Library groups resolved threads and preserves historical artifact paths", (context) => {
+  const root = realpathSync(mkdtempSync("/tmp/tp-library-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args]);
+  tp("new", "demo");
+  const project = Project.open(root, "demo");
+  const pr = "https://github.com/fixtures/example/pull/1";
+  const archives = [
+    ["t-0001", "worker-gpt", `PR: ${pr}`, "Work"],
+    ["t-0002", "reviewer-claude", "", "Review"],
+    ["t-0003", "research-gpt", "", "Research"],
+    ["t-0004", "research-claude", `Reviewed-PR: ${pr}`, "Review"],
+  ];
+  for (const [id, profile, report, category] of archives) {
+    const cwd = project.path("threads", id);
+    const threadDir = join(cwd, ".paseo-project", `demo-${id}`);
+    const library = join(threadDir, "library");
+    mkdirSync(library, { recursive: true });
+    writeFileSync(join(threadDir, "report.md"), `${report}\n\n## Report\n\nCompleted.\n`);
+    writeFileSync(join(library, "result.txt"), id);
+    writeJson(project.path("threads", `${id}.json`), {
+      id, title: id, profile, status: "open", cwd, thread_dir: threadDir, directory: dirIdentity(cwd),
+    });
+    tp("thread", "resolve", "demo", id);
+    assert.equal(readFileSync(project.path("library", category, id, "result.txt"), "utf8"), id);
+    assert.equal(existsSync(project.path("library", id)), false);
+  }
+
+  const interrupted = "t-0004";
+  for (const [id, , , category] of archives) {
+    if (id === interrupted) symlinkSync(join(category, id), project.path("library", `.${id}.archive-link`), "dir");
+    else renameSync(project.path("library", category, id), project.path("library", id));
+  }
+  assert.deepEqual(JSON.parse(tp("library", "organize", "demo")),
+    archives.map(([id, , , category]) => join("library", category, id)));
+  for (const [id, , , category] of archives) {
+    assert.equal(readlinkSync(project.path("library", id)), join(category, id));
+    assert.equal(readFileSync(project.path("library", id, "result.txt"), "utf8"), id);
+  }
+  assert.deepEqual(JSON.parse(tp("library", "organize", "demo")), []);
+});
+
 test("dashboard scopes threads, activity and Inbox to one project and leaves Inbox unread", (context) => {
   const root = realpathSync(mkdtempSync("/tmp/tp-dashboard-"));
   context.after(() => rmSync(root, { recursive: true, force: true }));
@@ -95,6 +137,41 @@ test("dashboard scopes threads, activity and Inbox to one project and leaves Inb
   assert.deepEqual(scoped.activity.map(({ latest }) => latest.text), ["Other conclusion"]);
   assert.equal(existsSync(project.path(".state", "inbox-seen.json")), false);
   assert.equal(existsSync(other.path(".state", "inbox-seen.json")), false);
+});
+
+test("dashboard repository edits stay within the project and validate before writing", (context) => {
+  const temp = realpathSync(mkdtempSync("/tmp/tp-dashboard-repos-"));
+  context.after(() => rmSync(temp, { recursive: true, force: true }));
+  const root = join(temp, "workspace");
+  const env = { ...process.env, TP_TERN: "/usr/bin/false" };
+  const args = ["--root", root];
+  const tp = (...argv) => run(process.execPath, [command, ...args, ...argv], { env });
+  const [first, second, replacement] = ["first checkout", "second checkout", "replacement 代码"].map((name) => {
+    const path = join(temp, name);
+    mkdirSync(path);
+    run("git", ["init", "-q", path]);
+    return path;
+  });
+  tp("new", "demo", "--repo", first);
+  tp("new", "other", "--repo", first);
+  const repos = (slug = "demo") => JSON.parse(tp("dashboard", slug, "--json")).project.repos.map(({ path }) => path);
+  const changeArgs = (action, ...paths) => ["set", "demo", `repos.${action}`, "--json", "--", ...paths];
+  const change = (action, ...paths) => JSON.parse(tp(...changeArgs(action, ...paths))).repos.map(({ path }) => path);
+
+  assert.deepEqual(repos(), [first]);
+  assert.deepEqual(change("add", second), [first, second]);
+  assert.deepEqual(change("add", second), [first, second]);
+  const config = join(root, "demo", "PROJECT.md");
+  const before = readFileSync(config, "utf8");
+  for (const target of [second, join(temp, "missing")]) {
+    run(process.execPath, [command, ...args, ...changeArgs("replace", first, target)], { env, fail: true });
+    assert.equal(readFileSync(config, "utf8"), before);
+  }
+  assert.deepEqual(change("replace", first, replacement), [replacement, second]);
+  assert.deepEqual(change("remove", second), [replacement]);
+  assert.deepEqual(repos(), [replacement]);
+  assert.deepEqual(repos("other"), [first]);
+  assert.ok(existsSync(join(second, ".git")));
 });
 
 test("project activity files report versions and keeps questions and decisions after resolution", (context) => {
@@ -456,6 +533,7 @@ exec ${quote(ternBinary)} "$@"
   tp(["ticker", "tick", "demo"]);
   const resolvedReview = show(review);
   assert.equal(resolvedReview.status, "resolved");
+  assert.equal(readFileSync(project.path("library", "Review", review.id, "result.txt"), "utf8"), "Claude fixture output\n");
   assert.match(resolvedReview.cleanup.blocked, /requested retention/);
   tp(["new", "dependent", "--repo", review.cwd]);
   rmSync(keep);
@@ -489,7 +567,7 @@ exec ${quote(ternBinary)} "$@"
   assert.equal(history.status, "resolved");
   assert.match(readFileSync(history.entries[0].source, "utf8"), /PR: https:\/\/github\.com\/fixtures\/example\/pull\/1/);
   assert.match(readFileSync(join(root, "demo", "threads", `${first.id}.md`), "utf8"), /PR: https:\/\/github\.com\/fixtures\/example\/pull\/1/);
-  assert.equal(readFileSync(join(root, "demo", "library", first.id, "result.txt"), "utf8"), "fixture output\n");
+  assert.equal(readFileSync(project.path("library", "Work", first.id, "result.txt"), "utf8"), "fixture output\n");
   assert.equal(JSON.parse(tp(cleanupFirst)).gone, true);
   assert.equal(readFileSync(join(repo, "start.txt"), "utf8"), "base");
   assert.equal(git("rev-parse", first.branch), branchTip);

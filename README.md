@@ -39,9 +39,13 @@ node bin/tp.mjs thread resolve billing t-0001
 
 切到 **项目动态** 查看各线程的最新结论和待决定问题。点 **历史** 展开历次报告、协调者结论和决定，也可以打开原始报告或置顶该线程。置顶线程排在列表顶部，可以用线程编号、标题或关注的问题搜索。报告和决定保存在项目的 `activity/` 下，结案及移除 WorkTree 后仍可查看。
 
+切到 **仓库** 查看当前项目可用于派工的本地 Git 仓库。可添加仓库、修改路径或移除登记。保存后，TP 会更新项目 `PROJECT.md` 中的 `[[repos]]`。
+
 Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归档后，Ticker 会在协调者空闲时合并发送待提醒的线程编号。同一线程的同一份报告只提醒一次。协调者对话也会收到线程阻塞、审批和已配置的例行任务提醒。对话里可以请协调者汇总近况、记录决定或置顶一个问题，也可用 `tp activity list <slug>` 和 `tp activity show <slug> <id>` 查阅。
 
 打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。更换 Node 或 TP 安装位置后重新运行安装命令。
+
+看板和命令面板的文案跟随 Tern 的界面语言，目前提供简体中文和英文，其他语言回退到英文。刷新时间、项目动态和线程历史按运行看板的宿主时区显示。看板顶部的刷新时间和线程历史会标出对应时刻的 UTC 偏移。
 
 安装插件后，协调者标签为红色，执行线程为蓝色，复审线程为绿色，使用 `research-*` 档位的研究线程为紫色。线程标签显示线程编号、Agent 最近汇报的进度、PR 编号和英文状态，例如 `t-0005 100% #95 Open`。标签每 30 秒更新，优先显示线程自己的 PR，其次显示正在复审的 PR。
 
@@ -98,6 +102,7 @@ node bin/tp.mjs open billing --profile claude
 - **查看和交付**　在项目目录运行 `tp context`，可查看任务、记忆、线程、Next 和 Inbox。从其他目录运行 `tp context <slug>`。`tp board --json` 提供同一份只读数据。报告同步到 `threads/<id>.md`。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
 - **后台和 PR**　`tp open` 启动一份常驻 ticker。即使 Tern 窗口关闭，ticker 仍会同步报告、轮询 PR、处理 Inbox 和例行任务。自有 PR 根据 head 分支及仓库校验。被审 PR 通过 `--reviews URL` 或报告首段的 `Reviewed-PR:` 独立跟踪。`tp ticker tick <slug>` 可强制执行一轮。
 - **结案与回收**　Agent 退出、报告和 `library/` 归档后，TP 会尝试移除已核实的托管 Git worktree。分支及其提交保留。未提交改动、未跟踪和忽略文件随目录丢弃，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前于线程目录的 `cleanup.json` 写入 `{"keep":[{"path":".","why":"保留原因"}]}`。`thread show` 查看清理结果，`thread cleanup --dry-run` 预览，`thread cleanup` 重试。
+- **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。复审线程（`reviewer`、`reviewer-*` 或关联了被审 PR）归入 `Review`，`research` 和 `research-*` 档位归入 `Research`，其余归入 `Work`。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
 
 关闭 Tern 窗口时会话继续运行。Tern 意外退出后，重新打开 Tern 并运行 `tp recover <slug>`，例如 `node bin/tp.mjs recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。
 

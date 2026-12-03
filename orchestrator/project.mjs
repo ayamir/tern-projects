@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { defaultRoot, namedProfile, readProfiles, validateProfileName } from "./config.mjs";
 import { REPO, git, humanize, now, parseToml, quote, readJson, readText, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
@@ -78,8 +79,12 @@ export function listSlugs(root) {
   } catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
 
+function resolveRepoPath(path) {
+  return path.startsWith("~/") ? join(homedir(), path.slice(2)) : resolve(path);
+}
+
 export function repoPath(path) {
-  const resolved = realpathSync(resolve(path));
+  const resolved = realpathSync(resolveRepoPath(path));
   if (/[\x00-\x1f\x7f]/.test(resolved) || !isAbsolute(resolved) || realpathSync(git(resolved, "rev-parse", "--show-toplevel")) !== resolved) {
     throw new Error(`${path} must be the root of a local Git working tree`);
   }
@@ -132,8 +137,19 @@ export function set(project, key, value) {
     } else if (key === "repos.add") {
       const path = repoPath(value);
       if (!settings.repos.some((repo) => repo.path === path)) settings.repos.push({ path });
-    } else if (key === "repos.remove") settings.repos = settings.repos.filter((repo) => repo.path !== resolve(value));
+    } else if (key === "repos.replace") {
+      if (value.length !== 2 || !value.every(Boolean)) throw new Error("repos.replace requires OLD_PATH and NEW_PATH");
+      const previous = resolveRepoPath(value[0]);
+      const index = settings.repos.findIndex((repo) => repo.path === previous);
+      if (index === -1) throw new Error(`repository is no longer registered: ${previous}`);
+      const path = repoPath(value[1]);
+      if (path !== previous && settings.repos.some((repo) => repo.path === path)) {
+        throw new Error(`repository is already registered: ${path}`);
+      }
+      settings.repos[index] = { path };
+    } else if (key === "repos.remove") settings.repos = settings.repos.filter((repo) => repo.path !== resolveRepoPath(value));
     else throw new Error(`invalid project setting ${key}=${value}`);
     writeSettings(project, settings, instructions);
+    return settings;
   });
 }

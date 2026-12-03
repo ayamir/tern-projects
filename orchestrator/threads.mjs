@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
 import { listSlugs, prefix, Project, repoPath } from "./project.mjs";
-import { validPrUrl } from "./pr.mjs";
+import { reviewedPrLine, validPrUrl } from "./pr.mjs";
 import * as tasks from "./tasks.mjs";
 import * as tern from "./tern.mjs";
 import * as worktree from "./working-copy.mjs";
@@ -306,6 +306,53 @@ export function addNext(project, id, line) {
   });
 }
 
+function libraryArchivePath(project, thread) {
+  const library = project.path("library");
+  assertDirectory(library);
+  const role = thread.profile?.split("-", 1)[0];
+  const review = role === "reviewer" || thread.reviews || thread.reviewed_pr?.url
+    || reviewedPrLine(readText(homeReportPath(project, thread.id))).url;
+  const category = review ? "Review" : role === "research" ? "Research" : "Work";
+  const directory = join(library, category);
+  if (!pathExists(directory)) mkdirSync(directory);
+  assertDirectory(directory);
+  return join(directory, thread.id);
+}
+
+function moveLegacyArchive(project, thread) {
+  const legacy = project.path("library", thread.id);
+  const pending = project.path("library", `.${thread.id}.archive-link`);
+  const entry = pathExists(legacy);
+  const staged = pathExists(pending);
+  if (!entry?.isDirectory() && !staged) return;
+
+  const target = libraryArchivePath(project, thread);
+  const link = relative(dirname(legacy), target);
+  if (staged && (!staged.isSymbolicLink() || readlinkSync(pending) !== link)) {
+    throw new Error(`pending Library link does not match destination: ${pending}`);
+  }
+  if (entry) {
+    assertDirectory(legacy);
+    if (pathExists(target)) throw new Error(`Library archive already exists: ${target}`);
+    if (!staged) symlinkSync(link, pending, "dir");
+    renameSync(legacy, target);
+  }
+  assertDirectory(target);
+  renameSync(pending, legacy);
+  return target;
+}
+
+export function organizeLibrary(project) {
+  return project.lock(() => {
+    const moved = [];
+    for (const thread of list(project)) {
+      const target = moveLegacyArchive(project, thread);
+      if (target) moved.push(relative(project.dir, target));
+    }
+    return moved;
+  });
+}
+
 export function sync(project, thread, final = false) {
   if (!thread.directory) return thread;
   verify(thread);
@@ -326,7 +373,7 @@ export function sync(project, thread, final = false) {
     if (!size.ok || !(Number(size.stdout.split(/\s+/)[0]) <= 50 * 1024)) throw new Error("library cannot be archived within 50 MiB");
     const unsupported = sh(["find", library, "!", "-type", "d", "!", "-type", "f", "-print", "-quit"], undefined, undefined, { timeout: 5000 });
     if (!unsupported.ok || unsupported.stdout) throw new Error("library contains a symlink or a non-regular file");
-    const target = project.path("library", thread.id);
+    const target = moveLegacyArchive(project, thread) ?? libraryArchivePath(project, thread);
     if (!pathExists(target)) mkdirSync(target);
     assertDirectory(target);
     const result = sh(["rsync", "-rt", "--", `${library}/`, `${target}/`], undefined, undefined, { timeout: 15_000 });

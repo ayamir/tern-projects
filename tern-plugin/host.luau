@@ -1,26 +1,27 @@
 local ui = tern.ui
+local translate = tern.i18n.t
 local snapshot = require("./snapshot")
 local activity = require("./activity")
-local title = "TP 项目看板"
+local repositories = require("./repositories")
 local board_runs = {}
+local pages = { "overview", "activity", "repositories" }
 
 local groups = {
-	{ id = "waiting-on-you", label = "待处理", tone = "warning" },
-	{ id = "ready-for-review", label = "待复审", tone = "accent" },
-	{ id = "landing", label = "待合并", tone = "success" },
-	{ id = "working", label = "进行中", tone = "info" },
-	{ id = "idle", label = "空闲", tone = "muted" },
+	{ id = "waiting-on-you", tone = "warning" },
+	{ id = "ready-for-review", tone = "accent" },
+	{ id = "landing", tone = "success" },
+	{ id = "working", tone = "info" },
+	{ id = "idle", tone = "muted" },
 }
 local group_order = {}
 for index, group in groups do
 	group_order[group.id] = index
 end
 
-local states = {
-	active = "活跃", paused = "暂停", archived = "已归档", starting = "启动中", working = "运行中", idle = "空闲",
-	blocked = "等待输入", exited = "已退出", gone = "会话已关闭", unstarted = "未启动",
-	unknown = "状态未知", uncertain = "启动待确认", error = "出错",
-}
+local function state_label(state)
+	return translate("state." .. state, { default = state })
+end
+
 local function live(state)
 	if board_runs[state.cx.pane] ~= state then
 		return false
@@ -43,20 +44,24 @@ local function refresh(state)
 		state.timer = nil
 	end
 	state.loading = true
+	local repos = state.data and state.data.repos
 	snapshot.load_project(state.cwd, function(data, err, updated)
 		if not live(state) then
 			return
 		end
 		state.loading = false
 		if data then
+			if state.data and state.data.repos ~= repos then
+				data.repos = state.data.repos
+			end
 			state.data = data
 			state.error = nil
-			state.updated = snapshot.time_utc8(updated)
-			if state.activity_view then
+			state.updated = updated
+			if state.page == "activity" then
 				activity.load(state, live)
 			end
 		else
-			state.error = err and err ~= "" and err or "TP 返回了无效的看板数据。"
+			state.error = err and err ~= "" and err or translate("error.invalid_board")
 		end
 		state.cx:render()
 		state.timer = tern.timer(snapshot.poll_ms, function()
@@ -95,8 +100,8 @@ local function pr_links(thread)
 			if #links > 0 then
 				table.insert(links, "  ")
 			end
-			local prefix = kind == "reviewedPr" and "复审 " or ""
-			table.insert(links, ui.link(prefix .. snapshot.pr_label(pr), pr.url))
+			local label = snapshot.pr_label(pr)
+			table.insert(links, ui.link(kind == "reviewedPr" and translate("pr.reviewed", { label = label }) or label, pr.url))
 		end
 	end
 	return #links > 0 and links or ui.span("—", "muted")
@@ -114,29 +119,20 @@ local function thread_progress(thread)
 			title = detail,
 		}
 	end
-	return ui.span(states[thread.state] or thread.state, "muted")
+	return ui.span(state_label(thread.state), "muted")
 end
-
-local thread_columns = {
-	{ id = "thread", head = "线程", grow = 2, priority = 3 },
-	{ id = "group", head = "状态", priority = 3 },
-	{ id = "progress", head = "进度", grow = 1, priority = 1 },
-	{ id = "pr", head = "PR", priority = 2 },
-	{ id = "session", head = "", align = "end", priority = 3 },
-}
-local inbox_columns = {
-	{ id = "summary", head = "消息", grow = 1, priority = 3 },
-}
 
 local function board_view(project, nodes)
 	local coordinator = project.coordinator
+	local coordinator_name = translate("board.coordinator")
 	local coordinator_label = coordinator.block
-		and ui.button("协调者", { key = "coordinator", variant = "quiet", actions = { click = focus_action(coordinator.block) } })
-		or ui.text({ ui.span("协调者", "strong") })
+		and ui.button(coordinator_name, { key = "coordinator", variant = "quiet", actions = { click = focus_action(coordinator.block) } })
+		or ui.text({ ui.span(coordinator_name, "strong") })
+	local project_status = translate("state." .. project.status, { default = translate("state.unknown") })
 	table.insert(nodes, ui.row({
-		ui.badge(states[project.status] or "状态未知", project.status == "active" and "success" or "muted"),
+		ui.badge(project_status, project.status == "active" and "success" or "muted"),
 		coordinator_label,
-		ui.text({ ui.span((states[coordinator.state] or coordinator.state) .. " · " .. coordinator.profile, "muted") }),
+		ui.text({ ui.span(state_label(coordinator.state) .. " · " .. coordinator.profile, "muted") }),
 	}))
 	if project.warning then
 		table.insert(nodes, ui.text({ ui.span(project.warning, "warning") }))
@@ -149,9 +145,9 @@ local function board_view(project, nodes)
 		totals[rank] = (totals[rank] or 0) + 1
 		table.insert(threads, { id = thread.id, rank = rank, cells = {
 			{ text = { ui.span(thread.id .. "  ", "num muted"), ui.span(thread.title) }, title = thread.title },
-			status_cell(group.label, group.tone),
+			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
-			session_cell("会话", thread.block),
+			session_cell(translate("board.session"), thread.block),
 		} })
 	end
 	for _, item in project.inbox do
@@ -162,7 +158,9 @@ local function board_view(project, nodes)
 	for index = 1, 4 do
 		local group = groups[index]
 		local count = totals[index] or 0
-		table.insert(stats, { label = group.label, value = tostring(count), tone = count > 0 and group.tone or "muted" })
+		table.insert(stats, {
+			label = translate("group." .. group.id), value = tostring(count), tone = count > 0 and group.tone or "muted",
+		})
 	end
 	table.insert(nodes, ui.stats(stats))
 	table.sort(threads, function(first, second)
@@ -171,61 +169,80 @@ local function board_view(project, nodes)
 	table.sort(inbox, function(first, second)
 		return first.id > second.id
 	end)
-	table.insert(nodes, section("未结案线程", #threads))
-	table.insert(nodes, ui.table(thread_columns, threads, { empty = "没有未结案线程" }))
-	table.insert(nodes, section("Inbox", #inbox))
-	table.insert(nodes, ui.table(inbox_columns, inbox, { empty = "没有待处理消息" }))
+	table.insert(nodes, section(translate("board.threads"), #threads))
+	table.insert(nodes, ui.table({
+		{ id = "thread", head = translate("column.thread"), grow = 2, priority = 3 },
+		{ id = "group", head = translate("column.status"), priority = 3 },
+		{ id = "progress", head = translate("column.progress"), grow = 1, priority = 1 },
+		{ id = "pr", head = "PR", priority = 2 },
+		{ id = "session", head = "", align = "end", priority = 3 },
+	}, threads, { empty = translate("board.empty_threads") }))
+	table.insert(nodes, section(translate("board.inbox"), #inbox))
+	table.insert(nodes, ui.table({
+		{ id = "summary", head = translate("column.message"), grow = 1, priority = 3 },
+	}, inbox, { empty = translate("board.empty_inbox") }))
 end
 
 tern.block.define("board", {
 	font = "sans",
 	title = function()
-		return title
+		return translate("manifest.blocks.board.title")
 	end,
 	init = function(cx, _, saved)
 		local previous = board_runs[cx.pane]
 		if previous and previous.timer then
 			previous.timer:cancel()
 		end
-		local state = { cx = cx, cwd = cx.cwd, loading = false, activity_view = saved and saved.activity == true or false }
+		local page = saved and table.find(pages, saved.page) and saved.page
+			or (saved and saved.activity == true and "activity" or "overview")
+		local state = { cx = cx, cwd = cx.cwd, loading = false, page = page }
 		board_runs[cx.pane] = state
 		refresh(state)
 		return state
 	end,
 	view = function(state)
-		local heading = { ui.span(title, "title") }
-		if state.updated and state.updated ~= "" then
-			table.insert(heading, ui.span("   " .. state.updated .. " 更新", "muted"))
+		local heading = { ui.span(translate("manifest.blocks.board.title"), "title") }
+		local updated = snapshot.local_time(state.updated)
+		if updated ~= "" then
+			table.insert(heading, ui.span("   " .. translate("board.updated", { time = updated }), "muted"))
 		end
 		local nodes = {
 			ui.node("row", { key = "head", align = "center", justify = "between" }, {
 				ui.text(heading),
-				ui.button("刷新", { key = "refresh", icon = "repeat", keys = { "r" }, busy = state.loading, actions = { click = "refresh" } }),
+				ui.button(translate("board.refresh"), {
+					key = "refresh", icon = "repeat", keys = { "r" }, busy = state.loading, actions = { click = "refresh" },
+				}),
 			}),
 		}
-		table.insert(nodes, ui.row({
-			ui.button("概览", { key = "overview", on = not state.activity_view, actions = { click = "overview" } }),
-			ui.button("项目动态", { key = "activity", on = state.activity_view, actions = { click = "activity" } }),
-		}))
+		local tabs = {}
+		for _, page in pages do
+			table.insert(tabs, ui.button(translate("board." .. page), { key = page, on = state.page == page, actions = { click = page } }))
+		end
+		table.insert(nodes, ui.row(tabs))
 		if state.error then
-			table.insert(nodes, ui.text({ ui.span("刷新失败 · " .. state.error, "error") }))
+			table.insert(nodes, ui.text({ ui.span(translate("board.refresh_failed", { detail = state.error }), "error") }))
 		end
 		if state.data then
-			if state.activity_view then
+			if state.page == "activity" then
 				activity.view(state, nodes)
+			elseif state.page == "repositories" then
+				repositories.view(state, nodes)
 			else
 				board_view(state.data, nodes)
 			end
 		elseif state.loading then
-			table.insert(nodes, ui.progress(nil, "读取 TP 项目…"))
+			table.insert(nodes, ui.progress(nil, translate("board.loading")))
 		end
 		return { main = ui.col({ ui.node("col", { key = "page", gap = "md", max = { w = "150ch" } }, nodes) }) }
 	end,
 	save = function(state)
-		return { activity = state.activity_view }
+		return { page = state.page }
 	end,
 	key = function(state, key, cx)
-		if state.activity_view and activity.key(state, key, cx) then
+		if state.page == "activity" and activity.key(state, key, cx) then
+			return true
+		end
+		if state.page == "repositories" and repositories.key(state, key, cx, live) then
 			return true
 		end
 		if key.name == "r" and not (key.meta or key.alt or key.ctrl) then
@@ -235,8 +252,10 @@ tern.block.define("board", {
 		return false
 	end,
 	event = function(state, ev, cx)
-		if state.activity_view then
+		if state.page == "activity" then
 			activity.event(state, ev, cx, live, refresh)
+		elseif state.page == "repositories" and state.data and repositories.event(state, ev, cx, live) then
+			return
 		end
 		if ev.ev ~= "action" then
 			return
@@ -245,8 +264,9 @@ tern.block.define("board", {
 			refresh(state)
 			return
 		end
-		if ev.act == "overview" or ev.act == "activity" then
-			state.activity_view = ev.act == "activity"
+		if table.find(pages, ev.act) then
+			repositories.blur(state, cx)
+			state.page = ev.act
 			state.activity_filter_focused = false
 			return
 		end

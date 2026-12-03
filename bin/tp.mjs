@@ -37,7 +37,8 @@ tp dashboard [<slug>] --json
 tp dashboard install [<slug>]
 tp profile choose <slug> <name> [name ...]
 tp coordinator prompt <slug> --text TEXT
-tp set <slug> KEY VALUE
+tp set <slug> KEY VALUE [--json]
+tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile NAME] [--from-task TITLE] [--reviews URL] [--request-id ID]
@@ -46,6 +47,7 @@ tp thread show|focus|stop|restart|ack|resolve <slug> <id>
 tp thread cleanup <slug> <id> [--dry-run]
 tp thread prompt <slug> <id> --text TEXT
 tp thread next <slug> <id> [--add TEXT | --line N]
+tp library organize <slug>
 tp report --thread <slug>/<id> --percent N --activity TEXT
 tp activity list <slug>
 tp activity show <slug> <id>
@@ -276,6 +278,7 @@ async function main() {
     return;
   }
   if (command === "thread") return threadCommand(openProject(rest[1]), rest[0], rest[2], args);
+  if (command === "library" && rest[0] === "organize") return nice(threads.organizeLibrary(openProject(rest[1])));
   if (command === "activity") return activityCommand(openProject(rest[1]), rest[0], rest[2], args);
   if (command === "coordinator" && rest[0] === "prompt") {
     coordinator.prompt(openProject(rest[1]), message(args));
@@ -324,7 +327,13 @@ async function main() {
       else console.log(coordinator.renderBoard(data, command === "context"));
       break;
     }
-    case "set": set(project, requireOne(rest[1], "setting"), rest.slice(2).join(" ")); break;
+    case "set": {
+      const key = requireOne(rest[1], "setting");
+      const values = rest.slice(2);
+      const settings = set(project, key, key === "repos.replace" ? values : values.join(" "));
+      if (args.json) nice(settings);
+      break;
+    }
     case "pause": project.setState({ status: "paused" }); break;
     case "resume":
     case "unarchive": project.setState({ status: "active" }); break;

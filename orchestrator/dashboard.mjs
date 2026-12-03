@@ -19,7 +19,7 @@ function projectSnapshot(project) {
   const data = board(project);
   const { state, profile, block } = data.coordinator;
   return {
-    slug: project.slug, name: project.displayName(data.settings), status: data.status,
+    slug: project.slug, name: project.displayName(data.settings), status: data.status, repos: data.settings.repos,
     coordinator: { state, profile, block },
     warning: data.ternError || data.coordinator.error || undefined,
     threads: data.threads.filter(isOpen).map((thread) => ({

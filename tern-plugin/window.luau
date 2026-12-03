@@ -1,3 +1,4 @@
+local translate = tern.i18n.t
 local snapshot = require("./snapshot")
 local block = "tp-dashboard.board"
 local quick_window = "quick"
@@ -77,7 +78,7 @@ local function read_config(cx)
 	if ok then
 		return config
 	end
-	cx:toast("error", "无法读取 TP 看板配置", tostring(config))
+	cx:toast("error", translate("error.read_config"), tostring(config))
 end
 
 local function project_for_window(cx, config)
@@ -108,14 +109,14 @@ local function open_board(cx, cwd)
 		end
 	end
 	if not cx.layout:new_tab({ block = block, cwd = cwd }) then
-		cx:toast("error", "无法打开 TP 项目看板", "当前 Tern 主机尚未加载 TP 看板插件。")
+		cx:toast("error", translate("error.open_board"), translate("error.missing_plugin"))
 	end
 end
 
 local function run_command(cx, argv, failure, done)
 	local function complete(result, fresh_cx)
 		if failure and result.status ~= 0 then
-			local detail = result.timed_out and "Tern 响应超时。" or result.stderr:gsub("%s+$", "")
+			local detail = result.timed_out and translate("error.tern_timeout") or result.stderr:gsub("%s+$", "")
 			fresh_cx:toast("error", failure, detail)
 		end
 		if done then
@@ -129,7 +130,7 @@ local function run_command(cx, argv, failure, done)
 end
 
 local function open_in_quick(cx, config, slug)
-	local failure = "无法打开 TP 项目看板"
+	local failure = translate("error.open_board")
 	local function finished()
 		opening_quick = false
 	end
@@ -154,7 +155,7 @@ local function open_in_quick(cx, config, slug)
 					tern.timer(150, wait_for_window)
 				else
 					finished()
-					current_cx:toast("error", failure, "快捷终端未能就绪。")
+					current_cx:toast("error", failure, translate("error.quick_unready"))
 				end
 			end)
 		end
@@ -187,47 +188,54 @@ tern.route.link(function(link, cx)
 			if slug then
 				local window = tern.kv.get("board_window:" .. slug) or ""
 				run_command(cx, { "/bin/sh", "-c", [["$1" quick && exec "$@"]], "tp-dashboard",
-					config.tern, "focus", string.format("%.0f", pane), "--window", window }, "无法定位 TP 会话")
+					config.tern, "focus", string.format("%.0f", pane), "--window", window }, translate("error.focus_session"))
 			end
 		elseif cx.session:pane(pane) then
 			cx.layout:focus(pane)
 		else
-			cx:toast("error", "会话已关闭", "刷新看板以获取当前会话状态。")
+			cx:toast("error", translate("state.gone"), translate("error.refresh_session"))
 		end
 	end
 	return { handled = true }
 end)
 
-tern.command({
-	id = "open",
-	title = "TP 项目看板",
-	icon = "table",
-	run = function(cx)
-		local config = read_config(cx)
-		if not config then
-			return
+local function open_dashboard(cx)
+	local config = read_config(cx)
+	if not config then
+		return
+	end
+	local slug, fallback_sessions = project_for_window(cx, config)
+	local cwd = snapshot.project_dir(config, slug)
+	if not cwd then
+		cx:toast("error", translate("error.open_board"), translate("error.switch_to_project"))
+		return
+	end
+	if cx:window_key() == quick_window then
+		open_board(cx, cwd)
+		return
+	end
+	if opening_quick then
+		return
+	end
+	for _, name in fallback_sessions or {} do
+		if cx.session:find_session(name) then
+			cx.sessions:switch(name)
+			break
 		end
-		local slug, fallback_sessions = project_for_window(cx, config)
-		local cwd = snapshot.project_dir(config, slug)
-		if not cwd then
-			cx:toast("error", "无法打开 TP 项目看板", "请先切到此 TP 数据目录中的项目会话。")
-			return
-		end
-		if cx:window_key() == quick_window then
-			open_board(cx, cwd)
-			return
-		end
-		if opening_quick then
-			return
-		end
-		for _, name in fallback_sessions or {} do
-			if cx.session:find_session(name) then
-				cx.sessions:switch(name)
-				break
-			end
-		end
-		tern.kv.set("board_window:" .. slug, cx:window_key())
-		opening_quick = true
-		open_in_quick(cx, config, slug)
-	end,
-})
+	end
+	tern.kv.set("board_window:" .. slug, cx:window_key())
+	opening_quick = true
+	open_in_quick(cx, config, slug)
+end
+
+local function register_open_command()
+	tern.command({
+		id = "open",
+		title = translate("manifest.blocks.board.title"),
+		icon = "table",
+		run = open_dashboard,
+	})
+end
+
+register_open_command()
+tern.on("locale", register_open_command)

@@ -1,20 +1,11 @@
 local snapshot = { poll_ms = 30000 }
 local config_path = tern.plugin.data .. "/tp.json"
-local pr_labels = {
-	zh = {
-		states = { OPEN = "开放", MERGED = "已合并", CLOSED = "已关闭" },
-		reviews = { APPROVED = "已批准", CHANGES_REQUESTED = "需修改", REVIEW_REQUIRED = "待审查" },
-	},
-	en = {
-		states = { OPEN = "Open", MERGED = "Merged", CLOSED = "Closed" },
-		reviews = { APPROVED = "Approved", CHANGES_REQUESTED = "Changes requested", REVIEW_REQUIRED = "Review required" },
-		pending = "Pending sync",
-	},
-}
+local i18n = tern.i18n
+local translate = i18n.t
 
 function snapshot.config()
 	if not tern.fs.exists(config_path) then
-		error("请在 TP 仓库运行 node bin/tp.mjs dashboard install。", 0)
+		error(translate("error.install"), 0)
 	end
 	return tern.json.decode(tern.fs.read(config_path))
 end
@@ -32,42 +23,49 @@ function snapshot.project_slug(config, cwd)
 	end
 end
 
-local month_days = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+local days_before_month = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 }
 
-local function next_date(year, month, day)
-	local leap_day = month == 2 and year % 4 == 0 and (year % 100 ~= 0 or year % 400 == 0)
-	if day < month_days[month] + (leap_day and 1 or 0) then
-		return year, month, day + 1
-	end
-	if month < 12 then
-		return year, month + 1, 1
-	end
-	return year + 1, 1, 1
+local function days_before_year(year)
+	local previous_year = year - 1
+	return previous_year * 365 + previous_year // 4 - previous_year // 100 + previous_year // 400
 end
 
-function snapshot.time_utc8(stamp, include_date)
+local epoch_day = days_before_year(1970)
+
+local function utc_seconds(stamp)
 	if type(stamp) ~= "string" then
+		return nil
+	end
+	local utc = stamp:gsub("%.%d+Z$", "Z")
+	local year_text, month_text, day, hour, minute, second = utc:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)Z$")
+	local year, month = tonumber(year_text), tonumber(month_text)
+	local month_start = days_before_month[month]
+	if not month_start then
+		return nil
+	end
+	local year_start = days_before_year(year)
+	local leap_day = month > 2 and days_before_year(year + 1) - year_start - 365 or 0
+	local days = year_start - epoch_day + month_start + leap_day + tonumber(day) - 1
+	return days * 86400 + tonumber(hour) * 3600 + tonumber(minute) * 60 + tonumber(second)
+end
+
+function snapshot.local_time(stamp, options)
+	local seconds = utc_seconds(stamp)
+	if not seconds then
 		return ""
 	end
-	local year, month, day, hour, minute, second = stamp:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)%.?%d*Z$")
-	if not year then
-		return ""
+	options = options or {}
+	local format = options.date and "%Y-%m-%d %H:%M" or "%H:%M:%S"
+	if options.offset == false then
+		return os.date(format, seconds)
 	end
-	local shifted_hour = tonumber(hour) + 8
-	if not include_date then
-		return string.format("%02d:%s:%s UTC+8", shifted_hour % 24, minute, second)
-	end
-	local date_year, date_month, date_day = tonumber(year), tonumber(month), tonumber(day)
-	if shifted_hour >= 24 then
-		date_year, date_month, date_day = next_date(date_year, date_month, date_day)
-	end
-	return string.format("%04d-%02d-%02d %02d:%s UTC+8", date_year, date_month, date_day, shifted_hour % 24, minute)
+	return (os.date(format .. " UTC%z", seconds):gsub("([+-]%d%d)(%d%d)$", "%1:%2"))
 end
 
 local function require_project(config, cwd)
 	local slug = snapshot.project_slug(config, cwd)
 	if not slug then
-		error("请从 TP 项目的 Tern 会话打开看板。", 0)
+		error(translate("error.project_session"), 0)
 	end
 	return slug
 end
@@ -82,10 +80,10 @@ local function request(build_args, done)
 				if decoded and type(data) == "table" then
 					done(data, nil, cx)
 				else
-					done(nil, "TP 返回了无效的数据。")
+					done(nil, translate("error.invalid_data"))
 				end
 			else
-				done(nil, result.timed_out and "TP 响应超时。" or result.stderr:gsub("%s+$", ""))
+				done(nil, result.timed_out and translate("error.tp_timeout") or result.stderr:gsub("%s+$", ""))
 			end
 		end)
 	end)
@@ -99,7 +97,7 @@ function snapshot.load_all(done)
 		return { "dashboard", "--json" }
 	end, function(data, err, cx)
 		if data and type(data.projects) ~= "table" then
-			done(nil, "TP 返回了无效的看板数据。")
+			done(nil, translate("error.invalid_board"))
 		else
 			done(data, err, cx)
 		end
@@ -111,7 +109,7 @@ function snapshot.load_project(cwd, done)
 		return { "dashboard", require_project(config, cwd), "--json" }
 	end, function(data, err)
 		if data and type(data.project) ~= "table" then
-			done(nil, "TP 返回了无效的看板数据。")
+			done(nil, translate("error.invalid_board"))
 		else
 			done(data and data.project, err, data and data.updated)
 		end
@@ -124,11 +122,20 @@ function snapshot.activity(cwd, action, id, done)
 	end, done)
 end
 
-function snapshot.pr_label(pr, language)
-	local labels = pr_labels[language or "zh"]
+function snapshot.update_repos(cwd, action, paths, done)
+	request(function(config)
+		return { "set", require_project(config, cwd), "repos." .. action, "--json", "--", table.unpack(paths) }
+	end, done)
+end
+
+function snapshot.pr_label(pr, locale)
 	local number = string.match(pr.url, "/(%d+)$")
-	local state = (pr.state == "OPEN" and labels.reviews[pr.review]) or labels.states[pr.state] or labels.pending
-	return "#" .. number .. (state and " " .. state or "")
+	local state = type(pr.state) == "string" and "pr." .. pr.state or "pr.pending"
+	local review = pr.state == "OPEN" and type(pr.review) == "string" and "pr." .. pr.review
+	local key = review and i18n.has(review, locale) and review or state
+	return "#" .. number .. " " .. translate(key, {
+		locale = locale, default = translate("pr.pending", { locale = locale }),
+	})
 end
 
 return snapshot

@@ -1,20 +1,8 @@
 local ui = tern.ui
+local translate = tern.i18n.t
 local snapshot = require("./snapshot")
 local activity = {}
 local filter_id = "main.page.activity-filter"
-
-local labels = { report = "线程报告", conclusion = "协调者结论", question = "待决定", decision = "决定" }
-local columns = {
-	{ id = "thread", head = "线程", grow = 2, priority = 3 },
-	{ id = "update", head = "最新结论", grow = 3, priority = 2 },
-	{ id = "attention", head = "关注", priority = 3 },
-	{ id = "time", head = "更新时间", priority = 1, align = "end" },
-	{ id = "open", head = "", priority = 3, align = "end" },
-}
-
-local function time(stamp)
-	return snapshot.time_utc8(stamp, true)
-end
 
 local function list(state, nodes)
 	local query = string.lower(state.activity_query or ""):match("^%s*(.-)%s*$")
@@ -39,29 +27,35 @@ local function list(state, nodes)
 	local rows = {}
 	for _, item in items do
 		local card = item.card
-		local attention = card.question and { badge = { text = "待决定", tone = "warning", title = card.question } }
-			or card.pinned and ui.span("已置顶", "accent") or ""
+		local attention = card.question and { badge = { text = translate("activity.kind.question"), tone = "warning", title = card.question } }
+			or card.pinned and ui.span(translate("activity.pinned"), "accent") or ""
 		table.insert(rows, { id = card.id, cells = {
 			{ text = { ui.span(card.id .. "  ", card.pinned and "accent" or "num muted"), ui.span(card.title) }, title = card.title },
 			{ text = item.text ~= "" and item.text or card.focus or "—", title = item.text },
 			attention,
-			ui.span(time(card.updated), "muted"),
-			{ button = { text = "历史", act = "activity:" .. card.id, variant = "quiet" } },
+			ui.span(snapshot.local_time(card.updated, { date = true, offset = false }), "muted"),
+			{ button = { text = translate("activity.history"), act = "activity:" .. card.id, variant = "quiet" } },
 		} })
 	end
 	table.insert(nodes, ui.node("input", {
 		key = "activity-filter", text = state.activity_query or "", clear = true,
-		placeholder = "搜索线程、最新结论或关注的问题",
+		placeholder = translate("activity.search"),
 		actions = { outside = "activity-blur" },
 	}))
-	table.insert(nodes, ui.table(columns, rows, { empty = query == "" and "收到的线程报告会出现在这里" or "没有匹配的项目动态" }))
+	table.insert(nodes, ui.table({
+		{ id = "thread", head = translate("column.thread"), grow = 2, priority = 3 },
+		{ id = "update", head = translate("column.conclusion"), grow = 3, priority = 2 },
+		{ id = "attention", head = translate("activity.focus"), priority = 3 },
+		{ id = "time", head = translate("column.updated"), priority = 1, align = "end" },
+		{ id = "open", head = "", priority = 3, align = "end" },
+	}, rows, { empty = translate(query == "" and "activity.empty" or "activity.no_matches") }))
 end
 
 local function detail(selection, nodes)
 	local card = selection.card
-	local actions = { ui.button("返回动态", { key = "back", variant = "quiet", actions = { click = "activity-back" } }) }
+	local actions = { ui.button(translate("activity.back"), { key = "back", variant = "quiet", actions = { click = "activity-back" } }) }
 	if card then
-		table.insert(actions, ui.button(card.pinned and "取消置顶" or "置顶", {
+		table.insert(actions, ui.button(translate(card.pinned and "activity.unpin" or "activity.pin"), {
 			key = "pin", variant = "quiet", busy = selection.loading,
 			actions = { click = card.pinned and "activity-unpin" or "activity-pin" },
 		}))
@@ -72,29 +66,30 @@ local function detail(selection, nodes)
 	end
 	if not card then
 		if selection.loading then
-			table.insert(nodes, ui.progress(nil, "读取线程历史…"))
+			table.insert(nodes, ui.progress(nil, translate("activity.loading")))
 		end
 		return
 	end
 	local heading = { ui.span(card.id .. "  " .. card.title, "title") }
 	if card.status == "resolved" then
-		table.insert(heading, ui.span("   已结案", "muted"))
+		table.insert(heading, ui.span("   " .. translate("activity.resolved"), "muted"))
 	end
 	table.insert(nodes, ui.text(heading))
 	if card.focus then
-		table.insert(nodes, ui.text({ ui.span("关注  ", "accent strong"), ui.span(card.focus) }))
+		table.insert(nodes, ui.text({ ui.span(translate("activity.focus") .. "  ", "accent strong"), ui.span(card.focus) }))
 	end
 	if card.question then
-		table.insert(nodes, ui.text({ ui.span("待决定  ", "warning strong"), ui.span(card.question) }))
+		table.insert(nodes, ui.text({ ui.span(translate("activity.kind.question") .. "  ", "warning strong"), ui.span(card.question) }))
 	end
 	if #card.entries == 0 then
-		table.insert(nodes, ui.text({ ui.span("还没有历史记录", "muted") }))
+		table.insert(nodes, ui.text({ ui.span(translate("activity.empty_history"), "muted") }))
 	end
 	for _, entry in card.entries do
-		local header = { ui.span(labels[entry.kind] or entry.kind, "strong"), ui.span("   " .. time(entry.at), "muted") }
+		local label = translate("activity.kind." .. entry.kind, { default = entry.kind })
+		local header = { ui.span(label, "strong"), ui.span("   " .. snapshot.local_time(entry.at, { date = true }), "muted") }
 		if entry.source then
 			table.insert(header, "   ")
-			table.insert(header, ui.link("原始报告", ui.path(entry.source).href))
+			table.insert(header, ui.link(translate("activity.source"), ui.path(entry.source).href))
 		end
 		table.insert(nodes, ui.node("col", { key = "entry-" .. entry.id, gap = "sm" }, {
 			ui.rule(), ui.text(header), ui.text(entry.text),
@@ -128,7 +123,7 @@ function activity.load(state, live, action, on_change)
 				on_change(state)
 			end
 		else
-			selection.error = err and err ~= "" and err or "读取项目动态失败。"
+			selection.error = err and err ~= "" and err or translate("error.load_activity")
 		end
 		state.cx:render()
 	end)
