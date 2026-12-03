@@ -76,6 +76,11 @@ async function relay() {
       if (!ready && config.resume && message.method === "session/new") {
         throw new Error("Tern ACP could not resume the original session");
       }
+      if (config.additionalDirectories?.length) {
+        message.params.additionalDirectories = [...new Set([
+          ...(message.params.additionalDirectories ?? []), ...config.additionalDirectories,
+        ])];
+      }
       let expected = [];
       if (message.method === "session/new" && !config.resume) expected = initialOptions;
       else if (message.method !== "session/fork") expected = resumedOptions;

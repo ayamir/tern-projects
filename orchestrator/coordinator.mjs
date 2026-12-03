@@ -115,17 +115,26 @@ export function board(project, { seen = false } = {}) {
   try { view = tern.inspect(project); }
   catch (error) { ternError = error.message; }
   const messages = inbox.unhandled(project);
-  if (seen) inbox.markSeen(project, messages.map((message) => message.id));
+  if (seen) {
+    const readIds = messages.filter(({ kind }) => kind !== "thread-completion").map(({ id }) => id);
+    inbox.markSeen(project, readIds);
+  }
   const record = project.coordinator();
   const records = threads.list(project);
   const assignable = [...profiles.values()].filter(({ name }) => !settings.thread_profiles.length || settings.thread_profiles.includes(name));
+  const paths = {
+    coordinatorScratch: project.agentPath("scratch", "coordinator"),
+    tasks: project.recordPath("TASKS.md"),
+    memory: project.recordPath("MEMORY.md"),
+    memoryDirectory: project.recordPath("memory"),
+  };
   return {
     slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
     coordinator: { ...tern.live(project, record?.launch, view), profile: record ? record.profile ?? "codex" : settings.coordinator_profile }, ternError,
     threads: records.map((thread) => threads.row(project, thread, view)),
     activity: activity.list(project, records),
-    tasks: tasks.compact(readText(project.path("TASKS.md"))).trim(),
-    memory: readText(project.path("MEMORY.md")).trim(), inbox: messages, routines: routines.loadAll(project),
+    paths, tasks: tasks.compact(readText(paths.tasks)).trim(),
+    memory: readText(paths.memory).trim(), inbox: messages, routines: routines.loadAll(project),
   };
 }
 
@@ -144,6 +153,11 @@ export function renderBoard(data, details = false) {
     "", "## Profiles",
     ...data.profiles.map(({ name, provider, description }) => `- ${name}: ${provider}${description ? ` · ${description}` : ""}`),
     `For equally suitable profiles, run ${data.command} profile choose ${data.slug} PROFILE PROFILE to compare quota before dispatch.`,
+    "", "## Agent files",
+    `- Coordinator scratch \`${data.paths.coordinatorScratch}\``,
+    `- Task list \`${data.paths.tasks}\``,
+    `- Memory index \`${data.paths.memory}\``,
+    `- Memory directory \`${data.paths.memoryDirectory}\``,
     "", "## Instructions", data.instructions, "", "## Memory", data.memory, "", "## Tasks", data.tasks,
   );
   for (const [key, label] of Object.entries(threads.GROUPS)) {

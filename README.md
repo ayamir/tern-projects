@@ -96,17 +96,27 @@ node bin/tp.mjs open billing --profile claude
 
 ## 线程工作流
 
-- **派工简报**　`brief.md` 将任务正文放在最前面，附工作目录、报告、交付目录和进度命令。通用规则和项目记忆提供文件引用，线程按任务查阅。
+- **派工简报**　`brief.md` 将任务正文放在最前面，附工作目录、报告、交付目录、临时目录和进度命令。通用规则和项目记忆提供文件引用，线程按任务查阅。
 - **输入和审批**　在 Tern 的审批弹窗中查看详情并选择允许或拒绝。点 **Stop** 中断当前轮。TP 排队的任务简报和后续消息会在会话空闲时通过 Tern 输入框提交。Tern `0.9.41` 中需要补充信息时可在对话里直接问答，结构化问答表单有待 Tern 支持。
-- **工作副本**　`--base REF` 选起始提交。`--kind checkout` 明确使用共享 checkout。省略 `--repo` 会使用独立目录。仓库模式把生成的 `.paseo-project/` 加入 Git 本地排除列表。创建 worktree 和 launch 都先落盘。重试相同的 `--request-id` 会找到原线程，同一个 ID 的输入须一致。
+- **工作副本**　`--base REF` 选起始提交。`--kind checkout` 明确使用共享 checkout。省略 `--repo` 会使用该线程的临时目录作为工作目录。创建 worktree 和 launch 都先落盘。重试相同的 `--request-id` 会找到原线程，同一个 ID 的输入须一致。
 - **查看和交付**　在项目目录运行 `tp context`，可查看任务、记忆、线程、Next 和 Inbox。从其他目录运行 `tp context <slug>`。`tp board --json` 提供同一份只读数据。报告同步到 `threads/<id>.md`。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
 - **后台和 PR**　`tp open` 启动一份常驻 ticker。即使 Tern 窗口关闭，ticker 仍会同步报告、轮询 PR、处理 Inbox 和例行任务。自有 PR 根据 head 分支及仓库校验。被审 PR 通过 `--reviews URL` 或报告首段的 `Reviewed-PR:` 独立跟踪。`tp ticker tick <slug>` 可强制执行一轮。
-- **结案与回收**　Agent 退出、报告和 `library/` 归档后，TP 会尝试移除已核实的托管 Git worktree。分支及其提交保留。未提交改动、未跟踪和忽略文件随目录丢弃，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前于线程目录的 `cleanup.json` 写入 `{"keep":[{"path":".","why":"保留原因"}]}`。`thread show` 查看清理结果，`thread cleanup --dry-run` 预览，`thread cleanup` 重试。
+- **结案与回收**　Agent 退出、报告和 `library/` 归档后，TP 会尝试移除已核实的托管 Git worktree。分支及其提交保留。未提交改动、未跟踪和忽略文件随目录丢弃，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前按简报给出的路径写入 `cleanup.json`，内容为 `{"keep":[{"path":".","why":"保留原因"}]}`。`thread show` 查看清理结果，`thread cleanup --dry-run` 预览，`thread cleanup` 重试。
 - **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。复审线程（`reviewer`、`reviewer-*` 或关联了被审 PR）归入 `Review`，`research` 和 `research-*` 档位归入 `Research`，其余归入 `Work`。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
 
 关闭 Tern 窗口时会话继续运行。Tern 意外退出后，重新打开 Tern 并运行 `tp recover <slug>`，例如 `node bin/tp.mjs recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。
 
 恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
+
+### Agent 写入目录
+
+新项目把 Agent 写入的项目文件集中在 `projects/<slug>/agent/`。
+
+- `scratch/coordinator/` 和 `scratch/threads/<id>/` 存放草稿、下载、日志和临时测试工作区。文件与运行中的实例解除依赖后即可按任务或线程清理。
+- `threads/<id>/` 存放进行中的报告、交付文件和现场保留声明。报告同步到项目 `threads/<id>.md`，交付文件归档到项目 `library/`。确认归档和工作树清理完成后，可以清理该线程的产物目录。
+- `records/` 存放任务板 `TASKS.md`、记忆索引 `MEMORY.md` 和 `memory/`。协调员在 `tp context` 中看到实际写入路径。
+
+代码改动使用线程简报指定的工作目录。已有项目可以继续使用原任务板和记忆路径，已有线程按原简报写入报告和交付文件。新派工采用项目的 `agent/` 路径。
 
 ## 验证
 

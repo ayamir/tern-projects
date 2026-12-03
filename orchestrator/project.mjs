@@ -12,7 +12,7 @@ const DEFAULTS = {
 };
 const dispatchModes = ["propose", "auto"];
 const profileLists = ["coordinator_profiles", "thread_profiles"];
-const SUBDIRS = ["memory", "scratch", "routines", "threads", "inbox/done", "library", "uploads", ".state"];
+const SUBDIRS = ["agent/records/memory", "agent/scratch/coordinator", "routines", "threads", "inbox/done", "library", "uploads", ".state"];
 const INSTRUCTIONS = "# Instructions\n\nWrite the project's standing instructions here.\n";
 const PR_FOLLOWUP = '+++\non = "pr"\nevents = ["checks-failed", "review"]\nenabled = true\n+++\n\nCheck the new findings on your PR and update your report. Follow the project instructions for any changes or publishing.\n';
 
@@ -40,6 +40,11 @@ export class Project {
   }
 
   path(...parts) { return join(this.dir, ...parts); }
+  agentPath(...parts) { return this.path("agent", ...parts); }
+  recordPath(...parts) {
+    const directory = this.agentPath("records");
+    return lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() ? join(directory, ...parts) : this.path(...parts);
+  }
   lock(fn) { return withLifecycleLock(this, fn); }
   state() { return readJson(this.path(".state", "project.json"), {}); }
   get status() { return this.state().status; }
@@ -110,8 +115,8 @@ export function create(root, slug, {
   mkdirSync(root, { recursive: true });
   mkdirSync(project.dir);
   for (const dir of SUBDIRS) mkdirSync(project.path(dir), { recursive: true });
-  writeAtomic(project.path("TASKS.md"), "# Tasks\n\n## Backlog\n");
-  writeAtomic(project.path("MEMORY.md"), "# Memory\n\nIndex project facts and preferences here.\n");
+  writeAtomic(project.recordPath("TASKS.md"), "# Tasks\n\n## Backlog\n");
+  writeAtomic(project.recordPath("MEMORY.md"), "# Memory\n\nIndex project facts and preferences here.\n");
   writeAtomic(project.path("routines", "pr-followup.md"), PR_FOLLOWUP);
   writeAtomic(project.path("AGENTS.md"), `# ${project.displayName(settings)}\n\nYou are the coordinator. Run \`${prefix(root)} skill\` and follow the instructions. Start each turn with \`${prefix(root)} context ${slug}\`.\n`);
   writeJson(project.path(".state", "project.json"), {

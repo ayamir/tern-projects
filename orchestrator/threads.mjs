@@ -16,6 +16,7 @@ import { lifecycleStdio } from "./lifecycle-lock.mjs";
 const idPattern = /^t-\d{4,}$/;
 const pathExists = (path) => lstatSync(path, { throwIfNoEntry: false });
 const file = (project, id, extension) => project.path("threads", `${id}.${extension}`);
+const scratchPath = (project, id) => project.agentPath("scratch", "threads", id);
 export const homeReportPath = (project, id) => file(project, id, "md");
 export const isOpen = (thread) => thread.status !== "resolved";
 const liveStates = ["starting", "working", "blocked", "idle"];
@@ -98,10 +99,11 @@ function excludeMetadata(cwd) {
 
 export function writeBrief(project, thread, restart = false) {
   verify(thread);
-  if (thread.kind !== "tab") excludeMetadata(thread.cwd);
-  const metadataRoot = join(thread.cwd, ".paseo-project");
+  const metadataRoot = dirname(thread.thread_dir);
+  if (thread.kind !== "tab" && metadataRoot === join(thread.cwd, ".paseo-project")) excludeMetadata(thread.cwd);
+  const scratch = scratchPath(project, thread.id);
   const library = join(thread.thread_dir, "library");
-  for (const directory of [metadataRoot, thread.thread_dir, library]) {
+  for (const directory of [project.agentPath(), project.agentPath("scratch"), dirname(scratch), scratch, metadataRoot, thread.thread_dir, library]) {
     if (!pathExists(directory)) mkdirSync(directory);
     assertDirectory(directory);
   }
@@ -118,11 +120,13 @@ export function writeBrief(project, thread, restart = false) {
       `- Working directory \`${thread.cwd}\``,
       `- Report \`${report}\``,
       `- Library \`${library}\``,
-      `- Project uploads \`${project.path("uploads")}\``,
+      `- Scratch \`${scratch}\``,
+      ...(thread.working_copy ? [`- Worktree retention \`${join(thread.thread_dir, "cleanup.json")}\``] : []),
+      `- Project uploads (read-only input) \`${project.path("uploads")}\``,
       `- Progress \`${prefix(project.root)} report --thread ${project.slug}/${thread.id} --percent N --activity '…'\``,
     ].join("\n"),
     `Follow the thread workflow in \`${join(REPO, "skill", "THREAD.md")}\` and the project instructions for threads in \`${project.path("PROJECT.md")}\`.`,
-    `Look up task-relevant facts through \`${project.path("MEMORY.md")}\`.`,
+    `Look up task-relevant facts through \`${project.recordPath("MEMORY.md")}\`.`,
   ].join("\n\n") + "\n", true);
   return brief;
 }
@@ -137,6 +141,7 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
     title: thread.id,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
     cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: agent, program,
+    additionalDirectories: [thread.thread_dir, scratchPath(project, thread.id)].filter((directory) => directory !== thread.cwd),
   });
   return save(project, thread, { status: "open", error: "" });
 }
@@ -151,7 +156,7 @@ export function start(project, options) {
     if (options.reviews && !validPrUrl(options.reviews)) throw new Error("--reviews requires a GitHub pull request URL");
     let requested = options.profile;
     if (options.fromTask) {
-      const taskList = readText(project.path("TASKS.md"));
+      const taskList = readText(project.recordPath("TASKS.md"));
       const entry = tasks.find(taskList, options.fromTask);
       if (entry.owner.machine || tasks.isPerson(entry.owner, (name) => profiles.has(name))) throw new Error("the task owner is not a local agent profile");
       requested = tasks.launchFor(entry, requested).profile;
@@ -192,10 +197,10 @@ export function start(project, options) {
       const origin = repo ? host.shell("git remote get-url origin", repo, undefined, 5000).stdout.trim() : "";
       const base = kind === "worktree" ? worktree.gitBaseline(host, repo, options.base ?? "HEAD") : "";
       const workingCopy = kind === "worktree" ? worktree.plan({ id, repo, branch }, base) : null;
-      const cwd = workingCopy?.path ?? (kind === "checkout" ? repo : project.path("threads", id));
+      const cwd = workingCopy?.path ?? (kind === "checkout" ? repo : scratchPath(project, id));
       thread = {
         id, title, repo, origin, branch: workingCopy ? branch : "", base, status: "starting", kind,
-        profile, agent_settings: agentSettings, cwd, thread_dir: join(cwd, ".paseo-project", `${project.slug}-${id}`),
+        profile, agent_settings: agentSettings, cwd, thread_dir: project.agentPath("threads", id),
         directory: kind === "checkout" ? tern.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
         created: now(), fingerprint, request_id: options.requestId ?? "", reviews: options.reviews ?? "",
       };

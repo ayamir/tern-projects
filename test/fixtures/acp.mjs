@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -60,6 +60,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] });
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     assert.equal(params.cwd, process.cwd());
+    const { additionalDirectories } = JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
+    if (additionalDirectories) assert.deepEqual(params.additionalDirectories, additionalDirectories);
     if (profile === "claude") {
       const requestedMode = params.configOptions.find(({ configId }) => configId === "mode")?.value;
       assert.equal(requestedMode, customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);

@@ -48,6 +48,22 @@ test("project layout and canonical entry point have no daemon dependency", (cont
   assert.ok(readFileSync(join(root, "sample", "AGENTS.md"), "utf8").includes(quote(command)));
   assert.equal(readJson(join(root, "sample", ".state", "project.json")).backend, "tern");
   assert.match(readFileSync(join(root, "sample", "PROJECT.md"), "utf8"), /^goal = "A goal containing # and \["$/m);
+  const sample = Project.open(root, "sample");
+  const { paths } = JSON.parse(tp("context", "sample", "--json"));
+  assert.deepEqual(paths, {
+    coordinatorScratch: sample.path("agent", "scratch", "coordinator"),
+    tasks: sample.path("agent", "records", "TASKS.md"),
+    memory: sample.path("agent", "records", "MEMORY.md"),
+    memoryDirectory: sample.path("agent", "records", "memory"),
+  });
+  for (const path of Object.values(paths)) assert.ok(existsSync(path));
+  for (const file of ["TASKS.md", "MEMORY.md", "memory"]) renameSync(sample.recordPath(file), sample.path(file));
+  rmSync(sample.agentPath("records"), { recursive: true });
+  writeFileSync(sample.path("TASKS.md"), "# Tasks\n\n## Backlog\n\n- [ ] Legacy task\n");
+  const legacy = JSON.parse(tp("context", "sample", "--json"));
+  assert.equal(legacy.paths.tasks, sample.path("TASKS.md"));
+  assert.equal(legacy.paths.memory, sample.path("MEMORY.md"));
+  assert.match(legacy.tasks, /Legacy task/);
   assert.match(run(process.execPath, [command, "--root", root, "new", "sample"], { fail: true }), /exists/i);
   assert.equal(tp("new", "claude-only", "--coordinator-profile", "claude", "--thread-profile", "claude"), join(root, "claude-only"));
   const project = Project.open(root, "claude-only");
@@ -360,7 +376,8 @@ exec ${quote(ternBinary)} "$@"
   git("remote", "add", "origin", "https://github.com/fixtures/example.git");
   writeJson(join(temp, "reviewed.json"), { state: "OPEN" });
   tp(["new", "demo", "--repo", repo, "--goal", "Fixture goals"]);
-  writeFileSync(join(root, "demo", "memory", "coordinator.md"), "Coordinator-only instructions.\n");
+  const project = Project.open(root, "demo");
+  writeFileSync(project.recordPath("memory", "coordinator.md"), "Coordinator-only instructions.\n");
   writeJson(join(root, "config.json"), {
     profiles: { "review-fixture": { provider: "claude/group/fixture-review", thinking: "high", mode: "bypassPermissions" } },
   });
@@ -381,10 +398,15 @@ exec ${quote(ternBinary)} "$@"
     .find((tab) => tab.blocks.some((block) => block.id === thread.launch.block))?.name;
   assert.equal(tabName(first), first.id);
   assert.match(first.branch, /^tp-demo-/);
+  assert.equal(first.thread_dir, project.path("agent", "threads", first.id));
+  assert.equal(existsSync(join(first.cwd, ".paseo-project")), false);
   const brief = readFileSync(join(first.thread_dir, "brief.md"), "utf8");
   assert.match(brief, /^# Demo · t-0001\n\n## Task\n\nFixture task\.\n\n## Thread workspace/m);
+  const scratch = project.path("agent", "scratch", "threads", first.id);
+  assert.ok(existsSync(scratch));
   for (const path of [first.cwd, join(first.thread_dir, "report.md"), join(first.thread_dir, "library"),
-    join(base, "skill", "THREAD.md"), join(root, "demo", "PROJECT.md"), join(root, "demo", "MEMORY.md")]) {
+    join(first.thread_dir, "cleanup.json"), scratch,
+    join(base, "skill", "THREAD.md"), project.path("PROJECT.md"), project.recordPath("MEMORY.md")]) {
     assert.ok(brief.includes(path));
   }
   assert.match(brief, /report --thread demo\/t-0001 --percent N/);
@@ -394,7 +416,7 @@ exec ${quote(ternBinary)} "$@"
   assert.equal(first.launch.block, retried.launch.block);
   assert.match(tp(["thread", "start", "demo", "--title", "Another", "--repo", repo, "--task-file", "-", "--request-id", "first"], "Changed", true), /different inputs/);
   assert.match(tp(["thread", "start", "demo", "--title", "First", "--repo", repo, "--task-file", "-", "--request-id", "first", "--profile", "claude"], "Fixture task.", true), /different inputs/);
-  writeFileSync(join(root, "demo", "TASKS.md"), "# Tasks\n\n## Backlog\n\n- [ ] Review (review-fixture)\n");
+  writeFileSync(project.recordPath("TASKS.md"), "# Tasks\n\n## Backlog\n\n- [ ] Review (review-fixture)\n");
   writeFileSync(dropReply, "");
   const reviewArgs = ["--from-task", "Review", "--reviews", "https://github.com/fixtures/example/pull/2"];
   let review = start("Review", "review", reviewArgs);
@@ -483,10 +505,15 @@ exec ${quote(ternBinary)} "$@"
   }
   tp(["ticker", "tick", "demo"]);
   tp(["ticker", "tick", "demo"]);
-  const busy = JSON.parse(tp(["board", "demo", "--json"])).coordinator;
+  const busyContext = JSON.parse(tp(["context", "demo", "--json"]));
+  const busy = busyContext.coordinator;
   assert.equal(busy.state, "working");
   assert.equal(busy.queued, 0);
   assert.deepEqual(nudges(), []);
+  const completionSubjects = (items) => items.filter(({ kind }) => kind === "thread-completion").map(({ subject }) => subject).sort();
+  const completed = [first.id, review.id].sort();
+  assert.deepEqual(completionSubjects(busyContext.inbox), completed);
+  assert.deepEqual(completionSubjects(pendingNudges(project)), completed);
   interruptTurn(join(stateDir, coordinator.launch.id), turn);
   await eventually(() => runtime(coordinator)?.state === "idle");
   tp(["ticker", "tick", "demo"]);
@@ -494,7 +521,6 @@ exec ${quote(ternBinary)} "$@"
   for (const { id } of [first, review]) assert.ok(completion.split("\n")[0].includes(`${id} completed`), completion);
   await eventually(() => runtime(coordinator)?.state === "idle");
 
-  const project = Project.open(root, "demo");
   writeInbox(project, "thread-state", review.id, "waiting on you", "Fixture approval");
   tp(["ticker", "tick", "demo"]);
   const nudge = await eventually(() => nudges()[1]);
@@ -663,6 +689,17 @@ exec ${quote(ternBinary)} "$@"
   assert.deepEqual(repeated.map(({ id, block, resumed }) => [id, block, resumed]), [
     ["coordinator", recovered.launch.block, undefined], [interrupted.id, recoveredThread.launch.block, undefined],
   ]);
+
+  const standalone = JSON.parse(tp(["thread", "start", "demo", "--title", "Standalone", "--task-file", "-", "--json"], "Standalone fixture."));
+  assert.equal(standalone.cwd, project.path("agent", "scratch", "threads", standalone.id));
+  assert.equal(standalone.thread_dir, project.path("agent", "threads", standalone.id));
+  await eventually(() => runtime(standalone)?.state === "idle" && existsSync(join(standalone.thread_dir, "report.md")));
+  writeFileSync(join(standalone.cwd, "working.log"), "Temporary output\n");
+  const closed = JSON.parse(tp(["thread", "resolve", "demo", standalone.id, "--json"]));
+  assert.equal(closed.status, "resolved");
+  const archive = project.path("library", "Work", standalone.id);
+  assert.equal(readFileSync(join(archive, "result.txt"), "utf8"), "fixture output\n");
+  assert.equal(existsSync(join(archive, "working.log")), false);
 });
 
 test("Tern's built-in chat controls for Claude and Codex", {

@@ -33,6 +33,11 @@ export function verifyLaunch(config) {
   if (config.brief && (!lstatSync(config.brief).isFile() || realpathSync(config.brief) !== config.brief)) {
     throw new Error("thread brief is missing or replaced");
   }
+  for (const directory of config.additionalDirectories ?? []) {
+    if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() || realpathSync(directory) !== directory) {
+      throw new Error(`Agent directory is missing or replaced: ${directory}`);
+    }
+  }
 }
 
 function tern(project, args) {
