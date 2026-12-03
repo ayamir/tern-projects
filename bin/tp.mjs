@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { agentAdapter, agentExecutable, executable } from "../orchestrator/config.mjs";
+import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile } from "../orchestrator/config.mjs";
 import { REPO, readText, sh } from "../orchestrator/lib.mjs";
 import { Project, create, listSlugs, rootOf, set } from "../orchestrator/project.mjs";
 import * as coordinator from "../orchestrator/coordinator.mjs";
@@ -13,6 +13,8 @@ import * as tern from "../orchestrator/tern.mjs";
 import * as ticker from "../orchestrator/ticker.mjs";
 import * as inbox from "../orchestrator/inbox.mjs";
 import * as routines from "../orchestrator/routines.mjs";
+import * as dashboard from "../orchestrator/dashboard.mjs";
+import { chooseProfile } from "../orchestrator/quota.mjs";
 
 const text = { type: "string" }, flag = { type: "boolean" };
 const options = {
@@ -24,15 +26,19 @@ const options = {
 const help = `TP (Tern Project)
 
 tp new <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
-    [--coordinator-profile codex|claude] [--thread-profile codex|claude]
-tp open <slug> [--profile codex|claude] [--fresh] [--no-ticker]
+    [--coordinator-profile NAME] [--thread-profile NAME]
+tp open <slug> [--profile NAME] [--fresh] [--no-ticker]
 tp list [--json]
-tp context|board <slug> [--json]
+tp context [<slug>] [--json]
+tp board <slug> [--json]
+tp dashboard --json
+tp dashboard install [<slug>]
+tp profile choose <slug> <name> [name ...]
 tp coordinator prompt <slug> --text TEXT
 tp set <slug> KEY VALUE
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
-    [--kind worktree|tab|checkout] [--profile codex|claude] [--from-task TITLE] [--reviews URL] [--request-id ID]
+    [--kind worktree|tab|checkout] [--profile NAME] [--from-task TITLE] [--reviews URL] [--request-id ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
 tp thread cleanup <slug> <id> [--dry-run]
@@ -43,8 +49,9 @@ tp inbox list|done <slug> [id ... | --all]
 tp routine list|approve <slug> [name]
 tp ticker start|status|stop|run
 tp ticker tick <slug>
-tp doctor [slug] [--profile codex|claude]
+tp doctor [slug] [--profile NAME]
 
+Run tp context from a project directory to omit the slug.
 Use --root PATH to select a TP root. Use --task-file - or --text-file -
 to pass multiline text on standard input. Approvals appear in the Tern block.`;
 
@@ -180,6 +187,21 @@ async function main() {
     else for (const project of projects) console.log(`${project.slug} · ${project.name} · ${project.status}`);
     return;
   }
+  if (command === "dashboard") {
+    if (rest.length === 0 && args.json) nice(dashboard.snapshot(root));
+    else if (rest[0] === "install" && rest.length <= 2) {
+      dashboard.install(root, rest[1]);
+      console.log("Open TP 项目看板 in the Tern command palette.");
+    } else throw new Error("use tp dashboard --json or tp dashboard install [<slug>]");
+    return;
+  }
+  if (command === "profile" && rest[0] === "choose") {
+    const { settings, profiles } = openProject(rest[1]).read();
+    const names = [...new Set(rest.slice(2))];
+    if (!names.length) throw new Error("profile choose requires at least one profile name");
+    nice(chooseProfile(names.map((name) => namedProfile(profiles, requireAllowedProfile(settings, "thread", name))), settings.thread_profile));
+    return;
+  }
   if (command === "ticker") {
     switch (rest[0]) {
       case "start": nice(await ticker.start(root)); break;
@@ -198,15 +220,16 @@ async function main() {
   }
   if (command === "doctor") {
     const project = rest[0] ? openProject(rest[0]) : undefined;
-    const settings = project?.read().settings;
-    const profiles = args.profile !== undefined ? [args.profile] : settings ? [settings.coordinator_profile, settings.thread_profile] : ["codex"];
+    const { settings, profiles } = project ? project.read() : readProfiles(root);
+    const names = args.profile !== undefined ? [args.profile] : settings ? [settings.coordinator_profile, settings.thread_profile] : ["codex"];
     for (const program of [process.env.TP_TERN || "tern", "git", "perl", "rsync", "gh"]) {
       console.log(`${program} · ${executable(program)}`);
     }
-    for (const profile of new Set(profiles)) {
-      const program = agentExecutable(profile);
-      agentAdapter(profile, program);
-      console.log(`${profile} · ${program}`);
+    for (const name of new Set(names)) {
+      const { agent } = namedProfile(profiles, name);
+      const program = agentExecutable(agent);
+      agentAdapter(agent, program);
+      console.log(`${name} · ${program}`);
     }
     const version = sh([process.env.TP_TERN || "tern", "--version"]);
     if (!version.ok) throw new Error(version.out);
@@ -240,7 +263,10 @@ async function main() {
     else throw new Error("routine takes list or approve");
     return;
   }
-  const project = openProject(rest[0]);
+  const cwd = command === "context" && !rest.length ? realpathSync(process.cwd()) : "";
+  const project = cwd && (!args.root || dirname(cwd) === root)
+    ? Project.open(dirname(cwd), basename(cwd))
+    : openProject(rest[0]);
   switch (command) {
     case "open": {
       const opened = coordinator.open(project, args.fresh, args.profile);

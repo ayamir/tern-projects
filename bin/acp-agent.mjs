@@ -31,7 +31,14 @@ function send(...input) {
 async function relay() {
   const { command, args, env } = config.adapter;
   const agentEnv = { ...process.env, ...env };
-  if (config.profile === "claude") delete agentEnv.CLAUDECODE;
+  if (config.profile === "claude") {
+    delete agentEnv.CLAUDECODE;
+    if (config.model?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = config.model;
+  }
+  const initialOptions = [
+    ["model", config.model], [config.profile === "claude" ? "effort" : "reasoning_effort", config.thinking], ["mode", config.mode],
+  ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId, value }));
+  const resumedOptions = config.profile === "claude" ? initialOptions.filter(({ configId }) => configId === "mode") : [];
   const child = spawn(command, args, { cwd: config.cwd, env: agentEnv, stdio: lifecycleStdio() });
   const setups = new Map();
   const prompts = new Map();
@@ -69,13 +76,16 @@ async function relay() {
       if (!ready && config.resume && message.method === "session/new") {
         throw new Error("Tern ACP could not resume the original session");
       }
-      if (config.profile === "claude" && message.method !== "session/fork") {
-        const options = message.params.configOptions ?? [];
-        if (!options.some((option) => option.configId === "mode")) {
-          message.params.configOptions = [...options, { configId: "mode", value: "default" }];
-        }
+      let expected = [];
+      if (message.method === "session/new" && !config.resume) expected = initialOptions;
+      else if (message.method !== "session/fork") expected = resumedOptions;
+      const options = (message.params.configOptions ?? []).filter(({ configId }) => !expected.some((entry) => entry.configId === configId));
+      options.push(...expected);
+      if (config.profile === "claude" && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")) {
+        options.push({ configId: "mode", value: "default" });
       }
-      setups.set(message.id, message.params.sessionId);
+      if (options.length) message.params.configOptions = options;
+      setups.set(message.id, { resumed: message.params.sessionId, expected });
       status();
       return JSON.stringify(message);
     }
@@ -99,11 +109,17 @@ async function relay() {
       return;
     }
     if (setups.has(message.id)) {
-      const resumed = setups.get(message.id);
+      const { resumed, expected } = setups.get(message.id);
       setups.delete(message.id);
       const opened = message.result?.sessionId ?? (message.result && resumed);
       if (typeof opened === "string" && opened) {
         if (!ready && config.resume && opened !== config.resume) throw new Error("ACP resumed a different session");
+        const refused = expected.find(({ configId, value }) =>
+          message.result.configOptions?.find(({ id }) => id === configId)?.currentValue !== value);
+        if (refused) {
+          stop(`ACP did not apply ${refused.configId} ${JSON.stringify(refused.value)}`);
+          return JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error } });
+        }
         session = opened;
         ready = true;
         error = "";

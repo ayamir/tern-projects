@@ -18,8 +18,8 @@ const legacyFixture = fileURLToPath(new URL("fixtures/claude.mjs", import.meta.u
 const acpFixture = fileURLToPath(new URL("fixtures/acp.mjs", import.meta.url));
 const useTern = process.env.TP_REAL_TERN === "1";
 
-function run(program, args, { env = process.env, input, fail = false } = {}) {
-  const result = spawnSync(program, args, { env, input, encoding: "utf8", timeout: 30_000 });
+function run(program, args, { cwd, env = process.env, input, fail = false } = {}) {
+  const result = spawnSync(program, args, { cwd, env, input, encoding: "utf8", timeout: 30_000 });
   assert.equal(result.status === 0, !fail, `${program} ${args.join(" ")}\n${result.stdout}${result.stderr}${result.error ?? ""}`);
   if (!fail && result.stderr.includes(" demo/")) console.error(result.stderr.trim());
   return fail ? result.stderr : result.stdout.trim();
@@ -56,6 +56,85 @@ test("project layout and canonical entry point have no daemon dependency", (cont
   tp("set", "claude-only", "thread_profile", "codex");
   assert.equal(project.read().settings.thread_profile, "codex");
   assert.match(run(process.execPath, [command, "--root", root, "set", "claude-only", "thread_profile", "unknown"], { fail: true }), /unknown local profile/);
+});
+
+test("dashboard aggregates current projects and leaves Inbox unread", (context) => {
+  const root = realpathSync(mkdtempSync("/tmp/tp-dashboard-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, TP_TERN: "/usr/bin/false" };
+  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args], { env });
+  assert.deepEqual(JSON.parse(tp("dashboard", "--json")).projects, []);
+  for (const slug of ["sample", "paused", "archived", "broken"]) tp("new", slug);
+  tp("pause", "paused");
+  tp("archive", "archived");
+  writeFileSync(join(root, "broken", "PROJECT.md"), "# Missing front matter\n");
+
+  const project = Project.open(root, "sample");
+  const pr = "https://github.com/fixtures/example/pull/1";
+  writeJson(project.path("threads", "t-0001.json"), { id: "t-0001", title: "Open", profile: "research-gpt", status: "open", pr, pr_state: "OPEN" });
+  writeJson(project.path("threads", "t-0002.json"), { id: "t-0002", title: "Done", status: "resolved" });
+  const item = writeInbox(project, "report", "t-0001", "new report", "Review the report", "Report contents");
+  const { projects } = JSON.parse(tp("dashboard", "--json"));
+  assert.deepEqual(projects.map(({ slug }) => slug), ["broken", "paused", "sample"]);
+  assert.match(projects[0].error, /no front matter/);
+  assert.equal(projects[1].status, "paused");
+  assert.deepEqual(projects[2].threads, [
+    { id: "t-0001", title: "Open", profile: "research-gpt", group: "waiting-on-you", state: "unstarted", pr: { url: pr, state: "OPEN" } },
+  ]);
+  assert.deepEqual(projects[2].inbox, [{ id: item, summary: "Review the report" }]);
+  assert.equal(existsSync(project.path(".state", "inbox-seen.json")), false);
+});
+
+test("named profiles and Magpie quota selection through the CLI", (context) => {
+  const root = realpathSync(mkdtempSync("/tmp/tp-profiles-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const quota = join(root, "quota.json");
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}` };
+  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args], { env });
+  writeJson(join(root, "config.json"), {
+    profiles: {
+      "worker-gpt": { provider: "codex/group/worker-gpt" },
+      "worker-claude": { provider: "claude/group/worker-claude" },
+      "worker-glm": { provider: "claude/group/worker-glm", quota_provider: "zcode" },
+      fable: { provider: "claude/claude-fable" },
+    },
+    defaults: { thread_profile: "worker-gpt" },
+  });
+  writeFileSync(join(root, "magpie"), `#!/bin/sh
+[ "$*" = 'quota subscription --json' ] || exit 1
+exec /bin/cat ${quote(quota)}
+`, { mode: 0o700 });
+  tp("new", "demo");
+  const project = Project.open(root, "demo");
+  assert.equal(project.read().settings.thread_profile, "worker-gpt");
+  assert.deepEqual(project.read().profiles.get("worker-gpt").model, "group/worker-gpt");
+  tp("set", "demo", "coordinator_profile", "fable");
+  tp("set", "demo", "coordinator_profiles", "fable");
+  tp("set", "demo", "start_threads", "auto");
+  const { settings } = project.read();
+  assert.equal(settings.coordinator_profile, "fable");
+  assert.deepEqual(settings.coordinator_profiles, ["fable"]);
+  assert.equal(settings.start_threads, "auto");
+  assert.match(run(process.execPath, [command, "--root", root, "open", "demo", "--profile", "codex"], { env, fail: true }), /profile codex is not allowed for coordinators/);
+
+  const choose = (...names) => JSON.parse(tp("profile", "choose", "demo", ...names));
+  const window = (name, remaining, hours = 168) => ({
+    name, remaining, resetsAt: new Date(Date.now() + hours * 3_600_000).toISOString(),
+  });
+  writeJson(quota, [
+    { provider: "codex", windows: [window("7 days", 90), window("5 hours", 50, 5)] },
+    { provider: "claude", windows: [window("7 days", 40, 84), window("7 days · Fable", 0)] },
+    { provider: "zcode", windows: [window("Weekly", 0)] },
+  ]);
+  const choice = choose("worker-gpt", "worker-claude", "worker-glm");
+  assert.equal(choice.profile, "worker-claude");
+  assert.equal(choice.window.remaining, 40);
+  assert.deepEqual(choose("fable", "worker-glm"), { profile: null, reason: "quota-exhausted" });
+  assert.equal(choose("fable", "worker-gpt").profile, "worker-gpt");
+  rmSync(quota);
+  assert.deepEqual(choose("worker-claude", "worker-gpt"), { profile: "worker-gpt", reason: "quota-unavailable" });
+  tp("set", "demo", "thread_profiles", "worker-gpt,worker-claude");
+  assert.match(run(process.execPath, [command, "--root", root, "profile", "choose", "demo", "worker-glm"], { env, fail: true }), /profile worker-glm is not allowed for threads/);
 });
 
 test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and resolution", { skip: !useTern, timeout: 120_000 }, async (context) => {
@@ -133,6 +212,10 @@ exec ${quote(ternBinary)} "$@"
   git("remote", "add", "origin", "https://github.com/fixtures/example.git");
   writeJson(join(temp, "reviewed.json"), { state: "OPEN" });
   tp(["new", "demo", "--repo", repo, "--goal", "Fixture goals"]);
+  writeFileSync(join(root, "demo", "memory", "coordinator.md"), "Coordinator-only instructions.\n");
+  writeJson(join(root, "config.json"), {
+    profiles: { "review-fixture": { provider: "claude/group/fixture-review", thinking: "high", mode: "bypassPermissions" } },
+  });
   const opened = tp(["open", "demo"]);
   const coordinatorId = Number(/block (\d+)/.exec(opened)[1]);
   assert.ok(JSON.parse(tern("inspect", "--json")).sessions.some((session) => session.name.startsWith("tp-demo-")));
@@ -144,17 +227,33 @@ exec ${quote(ternBinary)} "$@"
     "thread", "start", "demo", "--title", title, "--repo", repo, "--task-file", "-", "--request-id", key, "--json", ...extras,
   ], "Fixture task."));
   const first = start("First", "first");
+  const tabName = (thread) => JSON.parse(tern("inspect", "--json")).sessions
+    .flatMap((session) => session.tabs)
+    .find((tab) => tab.blocks.some((block) => block.id === thread.launch.block))?.name;
+  assert.equal(tabName(first), first.id);
   assert.match(first.branch, /^tp-demo-/);
+  const brief = readFileSync(join(first.thread_dir, "brief.md"), "utf8");
+  assert.match(brief, /^# Demo · t-0001\n\n## Task\n\nFixture task\.\n\n## Thread workspace/m);
+  for (const path of [first.cwd, join(first.thread_dir, "report.md"), join(first.thread_dir, "library"),
+    join(base, "skill", "THREAD.md"), join(root, "demo", "PROJECT.md"), join(root, "demo", "MEMORY.md")]) {
+    assert.ok(brief.includes(path));
+  }
+  assert.match(brief, /report --thread demo\/t-0001 --percent N/);
+  assert.doesNotMatch(brief, /Coordinator-only instructions|Fixture goals|Write the project's standing instructions/);
   const retried = start("First", "first");
   assert.equal(first.cwd, retried.cwd);
   assert.equal(first.launch.block, retried.launch.block);
   assert.match(tp(["thread", "start", "demo", "--title", "Another", "--repo", repo, "--task-file", "-", "--request-id", "first"], "Changed", true), /different inputs/);
   assert.match(tp(["thread", "start", "demo", "--title", "First", "--repo", repo, "--task-file", "-", "--request-id", "first", "--profile", "claude"], "Fixture task.", true), /different inputs/);
-  writeFileSync(join(root, "demo", "TASKS.md"), "# Tasks\n\n## Backlog\n\n- [ ] Review (claude)\n");
+  writeFileSync(join(root, "demo", "TASKS.md"), "# Tasks\n\n## Backlog\n\n- [ ] Review (review-fixture)\n");
   writeFileSync(dropReply, "");
   const reviewArgs = ["--from-task", "Review", "--reviews", "https://github.com/fixtures/example/pull/2"];
   let review = start("Review", "review", reviewArgs);
-  assert.equal(review.profile, "claude");
+  assert.equal(tabName(review), review.id);
+  assert.equal(review.profile, "review-fixture");
+  assert.deepEqual(review.agent_settings, {
+    agent: "claude", model: "group/fixture-review", thinking: "high", mode: "bypassPermissions",
+  });
   assert.equal(start("Review", "review", reviewArgs).launch.block, review.launch.block);
   tp(["set", "demo", "thread_profile", "claude"]);
   assert.equal(start("First", "first").launch.block, first.launch.block);
@@ -189,8 +288,9 @@ exec ${quote(ternBinary)} "$@"
   tern("close", pane(review));
   await eventually(() => show(review).live.ended);
   const restarted = JSON.parse(tp(["thread", "restart", "demo", review.id, "--json"]));
+  assert.equal(tabName(restarted), review.id);
   assert.equal(restarted.cwd, review.cwd);
-  assert.equal(restarted.profile, "claude");
+  assert.equal(restarted.profile, "review-fixture");
   await eventually(() => runtime(restarted)?.state === "idle" && runtime(restarted)?.session);
   assert.equal(runtime(restarted).session, oldSession);
   assert.equal(readJson(join(stateDir, restarted.launch.id, "launch.json")).resume, oldSession);
@@ -218,6 +318,13 @@ exec ${quote(ternBinary)} "$@"
   const report = join(first.thread_dir, "report.md");
   writeFileSync(report, `PR: ${ownUrl}\n\n${readFileSync(report, "utf8")}`);
   tp(["ticker", "tick", "demo"]);
+  const nudge = await eventually(() => prompts(coordinator).find((text) => text.startsWith("[tp inbox] ")));
+  const reminder = nudge.split("\n").at(-1);
+  assert.match(reminder, /^Run .+ context$/);
+  assert.doesNotMatch(reminder, / --root /);
+  const readContext = `${reminder.slice("Run ".length)} --json`;
+  const coordinatorContext = JSON.parse(run("/bin/sh", ["-c", readContext], { cwd: join(root, "demo"), env }));
+  assert.equal(coordinatorContext.slug, "demo");
   await eventually(() => readFileSync(join(root, "demo", "threads", `${first.id}.task.md`), "utf8").includes("gh pr checks"));
   const queued = ["thread", "prompt", "demo", first.id, "--request-id", "followup", "--text", "wait for interrupt"];
   tp(queued);

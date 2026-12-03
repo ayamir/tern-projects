@@ -1,0 +1,14 @@
+schema = 1
+id = "tp-dashboard"
+name = "Tern Projects"
+version = "0.1.0"
+description = "Overview of TP projects, threads, pull requests, and Inbox."
+icon = "table"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "board"
+title = "TP 项目看板"
+palette = false
+fullscreen = true

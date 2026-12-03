@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, mkdirSync, openSync, realpathSync, rmSync } from "node:fs";
+import { join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { REPO, now, readJson, readText, secondsSince, sha256, sh, writeJson } from "./lib.mjs";
+import { executable } from "./config.mjs";
+import { REPO, now, quote, readJson, readText, secondsSince, sha256, sh, writeJson } from "./lib.mjs";
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
 import { Project, listSlugs, prefix } from "./project.mjs";
 import * as tern from "./tern.mjs";
@@ -15,6 +16,15 @@ import * as routines from "./routines.mjs";
 const tickerPath = (root, suffix) => join(root, `.ticker.${suffix}`);
 const states = new Set(["starting", "working", "blocked", "unknown", "uncertain"]);
 const routineState = (project) => project.path(".state", "routines-approved.json");
+
+function contextCommand(project) {
+  const entry = join(REPO, "bin", "tp.mjs");
+  try {
+    if (realpathSync(executable("tp")) === realpathSync(entry)) return "tp context";
+  } catch {}
+  const local = relative(project.dir, entry);
+  return `${quote(process.execPath)} ${quote(local.length < entry.length ? local : entry)} context`;
+}
 
 export function status(root) {
   const record = readJson(tickerPath(root, "json"));
@@ -267,7 +277,7 @@ export function tick(project, { forcePr = false, at = Date.now(), started = new 
     if (messages.length && tern.live(project, coordinator?.launch, view).state === "idle") {
       const key = `inbox:${inbox.hashIds(messages.map((item) => item.id))}`;
       if (!tern.promptReceipt(tern.panePath(project, coordinator.launch.id), key)) {
-        tern.queue(project, coordinator.launch, `${inbox.nudgeText(messages)}\nRun ${prefix(project.root)} context ${project.slug} to read the inbox.`, key, view);
+        tern.queue(project, coordinator.launch, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key, view);
       }
     }
     if (pollPrs) {

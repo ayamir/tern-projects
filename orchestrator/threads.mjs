@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
-import { agentAdapter, agentExecutable, agentProfile, agentProfiles } from "./config.mjs";
+import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
 import { listSlugs, prefix, Project, repoPath } from "./project.mjs";
 import { validPrUrl } from "./pr.mjs";
 import * as tasks from "./tasks.mjs";
@@ -99,37 +99,43 @@ export function writeBrief(project, thread, restart = false) {
   verify(thread);
   if (thread.kind !== "tab") excludeMetadata(thread.cwd);
   const metadataRoot = join(thread.cwd, ".paseo-project");
-  for (const directory of [metadataRoot, thread.thread_dir, join(thread.thread_dir, "library")]) {
+  const library = join(thread.thread_dir, "library");
+  for (const directory of [metadataRoot, thread.thread_dir, library]) {
     if (!pathExists(directory)) mkdirSync(directory);
     assertDirectory(directory);
   }
-  const { settings, instructions } = project.read();
-  const memory = ["MEMORY.md", ...readdirSync(project.path("memory"))
-    .filter((name) => !name.startsWith(".") && name.endsWith(".md"))
-    .sort().map((name) => `memory/${name}`)]
-    .map((name) => pathExists(project.path(name))?.isFile() ? readText(project.path(name)) : "").join("\n").slice(0, 32_000);
   const brief = join(thread.thread_dir, "brief.md");
   const report = join(thread.thread_dir, "report.md");
+  const task = readText(file(project, thread.id, "task.md")).trim();
   writeAtomic(brief, [
-    `# ${project.displayName(settings)} · ${thread.id}`,
-    `Goal: ${settings.goal || "(none set)"}\nRepositories: ${settings.repos.map((repo) => repo.path).join(", ") || "(none)"}`,
-    `Working directory: ${thread.cwd}\nReport: ${report}\nLibrary: ${join(thread.thread_dir, "library")}\nUploads: ${project.path("uploads")}`,
-    readText(join(REPO, "skill", "THREAD.md")).trim(),
+    `# ${project.displayName()} · ${thread.id}`,
+    `## Task\n\n${task}`,
     ...(restart ? ["Read the existing report and inspect the branch before continuing."] : []),
-    `# Standing instructions\n\n${instructions}`,
-    `# Project memory\n\n${memory}`,
-    `# Progress\n\n\`${prefix(project.root)} report --thread ${project.slug}/${thread.id} --percent N --activity '…'\``,
-    `# Task\n\n${readText(file(project, thread.id, "task.md")).trim()}`,
+    [
+      "## Thread workspace",
+      "",
+      `- Working directory \`${thread.cwd}\``,
+      `- Report \`${report}\``,
+      `- Library \`${library}\``,
+      `- Project uploads \`${project.path("uploads")}\``,
+      `- Progress \`${prefix(project.root)} report --thread ${project.slug}/${thread.id} --percent N --activity '…'\``,
+    ].join("\n"),
+    `Follow the thread workflow in \`${join(REPO, "skill", "THREAD.md")}\` and the project instructions for threads in \`${project.path("PROJECT.md")}\`.`,
+    `Look up task-relevant facts through \`${project.path("MEMORY.md")}\`.`,
   ].join("\n\n") + "\n", true);
   return brief;
 }
 
-function startPane(project, thread, { program, resume, previous, restart = false }) {
+function startPane(project, thread, { program, agentSettings, resume, previous, restart = false }) {
   const brief = writeBrief(project, thread, restart);
-  tern.dispatch(project, restart ? null : thread.launch, (launch) => { thread = save(project, thread, { launch }); }, {
-    title: `${project.slug}/${thread.id} · ${thread.title}`,
+  const { agent, ...options } = agentSettings;
+  tern.dispatch(project, restart ? null : thread.launch, (launch) => {
+    thread = save(project, thread, { launch, agent_settings: agentSettings });
+  }, {
+    ...options,
+    title: thread.id,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
-    cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: thread.profile ?? "codex", program,
+    cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: agent, program,
   });
   return save(project, thread, { status: "open", error: "" });
 }
@@ -137,7 +143,7 @@ function startPane(project, thread, { program, resume, previous, restart = false
 export function start(project, options) {
   return project.lock(() => {
     if (project.status !== "active") throw new Error(`project is ${project.status}`);
-    const { settings } = project.read();
+    const { settings, profiles } = project.read();
     const title = options.title?.trim();
     let task = options.task?.trim();
     if (!title || !task) throw new Error("--title and a nonempty --task-file are required");
@@ -146,7 +152,7 @@ export function start(project, options) {
     if (options.fromTask) {
       const taskList = readText(project.path("TASKS.md"));
       const entry = tasks.find(taskList, options.fromTask);
-      if (entry.owner.machine || tasks.isPerson(entry.owner, (name) => agentProfiles.includes(name))) throw new Error("the task owner is not a local agent profile");
+      if (entry.owner.machine || tasks.isPerson(entry.owner, (name) => profiles.has(name))) throw new Error("the task owner is not a local agent profile");
       requested = tasks.launchFor(entry, requested).profile;
       task = tasks.delegated(taskList, options.fromTask, task);
     }
@@ -160,7 +166,7 @@ export function start(project, options) {
     }
     const threads = list(project);
     let thread = options.requestId ? threads.find((item) => item.request_id === options.requestId) : undefined;
-    const profile = agentProfile(requested ?? (thread ? thread.profile ?? "codex" : settings.thread_profile));
+    const profile = requested ?? (thread ? thread.profile ?? "codex" : settings.thread_profile);
     const inputs = [title, task, kind, repo, options.base, options.reviews, options.fromTask];
     if (profile !== "codex") inputs.push(profile);
     const fingerprint = sha256(JSON.stringify(inputs));
@@ -169,7 +175,9 @@ export function start(project, options) {
       throw new Error(`request ID already belongs to ${thread.id} with different inputs`);
     }
     if (thread?.launch?.confirmed || thread?.status === "resolved") return thread;
-    const program = thread?.launch ? undefined : agentExecutable(profile);
+    requireAllowedProfile(settings, "thread", profile);
+    const agentSettings = thread?.agent_settings ?? profileSettings(profiles, profile);
+    const program = thread?.launch ? undefined : agentExecutable(agentSettings.agent);
     const view = tern.inspect(project);
     if (!thread) {
       const running = threads.filter(isOpen).filter((item) => {
@@ -186,14 +194,14 @@ export function start(project, options) {
       const cwd = workingCopy?.path ?? (kind === "checkout" ? repo : project.path("threads", id));
       thread = {
         id, title, repo, origin, branch: workingCopy ? branch : "", base, status: "starting", kind,
-        profile, cwd, thread_dir: join(cwd, ".paseo-project", `${project.slug}-${id}`),
+        profile, agent_settings: agentSettings, cwd, thread_dir: join(cwd, ".paseo-project", `${project.slug}-${id}`),
         directory: kind === "checkout" ? tern.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
         created: now(), fingerprint, request_id: options.requestId ?? "", reviews: options.reviews ?? "",
       };
       writeAtomic(file(project, id, "task.md"), `${task}\n`, true);
       thread = save(project, thread);
     }
-    try { return startPane(project, prepare(project, thread), { program }); }
+    try { return startPane(project, prepare(project, thread), { program, agentSettings }); }
     catch (error) {
       save(project, load(project, thread.id), { status: "failed", error: error.message });
       throw new Error(`${thread.id}: ${error.message}`, { cause: error });
@@ -212,12 +220,16 @@ export function restart(project, id, fresh) {
     if (status.state === "uncertain") throw new Error("original launch is unconfirmed; verify its pane before retrying");
     if (thread.launch && !status.ended && !migrate) throw new Error("could not confirm the previous agent stopped");
     const profile = thread.profile ?? "codex";
-    const program = agentExecutable(profile);
-    agentAdapter(profile, program);
+    const { settings, profiles } = project.read();
+    requireAllowedProfile(settings, "thread", profile);
+    const stored = fresh && profiles.has(profile) ? undefined : thread.agent_settings;
+    const agentSettings = stored ?? profileSettings(profiles, profile);
+    const program = agentExecutable(agentSettings.agent);
+    agentAdapter(agentSettings.agent, program);
     if (status.block) tern.close(project, thread.launch);
     try {
       return startPane(project, prepare(project, thread), {
-        program, restart: true, resume: fresh ? undefined : status.session, previous: fresh ? undefined : thread.launch,
+        program, agentSettings, restart: true, resume: fresh ? undefined : status.session, previous: fresh ? undefined : thread.launch,
       });
     }
     catch (error) {

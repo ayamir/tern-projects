@@ -9,6 +9,49 @@ export function agentProfile(name) {
   return name;
 }
 
+export function readProfiles(root) {
+  const file = join(root, "config.json");
+  const { profiles: configured = {}, defaults = {} } = readJson(file, {});
+  const profiles = new Map(agentProfiles.map((agent) => [agent, { name: agent, agent, provider: agent, quota_provider: agent }]));
+  for (const [name, config] of Object.entries(configured)) {
+    validateProfileName(name);
+    if (profiles.has(name)) throw new Error(`${file}: ${name} is a built-in profile`);
+    const { provider, description, thinking, mode, quota_provider, quota_model } = config ?? {};
+    const match = typeof provider === "string" && /^(codex|claude)(?:\/([^ \x00-\x1f\x7f]+))?$/.exec(provider);
+    if (!match) throw new Error(`${file}: ${name}.provider must be codex, claude, or either followed by /MODEL`);
+    for (const [key, value] of Object.entries({ description, thinking, mode, quota_provider, quota_model })) {
+      if (value !== undefined && (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value))) {
+        throw new Error(`${file}: ${name}.${key} must be a nonempty string`);
+      }
+    }
+    const [, agent, model] = match;
+    profiles.set(name, { name, agent, provider, model, description, thinking, mode, quota_provider: quota_provider ?? agent, quota_model });
+  }
+  for (const key of ["coordinator_profile", "thread_profile"]) {
+    if (defaults[key] !== undefined) namedProfile(profiles, defaults[key]);
+  }
+  return { profiles, defaults };
+}
+
+export function namedProfile(profiles, name) {
+  const profile = profiles.get(name);
+  if (!profile) throw new Error(`unknown local profile ${name}; use ${[...profiles.keys()].join(", ")}`);
+  return profile;
+}
+
+export function requireAllowedProfile(settings, role, name) {
+  const allowed = settings[`${role}_profiles`];
+  if (allowed.length && !allowed.includes(name)) {
+    throw new Error(`profile ${name} is not allowed for ${role}s; use ${allowed.join(", ")}`);
+  }
+  return name;
+}
+
+export function profileSettings(profiles, name) {
+  const { agent, model, thinking, mode } = namedProfile(profiles, name);
+  return { agent, model, thinking, mode };
+}
+
 export function agentExecutable(profile) {
   const name = agentProfile(profile);
   return executable(process.env[`TP_${name.toUpperCase()}`] || name);

@@ -1,6 +1,6 @@
 # Thread instructions
 
-Work from your current directory and the task below. Use the project goal, instructions and memory in this brief. Report any missing prerequisite. Keep changes within your assignment.
+Work from the directory and task given in your brief. Follow the project instructions for threads. Report any missing prerequisite. Keep changes within your assignment.
 
 Use the exact progress command in this brief. Use activity `Waiting for you` when you need an answer and 100 percent when work is complete. Write the report at the given path whenever you finish or stop to wait. Put files intended for the user in the library directory. Keep `.paseo-project/` out of commits.
 

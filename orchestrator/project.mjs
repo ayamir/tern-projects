@@ -1,10 +1,16 @@
 import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { agentProfile, defaultRoot } from "./config.mjs";
+import { defaultRoot, namedProfile, readProfiles, validateProfileName } from "./config.mjs";
 import { REPO, git, humanize, now, parseToml, quote, readJson, readText, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
 
-const DEFAULTS = { name: "", goal: "", coordinator_profile: "codex", thread_profile: "codex", max_parallel_threads: 10, auto_resolve_days: 7, nudge: true, mute: false, pr_checks: true };
+const DEFAULTS = {
+  name: "", goal: "", coordinator_profile: "codex", thread_profile: "codex",
+  coordinator_profiles: [], thread_profiles: [], start_threads: "propose",
+  max_parallel_threads: 10, auto_resolve_days: 7, nudge: true, mute: false, pr_checks: true,
+};
+const dispatchModes = ["propose", "auto"];
+const profileLists = ["coordinator_profiles", "thread_profiles"];
 const SUBDIRS = ["memory", "scratch", "routines", "threads", "inbox/done", "library", "uploads", ".state"];
 const INSTRUCTIONS = "# Instructions\n\nWrite the project's standing instructions here.\n";
 const PR_FOLLOWUP = '+++\non = "pr"\nevents = ["checks-failed", "review"]\nenabled = true\n+++\n\nCheck the new findings on your PR and update your report. Follow the project instructions for any changes or publishing.\n';
@@ -44,7 +50,20 @@ export class Project {
     const split = splitFront(readText(this.path("PROJECT.md")));
     if (!split) throw new Error(`${this.slug}: PROJECT.md has no front matter`);
     const front = parseToml(split.front, this.path("PROJECT.md"));
-    return { settings: { ...DEFAULTS, ...front, repos: front.repos ?? [] }, instructions: split.body.trim() };
+    const { profiles, defaults } = readProfiles(this.root);
+    const { coordinator_profile, thread_profile } = defaults;
+    const settings = {
+      ...DEFAULTS, coordinator_profile: coordinator_profile ?? DEFAULTS.coordinator_profile,
+      thread_profile: thread_profile ?? DEFAULTS.thread_profile, ...front, repos: front.repos ?? [],
+    };
+    if (!dispatchModes.includes(settings.start_threads)) throw new Error(`${this.slug}: start_threads takes propose or auto`);
+    for (const key of profileLists) {
+      if (!Array.isArray(settings[key]) || settings[key].some((name) => typeof name !== "string")) {
+        throw new Error(`${this.slug}: ${key} must be an array of profile names`);
+      }
+      settings[key].forEach(validateProfileName);
+    }
+    return { settings, instructions: split.body.trim(), profiles };
   }
 
   displayName(settings = this.read().settings) { return settings.name || humanize(this.slug); }
@@ -74,12 +93,14 @@ export function writeSettings(project, settings, instructions) {
 }
 
 export function create(root, slug, {
-  name = "", goal = "", repos = [], coordinatorProfile = DEFAULTS.coordinator_profile, threadProfile = DEFAULTS.thread_profile,
+  name = "", goal = "", repos = [], coordinatorProfile, threadProfile,
 } = {}) {
   const project = new Project(root, slug);
+  const { profiles, defaults } = readProfiles(root);
   const settings = {
     ...DEFAULTS, name, goal, repos: [...new Set(repos.map(repoPath))].map((path) => ({ path })),
-    coordinator_profile: agentProfile(coordinatorProfile), thread_profile: agentProfile(threadProfile),
+    coordinator_profile: namedProfile(profiles, coordinatorProfile ?? defaults.coordinator_profile ?? DEFAULTS.coordinator_profile).name,
+    thread_profile: namedProfile(profiles, threadProfile ?? defaults.thread_profile ?? DEFAULTS.thread_profile).name,
   };
   mkdirSync(root, { recursive: true });
   mkdirSync(project.dir);
@@ -99,9 +120,12 @@ export function create(root, slug, {
 
 export function set(project, key, value) {
   return project.lock(() => {
-    const { settings, instructions } = project.read();
+    const { settings, instructions, profiles } = project.read();
     if (["name", "goal"].includes(key)) settings[key] = value;
-    else if (["coordinator_profile", "thread_profile"].includes(key)) settings[key] = agentProfile(value);
+    else if (["coordinator_profile", "thread_profile"].includes(key)) settings[key] = namedProfile(profiles, value).name;
+    else if (profileLists.includes(key)) {
+      settings[key] = [...new Set(value.split(/[\s,]+/).filter(Boolean))].map((name) => namedProfile(profiles, name).name);
+    } else if (key === "start_threads" && dispatchModes.includes(value)) settings[key] = value;
     else if (["nudge", "mute", "pr_checks"].includes(key) && ["true", "false"].includes(value)) settings[key] = value === "true";
     else if (["max_parallel_threads", "auto_resolve_days"].includes(key) && /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) {
       settings[key] = key === "max_parallel_threads" ? Math.max(1, Number(value)) : Number(value);

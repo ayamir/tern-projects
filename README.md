@@ -15,7 +15,7 @@ node bin/tp.mjs new billing --name 'Billing' --goal 'Ship invoices' --repo "$HOM
 node bin/tp.mjs open billing
 ```
 
-在 Tern 的会话切换器中打开 `tp-billing-…`，选中 **Billing · coordinator** 标签页。在底部输入任务，按 Enter 发送，按 Shift+Enter 换行。协调员给出派工提案后，在同一对话里回复确认。每个线程在该会话里各有一个带任务标题的 Agent 标签页。
+在 Tern 的会话切换器中打开 `tp-billing-…`，选中 **Billing · coordinator** 标签页。在底部输入任务，按 Enter 发送，按 Shift+Enter 换行。协调员给出派工提案后，在同一对话里回复确认。线程标签页以编号命名，例如 `t-0001`。
 
 也可以从 CLI 派工。
 
@@ -30,6 +30,16 @@ node bin/tp.mjs thread resolve billing t-0001
 ```
 
 也可用 `npm run tp -- help` 查看命令。已有 TP 项目可继续使用原数据和 Tern 会话，旧指令中的 `bin/pp.mjs` 路径仍能运行。
+
+## Tern 项目看板
+
+在 TP 仓库运行 `node bin/tp.mjs dashboard install`，然后从 Tern 的命令面板打开 **TP 项目看板**。看板汇总活跃和暂停项目、未结案线程、PR 和待处理 Inbox，可跳转到现有协调者和线程会话。
+
+用 `node bin/tp.mjs dashboard install chipos-fullstack` 将入口关联到指定项目。命令面板先切到该项目的 Tern 会话，再在快捷终端中打开看板。从看板点击 **协调者** 或 **会话** 可跳回对应标签。
+
+打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。更换 Node 或 TP 安装位置后重新运行安装命令。
+
+安装插件后，协调者标签为红色，执行线程为蓝色，复审线程为绿色，使用 `research-*` 档位的研究线程为紫色。线程标签显示线程编号、Agent 最近汇报的进度、PR 编号和英文状态，例如 `t-0005 100% #95 Open`。标签每 30 秒更新，优先显示线程自己的 PR，其次显示正在复审的 PR。
 
 ## 选择 Agent
 
@@ -46,13 +56,42 @@ node bin/tp.mjs open billing --profile claude
 
 创建时可用 `tp new <slug> --coordinator-profile claude --thread-profile claude` 设置默认值。`tp open` 会复用仍在运行的协调员。可用 `--profile` 切换协调员，或用 `--fresh` 以项目默认 profile 新开会话。单条任务可用 `tp thread start <slug> --profile claude …` 指定 Agent，也可用 `--from-task` 继承 `TASKS.md` 中的 `(claude)`。
 
+### 命名档位与配额
+
+在 TP 数据根目录的 `config.json` 加入 `profiles` 和可选的 `defaults`。`provider` 使用 `AGENT/MODEL`，其中 `AGENT` 为 `codex` 或 `claude`，`MODEL` 使用对应 ACP 适配器的模型 ID。可以通过 `description` 描述适合的任务。
+
+```json
+{
+  "profiles": {
+    "worker-gpt": {
+      "provider": "codex/group/worker-l2-gpt",
+      "thinking": "max",
+      "description": "复杂实现"
+    },
+    "worker-claude": {
+      "provider": "claude/group/worker-l2-claude[1m]",
+      "thinking": "high",
+      "description": "复杂实现"
+    }
+  },
+  "defaults": { "thread_profile": "worker-gpt" }
+}
+```
+
+项目中的 `coordinator_profile` 和 `thread_profile` 优先于根目录默认值。`tp context` 显示可用档位。首次启动时，TP 将命名档位的模型、可选 `thinking` 和可选 `mode` 传给 ACP 并核对结果。`mode` 使用适配器的选项 ID，如 Codex 的 `workspace-write` 或 Claude Code 的 `bypassPermissions`。Claude Code 档位可使用 `claude/group/advanced` 等网关模型。恢复会话时采用会话的模型和思考设置，Claude Code 会重新应用档位明确设置的 `mode`。
+
+在 `PROJECT.md` 的 front matter 用 `start_threads = "auto"` 让协调员直接派发用户要求的工作。默认值 `propose` 会先等用户确认派工。`coordinator_profiles` 和 `thread_profiles` 可分别限制协调员与线程可启动的档位，例如 `coordinator_profiles = ["opus"]`。空列表允许所有已配置档位。也可用 `tp set <slug> start_threads auto` 或 `tp set <slug> coordinator_profiles opus` 修改。多个档位用逗号分隔。
+
+协调员先按任务挑选候选档位。多个档位同样合适时，用 `tp profile choose <slug> <name> <name> ...` 读取 Magpie 订阅配额，再把返回的档位用于 `thread start --profile`。`quota_provider` 可指定订阅 ID，默认取 Agent 类型。`quota_model` 可指定匹配模型专属窗口的名称。每个账户按最紧的窗口评分，已用尽的候选不会入选。配额不可读时在可用候选中优先项目默认档位。
+
 由旧版 TP 启动的对话可以在空闲时升级。协调员用 `tp open <slug>`，线程用 `tp thread restart <slug> <id>`。TP 会在原目录用相同的 Profile 和 Provider 会话 ID 恢复对话。
 
 ## 线程工作流
 
+- **派工简报**　`brief.md` 将任务正文放在最前面，附工作目录、报告、交付目录和进度命令。通用规则和项目记忆提供文件引用，线程按任务查阅。
 - **输入和审批**　在 Tern 的审批弹窗中查看详情并选择允许或拒绝。点 **Stop** 中断当前轮。TP 排队的任务简报和后续消息会在会话空闲时通过 Tern 输入框提交。Tern `0.9.41` 中需要补充信息时可在对话里直接问答，结构化问答表单有待 Tern 支持。
 - **工作副本**　`--base REF` 选起始提交。`--kind checkout` 明确使用共享 checkout。省略 `--repo` 会使用独立目录。仓库模式把生成的 `.paseo-project/` 加入 Git 本地排除列表。创建 worktree 和 launch 都先落盘。重试相同的 `--request-id` 会找到原线程，同一个 ID 的输入须一致。
-- **查看和交付**　`tp context` 显示任务、记忆、线程、Next 和 Inbox。`tp board --json` 提供同一份只读数据。报告同步到 `threads/<id>.md`。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
+- **查看和交付**　在项目目录运行 `tp context`，可查看任务、记忆、线程、Next 和 Inbox。从其他目录运行 `tp context <slug>`。`tp board --json` 提供同一份只读数据。报告同步到 `threads/<id>.md`。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
 - **后台和 PR**　`tp open` 启动一份常驻 ticker。即使 Tern 窗口关闭，ticker 仍会同步报告、轮询 PR、处理 Inbox 和例行任务。自有 PR 根据 head 分支及仓库校验。被审 PR 通过 `--reviews URL` 或报告首段的 `Reviewed-PR:` 独立跟踪。`tp ticker tick <slug>` 可强制执行一轮。
 - **结案与回收**　Agent 退出、报告和 `library/` 归档后，TP 会尝试移除已核实的托管 Git worktree。分支及其提交保留。未提交改动、未跟踪和忽略文件随目录丢弃，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前于线程目录的 `cleanup.json` 写入 `{"keep":[{"path":".","why":"保留原因"}]}`。`thread show` 查看清理结果，`thread cleanup --dry-run` 预览，`thread cleanup` 重试。
 

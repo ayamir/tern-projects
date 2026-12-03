@@ -81,6 +81,11 @@ export function live(project, launch, view) {
   };
 }
 
+export function sessionNames(project) {
+  const suffix = `${project.slug}-${sha256(project.dir).slice(0, 10)}`;
+  return [`tp-${suffix}`, `pp-${suffix}`];
+}
+
 export function dispatch(project, existing, record, options) {
   let view = inspect(project);
   if (existing) {
@@ -92,10 +97,9 @@ export function dispatch(project, existing, record, options) {
     }
     throw new Error(`no pane for launch ${existing.id}; use restart after checking its status. The original launch was retained.`);
   }
-  const suffix = `${project.slug}-${sha256(project.dir).slice(0, 10)}`;
-  const session = `tp-${suffix}`;
+  const [session, legacySession] = sessionNames(project);
   const existingSession = view.sessions.find((item) => item.name === session)
-    ?? view.sessions.find((item) => item.name === `pp-${suffix}`);
+    ?? view.sessions.find((item) => item.name === legacySession);
   const profile = agentProfile(options.profile ?? "codex");
   const adapter = agentAdapter(profile, options.program);
   const command = executable(process.env.TP_TERN || "tern");
@@ -127,6 +131,13 @@ export function dispatch(project, existing, record, options) {
   if (options.prompt) queuePrompt(location, options.prompt, "launch");
   const launch = { id, at: now(), confirmed: false, ui: "acp" };
   record(launch);
+  const confirm = (block) => {
+    const confirmed = { ...launch, confirmed: true, block };
+    record(confirmed);
+    const label = options.title.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100);
+    try { tern(project, ["rename", String(block), label]); } catch {}
+    return confirmed;
+  };
   try {
     const result = JSON.parse(tern(project, [
       "new", existingSession ? "tab" : "session", existingSession?.name ?? session, "--json", "--keep-open", "--cwd", options.cwd,
@@ -134,18 +145,12 @@ export function dispatch(project, existing, record, options) {
       command, "acp", agent, ...(options.resume ? ["--resume", options.resume] : []),
     ]));
     if (!Number.isSafeInteger(result.block) || result.block <= 0) throw new Error("Tern did not return a block ID");
-    const confirmed = { ...launch, confirmed: true, block: result.block };
-    record(confirmed);
-    const label = options.title.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100);
-    try { tern(project, ["rename", String(result.block), label]); } catch {}
-    return confirmed;
+    return confirm(result.block);
   } catch (error) {
     view = inspect(project);
     const pane = matching(view, id);
     if (!pane) throw new Error(`launch ${id} could not be confirmed: ${error.message}`, { cause: error });
-    const confirmed = { ...launch, confirmed: true, block: pane.pane };
-    record(confirmed);
-    return confirmed;
+    return confirm(pane.pane);
   }
 }
 

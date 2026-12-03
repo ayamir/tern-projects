@@ -10,7 +10,12 @@ const state = dirname(process.env.TERN_CONFIG_DIR);
 const initialMode = profile === "claude" ? "default" : "workspace-write";
 const output = profile === "claude" ? "Claude fixture output\n" : "fixture output\n";
 const initialLabel = profile === "claude" ? "Manual" : "Workspace access";
-let sessionId, promptId, pending, detail, counter = 0, mode = initialMode, model = "fixture-model";
+const modes = [[initialMode, initialLabel], ["plan", "Plan"]];
+if (profile === "claude") modes.push(["bypassPermissions", "Bypass permissions"]);
+const models = [["fixture-model", "Fixture model"], ["another-model", "Another model"]];
+const customModel = process.env.ANTHROPIC_CUSTOM_MODEL_OPTION;
+if (profile === "claude" && customModel) models.push([customModel, customModel]);
+let sessionId, promptId, pending, detail, counter = 0, mode = initialMode, model = "fixture-model", effort = "default";
 
 const emit = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 const reply = (id, result) => emit({ id, result });
@@ -21,8 +26,9 @@ const select = (id, name, currentValue, options) => ({
   options: options.map(([value, name]) => ({ value, name })),
 });
 const configOptions = () => [
-  select("mode", "Mode", mode, [[initialMode, initialLabel], ["plan", "Plan"]]),
-  select("model", "Model", model, [["fixture-model", "Fixture model"], ["another-model", "Another model"]]),
+  select("mode", "Mode", mode, modes),
+  select("model", "Model", model, models),
+  select("effort", "Effort", effort, [["default", "Default"], ["high", "High"]]),
 ];
 
 function complete(stopReason = "end_turn") {
@@ -54,8 +60,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] });
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     assert.equal(params.cwd, process.cwd());
-    if (profile === "claude") assert.equal(params.configOptions.find(({ configId }) => configId === "mode")?.value, initialMode);
-    else assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
+    if (profile === "claude") {
+      const requestedMode = params.configOptions.find(({ configId }) => configId === "mode")?.value;
+      assert.equal(requestedMode, customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);
+      mode = requestedMode;
+    } else assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
+    for (const { configId, value } of params.configOptions ?? []) {
+      if (configId === "model" && models.some(([option]) => option === value)) model = value;
+      if (configId === "effort" && value === "high") effort = value;
+    }
     sessionId = params.sessionId ?? randomUUID();
     if (params.sessionId) chunk("Replayed fixture history");
     reply(id, { sessionId, configOptions: configOptions() });
