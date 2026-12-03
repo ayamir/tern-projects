@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -72,6 +73,44 @@ test("ACP records delivery of a queued prompt with an image attachment", async (
   await eventually(() => existsSync(join(cwd, "prompts.jsonl")));
   assert.equal(promptReceipt(cwd, "completion", { sentOnly: true })?.text, reminder);
   await eventually(() => runtime()?.state === "idle");
+});
+
+test("ACP restores the configured Full access mode before resuming Codex", async (context) => {
+  const cwd = realpathSync(mkdtempSync("/tmp/tp-acp-mode-"));
+  const config = join(cwd, "launch.json");
+  const native = join(cwd, "tern");
+  const sessionId = "original-session";
+  for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
+  writeJson(config, {
+    id: "mode", cwd, profile: "codex", identity: dirIdentity(cwd), resume: sessionId, mode: "agent-full-access", model: "another-model",
+    adapter: { command: process.execPath, args: [acpFixture, "codex"], env: { INITIAL_AGENT_MODE: "workspace-write" } },
+    tern: { command: "/usr/bin/true" },
+  });
+  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), config, "tp-launch-mode"], {
+    cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "pipe", "inherit"],
+  });
+  const responses = createInterface({ input: runner.stdout });
+  context.after(async () => {
+    responses.close();
+    if (runner.exitCode === null && runner.signalCode === null) {
+      const exited = once(runner, "exit");
+      runner.stdin.end();
+      await exited;
+    }
+    rmSync(cwd, { force: true, recursive: true });
+  });
+  let reply;
+  responses.on("line", (line) => {
+    const message = JSON.parse(line);
+    if (message.id === 1) reply = message;
+  });
+  const configOptions = [{ configId: "mode", value: "workspace-write" }];
+  runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/load", params: { cwd, sessionId, configOptions } })}\n`);
+  const result = (await eventually(() => reply, 3500)).result;
+  assert.equal(result.sessionId, sessionId);
+  assert.equal(result.configOptions.find(({ id }) => id === "mode").currentValue, "agent-full-access");
+  assert.notEqual(result.configOptions.find(({ id }) => id === "model").currentValue, "another-model");
+  assert.equal(readJson(join(cwd, "runtime.json")).startup_mode, "agent-full-access");
 });
 
 test("project layout and canonical entry point have no daemon dependency", (context) => {
@@ -347,6 +386,7 @@ test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and reso
   const claude = join(temp, "claude-fixture");
   const codexAcp = join(temp, "codex-acp-fixture"), claudeAcp = join(temp, "claude-acp-fixture");
   const shim = join(temp, "tern-shim"), dropReply = join(temp, "drop-reply"), outage = join(temp, "outage");
+  const keepBlock = join(temp, "keep-block");
   const ternBinary = run("/usr/bin/which", ["tern"]);
   const repo = join(temp, "repo with ' spaces");
   mkdirSync(config);
@@ -375,6 +415,10 @@ if [ "$1" = new ] && [ -f ${quote(dropReply)} ]; then
   ${quote(ternBinary)} "$@" >/dev/null || exit "$?"
   echo 'fixture: launch reply lost' >&2
   exit 123
+fi
+if [ "$1" = close ] && [ -f ${quote(keepBlock)} ]; then
+  IFS= read -r block < ${quote(keepBlock)}
+  if [ "$2" = "$block" ]; then exit 0; fi
 fi
 exec ${quote(ternBinary)} "$@"
 `, { mode: 0o700 });
@@ -471,34 +515,71 @@ exec ${quote(ternBinary)} "$@"
   assert.notEqual(first.cwd, review.cwd);
   assert.notEqual(first.launch.block, review.launch.block);
   assert.notEqual(coordinatorId, review.launch.block);
-  const runtime = (thread) => readJson(join(stateDir, thread.launch.id, "runtime.json"));
-  const prompts = (thread) => {
-    const file = join(stateDir, thread.launch.id, "prompts.jsonl");
+  const paneState = (thread, ...parts) => join(stateDir, thread.launch.id, ...parts);
+  const runtime = (thread) => readJson(paneState(thread, "runtime.json"));
+  const receivedText = (thread, filename) => {
+    const file = paneState(thread, filename);
     return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
   };
+  const prompts = (thread) => receivedText(thread, "prompts.jsonl");
+  const steers = (thread) => receivedText(thread, "steers.jsonl");
+  const delivered = (thread, key) => promptReceipt(paneState(thread), key, { sentOnly: true })?.text;
   await eventually(() => [first, review].every((thread) => prompts(thread).length === 1 && runtime(thread)?.state === "idle"));
   assert.equal(runtime(first).ui, "acp");
   assert.equal(runtime(review).ui, "acp");
+  assert.equal(runtime(first).steering, true);
+  assert.equal(runtime(review).steering, true);
   const pane = (thread) => String(thread.launch.block);
   for (const thread of [first, review]) {
     tp(["report", "--thread", `demo/${thread.id}`, "--percent", "90", "--activity", "Checking"]);
   }
   assert.equal(readFileSync(join(review.thread_dir, "library", "result.txt"), "utf8"), "Claude fixture output\n");
+
+  tp(["thread", "prompt", "demo", first.id, "--text", "hold for steering"]);
+  const activeTurn = await eventually(() => runtime(first)?.turn);
+  const ordinary = "wait until idle";
+  queuePrompt(paneState(first), ordinary, "ordinary");
+  const next = "Check another result";
+  tp(["thread", "next", "demo", first.id, "--add", next, "--line", "1", "--request-id", "next"]);
+  await eventually(() => delivered(first, "next") === next);
+  assert.deepEqual(steers(first), [next]);
+  assert.equal(runtime(first).turn, activeTurn);
+  assert.equal(delivered(first, "ordinary"), undefined);
+  assert.equal(prompts(first).includes(next), false);
+  const racing = "steer as turn ends";
+  tp(["thread", "prompt", "demo", first.id, "--text", racing, "--request-id", "racing"]);
+  await eventually(() => runtime(first)?.state === "idle" && delivered(first, "ordinary") && delivered(first, "racing"));
+  assert.deepEqual(steers(first), [next, racing]);
+  assert.equal(prompts(first).filter((text) => text === racing).length, 1);
+
   tp(["thread", "prompt", "demo", review.id, "--text", "wait for permission"]);
   await eventually(() => runtime(review)?.state === "blocked");
+  const blockedTurn = runtime(review).turn;
   const multiline = "第一行\n\n第二行";
-  tp(["thread", "prompt", "demo", review.id, "--request-id", "multiline", "--text", multiline]);
-  assert.equal(prompts(review).includes(multiline), false);
+  const followup = ["thread", "prompt", "demo", review.id, "--request-id", "multiline", "--text", multiline];
+  tp(followup);
+  await eventually(() => delivered(review, "multiline") === multiline);
+  tp(followup);
+  assert.equal(runtime(review).turn, blockedTurn);
+  assert.equal(runtime(review).state, "blocked");
+  const declined = "decline steering";
+  tp(["thread", "prompt", "demo", review.id, "--text", declined, "--request-id", "declined"]);
+  await eventually(() => runtime(review)?.error === "Fixture declined steering");
+  assert.equal(delivered(review, "declined"), undefined);
   tp(["thread", "stop", "demo", review.id]);
-  await eventually(() => runtime(review)?.state === "idle" && prompts(review).includes(multiline));
-  assert.equal(prompts(review).filter((text) => text === multiline).length, 1);
+  await eventually(() => runtime(review)?.state === "idle" && delivered(review, "declined") === declined);
+  assert.deepEqual(steers(review), [multiline, declined]);
+  assert.equal(prompts(review).includes(multiline), false);
+  assert.equal(prompts(review).filter((text) => text === declined).length, 1);
 
   const oldSession = runtime(review).session;
   const show = (thread) => JSON.parse(tp(["thread", "show", "demo", thread.id, "--json"]));
-  tern("close", pane(review));
-  await eventually(() => show(review).live.ended);
+  const { steering, ...oldRuntime } = runtime(review);
+  assert.equal(steering, true);
+  writeJson(paneState(review, "runtime.json"), oldRuntime);
   const restarted = JSON.parse(tp(["thread", "restart", "demo", review.id, "--json"]));
   assert.equal(tabName(restarted), review.id);
+  assert.notEqual(restarted.launch.block, review.launch.block);
   assert.equal(restarted.cwd, review.cwd);
   assert.equal(restarted.profile, "review-fixture");
   await eventually(() => runtime(restarted)?.state === "idle" && runtime(restarted)?.session);
@@ -590,6 +671,26 @@ exec ${quote(ternBinary)} "$@"
   const keep = join(review.thread_dir, "cleanup.json");
   writeJson(keep, { keep: [{ path: ".", why: "fixture hold" }] });
   writeFileSync(join(review.thread_dir, "unarchived.log"), "ignored worktree file");
+  const paneInventory = () => JSON.parse(tern("inspect", "--json"));
+  const splitPane = (owner, direction) => JSON.parse(tern("split", String(owner), direction, "--cwd", temp,
+    "--json", "--keep-open", "--", "/bin/sh", "-c", "while IFS= read -r line; do :; done")).block;
+  const floatPane = (owner) => {
+    const block = splitPane(owner, "down");
+    tern("pip", String(block), "--over", String(owner), "--json");
+    return block;
+  };
+  const neighborSplit = splitPane(first.launch.block, "right");
+  const split = splitPane(review.launch.block, "right");
+  const pip = floatPane(review.launch.block);
+  const splitPip = floatPane(split);
+  const reviewTab = paneInventory().sessions.flatMap(({ tabs }) => tabs)
+    .find(({ blocks }) => blocks.some(({ id }) => id === review.launch.block));
+  assert.equal(reviewTab.id, review.launch.tab);
+  assert.deepEqual(reviewTab.blocks.map(({ id }) => id).sort(), [review.launch.block, split, pip, splitPip].sort());
+  const reviewRecordFile = project.path("threads", `${review.id}.json`);
+  const reviewRecord = readJson(reviewRecordFile);
+  delete reviewRecord.launch.tab;
+  writeJson(reviewRecordFile, reviewRecord);
   writeJson(join(temp, "reviewed.json"), { state: "MERGED" });
   writeFileSync(outage, "");
   tp(["ticker", "tick", "demo"]);
@@ -598,6 +699,13 @@ exec ${quote(ternBinary)} "$@"
   tp(["ticker", "tick", "demo"]);
   const resolvedReview = show(review);
   assert.equal(resolvedReview.status, "resolved");
+  const afterResolve = paneInventory();
+  const paneIdsAfterResolve = afterResolve.panes.map(({ pane }) => pane);
+  assert.deepEqual(paneIdsAfterResolve.filter((pane) => [review.launch.block, split, pip, splitPip].includes(pane)), []);
+  assert.ok(afterResolve.sessions.every(({ tabs }) => tabs.every(({ id }) => id !== reviewTab.id)));
+  assert.ok(paneIdsAfterResolve.includes(first.launch.block));
+  assert.ok(paneIdsAfterResolve.includes(neighborSplit));
+  assert.ok(paneIdsAfterResolve.includes(coordinator.launch.block));
   assert.equal(readFileSync(project.path("library", "Review", review.id, "result.txt"), "utf8"), "Claude fixture output\n");
   assert.match(resolvedReview.cleanup.blocked, /requested retention/);
   tp(["new", "dependent", "--repo", review.cwd]);
@@ -622,11 +730,18 @@ exec ${quote(ternBinary)} "$@"
   const cleanupFirst = ["thread", "cleanup", "demo", first.id];
   assert.match(tp(cleanupFirst, undefined, true), /resolve the thread before cleanup/);
   assert.match(tp([...resolveFirst, "--dry-run"], undefined, true), /thread cleanup --dry-run/);
+  tern("pip", pane(first), "--over", String(neighborSplit), "--json");
+  writeFileSync(keepBlock, `${neighborSplit}\n`);
+  assert.match(tp(resolveFirst, undefined, true), /Tern block \d+ is still open/);
   assert.equal(show(first).status, "open");
   assert.ok(existsSync(first.cwd));
+  rmSync(keepBlock);
+  tern("close", pane(first));
+  assert.ok(paneInventory().panes.some(({ pane }) => pane === neighborSplit));
   const resolved = JSON.parse(tp(resolveFirst));
   assert.equal(resolved.status, "resolved");
   assert.equal(resolved.cleanup.gone, true);
+  assert.ok(paneInventory().panes.every(({ pane }) => pane !== neighborSplit));
   assert.equal(existsSync(first.cwd), false);
   const history = JSON.parse(tp(["activity", "show", "demo", first.id]));
   assert.equal(history.status, "resolved");
@@ -701,7 +816,7 @@ exec ${quote(ternBinary)} "$@"
   tp(["thread", "prompt", "demo", interrupted.id, "--text", "wait for interrupt"]);
   await eventually(() => runtime(interrupted)?.turn && prompts(interrupted).includes("wait for interrupt"));
   const pendingThread = "continue thread after daemon restart";
-  tp(["thread", "prompt", "demo", interrupted.id, "--text", pendingThread]);
+  queuePrompt(paneState(interrupted), pendingThread, "pending-thread");
   assert.equal(prompts(interrupted).includes(pendingThread), false);
   const stopped = once(daemon, "exit");
   daemon.kill("SIGKILL");
@@ -734,8 +849,16 @@ exec ${quote(ternBinary)} "$@"
   assert.equal(standalone.thread_dir, project.path("agent", "threads", standalone.id));
   await eventually(() => runtime(standalone)?.state === "idle" && existsSync(join(standalone.thread_dir, "report.md")));
   writeFileSync(join(standalone.cwd, "working.log"), "Temporary output\n");
+  const sharedSplit = splitPane(standalone.launch.block, "right");
+  const standalonePip = floatPane(standalone.launch.block);
+  tern("move", pane(recoveredThread), "right-of", pane(standalone), "--json");
+  const otherPip = floatPane(recoveredThread.launch.block);
   const closed = JSON.parse(tp(["thread", "resolve", "demo", standalone.id, "--json"]));
   assert.equal(closed.status, "resolved");
+  const sharedPanes = paneInventory().panes.map(({ pane }) => pane);
+  assert.ok(!sharedPanes.includes(standalone.launch.block));
+  assert.ok(!sharedPanes.includes(standalonePip));
+  assert.ok([sharedSplit, recoveredThread.launch.block, otherPip].every((block) => sharedPanes.includes(block)));
   const archive = project.path("library", "Work", standalone.id);
   assert.equal(readFileSync(join(archive, "result.txt"), "utf8"), "fixture output\n");
   assert.equal(existsSync(join(archive, "working.log")), false);

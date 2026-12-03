@@ -12,6 +12,7 @@ const output = profile === "claude" ? "Claude fixture output\n" : "fixture outpu
 const initialLabel = profile === "claude" ? "Manual" : "Workspace access";
 const modes = [[initialMode, initialLabel], ["plan", "Plan"]];
 if (profile === "claude") modes.push(["bypassPermissions", "Bypass permissions"]);
+else modes.push(["agent-full-access", "Full access"]);
 const models = [["fixture-model", "Fixture model"], ["another-model", "Another model"]];
 const customModel = process.env.ANTHROPIC_CUSTOM_MODEL_OPTION;
 if (profile === "claude" && customModel) models.push([customModel, customModel]);
@@ -57,7 +58,7 @@ function report(allowed) {
 createInterface({ input: process.stdin }).on("line", (line) => {
   const { method, params, id, result } = JSON.parse(line);
   if (method === "initialize") {
-    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] });
+    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta: { steering: { supported: true } } });
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     assert.equal(params.cwd, process.cwd());
     const { additionalDirectories } = JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
@@ -68,6 +69,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       mode = requestedMode;
     } else assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
     for (const { configId, value } of params.configOptions ?? []) {
+      if (configId === "mode" && modes.some(([option]) => option === value)) mode = value;
       if (configId === "model" && models.some(([option]) => option === value)) model = value;
       if (configId === "effort" && value === "high") effort = value;
     }
@@ -86,11 +88,22 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       report(true);
       complete();
     } else if (brief?.[2] === "perform" || text === "wait for permission") askPermission();
-    else if (text !== "wait for interrupt") {
+    else if (text !== "wait for interrupt" && text !== "hold for steering") {
       if (text === "ask a question") chunk("Which format?");
       if (text === "Summary") chunk("Question answered");
       complete();
     }
+  } else if (method === "_session/steering") {
+    assert.equal(params.sessionId, sessionId);
+    assert.equal(params._meta.steering.idleBehavior, "promptRequired");
+    const text = params.prompt.find(({ type }) => type === "text").text;
+    appendFileSync(join(state, "steers.jsonl"), `${JSON.stringify(text)}\n`);
+    if (text === "decline steering") {
+      emit({ id, error: { code: -32602, message: "Fixture declined steering" } });
+    } else if (promptId === undefined || text === "steer as turn ends") {
+      reply(id, { outcome: "promptRequired", reason: "noRunningTurn" });
+      if (promptId !== undefined) complete();
+    } else reply(id, { outcome: "injected" });
   } else if (method === "session/set_config_option" || method === "session/set_mode") {
     if (params.configId === "model") model = params.value;
     else mode = params.modeId ?? params.value;

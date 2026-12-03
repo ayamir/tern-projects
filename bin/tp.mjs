@@ -62,7 +62,8 @@ tp doctor [slug] [--profile NAME]
 
 Run tp context from a project directory to omit the slug.
 Use --root PATH to select a TP root. Use --task-file - or --text-file -
-to pass multiline text on standard input. Approvals appear in the Tern block.`;
+to pass multiline text on standard input. Thread prompt and next --line steer
+active turns and start a turn in idle panes. Approvals appear in the Tern block.`;
 
 const nice = (value) => console.log(JSON.stringify(value, null, 2));
 const requireOne = (value, name) => {
@@ -110,8 +111,8 @@ function threadCommand(project, action, id, args) {
       break;
     }
     case "prompt":
-      threads.prompt(project, id, message(args), args["request-id"]);
-      console.log(`${id} follow-up queued`);
+      threads.prompt(project, id, message(args), args["request-id"], { steer: true });
+      console.log(`${id} follow-up submitted`);
       break;
     case "focus": console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;
     case "stop":
@@ -140,8 +141,8 @@ function threadCommand(project, action, id, args) {
       if (args.line !== undefined) {
         const selected = next[Number(args.line) - 1];
         if (!selected) throw new Error("no such Next action");
-        threads.prompt(project, id, selected);
-        console.log(`${id} Next action queued`);
+        threads.prompt(project, id, selected, args["request-id"], { steer: true });
+        console.log(`${id} Next action submitted`);
       } else console.log(next.map((line, index) => `${index + 1}. ${line}`).join("\n"));
       break;
     }

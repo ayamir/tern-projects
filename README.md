@@ -86,7 +86,7 @@ node bin/tp.mjs open billing --profile claude
 }
 ```
 
-项目中的 `coordinator_profile` 和 `thread_profile` 优先于根目录默认值。`tp context` 显示可用档位。首次启动时，TP 将命名档位的模型、可选 `thinking` 和可选 `mode` 传给 ACP 并核对结果。`mode` 使用适配器的选项 ID，如 Codex 的 `workspace-write` 或 Claude Code 的 `bypassPermissions`。Claude Code 档位可使用 `claude/group/advanced` 等网关模型。恢复会话时采用会话的模型和思考设置，Claude Code 会重新应用档位明确设置的 `mode`。
+项目中的 `coordinator_profile` 和 `thread_profile` 优先于根目录默认值。`tp context` 显示可用档位。首次启动时，TP 将命名档位的模型、可选 `thinking` 和可选 `mode` 传给 ACP 并核对结果。`mode` 使用适配器的选项 ID，如 Codex 的 `agent-full-access` 或 Claude Code 的 `bypassPermissions`。Claude Code 档位可使用 `claude/group/advanced` 等网关模型。恢复会话时采用会话的模型和思考设置，并在继续任务前重新应用和核对已配置的权限模式。
 
 在 `PROJECT.md` 的 front matter 用 `start_threads = "auto"` 让协调员直接派发用户要求的工作。默认值 `propose` 会先等用户确认派工。`coordinator_profiles` 和 `thread_profiles` 可分别限制协调员与线程可启动的档位，例如 `coordinator_profiles = ["opus"]`。空列表允许所有已配置档位。也可用 `tp set <slug> start_threads auto` 或 `tp set <slug> coordinator_profiles opus` 修改。多个档位用逗号分隔。
 

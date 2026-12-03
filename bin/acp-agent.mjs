@@ -14,6 +14,8 @@ const shutdown = join(location, "shutdown.json");
 const interrupt = join(location, "interrupt.json");
 const sessionMethods = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
 const interactions = new Set(["session/request_permission", "elicitation/create"]);
+const steeringMethod = "_session/steering";
+const inputTimeout = 15_000;
 
 function writeState(state) {
   writeJson(runtime, { ...state, ui: "acp", at: now() }, true);
@@ -38,18 +40,26 @@ async function relay() {
   const initialOptions = [
     ["model", config.model], [config.profile === "claude" ? "effort" : "reasoning_effort", config.thinking], ["mode", config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId, value }));
-  const resumedOptions = config.profile === "claude" ? initialOptions.filter(({ configId }) => configId === "mode") : [];
+  const resumedOptions = initialOptions.filter(({ configId }) => configId === "mode");
   const child = spawn(command, args, { cwd: config.cwd, env: agentEnv, stdio: lifecycleStdio() });
   const setups = new Map();
   const prompts = new Map();
   const dialogs = new Map();
   const exited = Promise.withResolvers();
-  let session = config.resume, ready = false, ending = false, ended = false, error = "", delivery, killTimer, interval;
+  let session = config.resume, ready = false, ending = false, ended = false, error = "";
+  let startupMode;
+  let initializeId, steering = false, delivery, deliveryError = "", killTimer, interval;
 
   function status() {
     const state = ended ? (error ? "error" : "exited") : dialogs.size ? "blocked"
       : prompts.size || delivery ? "working" : ready ? "idle" : "starting";
-    writeState({ state, session, turn: prompts.values().next().value?.turn, ended, error });
+    writeState({ state, session, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode, ended, error: error || deliveryError });
+  }
+
+  function confirmDelivery() {
+    claimPrompt(location, delivery.file);
+    delivery = undefined;
+    deliveryError = "";
   }
 
   function stop(reason = "") {
@@ -70,6 +80,7 @@ async function relay() {
       if (dialogs.delete(message.id)) status();
       return;
     }
+    if (message.method === "initialize") initializeId = message.id;
     if (message.method === "$/cancel_request" && setups.delete(message.params?.requestId)) status();
     if (sessionMethods.has(message.method)) {
       if (realpathSync(message.params.cwd) !== config.cwd) throw new Error("ACP requested an unexpected working directory");
@@ -94,11 +105,13 @@ async function relay() {
       status();
       return JSON.stringify(message);
     }
+    if ((message.method === "session/prompt" || message.method === steeringMethod)
+      && delivery && delivery.steerId === undefined && message.params.sessionId === session
+      && message.params.prompt.some(({ type, text }) => type === "text" && text === delivery.text)) {
+      if (message.method === steeringMethod) delivery.steerId = message.id;
+      else confirmDelivery();
+    }
     if (message.method === "session/prompt") {
-      if (delivery && message.params.prompt.some(({ type, text }) => type === "text" && text === delivery.text)) {
-        claimPrompt(location, delivery.file);
-        delivery = undefined;
-      }
       prompts.set(message.id, { turn: randomUUID(), session: message.params.sessionId });
       status();
     }
@@ -112,19 +125,34 @@ async function relay() {
       } else if (message.method === "$/cancel_request" && dialogs.delete(message.params?.requestId)) status();
       return;
     }
+    if (initializeId !== undefined && message.id === initializeId) {
+      initializeId = undefined;
+      steering = message.result?._meta?.steering?.supported === true;
+      status();
+    }
+    if (delivery?.steerId !== undefined && message.id === delivery.steerId) {
+      const outcome = message.result?.outcome;
+      if (outcome === "injected" || outcome === "startedNewTurn") confirmDelivery();
+      else {
+        delete delivery.steerId;
+        if (outcome !== "promptRequired") deliveryError = message.error?.message ?? "ACP could not steer the active turn";
+      }
+      status();
+    }
     if (setups.has(message.id)) {
       const { resumed, expected } = setups.get(message.id);
       setups.delete(message.id);
       const opened = message.result?.sessionId ?? (message.result && resumed);
       if (typeof opened === "string" && opened) {
         if (!ready && config.resume && opened !== config.resume) throw new Error("ACP resumed a different session");
-        const refused = expected.find(({ configId, value }) =>
-          message.result.configOptions?.find(({ id }) => id === configId)?.currentValue !== value);
+        const options = message.result.configOptions ?? [];
+        const refused = expected.find(({ configId, value }) => options.find(({ id }) => id === configId)?.currentValue !== value);
         if (refused) {
           stop(`ACP did not apply ${refused.configId} ${JSON.stringify(refused.value)}`);
           return JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error } });
         }
         session = opened;
+        startupMode = options.find(({ id }) => id === "mode")?.currentValue;
         ready = true;
         error = "";
       } else if (message.error) error = message.error.message ?? "Could not open ACP session";
@@ -157,11 +185,15 @@ async function relay() {
       rmSync(interrupt);
       if (request.turn === prompts.values().next().value?.turn) send("keys", "Escape");
     }
-    if (delivery && Date.now() >= delivery.deadline) throw new Error("Tern ACP did not accept the queued prompt");
-    if (!ready || setups.size || prompts.size || dialogs.size || delivery) return;
-    const queued = nextPrompt(location);
+    if (delivery) {
+      if (prompts.size) delivery.deadline = Date.now() + inputTimeout;
+      else if (Date.now() >= delivery.deadline) throw new Error("Tern ACP did not accept the queued prompt");
+      return;
+    }
+    if (!ready || setups.size || (prompts.size ? !steering : dialogs.size)) return;
+    const queued = nextPrompt(location, { steerOnly: prompts.size > 0 });
     if (!queued) return;
-    delivery = { ...queued, deadline: Date.now() + 15_000 };
+    delivery = { ...queued, deadline: Date.now() + inputTimeout };
     status();
     const event = { ev: "send", sf: "acp", id: "dock.composer.line.input", text: queued.text };
     send("text", `\x1b_tsp;e;${JSON.stringify(event)}\x1b\\`);

@@ -221,7 +221,9 @@ export function restart(project, id, fresh) {
     if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
     const view = tern.inspect(project);
     const status = tern.live(project, thread.launch, view);
-    const migrate = thread.launch?.ui !== "acp" && status.state === "idle";
+    const mode = thread.agent_settings?.mode;
+    const migrate = status.state === "idle" && (thread.launch?.ui !== "acp" || status.steering === undefined
+      || (mode !== undefined && status.startup_mode !== mode));
     if (liveStates.includes(status.state) && !migrate) return thread;
     if (status.state === "uncertain") throw new Error("original launch is unconfirmed; verify its pane before retrying");
     if (thread.launch && !status.ended && !migrate) throw new Error("could not confirm the previous agent stopped");
@@ -245,12 +247,14 @@ export function restart(project, id, fresh) {
   });
 }
 
-export function prompt(project, id, text, key = randomUUID(), view = tern.inspect(project)) {
+export function prompt(project, id, text, key = randomUUID(), { view = tern.inspect(project), steer = false } = {}) {
   return project.lock(() => {
     const thread = load(project, id);
     if (!isOpen(thread)) throw new Error("thread is resolved");
-    const state = tern.live(project, thread.launch, view).state;
+    const { state, turn, steering } = tern.live(project, thread.launch, view);
     if (!liveStates.includes(state)) throw new Error(`pane is ${state}; restart the thread`);
+    if (steer && turn && steering === undefined) throw new Error("run thread restart after the active turn to enable steering");
+    if (steer && turn && !steering) throw new Error("the ACP adapter does not support steering");
     if (!text.trim() || Buffer.byteLength(text) > 128 * 1024 || text.includes("\0")) throw new Error("invalid prompt");
     const taskFile = file(project, id, "task.md");
     const task = readText(taskFile);
@@ -258,7 +262,7 @@ export function prompt(project, id, text, key = randomUUID(), view = tern.inspec
     if (!task.split("\n").includes(marker)) {
       writeAtomic(taskFile, `${task.trimEnd()}${task.includes("\n## Follow-ups\n") ? "" : "\n\n## Follow-ups"}\n\n${marker}\n\n${text.trim()}\n`, true);
     }
-    tern.queue(project, thread.launch, text, key, view);
+    tern.queue(project, thread.launch, text, key, view, { steer });
   });
 }
 
@@ -452,7 +456,7 @@ export function resolveThread(project, id, reason = "manual") {
     let thread = load(project, id);
     if (isOpen(thread)) {
       if (thread.directory) thread = sync(project, thread);
-      tern.close(project, thread.launch);
+      tern.close(project, thread.launch, { withAttachments: true });
       if (thread.directory) thread = sync(project, thread, true);
       thread = captureReport(project, thread);
       thread = save(project, thread, { status: "resolved", archived_at: now(), resolved_reason: reason });

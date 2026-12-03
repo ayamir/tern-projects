@@ -57,11 +57,19 @@ export function inspect(project) {
 }
 
 const launchMarker = (id) => `tp-launch-${id}`;
+const paneWords = (pane) => pane.args?.flatMap((arg) => arg.split(/[\s'"]+/)) ?? [];
+const tabContains = (tab, block) => tab.blocks?.some(({ id }) => id === block);
+const managedPane = (pane) => paneWords(pane).some((word) => /^(?:TP_LAUNCH=)?tp-launch-/.test(word));
+const tabsIn = (view) => view.sessions.flatMap(({ tabs }) => tabs ?? []);
+
+function tabFor(view, block) {
+  return tabsIn(view).find((tab) => tabContains(tab, block));
+}
 
 function matching(view, id) {
   const marker = launchMarker(id);
-  const panes = view.panes.filter((pane) => pane.args?.some((arg) =>
-    arg.split(/[\s'"]+/).some((part) => part === marker || part === `TP_LAUNCH=${marker}` || part.startsWith(`${marker}:`))));
+  const panes = view.panes.filter((pane) => paneWords(pane).some((part) =>
+    part === marker || part === `TP_LAUNCH=${marker}` || part.startsWith(`${marker}:`)));
   if (panes.length > 1 || panes.some((pane) => !Number.isSafeInteger(pane.pane) || pane.pane <= 0)) {
     throw new Error(`ambiguous Tern pane for ${marker}`);
   }
@@ -101,7 +109,8 @@ export function dispatch(project, existing, record, options) {
   if (existing) {
     const pane = matching(view, existing.id);
     if (pane) {
-      const found = { ...existing, confirmed: true, block: pane.pane };
+      const tab = existing.tab ?? (existing.confirmed ? undefined : tabFor(view, pane.pane)?.id);
+      const found = { ...existing, confirmed: true, block: pane.pane, tab };
       record(found);
       return found;
     }
@@ -141,8 +150,8 @@ export function dispatch(project, existing, record, options) {
   if (options.prompt) queuePrompt(location, options.prompt, "launch");
   const launch = { id, at: now(), confirmed: false, ui: "acp" };
   record(launch);
-  const confirm = (block) => {
-    const confirmed = { ...launch, confirmed: true, block };
+  const confirm = (block, tab) => {
+    const confirmed = { ...launch, confirmed: true, block, ...(Number.isSafeInteger(tab) && tab > 0 && { tab }) };
     record(confirmed);
     const label = options.title.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100);
     try { tern(project, ["rename", String(block), label]); } catch {}
@@ -155,19 +164,19 @@ export function dispatch(project, existing, record, options) {
       command, "acp", agent, ...(options.resume ? ["--resume", options.resume] : []),
     ]));
     if (!Number.isSafeInteger(result.block) || result.block <= 0) throw new Error("Tern did not return a block ID");
-    return confirm(result.block);
+    return confirm(result.block, result.tab);
   } catch (error) {
     view = inspect(project);
     const pane = matching(view, id);
     if (!pane) throw new Error(`launch ${id} could not be confirmed: ${error.message}`, { cause: error });
-    return confirm(pane.pane);
+    return confirm(pane.pane, tabFor(view, pane.pane)?.id);
   }
 }
 
-export function queue(project, launch, text, key = randomUUID(), view = inspect(project)) {
+export function queue(project, launch, text, key = randomUUID(), view = inspect(project), { steer = false } = {}) {
   const status = live(project, launch, view);
   if (!["starting", "idle", "working", "blocked"].includes(status.state)) throw new Error(`pane is ${status.state}; restart it before prompting`);
-  queuePrompt(panePath(project, launch.id), text, key);
+  queuePrompt(panePath(project, launch.id), text, key, { steer });
 }
 
 export function promptReceipt(location, key, { sentOnly = false } = {}) {
@@ -179,7 +188,7 @@ export function promptReceipt(location, key, { sentOnly = false } = {}) {
   return readJson(join(location, "sent", file));
 }
 
-export function queuePrompt(location, text, key) {
+export function queuePrompt(location, text, key, { steer = false } = {}) {
   const clean = text.trim();
   if (!clean || Buffer.byteLength(clean) > 128 * 1024 || clean.includes("\0")) throw new Error("prompt must be nonempty text under 128 KiB");
   const prior = promptReceipt(location, key);
@@ -187,18 +196,18 @@ export function queuePrompt(location, text, key) {
     if (prior.text !== clean) throw new Error("prompt request ID already has different text");
     return;
   }
-  writeJson(join(location, "queue", `${sha256(key)}.json`), { text: clean, at: Date.now() }, true);
+  writeJson(join(location, "queue", `${sha256(key)}.json`), { text: clean, at: Date.now(), ...(steer && { steer }) }, true);
 }
 
 export function claimPrompt(location, file) {
   renameSync(join(location, "queue", file), join(location, "sent", file));
 }
 
-export function nextPrompt(location) {
+export function nextPrompt(location, { steerOnly = false } = {}) {
   const queue = join(location, "queue");
   return promptFiles(queue)
     .map((file) => ({ file, ...readJson(join(queue, file), {}) }))
-    .filter((item) => item.text)
+    .filter((item) => item.text && (!steerOnly || item.steer))
     .sort((first, second) => Number(second.file === bootstrapFile) - Number(first.file === bootstrapFile)
       || first.at - second.at || first.file.localeCompare(second.file))[0];
 }
@@ -220,9 +229,46 @@ export function interruptTurn(location, turn) {
   writeJson(join(location, "interrupt.json"), { turn, at: now() });
 }
 
-export function close(project, launch) {
+function closeBlock(project, block) {
+  let failure;
+  try { tern(project, ["close", String(block)]); }
+  catch (error) { failure = error; }
+  const view = inspect(project);
+  if (tabFor(view, block) || view.panes.some((pane) => pane.pane === block)) {
+    throw failure ?? new Error(`Tern block ${block} is still open`);
+  }
+  return view;
+}
+
+function closeAttachments(project, launch, owner, layout, view) {
+  const title = readJson(panePath(project, launch.id, "launch.json"))?.title;
+  let tab = tabFor(layout, owner);
+  if (!owner && launch.tab && title) {
+    const names = sessionNames(project);
+    tab = view.sessions.filter((session) => names.includes(session.name)).flatMap(({ tabs }) => tabs ?? [])
+      .find((candidate) => candidate.id === launch.tab && candidate.name === title);
+  }
+  if (!tab) return view;
+  const peers = tab.blocks.filter(({ id }) => id !== owner);
+  const ownsTab = !peers.some(managedPane)
+    && (launch.tab === undefined ? title && tab.name === title : tab.id === launch.tab);
+  const attached = (pane) => pane.id !== owner && !managedPane(pane) && (ownsTab || (owner && pane.pip?.owner === owner));
+  const targets = peers.filter(attached)
+    .sort((first, second) => Number(Boolean(second.pip)) - Number(Boolean(first.pip)));
+  for (const { id } of targets) {
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Tern returned an invalid attachment block ID");
+    if (tabFor(view, id)?.id === tab.id) view = closeBlock(project, id);
+  }
+  if (tabsIn(view).find(({ id }) => id === tab.id)?.blocks.some(attached)) {
+    throw new Error(`Tern tab ${tab.id} still has attached blocks. Retry thread resolve.`);
+  }
+  return view;
+}
+
+export function close(project, launch, { withAttachments = false } = {}) {
   if (!launch) return;
-  const state = live(project, launch, inspect(project));
+  const before = inspect(project);
+  const state = live(project, launch, before);
   if (state.state === "uncertain") throw new Error("cannot close an unconfirmed launch");
   const location = panePath(project, launch.id);
   if (state.block && !state.ended && ["starting", "working", "blocked", "idle"].includes(state.state)) {
@@ -234,9 +280,14 @@ export function close(project, launch) {
       Atomics.wait(delay, 0, 0, 50);
     }
   }
-  const final = live(project, launch, inspect(project));
+  const view = inspect(project);
+  const final = live(project, launch, view);
   if (!final.ended && !(launch.ui === "acp" && stopped(location))) {
     throw new Error("Agent stop could not be confirmed; retry after it exits");
   }
-  if (final.block) tern(project, ["close", String(final.block)]);
+  if (withAttachments) {
+    const remaining = closeAttachments(project, launch, final.block ?? state.block, final.block ? view : before, view);
+    const primary = matching(remaining, launch.id);
+    if (primary) closeBlock(project, primary.pane);
+  } else if (final.block) tern(project, ["close", String(final.block)]);
 }

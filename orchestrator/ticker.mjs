@@ -181,7 +181,7 @@ function followReviewedPr(project, thread) {
 function followups(project, thread, view) {
   if (!thread.pr_followups?.length || tern.live(project, thread.launch, view).state !== "idle") return thread;
   for (const entry of thread.pr_followups) {
-    threads.prompt(project, thread.id, entry.text, entry.key, view);
+    threads.prompt(project, thread.id, entry.text, entry.key, { view });
     inbox.write(project, "routine", entry.name, "sent to thread", `${entry.name} queued a follow-up for ${thread.id}`, "", entry.key);
   }
   return threads.save(project, threads.load(project, thread.id), { pr_followups: [] });
