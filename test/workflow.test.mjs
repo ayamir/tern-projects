@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
 import { hashIds, pendingNudges, write as writeInbox } from "../orchestrator/inbox.mjs";
-import { dirIdentity, interruptTurn, queuePrompt } from "../orchestrator/tern.mjs";
+import { dirIdentity, interruptTurn, promptReceipt, queuePrompt } from "../orchestrator/tern.mjs";
 import { tick } from "../orchestrator/ticker.mjs";
 import { Project } from "../orchestrator/project.mjs";
 
@@ -34,6 +34,45 @@ async function eventually(check, timeout = 9000) {
   }
   assert.fail(`timed out waiting for ${check.name || check.toString()}`);
 }
+
+test("ACP records delivery of a queued prompt with an image attachment", async (context) => {
+  const cwd = realpathSync(mkdtempSync("/tmp/tp-acp-receipt-"));
+  const config = join(cwd, "launch.json");
+  const native = join(cwd, "tern");
+  for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
+  writeJson(config, {
+    id: "receipt", cwd, profile: "claude", identity: dirIdentity(cwd),
+    adapter: { command: process.execPath, args: [acpFixture, "claude"], env: {} },
+    tern: { command: "/usr/bin/true" },
+  });
+  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), config, "tp-launch-receipt"], {
+    cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "ignore", "inherit"],
+  });
+  context.after(async () => {
+    if (runner.exitCode === null && runner.signalCode === null) {
+      const exited = once(runner, "exit");
+      runner.stdin.end();
+      await exited;
+    }
+    rmSync(cwd, { force: true, recursive: true });
+  });
+  const request = (id, method, params) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+  const runtime = () => readJson(join(cwd, "runtime.json"));
+  request(1, "session/new", { cwd });
+  const sessionId = await eventually(() => runtime()?.state === "idle" && runtime().session);
+  const reminder = "[tp inbox] t-0045 completed\nRun tp context";
+  queuePrompt(cwd, reminder, "completion");
+  await eventually(() => runtime()?.state === "working");
+  request(2, "session/prompt", {
+    sessionId, prompt: [
+      { type: "text", text: reminder },
+      { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aBC0AAAAASUVORK5CYII=" },
+    ],
+  });
+  await eventually(() => existsSync(join(cwd, "prompts.jsonl")));
+  assert.equal(promptReceipt(cwd, "completion", { sentOnly: true })?.text, reminder);
+  await eventually(() => runtime()?.state === "idle");
+});
 
 test("project layout and canonical entry point have no daemon dependency", (context) => {
   const temp = realpathSync(mkdtempSync("/tmp/tp-layout-"));

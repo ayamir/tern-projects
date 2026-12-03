@@ -95,8 +95,7 @@ async function relay() {
       return JSON.stringify(message);
     }
     if (message.method === "session/prompt") {
-      const [first, ...rest] = message.params.prompt;
-      if (delivery && first?.type === "text" && first.text === delivery.text && !rest.length) {
+      if (delivery && message.params.prompt.some(({ type, text }) => type === "text" && text === delivery.text)) {
         claimPrompt(location, delivery.file);
         delivery = undefined;
       }
