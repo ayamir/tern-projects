@@ -445,16 +445,41 @@ exec ${quote(ternBinary)} "$@"
   const pending = "deliver after daemon restart";
   tp(["coordinator", "prompt", "demo", "--text", pending]);
   assert.equal(prompts(coordinator).includes(pending), false);
+  const interrupted = start("Interrupted worker", "interrupted");
+  const oldThreadSession = await eventually(() => runtime(interrupted)?.state === "idle" && runtime(interrupted).session);
+  const worktreeGit = (...args) => run("git", ["-C", interrupted.cwd, ...args], { env });
+  worktreeGit("checkout", "--detach", interrupted.base);
+  writeFileSync(join(interrupted.cwd, "start.txt"), "working changes\n");
+  tp(["thread", "prompt", "demo", interrupted.id, "--text", "wait for interrupt"]);
+  await eventually(() => runtime(interrupted)?.turn && prompts(interrupted).includes("wait for interrupt"));
+  const pendingThread = "continue thread after daemon restart";
+  tp(["thread", "prompt", "demo", interrupted.id, "--text", pendingThread]);
+  assert.equal(prompts(interrupted).includes(pendingThread), false);
   const stopped = once(daemon, "exit");
-  tern("daemon", "stop", "--socket", socket);
+  daemon.kill("SIGKILL");
   await stopped;
+  rmSync(socket, { force: true });
   await startDaemon();
-  assert.notEqual(tp(["open", "demo", "--no-ticker"]), switched);
+  const restored = JSON.parse(tp(["recover", "demo", "--json"]));
+  assert.deepEqual(restored.map(({ id, resumed }) => [id, resumed]), [["coordinator", true], [interrupted.id, true]]);
   const recovered = readJson(join(root, "demo", ".state", "coordinator.json"));
+  const recoveredThread = show(interrupted);
+  assert.notEqual(recovered.launch.block, coordinator.launch.block);
+  assert.notEqual(recoveredThread.launch.block, interrupted.launch.block);
   await eventually(() => runtime(recovered)?.state === "idle" && prompts(recovered).includes(pending));
   assert.equal(runtime(recovered).session, oldCoordinatorSession);
   assert.equal(recovered.profile, "claude");
   assert.equal(prompts(recovered).filter((text) => text === pending).length, 1);
+  await eventually(() => runtime(recoveredThread)?.state === "idle" && prompts(recoveredThread).includes(pendingThread));
+  assert.equal(runtime(recoveredThread).session, oldThreadSession);
+  assert.equal(prompts(recoveredThread).filter((text) => text === pendingThread).length, 1);
+  run("git", ["-C", interrupted.cwd, "symbolic-ref", "--quiet", "HEAD"], { env, fail: true });
+  assert.equal(worktreeGit("rev-parse", "HEAD"), interrupted.base);
+  assert.equal(readFileSync(join(interrupted.cwd, "start.txt"), "utf8"), "working changes\n");
+  const repeated = JSON.parse(tp(["recover", "demo", "--json"]));
+  assert.deepEqual(repeated.map(({ id, block, resumed }) => [id, block, resumed]), [
+    ["coordinator", recovered.launch.block, undefined], [interrupted.id, recoveredThread.launch.block, undefined],
+  ]);
 });
 
 test("Tern's built-in chat controls for Claude and Codex", {

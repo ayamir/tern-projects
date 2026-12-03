@@ -95,7 +95,9 @@ node bin/tp.mjs open billing --profile claude
 - **后台和 PR**　`tp open` 启动一份常驻 ticker。即使 Tern 窗口关闭，ticker 仍会同步报告、轮询 PR、处理 Inbox 和例行任务。自有 PR 根据 head 分支及仓库校验。被审 PR 通过 `--reviews URL` 或报告首段的 `Reviewed-PR:` 独立跟踪。`tp ticker tick <slug>` 可强制执行一轮。
 - **结案与回收**　Agent 退出、报告和 `library/` 归档后，TP 会尝试移除已核实的托管 Git worktree。分支及其提交保留。未提交改动、未跟踪和忽略文件随目录丢弃，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前于线程目录的 `cleanup.json` 写入 `{"keep":[{"path":".","why":"保留原因"}]}`。`thread show` 查看清理结果，`thread cleanup --dry-run` 预览，`thread cleanup` 重试。
 
-关闭 Tern 窗口时会话继续运行。完整重启 daemon 后，用 `tp open <slug>` 恢复协调员，用 `tp thread restart <slug> <id>` 恢复线程。TP 会恢复 Provider 会话及尚未提交的排队消息。`--fresh` 使用新对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
+关闭 Tern 窗口时会话继续运行。Tern 意外退出后，重新打开 Tern 并运行 `tp recover <slug>`，例如 `node bin/tp.mjs recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。
+
+恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
 
 ## 验证
 

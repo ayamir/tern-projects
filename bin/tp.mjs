@@ -28,6 +28,7 @@ const help = `TP (Tern Project)
 tp new <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
     [--coordinator-profile NAME] [--thread-profile NAME]
 tp open <slug> [--profile NAME] [--fresh] [--no-ticker]
+tp recover <slug> [--json]
 tp list [--json]
 tp context [<slug>] [--json]
 tp board <slug> [--json]
@@ -273,6 +274,15 @@ async function main() {
       if (!args["no-ticker"]) await ticker.start(root);
       const block = opened.status.block || opened.record.launch.block;
       console.log(`${project.slug} coordinator · Tern block ${block}`);
+      break;
+    }
+    case "recover": {
+      const results = await coordinator.recover(project);
+      if (args.json) nice(results);
+      else for (const { id, state, resumed, block, error } of results) {
+        console.log(`${id} · ${resumed ? "resumed · " : ""}${state}${block ? ` · Tern block ${block}` : ""}${error ? ` · ${error}` : ""}`);
+      }
+      if (results.some(({ error }) => error)) process.exitCode = 1;
       break;
     }
     case "context":

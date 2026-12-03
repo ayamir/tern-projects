@@ -1,4 +1,5 @@
 import { lstatSync, realpathSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
 import { prefix } from "./project.mjs";
 import { readText } from "./lib.mjs";
@@ -45,6 +46,58 @@ export function open(project, fresh = false, requested) {
     });
     return { record: { launch, profile }, status: tern.live(project, launch, tern.inspect(project)) };
   });
+}
+
+export async function recover(project) {
+  const results = project.lock(() => {
+    if (project.status !== "active") throw new Error("recovery needs an active project");
+    const view = tern.inspect(project);
+    const record = project.coordinator();
+    const targets = [
+      {
+        id: "coordinator", launch: record?.launch,
+        reopen: () => open(project, false, record.profile ?? "codex").record.launch,
+      },
+      ...threads.list(project).filter((thread) => threads.isOpen(thread) && thread.launch).map((thread) => ({
+        id: thread.id, launch: thread.launch, reopen: () => threads.restart(project, thread.id).launch,
+      })),
+    ];
+    return targets.map(({ id, launch, reopen }) => {
+      try {
+        const status = tern.live(project, launch, view);
+        if (!launch || active.includes(status.state)) return { id, state: status.state, block: status.block };
+        if (!status.ended) throw new Error(`could not confirm the previous agent exited (${status.state})`);
+        if (!status.session) throw new Error("previous agent has no saved session");
+        const next = reopen();
+        return { id, state: "starting", block: next.block, launch: next };
+      } catch (error) { return { id, state: "error", error: error.message }; }
+    });
+  });
+
+  let pending = results.filter(({ launch }) => launch);
+  const deadline = Date.now() + 15_000;
+  while (pending.length) {
+    let view;
+    try { view = tern.inspect(project); }
+    catch (error) {
+      for (const result of pending) Object.assign(result, { state: "error", error: error.message });
+      break;
+    }
+    for (const result of pending) {
+      try {
+        const { state, block, error } = tern.live(project, result.launch, view);
+        Object.assign(result, {
+          state, block,
+          resumed: active.includes(state) && state !== "starting" ? true : undefined,
+          error: error || (active.includes(state) ? undefined : `agent ${state} during recovery`),
+        });
+      } catch (error) { Object.assign(result, { state: "error", error: error.message }); }
+    }
+    pending = pending.filter(({ state }) => state === "starting");
+    if (!pending.length || Date.now() >= deadline) break;
+    await sleep(250);
+  }
+  return results.map(({ launch, ...result }) => result);
 }
 
 export function prompt(project, text) {
