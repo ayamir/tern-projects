@@ -296,25 +296,30 @@ test("dashboard scopes threads, activity and Inbox to one project and leaves Inb
   const project = Project.open(root, "sample");
   const pr = "https://github.com/fixtures/example/pull/1";
   writeJson(project.path("threads", "t-0001.json"), { id: "t-0001", title: "Open", profile: "research-gpt", status: "open", pr, pr_state: "OPEN" });
-  writeJson(project.path("threads", "t-0002.json"), { id: "t-0002", title: "Done", status: "resolved" });
+  writeJson(project.path("threads", "t-0002.json"), { id: "t-0002", title: "Done", status: "resolved", reviews: pr });
   const item = writeInbox(project, "report", "t-0001", "new report", "Review the report", "Report contents");
   const other = Project.open(root, "paused");
   writeJson(other.path("threads", "t-0001.json"), { id: "t-0001", title: "Other project", status: "open" });
   const otherItem = writeInbox(other, "report", "t-0001", "new report", "Other project's report", "Report contents");
   tp("activity", "note", "sample", "t-0001", "--text", "Sample conclusion");
+  tp("activity", "note", "sample", "t-0002", "--text", "Review conclusion");
   tp("activity", "note", "paused", "t-0001", "--text", "Other conclusion");
   const { projects } = JSON.parse(tp("dashboard", "--json"));
   assert.deepEqual(projects.map(({ slug }) => slug), ["broken", "paused", "sample"]);
   assert.match(projects[0].error, /no front matter/);
   assert.equal(projects[1].status, "paused");
   assert.deepEqual(projects[2].threads, [
-    { id: "t-0001", title: "Open", profile: "research-gpt", group: "waiting-on-you", state: "unstarted", pr: { url: pr, state: "OPEN" } },
+    { id: "t-0001", title: "Open", profile: "research-gpt", role: "researcher", group: "waiting-on-you", state: "unstarted", pr: { url: pr, state: "OPEN" } },
   ]);
   assert.deepEqual(projects[2].inbox, [{ id: item, summary: "Review the report" }]);
-  assert.deepEqual(projects[2].activity.map(({ latest }) => latest.text), ["Sample conclusion"]);
+  assert.deepEqual(projects[2].activity.map(({ id, role, latest }) => `${id} ${role} ${latest.text}`).sort(), [
+    "t-0001 researcher Sample conclusion", "t-0002 reviewer Review conclusion",
+  ]);
+  assert.equal(JSON.parse(tp("activity", "show", "sample", "t-0002")).role, "reviewer");
   assert.deepEqual(JSON.parse(tp("dashboard", "sample", "--json")).project, projects[2]);
   const scoped = JSON.parse(tp("dashboard", "paused", "--json")).project;
   assert.equal(scoped.threads[0].title, "Other project");
+  assert.equal(scoped.threads[0].role, "worker");
   assert.deepEqual(scoped.inbox, [{ id: otherItem, summary: "Other project's report" }]);
   assert.deepEqual(scoped.activity.map(({ latest }) => latest.text), ["Other conclusion"]);
   assert.equal(existsSync(project.path(".state", "inbox-seen.json")), false);

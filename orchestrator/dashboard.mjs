@@ -7,6 +7,7 @@ import { REPO, now, readText, sh, writeJson } from "./lib.mjs";
 import { listSlugs, Project } from "./project.mjs";
 import { validPrUrl } from "./pr.mjs";
 import { sessionNames } from "./tern.mjs";
+import { threadRole } from "./thread-role.mjs";
 import { isOpen } from "./threads.mjs";
 
 const plugin = "tp-dashboard";
@@ -23,7 +24,7 @@ function projectSnapshot(project) {
     coordinator: { state, profile, block },
     warning: data.ternError || data.coordinator.error || undefined,
     threads: data.threads.filter(isOpen).map((thread) => ({
-      id: thread.id, title: thread.title, profile: thread.profile,
+      id: thread.id, title: thread.title, profile: thread.profile, role: threadRole(thread),
       group: thread.group, state: thread.live.state, block: thread.live.block,
       progress: thread.progress && { percent: thread.progress.percent, activity: thread.progress.activity },
       error: thread.error || thread.live.error || thread.sync_error,

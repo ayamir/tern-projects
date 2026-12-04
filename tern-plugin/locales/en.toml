@@ -3,7 +3,6 @@ title = "TP Project Dashboard"
 
 [board]
 activity = "Project Activity"
-coordinator = "Coordinator"
 empty_inbox = "No pending messages"
 empty_threads = "No open threads"
 inbox = "Inbox"
@@ -50,9 +49,16 @@ weekly = "Weekly"
 conclusion = "Latest Conclusion"
 message = "Message"
 progress = "Progress"
+role = "Role"
 status = "Status"
 thread = "Thread"
 updated = "Updated"
+
+[role]
+coordinator = "Coordinator"
+researcher = "Researcher"
+reviewer = "Reviewer"
+worker = "Worker"
 
 [group]
 idle = "Idle"

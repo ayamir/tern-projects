@@ -12,6 +12,7 @@ import * as inbox from "./inbox.mjs";
 import * as activity from "./activity.mjs";
 import { worktreeDisposal } from "./git-disposal.cjs";
 import { lifecycleStdio } from "./lifecycle-lock.mjs";
+import { threadRole } from "./thread-role.mjs";
 
 const idPattern = /^t-\d{4,}$/;
 const pathExists = (path) => lstatSync(path, { throwIfNoEntry: false });
@@ -318,10 +319,9 @@ export function addNext(project, id, line) {
 function libraryArchivePath(project, thread) {
   const library = project.path("library");
   assertDirectory(library);
-  const role = thread.profile?.split("-", 1)[0];
-  const review = role === "reviewer" || thread.reviews || thread.reviewed_pr?.url
-    || reviewedPrLine(readText(homeReportPath(project, thread.id))).url;
-  const category = review ? "Review" : role === "research" ? "Research" : "Work";
+  const role = threadRole(thread);
+  const review = role === "reviewer" || reviewedPrLine(readText(homeReportPath(project, thread.id))).url;
+  const category = review ? "Review" : role === "researcher" ? "Research" : "Work";
   const directory = join(library, category);
   if (!pathExists(directory)) mkdirSync(directory);
   assertDirectory(directory);

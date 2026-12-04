@@ -140,6 +140,22 @@ function snapshot.update_repos(cwd, action, paths, done)
 	end, done)
 end
 
+local role_colors = { coordinator = "red", reviewer = "green", researcher = "purple", worker = "blue" }
+local badge_tones = { red = "error", green = "success", purple = "pending", blue = "accent" }
+
+function snapshot.role_color(role)
+	return role_colors[role] or role_colors.worker
+end
+
+function snapshot.role_badge(role)
+	role = role_colors[role] and role or "worker"
+	return {
+		text = translate("role." .. role),
+		tone = badge_tones[snapshot.role_color(role)],
+		role = "tp.thread.role",
+	}
+end
+
 function snapshot.pr_label(pr, locale)
 	local number = string.match(pr.url, "/(%d+)$")
 	local state = type(pr.state) == "string" and "pr." .. pr.state or "pr.pending"

@@ -3,7 +3,6 @@ title = "TP 项目看板"
 
 [board]
 activity = "项目动态"
-coordinator = "协调者"
 empty_inbox = "没有待处理消息"
 empty_threads = "没有未结案线程"
 inbox = "Inbox"
@@ -50,9 +49,16 @@ weekly = "每周"
 conclusion = "最新结论"
 message = "消息"
 progress = "进度"
+role = "角色"
 status = "状态"
 thread = "线程"
 updated = "更新时间"
+
+[role]
+coordinator = "协调者"
+researcher = "研究者"
+reviewer = "复审者"
+worker = "执行者"
 
 [group]
 idle = "空闲"

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { now, readJson, sha256, writeAtomic, writeJson } from "./lib.mjs";
+import { threadRole } from "./thread-role.mjs";
 
 const statePath = (project, id) => project.path("activity", `${id}.json`);
 const read = (project, id) => readJson(statePath(project, id), { entries: [], pinned: false });
@@ -46,7 +47,7 @@ function present(project, thread, record, history = false) {
   const latest = entries.find(({ kind }) => kind !== "question");
   const decision = entries.find(({ kind }) => kind === "question" || kind === "decision");
   return {
-    id: thread.id, title: thread.title, status: thread.status, pinned, focus,
+    id: thread.id, title: thread.title, role: threadRole(thread), status: thread.status, pinned, focus,
     updated: entries[0]?.at, count: entries.length,
     latest: latest && { kind: latest.kind, text: compact(latest.text, 220), at: latest.at },
     question: decision?.kind === "question" ? decision.text : undefined,

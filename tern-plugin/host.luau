@@ -146,14 +146,19 @@ end
 
 local function board_view(project, nodes)
 	local coordinator = project.coordinator
-	local coordinator_name = translate("board.coordinator")
-	local coordinator_label = coordinator.block
-		and ui.button(coordinator_name, { key = "coordinator", variant = "quiet", actions = { click = focus_action(coordinator.block) } })
-		or ui.text({ ui.span(coordinator_name, "strong") })
+	local coordinator_badge = snapshot.role_badge("coordinator")
+	coordinator_badge.key = "coordinator"
+	local coordinator_widget = "badge"
+	if coordinator.block then
+		coordinator_widget = "button"
+		coordinator_badge.variant = "quiet"
+		coordinator_badge.size = "sm"
+		coordinator_badge.actions = { click = focus_action(coordinator.block) }
+	end
 	local project_status = translate("state." .. project.status, { default = translate("state.unknown") })
 	table.insert(nodes, ui.row({
 		ui.badge(project_status, project.status == "active" and "success" or "muted"),
-		coordinator_label,
+		ui.node(coordinator_widget, coordinator_badge),
 		ui.text({ ui.span(state_label(coordinator.state) .. " · " .. coordinator.profile, "muted") }),
 	}))
 	if project.warning then
@@ -167,6 +172,7 @@ local function board_view(project, nodes)
 		totals[rank] = (totals[rank] or 0) + 1
 		table.insert(threads, { id = thread.id, rank = rank, cells = {
 			thread_cell(thread, thread.block),
+			{ badge = snapshot.role_badge(thread.role) },
 			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
 			session_cell(translate("board.session"), thread.block),
@@ -192,13 +198,16 @@ local function board_view(project, nodes)
 		return first.id > second.id
 	end)
 	table.insert(nodes, section(translate("board.threads"), #threads))
-	table.insert(nodes, ui.table({
+	local thread_table = ui.table({
 		{ id = "thread", head = translate("column.thread"), grow = 2, priority = 3 },
+		{ id = "role", head = translate("column.role"), priority = 3 },
 		{ id = "group", head = translate("column.status"), priority = 3 },
 		{ id = "progress", head = translate("column.progress"), grow = 1, priority = 1 },
 		{ id = "pr", head = "PR", priority = 2 },
 		{ id = "session", head = "", align = "end", priority = 3 },
-	}, threads, { empty = translate("board.empty_threads") }))
+	}, threads, { empty = translate("board.empty_threads") })
+	thread_table.p.role = "tp.thread.table"
+	table.insert(nodes, thread_table)
 	table.insert(nodes, section(translate("board.inbox"), #inbox))
 	table.insert(nodes, ui.table({
 		{ id = "summary", head = translate("column.message"), grow = 1, priority = 3 },

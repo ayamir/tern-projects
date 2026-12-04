@@ -41,6 +41,7 @@ local function list(state, nodes, thread_cell)
 			or card.pinned and ui.span(translate("activity.pinned"), "accent") or ""
 		table.insert(rows, { id = card.id, cells = {
 			thread_cell(card, blocks[card.id]),
+			{ badge = snapshot.role_badge(card.role) },
 			{ text = item.text ~= "" and item.text or card.focus or "—", title = item.text },
 			attention,
 			ui.span(snapshot.local_time(card.updated, { date = true, offset = false }), "muted"),
@@ -63,13 +64,16 @@ local function list(state, nodes, thread_cell)
 			}),
 		}))
 	end
-	table.insert(nodes, ui.table({
+	local thread_table = ui.table({
 		{ id = "thread", head = translate("column.thread"), grow = 2, priority = 3 },
+		{ id = "role", head = translate("column.role"), priority = 3 },
 		{ id = "update", head = translate("column.conclusion"), grow = 3, priority = 2 },
 		{ id = "attention", head = translate("activity.focus"), priority = 3 },
 		{ id = "time", head = translate("column.updated"), priority = 1, align = "end" },
 		{ id = "open", head = "", priority = 3, align = "end" },
-	}, rows, { empty = translate(query == "" and "activity.empty" or "activity.no_matches") }))
+	}, rows, { empty = translate(query == "" and "activity.empty" or "activity.no_matches") })
+	thread_table.p.role = "tp.thread.table"
+	table.insert(nodes, thread_table)
 end
 
 local function detail(selection, nodes)
@@ -95,7 +99,10 @@ local function detail(selection, nodes)
 	if card.status == "resolved" then
 		table.insert(heading, ui.span("   " .. translate("activity.resolved"), "muted"))
 	end
-	table.insert(nodes, ui.text(heading))
+	table.insert(nodes, ui.node("row", { align = "center", wrap = true }, {
+		ui.text(heading),
+		ui.node("badge", snapshot.role_badge(card.role)),
+	}))
 	if card.focus then
 		table.insert(nodes, ui.text({ ui.span(translate("activity.focus") .. "  ", "accent strong"), ui.span(card.focus) }))
 	end

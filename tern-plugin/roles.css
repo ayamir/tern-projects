@@ -1,0 +1,36 @@
+[data-surface="plugin.tp-dashboard.board"] :is(
+	[data-role="tp.thread.table"] .sf-tbl-c:nth-child(2) .sf-badge,
+	[data-role="tp.thread.role"]
+) {
+	gap: 5px;
+	color: var(--t1);
+
+	&[data-tone="error"] {
+		--tc: light-dark(#ff3b30, #ff453a);
+	}
+
+	&[data-tone="accent"] {
+		--tc: light-dark(#007aff, #0a84ff);
+	}
+
+	&[data-tone="success"] {
+		--tc: light-dark(#28b450, #30d158);
+	}
+
+	&[data-tone="pending"] {
+		--tc: light-dark(#af52de, #bf5af2);
+	}
+
+	&.sf-button:not(:hover, :active) {
+		background: rgb(from var(--tc) r g b/10%);
+	}
+
+	&::before {
+		content: "";
+		flex: none;
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: var(--tc);
+	}
+}

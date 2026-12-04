@@ -7,21 +7,13 @@ local color_priority = { red = 4, green = 3, purple = 2, blue = 1 }
 local thread_tabs = {}
 local opening_quick = false
 
-local function thread_color(thread)
-	local profile = (thread.profile or ""):match("^[^-]+")
-	if thread.reviewedPr or profile == "reviewer" then
-		return "green"
-	end
-	return profile == "research" and "purple" or "blue"
-end
-
 local function update_tabs(data, cx)
 	local titles, colors = {}, {}
 	for _, project in data.projects do
 		local coordinator = project.coordinator and project.coordinator.block
 		local coordinator_tab = coordinator and cx.session:tab_of(coordinator)
 		if coordinator_tab then
-			colors[coordinator_tab] = "red"
+			colors[coordinator_tab] = snapshot.role_color("coordinator")
 		end
 		for _, thread in project.threads do
 			if thread.block then
@@ -37,7 +29,7 @@ local function update_tabs(data, cx)
 				titles[thread.block] = table.concat(parts, " ")
 				local tab = cx.session:tab_of(thread.block)
 				if tab then
-					local color = thread_color(thread)
+					local color = snapshot.role_color(thread.role)
 					if color_priority[color] > (color_priority[colors[tab]] or 0) then
 						colors[tab] = color
 					end
