@@ -30,6 +30,7 @@ function projectSnapshot(project) {
       error: thread.error || thread.live.error || thread.sync_error,
       pr: pullRequest(thread.pr, thread.pr_state, thread.pr_review),
       reviewedPr: pullRequest(thread.reviewed_pr?.url || thread.reviews, thread.reviewed_pr?.state),
+      research: thread.research && { github: thread.research.github, lastChecked: thread.research.last_checked ?? thread.research.baseline },
     })),
     inbox: data.inbox.map(({ id, summary }) => ({ id, summary })),
     activity: data.activity,

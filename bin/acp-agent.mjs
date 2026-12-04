@@ -53,13 +53,16 @@ async function relay() {
   const dialogs = new Map();
   const exited = Promise.withResolvers();
   let session = config.resume, ready = false, ending = false, ended = false, error = "";
-  let startupMode;
+  let startupMode, resumeFailed;
   let initializeId, steering = false, delivery, deliveryError = "", killTimer, interval;
 
   function status() {
     const state = ended ? (error ? "error" : "exited") : dialogs.size ? "blocked"
       : prompts.size || delivery ? "working" : ready ? "idle" : "starting";
-    writeState({ state, session, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode, ended, error: error || deliveryError });
+    writeState({
+      state, session, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode,
+      ended, error: error || deliveryError, resume_failed: resumeFailed,
+    });
   }
 
   function confirmDelivery() {
@@ -112,7 +115,13 @@ async function relay() {
       startupMode = fullAccess ? antigravityFullAccess : options.find(({ id }) => id === "mode")?.currentValue;
       ready = true;
       error = "";
-    } else if (message.error) error = message.error.message ?? "Could not open ACP session";
+    } else if (message.error) {
+      error = message.error.message ?? "Could not open ACP session";
+      if (!ready && config.resume && config.recheckCommit) {
+        resumeFailed = true;
+        stop(error);
+      }
+    }
     status();
     return message;
   }
@@ -161,6 +170,11 @@ async function relay() {
     if (sessionMethods.has(message.method)) {
       if (realpathSync(message.params.cwd) !== config.cwd) throw new Error("ACP requested an unexpected working directory");
       if (!ready && config.resume && message.method === "session/new") {
+        if (config.recheckCommit) {
+          resumeFailed = true;
+          writeFrame(process.stdout, refuseSetup(message.id, "Tern ACP could not resume the original session"));
+          return false;
+        }
         throw new Error("Tern ACP could not resume the original session");
       }
       if (config.additionalDirectories?.length) {

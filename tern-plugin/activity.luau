@@ -98,6 +98,8 @@ local function detail(selection, nodes)
 	local heading = { ui.span(card.id .. "  " .. card.title, "title") }
 	if card.status == "resolved" then
 		table.insert(heading, ui.span("   " .. translate("activity.resolved"), "muted"))
+	elseif card.status == "deferred" then
+		table.insert(heading, ui.span("   " .. translate("group.deferred"), "muted"))
 	end
 	table.insert(nodes, ui.node("row", { align = "center", wrap = true }, {
 		ui.text(heading),
@@ -115,6 +117,9 @@ local function detail(selection, nodes)
 	for _, entry in card.entries do
 		local label = translate("activity.kind." .. entry.kind, { default = entry.kind })
 		local header = { ui.span(label, "strong"), ui.span("   " .. snapshot.local_time(entry.at, { date = true }), "muted") }
+		if entry.commit then
+			table.insert(header, ui.span("   " .. string.sub(entry.commit, 1, 10), "num muted"))
+		end
 		if entry.source then
 			table.insert(header, "   ")
 			table.insert(header, ui.link(translate("activity.source"), ui.path(entry.source).href))

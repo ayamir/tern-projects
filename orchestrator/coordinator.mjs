@@ -59,7 +59,7 @@ export async function recover(project) {
         id: "coordinator", launch: record?.launch,
         reopen: () => open(project, false, record.profile ?? "codex").record.launch,
       },
-      ...threads.list(project).filter((thread) => threads.isOpen(thread) && thread.launch).map((thread) => ({
+      ...threads.list(project).filter((thread) => threads.isOpen(thread) && !threads.isDeferred(thread) && thread.launch).map((thread) => ({
         id: thread.id, launch: thread.launch, reopen: () => threads.restart(project, thread.id).launch,
       })),
     ];
@@ -169,6 +169,10 @@ export function renderBoard(data, details = false) {
       const progress = thread.progress ? ` · ${thread.progress.percent}% ${thread.progress.activity}` : "";
       const pr = thread.pr ? ` · PR ${thread.pr_state}: ${thread.pr}` : "";
       lines.push(`- ${thread.id} ${thread.title} · ${thread.profile ?? "codex"} · ${thread.live.state}${locator}${progress}${pr}`);
+      if (threads.isDeferred(thread)) {
+        const { github, baseline, last_checked } = thread.research;
+        lines.push(`  GitHub: ${github} · Last checked: ${last_checked ?? baseline}`);
+      }
       if (thread.error || thread.live.error || thread.sync_error) lines.push(`  ${thread.error || thread.live.error || thread.sync_error}`);
       if (thread.cleanup?.blocked || thread.cleanup?.error) lines.push(`  Cleanup: ${thread.cleanup.blocked || thread.cleanup.error}`);
       for (const [index, next] of thread.next.entries()) lines.push(`  ${index + 1}. ${next}`);

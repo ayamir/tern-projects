@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
 import { listSlugs, prefix, Project, repoPath } from "./project.mjs";
@@ -20,6 +21,7 @@ const file = (project, id, extension) => project.path("threads", `${id}.${extens
 const scratchPath = (project, id) => project.agentPath("scratch", "threads", id);
 export const homeReportPath = (project, id) => file(project, id, "md");
 export const isOpen = (thread) => thread.status !== "resolved";
+export const isDeferred = (thread) => thread.status === "deferred";
 const liveStates = ["starting", "working", "blocked", "idle"];
 
 export function list(project) {
@@ -110,11 +112,17 @@ export function writeBrief(project, thread, restart = false) {
   }
   const brief = join(thread.thread_dir, "brief.md");
   const report = join(thread.thread_dir, "report.md");
-  const task = readText(file(project, thread.id, "task.md")).trim();
+  const task = thread.recheck ? [
+    `Verify the reported behavior at project commit \`${thread.recheck.commit}\`. Use the submodule revisions recorded by that commit if the reproduction depends on them.`,
+    `GitHub research record: ${thread.research.github}`,
+    `Originally reproduced at \`${thread.research.baseline}\`. Read the existing report for prior results.`,
+    "In this round's report, record the tested commit, what you ran, the evidence, and whether the problem is fixed, still reproducible, or inconclusive. Keep this round focused on verification.",
+    `### Reproduction\n\n${thread.research.reproduction}`,
+  ].join("\n\n") : readText(file(project, thread.id, "task.md")).trim();
   writeAtomic(brief, [
     `# ${project.displayName()} · ${thread.id}`,
     `## Task\n\n${task}`,
-    ...(restart ? ["Read the existing report and inspect the branch before continuing."] : []),
+    ...(restart && !thread.recheck ? ["Read the existing report and inspect the branch before continuing."] : []),
     [
       "## Thread workspace",
       "",
@@ -142,6 +150,7 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
     title: thread.id,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
     cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: agent, program,
+    recheckCommit: thread.recheck?.commit,
     additionalDirectories: [thread.thread_dir, scratchPath(project, thread.id)].filter((directory) => directory !== thread.cwd),
   });
   return save(project, thread, { status: "open", error: "" });
@@ -181,13 +190,14 @@ export function start(project, options) {
     if (thread && ((thread.profile ?? "codex") !== profile || (thread.fingerprint && thread.fingerprint !== fingerprint))) {
       throw new Error(`request ID already belongs to ${thread.id} with different inputs`);
     }
-    if (thread?.launch?.confirmed || thread?.status === "resolved") return thread;
+    if (thread?.launch?.confirmed || thread?.status === "resolved" || (thread && isDeferred(thread))) return thread;
     requireAllowedProfile(settings, "thread", profile);
     const agentSettings = thread?.agent_settings ?? profileSettings(profiles, profile);
     const program = thread?.launch ? undefined : agentExecutable(agentSettings.agent);
     const view = tern.inspect(project);
     if (!thread) {
       const running = threads.filter(isOpen).filter((item) => {
+        if (isDeferred(item)) return false;
         const state = tern.live(project, item.launch, view).state;
         return ["starting", "working", "blocked", "uncertain"].includes(state) || item.status === "starting";
       });
@@ -219,6 +229,7 @@ export function start(project, options) {
 export function restart(project, id, fresh) {
   return project.lock(() => {
     const thread = load(project, id);
+    if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
     if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
     const view = tern.inspect(project);
     const status = tern.live(project, thread.launch, view);
@@ -228,29 +239,117 @@ export function restart(project, id, fresh) {
     if (liveStates.includes(status.state) && !migrate) return thread;
     if (status.state === "uncertain") throw new Error("original launch is unconfirmed; verify its pane before retrying");
     if (thread.launch && !status.ended && !migrate) throw new Error("could not confirm the previous agent stopped");
+    return reopenPane(project, thread, status, fresh);
+  });
+}
+
+function reopenPane(project, thread, status, fresh, newRound = false) {
+  let launching = false;
+  try {
     const profile = thread.profile ?? "codex";
     const { settings, profiles } = project.read();
     requireAllowedProfile(settings, "thread", profile);
-    const stored = fresh && profiles.has(profile) ? undefined : thread.agent_settings;
+    const stored = fresh && !thread.recheck && profiles.has(profile) ? undefined : thread.agent_settings;
     const agentSettings = stored ?? profileSettings(profiles, profile);
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
     if (status.block) tern.close(project, thread.launch);
-    try {
-      return startPane(project, prepare(project, thread), {
-        program, agentSettings, restart: true, resume: fresh ? undefined : status.session, previous: fresh ? undefined : thread.launch,
-      });
+    launching = true;
+    return startPane(project, prepare(project, thread), {
+      program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
+      previous: fresh || newRound ? undefined : thread.launch,
+    });
+  } catch (error) {
+    if (newRound || launching) {
+      save(project, load(project, thread.id), { status: "failed", error: error.message });
     }
-    catch (error) {
-      save(project, load(project, id), { status: "failed", error: error.message });
+    throw error;
+  }
+}
+
+export function defer(project, id, { github, base, reproduction } = {}) {
+  return project.lock(() => {
+    let thread = load(project, id);
+    if (!isOpen(thread) || !thread.repo || thread.kind === "tab") throw new Error("defer needs an open thread with a Git worktree or checkout");
+    const prior = thread.research ?? {};
+    const link = github?.trim() ?? prior.github;
+    if (!link || !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+(?:[/?#]\S*)?$/i.test(link)) {
+      throw new Error("defer requires a GitHub repository, issue, or document URL via --github");
+    }
+    const steps = reproduction?.trim() ?? prior.reproduction;
+    if (!steps) throw new Error("defer requires reproduction steps via --text or --text-file");
+    if (Buffer.byteLength(steps) > 32 * 1024 || steps.includes("\0")) throw new Error("invalid reproduction steps");
+    const baseline = base === undefined && prior.baseline ? prior.baseline : worktree.gitBaseline(host, thread.cwd, base ?? "HEAD");
+    thread = sync(project, thread);
+    if (!readText(homeReportPath(project, id)).trim()) throw new Error("write the research report before deferring the thread");
+    thread = save(project, thread, { status: "deferred", research: { ...prior, github: link, baseline, reproduction: steps } });
+    try {
+      tern.close(project, thread.launch, { withAttachments: true });
+      thread = captureReport(project, sync(project, thread));
+      const result = save(project, thread, { recheck: undefined, acked_report_hash: thread.report_hash, error: "", sync_error: "" });
+      const completions = inbox.unhandled(project).filter((item) => item.kind === "thread-completion" && item.subject === id);
+      inbox.done(project, completions.map((item) => item.id));
+      return result;
+    } catch (error) {
+      save(project, load(project, id), { error: error.message });
       throw error;
     }
   });
 }
 
+function checkoutRecheck(thread, commit) {
+  verify(thread);
+  const head = worktree.gitBaseline(host, thread.cwd, "HEAD");
+  if (git(thread.cwd, "--no-replace-objects", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")) {
+    throw new Error("recheck needs a clean checkout; preserve local work before retrying");
+  }
+  if (head === commit) return;
+  if (!thread.working_copy) throw new Error("move the shared checkout to the requested commit before rechecking");
+  if (!git(thread.cwd, "--no-replace-objects", "for-each-ref", "--count=1", "--format=%(refname)", "--contains", head)) {
+    throw new Error("preserve the current detached commit on a Git ref before rechecking");
+  }
+  git(thread.cwd, "--no-replace-objects", "switch", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", commit);
+}
+
+export async function recheck(project, id, ref, fresh) {
+  const attempt = project.lock(() => {
+    let thread = load(project, id);
+    if (!isOpen(thread) || !thread.research || project.status !== "active") throw new Error("recheck needs a deferred thread in an active project");
+    const commit = worktree.gitBaseline(host, thread.repo, ref);
+    const status = tern.live(project, thread.launch, tern.inspect(project));
+    if (!isDeferred(thread) && thread.recheck?.commit === commit && !fresh && liveStates.includes(status.state)) return { thread };
+    if (!isDeferred(thread) && !(thread.recheck?.commit === commit && status.ended && (fresh || ["failed", "starting"].includes(thread.status)))) {
+      throw new Error("defer the thread before starting another recheck");
+    }
+    if (thread.launch && !status.ended) throw new Error("could not confirm the previous agent stopped; retry thread defer");
+    thread = captureReport(project, sync(project, thread));
+    checkoutRecheck(thread, commit);
+    writeJson(join(metadata(thread), "progress.json"), { percent: 0, activity: "Rechecking", at: now() });
+    thread = save(project, thread, { status: "starting", recheck: { commit }, acked_report_hash: thread.report_hash });
+    return { thread: reopenPane(project, thread, status, fresh, true), resuming: !fresh && Boolean(status.session) };
+  });
+  if (!attempt.resuming) return attempt.thread;
+  const deadline = Date.now() + 15_000;
+  const runtimePath = tern.panePath(project, attempt.thread.launch.id, "runtime.json");
+  while (Date.now() < deadline) {
+    const runtime = readJson(runtimePath);
+    if (runtime?.ended && runtime.resume_failed) {
+      return project.lock(() => {
+        const current = load(project, id);
+        return current.status === "open" && current.launch?.id === attempt.thread.launch.id
+          ? restart(project, id, true) : current;
+      });
+    }
+    if (runtime?.ended || ["idle", "working", "blocked"].includes(runtime?.state)) break;
+    await sleep(100);
+  }
+  return attempt.thread;
+}
+
 export function prompt(project, id, text, key = randomUUID(), { view = tern.inspect(project), steer = false } = {}) {
   return project.lock(() => {
     const thread = load(project, id);
+    if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
     if (!isOpen(thread)) throw new Error("thread is resolved");
     const { state, turn, steering } = tern.live(project, thread.launch, view);
     if (!liveStates.includes(state)) throw new Error(`pane is ${state}; restart the thread`);
@@ -278,10 +377,12 @@ export function progress(project, id, percent, activity) {
 }
 
 export const GROUPS = {
-  "waiting-on-you": "Waiting on you", "ready-for-review": "Ready for review", landing: "Landing", working: "Working", idle: "Idle", resolved: "Resolved",
+  "waiting-on-you": "Waiting on you", "ready-for-review": "Ready for review", landing: "Landing", working: "Working", idle: "Idle",
+  deferred: "Deferred", resolved: "Resolved",
 };
 
 export function row(project, thread, view) {
+  if (isDeferred(thread)) return { ...thread, live: { state: "deferred" }, group: "deferred", next: [] };
   const live = thread.status === "resolved" ? { state: "resolved" } : tern.live(project, thread.launch, view);
   let progress;
   try { if (thread.directory && isOpen(thread)) progress = readJson(join(metadata(thread), "progress.json")); } catch {}
@@ -395,8 +496,12 @@ export function captureReport(project, thread) {
   if (!thread.report_hash || thread.activity_report_hash === thread.report_hash) return thread;
   const text = readText(homeReportPath(project, thread.id));
   if (!text || sha256(text) !== thread.report_hash) return thread;
-  activity.capture(project, thread.id, thread.report_hash, text, thread.last_report_change || thread.archived_at);
-  return save(project, thread, { activity_report_hash: thread.report_hash });
+  const commit = thread.recheck?.commit ?? thread.research?.last_checked ?? thread.research?.baseline;
+  activity.capture(project, thread.id, thread.report_hash, text, thread.last_report_change || thread.archived_at, commit);
+  return save(project, thread, {
+    activity_report_hash: thread.report_hash,
+    ...(commit && { research: { ...thread.research, last_checked: commit } }),
+  });
 }
 
 function cleanupDependencies(project, thread) {

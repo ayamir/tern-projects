@@ -615,6 +615,7 @@ test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and reso
   const codexAcp = join(temp, "codex-acp-fixture"), claudeAcp = join(temp, "claude-acp-fixture");
   const shim = join(temp, "tern-shim"), dropReply = join(temp, "drop-reply"), outage = join(temp, "outage");
   const keepBlock = join(temp, "keep-block");
+  const expiredSession = join(temp, "expire-session");
   const ternBinary = run("/usr/bin/which", ["tern"]);
   const repo = join(temp, "repo with ' spaces");
   mkdirSync(config);
@@ -622,7 +623,7 @@ test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and reso
   writeFileSync(codex, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   writeFileSync(claude, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(legacyFixture)} "$@"\n`, { mode: 0o700 });
   for (const [profile, program] of [["codex", codexAcp], ["claude", claudeAcp]]) {
-    writeFileSync(program, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(acpFixture)} ${profile} --auto-complete\n`, { mode: 0o700 });
+    writeFileSync(program, `#!/bin/sh\nexport TP_FIXTURE_EXPIRED_SESSION=${quote(expiredSession)}\nexec ${quote(process.execPath)} ${quote(acpFixture)} ${profile} --auto-complete\n`, { mode: 0o700 });
   }
   writeFileSync(gh, `#!/bin/sh
 case "$*" in
@@ -1090,6 +1091,68 @@ exec ${quote(ternBinary)} "$@"
   const archive = project.path("library", "Work", standalone.id);
   assert.equal(readFileSync(join(archive, "result.txt"), "utf8"), "fixture output\n");
   assert.equal(existsSync(join(archive, "working.log")), false);
+
+  await context.test("deferred research preserves the thread and checks the requested commit", async () => {
+    const research = start("Upstream research", "upstream-research");
+    const session = await eventually(() => runtime(research)?.state === "idle" && runtime(research).session);
+    const report = join(research.thread_dir, "report.md");
+    const github = "https://github.com/fixtures/example/issues/42";
+    writeFileSync(report, "## Report\n\nThe problem reproduces on the original release.\n");
+    tp(["thread", "defer", "demo", research.id, "--github", github, "--base", research.base, "--text", "Run the fixture reproduction"]);
+    const deferred = show(research);
+    assert.equal(deferred.group, "deferred");
+    assert.equal(deferred.live.block, undefined);
+    assert.ok(!paneInventory().panes.some(({ pane: block }) => block === research.launch.block));
+    assert.ok(existsSync(research.cwd));
+    assert.match(tp(["thread", "restart", "demo", research.id], undefined, true), /use thread recheck/);
+    assert.ok(!JSON.parse(tp(["recover", "demo", "--json"])).some(({ id }) => id === research.id));
+    tp(["ticker", "tick", "demo"]);
+    const summary = JSON.parse(tp(["dashboard", "demo", "--json"])).project.threads.find(({ id }) => id === research.id);
+    assert.equal(summary.group, "deferred");
+    assert.deepEqual(summary.research, { github, lastChecked: research.base });
+
+    const repoGit = (...args) => run("git", ["-C", repo, ...args], { env });
+    const researchGit = (...args) => run("git", ["-C", research.cwd, ...args], { env });
+    repoGit("commit", "--allow-empty", "-m", "Bump the upstream fixture");
+    const bumped = repoGit("rev-parse", "HEAD");
+    const recheck = ["thread", "recheck", "demo", research.id, "--ref", bumped, "--json"];
+    const localFile = join(research.cwd, "local-research.txt");
+    writeFileSync(localFile, "preserve local work\n");
+    assert.match(tp(recheck, undefined, true), /clean checkout/);
+    assert.equal(readFileSync(localFile, "utf8"), "preserve local work\n");
+    assert.equal(researchGit("rev-parse", "HEAD"), research.base);
+    rmSync(localFile);
+    const resumed = JSON.parse(tp(recheck));
+    assert.equal(resumed.id, research.id);
+    assert.equal(resumed.cwd, research.cwd);
+    assert.equal(researchGit("rev-parse", "HEAD"), bumped);
+    assert.equal(researchGit("rev-parse", research.branch), research.base);
+    await eventually(() => runtime(resumed)?.state === "idle" && prompts(resumed).length === 1);
+    assert.equal(runtime(resumed).session, session);
+    assert.equal(JSON.parse(tp(recheck)).launch.id, resumed.launch.id);
+    const recheckBrief = readFileSync(join(research.thread_dir, "brief.md"), "utf8");
+    for (const value of [github, bumped, "Run the fixture reproduction"]) assert.ok(recheckBrief.includes(value));
+
+    writeFileSync(report, `## Report\n\nStill reproducible at ${bumped}.\n`);
+    tp(["thread", "defer", "demo", research.id]);
+    const history = JSON.parse(tp(["activity", "show", "demo", research.id]));
+    assert.ok(history.entries.some((entry) => entry.commit === bumped && entry.text.includes("Still reproducible")));
+    assert.equal(show(research).research.last_checked, bumped);
+
+    repoGit("commit", "--allow-empty", "-m", "Bump the upstream fixture again");
+    const nextCommit = repoGit("rev-parse", "HEAD");
+    writeFileSync(expiredSession, "");
+    const fresh = JSON.parse(tp(["thread", "recheck", "demo", research.id, "--ref", nextCommit, "--json"]));
+    rmSync(expiredSession);
+    assert.equal(readJson(paneState(fresh, "launch.json")).resume, undefined);
+    await eventually(() => runtime(fresh)?.state === "idle" && prompts(fresh).length === 1);
+    assert.equal(fresh.id, research.id);
+    assert.notEqual(runtime(fresh).session, session);
+    assert.equal(researchGit("rev-parse", "HEAD"), nextCommit);
+    const resolved = JSON.parse(tp(["thread", "resolve", "demo", research.id, "--json"]));
+    assert.equal(resolved.status, "resolved");
+    assert.equal(resolved.cleanup.gone, true);
+  });
 });
 
 test("Tern's built-in chat controls for Claude and Codex", {

@@ -239,7 +239,7 @@ function updateThread(project, thread, view, { pollPrs, settings, at, started, a
   }
   const requested = thread.pr_followups?.length;
   if (view && active) thread = followups(project, thread, view);
-  if (!view || thread.pr_unknown || states.has(state) || row.group === "waiting-on-you" || requested || thread.status !== "open") return;
+  if (!view || thread.pr_unknown || states.has(state) || row.group === "waiting-on-you" || requested || thread.status !== "open" || thread.research) return;
   const ownMerged = thread.pr_state === "MERGED";
   const reviewedMerged = thread.reviewed_pr?.state === "MERGED" && (!thread.pr || ownMerged);
   const mergedAt = ownMerged ? thread.merged_at : reviewedMerged ? thread.reviewed_pr.merged_at : "";
@@ -281,6 +281,7 @@ export function tick(project, { forcePr = false, at = Date.now(), started = new 
     }
     for (const thread of threads.list(project)) {
       try {
+        if (threads.isDeferred(thread)) continue;
         if (threads.isOpen(thread)) updateThread(project, thread, view, { pollPrs, settings, at, started, active });
         else {
           threads.captureReport(project, thread);

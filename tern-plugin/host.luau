@@ -13,6 +13,7 @@ local groups = {
 	{ id = "landing", tone = "success" },
 	{ id = "working", tone = "info" },
 	{ id = "idle", tone = "muted" },
+	{ id = "deferred", tone = "muted" },
 }
 local group_order = {}
 for index, group in groups do
@@ -135,6 +136,13 @@ local function thread_progress(thread)
 	if thread.error then
 		return { text = ui.span(detail, "error"), title = detail }
 	end
+	if thread.state == "deferred" and thread.research then
+		local commit = thread.research.lastChecked
+		return {
+			text = { ui.span(translate("board.last_checked") .. "  ", "muted"), ui.span(string.sub(commit, 1, 10), "num") },
+			title = commit,
+		}
+	end
 	if type(percent) == "number" then
 		return {
 			text = { ui.span(tostring(percent) .. "%", "num"), ui.span("  " .. (detail or ""), "muted") },
@@ -175,7 +183,8 @@ local function board_view(project, nodes)
 			{ badge = snapshot.role_badge(thread.role) },
 			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
-			session_cell(translate("board.session"), thread.block),
+			thread.block and session_cell(translate("board.session"), thread.block)
+				or thread.research and { ui.link("GitHub", thread.research.github) } or "",
 		} })
 	end
 	for _, item in project.inbox do

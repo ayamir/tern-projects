@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -66,6 +66,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta });
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     assert.equal(params.cwd, process.cwd());
+    const expiredSession = process.env.TP_FIXTURE_EXPIRED_SESSION;
+    if (params.sessionId && expiredSession && existsSync(expiredSession)) {
+      emit({ id, error: { code: -32602, message: "Fixture session expired" } });
+      return;
+    }
     const { additionalDirectories } = JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
     if (additionalDirectories) assert.deepEqual(params.additionalDirectories, additionalDirectories);
     if (profile === "claude") {

@@ -72,13 +72,13 @@ export const detail = (project, thread) => present(project, thread, read(project
 
 const reportPath = (project, id, hash) => project.path("activity", id, `${hash}.md`);
 
-export function capture(project, id, hash, text, at = now()) {
+export function capture(project, id, hash, text, at = now(), commit) {
   return project.lock(() => {
     const record = read(project, id);
     if (record.entries.some((entry) => entry.id === hash)) return;
     mkdirSync(project.path("activity", id), { recursive: true });
     writeAtomic(reportPath(project, id, hash), text, true);
-    const entry = { id: hash, kind: "report", text: reportExcerpt(text), at };
+    const entry = { id: hash, kind: "report", text: reportExcerpt(text), at, commit };
     const entries = [entry, ...record.entries].sort((first, second) => second.at.localeCompare(first.at));
     save(project, id, { ...record, entries });
   });

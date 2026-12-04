@@ -21,6 +21,7 @@ const text = { type: "string" }, flag = { type: "boolean" };
 const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
+  github: text, ref: text,
   reviews: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
 };
@@ -45,6 +46,8 @@ tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile NAME] [--from-task TITLE] [--reviews URL] [--request-id ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
+tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
+tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run]
 tp thread prompt <slug> <id> --text TEXT
 tp thread next <slug> <id> [--add TEXT | --line N]
@@ -76,7 +79,7 @@ const message = (args) => args["text-file"] ? contents(args["text-file"]) : requ
 
 function showThread(thread, json) {
   if (json) nice(thread);
-  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${thread.launch?.block ? ` · Tern block ${thread.launch.block}` : ""}\n${thread.cwd}`);
+  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && thread.launch?.block ? ` · Tern block ${thread.launch.block}` : ""}\n${thread.cwd}`);
 }
 
 function threadCommand(project, action, id, args) {
@@ -104,6 +107,7 @@ function threadCommand(project, action, id, args) {
       else {
         showThread(row, false);
         console.log(`${threads.GROUPS[row.group]} · ${row.live.state}`);
+        if (row.research) console.log(`GitHub: ${row.research.github}\nLast checked: ${row.research.last_checked ?? row.research.baseline}`);
         if (row.live.error || row.error) console.log(row.live.error || row.error);
         if (row.pr) console.log(`${row.pr_state}: ${row.pr}`);
         if (row.cleanup) nice(row.cleanup);
@@ -121,6 +125,14 @@ function threadCommand(project, action, id, args) {
       console.log(`${id} interrupt requested`);
       break;
     case "restart": showThread(threads.restart(project, id, args.fresh), args.json); break;
+    case "defer":
+      showThread(threads.defer(project, id, {
+        github: args.github, base: args.base,
+        reproduction: args["text-file"] ? contents(args["text-file"]) : args.text,
+      }), args.json);
+      break;
+    case "recheck":
+      return threads.recheck(project, id, requireOne(args.ref, "--ref"), args.fresh).then((result) => showThread(result, args.json));
     case "ack":
       project.lock(() => {
         const current = threads.load(project, id);

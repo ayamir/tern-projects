@@ -108,6 +108,20 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 - **结案与回收**　Agent 退出、报告和 `library/` 归档后，TP 会尝试移除已核实的托管 Git worktree。分支及其提交保留。未提交改动、未跟踪和忽略文件随目录丢弃，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前按简报给出的路径写入 `cleanup.json`，内容为 `{"keep":[{"path":".","why":"保留原因"}]}`。`thread show` 查看清理结果，`thread cleanup --dry-run` 预览，`thread cleanup` 重试。
 - **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。复审线程（`reviewer`、`reviewer-*` 或关联了被审 PR）归入 `Review`，`research` 和 `research-*` 档位归入 `Research`，其余归入 `Work`。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
 
+### 研究线程待复查
+
+暂时不修的问题可以在 GitHub 保持开放。研究报告写完后，用 `thread defer` 关闭 Tern 窗格并保留线程编号、报告和 Worktree。首次暂挂提供 GitHub 链接和复现步骤。`--base` 记录已知会复现的提交，省略时使用当前 `HEAD`。看板显示待复查、最近验证的提交和 GitHub 链接。
+
+```sh
+tp thread defer chipos-fullstack t-0001 --github https://github.com/org/repo/issues/123 \
+  --base AFFECTED_COMMIT --text-file reproduction.md
+tp thread recheck chipos-fullstack t-0001 --ref BUMP_COMMIT
+```
+
+`--ref` 指向项目实际引入新版上游的提交。复查会在干净的托管 Worktree 中检出该提交，并保留原分支。使用共享 checkout 的线程需要先切到该提交。TP 优先恢复原 Agent 会话，也可以用 `--fresh` 从原报告和 GitHub 记录开始新的对话。项目动态保留每轮报告及对应的提交。仍复现或暂时无法确认时，再运行 `thread defer <slug> <id>`。
+
+Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协调者确认后显式结案。
+
 关闭 Tern 窗口时会话继续运行。Tern 意外退出后，重新打开 Tern 并运行 `tp recover <slug>`，例如 `node bin/tp.mjs recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。
 
 恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。

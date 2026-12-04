@@ -23,12 +23,17 @@ export function verifyLaunch(config) {
   }
   if (config.workingCopy) {
     gitCopy.verify(host, config.workingCopy);
-    const branch = host.shell("git symbolic-ref --quiet HEAD", config.cwd, undefined, 5000);
-    if (branch.code === 1 && config.resume) {
-      git(config.cwd, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}");
-    } else if (!branch.ok || branch.stdout.trimEnd() !== `refs/heads/${config.workingCopy.branch}`) {
-      throw new Error("worktree branch changed");
+    if (!config.recheckCommit) {
+      const branch = host.shell("git symbolic-ref --quiet HEAD", config.cwd, undefined, 5000);
+      if (branch.code === 1 && config.resume) {
+        git(config.cwd, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}");
+      } else if (!branch.ok || branch.stdout.trimEnd() !== `refs/heads/${config.workingCopy.branch}`) {
+        throw new Error("worktree branch changed");
+      }
     }
+  }
+  if (config.recheckCommit && gitCopy.gitBaseline(host, config.cwd, "HEAD") !== config.recheckCommit) {
+    throw new Error(`working directory is no longer at recheck commit ${config.recheckCommit}`);
   }
   if (config.brief && (!lstatSync(config.brief).isFile() || realpathSync(config.brief) !== config.brief)) {
     throw new Error("thread brief is missing or replaced");
