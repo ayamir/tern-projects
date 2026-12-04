@@ -19,7 +19,7 @@ Orchestrator 档位使用 `gemini-pro-orchestrator`。该模型在会话内安�
 ## 会话和验证
 
 - TP 新建、恢复会话后按顺序应用并核对模型、档位指定的思考等级和权限。恢复时复用原会话 ID，并重设模型，因为 `agy` 可能为恢复后的会话选用账户默认模型。ChipOS 的五个档位都使用 `full-access`，由 `agy acp --dangerously-skip-permissions` 自动批准工具请求，会话权限选项设为 `default`。 [TP 的 ACP 转发](../bin/acp-agent.mjs#L35) · [Google ACP 权限](https://antigravity.google/docs/ide/extensions/acp/#permissions)
-- TP 给工作中线程发 Steer 时，在同一 ACP 会话里追加 `session/prompt`。原轮已经结束时，由 Tern 接手普通消息投递。提供方拒绝时保留未送达记录。 [TP 的 ACP 转发](../bin/acp-agent.mjs#L170)
+- TP 给工作中线程发 Steer 时，在同一 ACP 会话里追加 `session/prompt`。Antigravity 会在接管时结束前一个 ACP 请求。TP 此时确认引导已送达，并让 Tern 继续追踪原轮次，直到接管后的请求结束。原轮已经结束时，由 Tern 接手普通消息投递。提供方拒绝时保留未送达记录。 [TP 的 ACP 转发](../bin/acp-agent.mjs)
 - 在隔离项目用 Tern `0.9.41` 和 `agy 1.5.22` 验证了 Hydrogen Medium 派工、全权限 shell、工作中 Steer、完成报告、Ticker 通知、原会话恢复和 Worktree 回收。Orchestrator (Carbon) 已在真实 ACP 会话完成文件修改，并验证了重设模型后恢复原对话。五个档位均通过 `tp doctor --profile`，Neon 和两个 Carbon 档位的验证范围为配置和启动入口检查。
 
 ## 配额查询

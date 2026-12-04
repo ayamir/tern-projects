@@ -87,7 +87,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (antigravity && promptId !== undefined) {
       appendFileSync(join(state, "steers.jsonl"), `${JSON.stringify(text)}\n`);
       if (text === "decline steering") emit({ id, error: { code: -32602, message: "Fixture declined steering" } });
-      else reply(id, { stopReason: "end_turn" });
+      else {
+        reply(promptId, { stopReason: "end_turn" });
+        promptId = id;
+      }
       return;
     }
     assert.equal(promptId, undefined);

@@ -172,14 +172,15 @@ for (const settings of [
     const prompt = (text) => ({ sessionId, prompt: [{ type: "text", text }] });
     send("session/prompt", prompt("wait for permission"), 3);
     const turn = await eventually(() => runtime()?.state === "blocked" && runtime().turn);
-    for (const [id, text] of [[4, "Use the updated instructions"], [5, "decline steering"]]) {
+    for (const [id, text] of [[4, "Use the updated instructions"], [5, "Keep the tool running"], [6, "decline steering"]]) {
       queuePrompt(cwd, text, text, { steer: true });
       await eventually(() => existsSync(sendLog) && readFileSync(sendLog, "utf8").includes(text));
       send("_session/steering", prompt(text), id);
-      const result = await reply(id);
+      const result = await eventually(() => responses.get(id) ?? responses.get(3));
+      assert.equal(responses.has(3), false, "the original Tern turn stays open during steering");
       assert.equal(runtime().turn, turn);
       assert.equal(runtime().state, "blocked");
-      if (id === 4) {
+      if (text !== "decline steering") {
         assert.equal(result.result.outcome, "injected");
         assert.equal(promptReceipt(cwd, text, { sentOnly: true }).text, text);
       } else {
@@ -190,12 +191,12 @@ for (const settings of [
     }
     send("session/cancel", { sessionId });
     assert.equal((await reply(3)).result.stopReason, "cancelled");
-    send("_session/steering", prompt("decline steering"), 6);
-    assert.equal((await reply(6)).result.outcome, "promptRequired");
-    send("session/prompt", prompt("decline steering"), 7);
-    await reply(7);
+    send("_session/steering", prompt("decline steering"), 7);
+    assert.equal((await reply(7)).result.outcome, "promptRequired");
+    send("session/prompt", prompt("decline steering"), 8);
+    await reply(8);
     assert.equal(promptReceipt(cwd, "decline steering", { sentOnly: true }).text, "decline steering");
-    assert.deepEqual(readTexts("steers.jsonl"), ["Use the updated instructions", "decline steering"]);
+    assert.deepEqual(readTexts("steers.jsonl"), ["Use the updated instructions", "Keep the tool running", "decline steering"]);
     assert.deepEqual(readTexts("prompts.jsonl"), ["wait for permission", "decline steering"]);
   });
 }

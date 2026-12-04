@@ -68,6 +68,17 @@ async function relay() {
     deliveryError = "";
   }
 
+  function recordSteeringDelivery(message) {
+    if (delivery?.steerId === undefined || delivery.steerId !== message.id) return;
+    const outcome = message.result?.outcome;
+    if (outcome === "injected" || outcome === "startedNewTurn") confirmDelivery();
+    else {
+      delete delivery.steerId;
+      if (outcome !== "promptRequired") deliveryError = message.error?.message ?? "ACP could not steer the active turn";
+    }
+    status();
+  }
+
   function stop(reason = "") {
     if (ending) return;
     ending = true;
@@ -139,7 +150,14 @@ async function relay() {
       return;
     }
     if (message.method === "initialize") initializeId = message.id;
-    if (message.method === "$/cancel_request" && setups.delete(message.params?.requestId)) status();
+    if (message.method === "$/cancel_request") {
+      const requestId = message.params?.requestId;
+      if (setups.delete(requestId)) status();
+      if (antigravity && requestId !== undefined) {
+        const continuation = [...prompts].find(([, entry]) => entry.replyTo === requestId && entry.replaces === undefined);
+        if (continuation) return JSON.stringify({ ...message, params: { ...message.params, requestId: continuation[0] } });
+      }
+    }
     if (sessionMethods.has(message.method)) {
       if (realpathSync(message.params.cwd) !== config.cwd) throw new Error("ACP requested an unexpected working directory");
       if (!ready && config.resume && message.method === "session/new") {
@@ -172,16 +190,18 @@ async function relay() {
     }
     if (antigravity && message.method === steeringMethod) {
       const { sessionId, prompt } = message.params;
-      const active = [...prompts.values()].find((entry) => entry.session === sessionId);
-      if (!active) {
-        const response = { jsonrpc: "2.0", id: message.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } };
-        fromAgent(response);
-        writeFrame(process.stdout, response);
-        return false;
+      const active = [...prompts].find(([, entry]) => entry.session === sessionId && entry.replaces === undefined);
+      if (active && ![...prompts.values()].some(({ replaces }) => replaces === active[0])) {
+        prompts.set(message.id, { ...active[1], replaces: active[0] });
+        status();
+        return JSON.stringify({ ...message, method: "session/prompt", params: { sessionId, prompt } });
       }
-      prompts.set(message.id, { ...active, steer: true });
-      status();
-      return JSON.stringify({ ...message, method: "session/prompt", params: { sessionId, prompt } });
+      const response = active
+        ? { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Antigravity is applying another steer" } }
+        : { jsonrpc: "2.0", id: message.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } };
+      recordSteeringDelivery(response);
+      writeFrame(process.stdout, response);
+      return false;
     }
     if (message.method === "session/prompt") {
       prompts.set(message.id, { turn: randomUUID(), session: message.params.sessionId });
@@ -216,19 +236,23 @@ async function relay() {
       status();
     }
     const prompt = prompts.get(message.id);
-    if (prompt?.steer && message.result) {
+    if (antigravity && prompt && message.result?.stopReason === "end_turn") {
+      const continuation = [...prompts].find(([, entry]) => entry.replaces === message.id);
+      if (continuation) {
+        const [id, entry] = continuation;
+        prompts.delete(message.id);
+        delete entry.replaces;
+        entry.replyTo = prompt.replyTo ?? message.id;
+        const response = { jsonrpc: "2.0", id, result: { outcome: "injected" } };
+        recordSteeringDelivery(response);
+        return JSON.stringify(response);
+      }
+    }
+    if (prompt?.replaces !== undefined && message.result) {
       message.result = { outcome: "injected" };
       rewritten = true;
     }
-    if (delivery?.steerId !== undefined && message.id === delivery.steerId) {
-      const outcome = message.result?.outcome;
-      if (outcome === "injected" || outcome === "startedNewTurn") confirmDelivery();
-      else {
-        delete delivery.steerId;
-        if (outcome !== "promptRequired") deliveryError = message.error?.message ?? "ACP could not steer the active turn";
-      }
-      status();
-    }
+    recordSteeringDelivery(message);
     const setup = setups.get(message.id);
     if (setup) {
       const opened = message.result?.sessionId ?? (message.result && setup.resumed);
@@ -243,6 +267,10 @@ async function relay() {
       prompts.delete(message.id);
       if (![...prompts.values()].some((entry) => entry.session === prompt.session)) {
         for (const [id, owner] of dialogs) if (owner === prompt.session) dialogs.delete(id);
+      }
+      if (prompt.replaces === undefined && prompt.replyTo !== undefined) {
+        message.id = prompt.replyTo;
+        rewritten = true;
       }
       status();
     }
