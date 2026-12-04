@@ -472,6 +472,79 @@ exec /bin/cat ${quote(quota)}
   assert.match(run(process.execPath, [command, "--root", root, "profile", "choose", "demo", "worker-glm"], { env, fail: true }), /profile worker-glm is not allowed for threads/);
 });
 
+test("Magpie group quota resolves member models, nested groups, and multi-provider failover", (context) => {
+  const root = realpathSync(mkdtempSync("/tmp/tp-magpie-groups-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const quota = join(root, "quota.json");
+  const groups = join(root, "groups.txt");
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}` };
+  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args], { env });
+  writeJson(join(root, "config.json"), {
+    profiles: {
+      "research-claude": { provider: "claude/group/research-claude[1m]" },
+      "reviewer-claude": { provider: "claude/group/reviewer-claude[1m]" },
+      "worker-l2-claude": { provider: "claude/group/worker-l2-claude[1m]" },
+      "research-gpt": { provider: "codex/group/research-gpt" },
+      "group-advanced": { provider: "claude/group/advanced" },
+      "worker-l1-glm": { provider: "claude/group/worker-l1-glm[1m]" },
+      "worker-l0-glm": { provider: "claude/group/worker-l0-glm[1m]", quota_provider: "zcode" },
+    },
+  });
+  writeFileSync(groups, [
+    "  高级智能组            group/advanced          usage  claude/claude-fable-5-1 · codex/gpt-6.2-sol:max:fast",
+    "  L0 简单任务 · GLM     group/worker-l0-glm     usage  zai/glm-5.3-flash:max",
+    "  L1 常规任务 · GLM     group/worker-l1-glm     smart  group/auto-glm-5-4",
+    "  L2 复杂任务 · Claude  group/worker-l2-claude  usage  claude/claude-opus-5-5",
+    "  research-gpt          group/research-gpt      usage  codex/gpt-6.2-astra  ← Codex",
+    "  GLM-5.4               auto/glm-5.4            smart  zai/glm-5.4:max · zcode/GLM-5.4:max",
+    "  reviewer-claude       group/reviewer-claude   smart  claude/claude-fable-5-1",
+    "  research-claude       group/research-claude   smart  claude/claude-fable-5-2",
+    "",
+    "  removed: auto-glm-5-2",
+  ].join("\n"));
+  writeFileSync(join(root, "magpie"), `#!/bin/sh
+if [ "$*" = 'quota subscription --json' ]; then exec /bin/cat ${quote(quota)}; fi
+if [ "$*" = 'groups' ]; then exec /bin/cat ${quote(groups)}; fi
+exit 1
+`, { mode: 0o700 });
+  tp("new", "demo");
+
+  const choose = (...names) => JSON.parse(tp("profile", "choose", "demo", ...names));
+  const window = (name, remaining, hours = 168) => ({
+    name, remaining, resetsAt: new Date(Date.now() + hours * 3_600_000).toISOString(),
+  });
+  writeJson(quota, [
+    { provider: "claude", windows: [window("7 days", 22, 30), window("7 days · Fable", 0, 30)] },
+    { provider: "codex", windows: [window("7 days", 71, 140)] },
+    { provider: "zcode", windows: [window("Weekly", 90, 72)] },
+  ]);
+
+  assert.deepEqual(choose("research-claude", "reviewer-claude"), { profile: null, reason: "quota-exhausted" });
+  const researchPick = choose("research-claude", "research-gpt");
+  assert.equal(researchPick.profile, "research-gpt");
+  assert.equal(researchPick.provider, "codex");
+
+  const opusPick = choose("research-claude", "worker-l2-claude");
+  assert.equal(opusPick.profile, "worker-l2-claude");
+  assert.equal(opusPick.window.name, "7 days");
+  assert.equal(opusPick.window.remaining, 22);
+
+  const failoverPick = choose("research-claude", "group-advanced");
+  assert.equal(failoverPick.profile, "group-advanced");
+  assert.equal(failoverPick.provider, "codex");
+  assert.equal(failoverPick.window.remaining, 71);
+
+  const nestedGlm = choose("research-claude", "worker-l1-glm");
+  assert.equal(nestedGlm.profile, "worker-l1-glm");
+  assert.equal(nestedGlm.provider, "zcode");
+  assert.equal(nestedGlm.window.remaining, 90);
+
+  const fallbackProviderGlm = choose("research-claude", "worker-l0-glm");
+  assert.equal(fallbackProviderGlm.profile, "worker-l0-glm");
+  assert.equal(fallbackProviderGlm.provider, "zcode");
+  assert.equal(fallbackProviderGlm.window.remaining, 90);
+});
+
 test("dashboard quota and dispatch use Antigravity's matching quota pool", (context) => {
   const root = realpathSync(mkdtempSync("/tmp/tp-quota-"));
   context.after(() => rmSync(root, { recursive: true, force: true }));

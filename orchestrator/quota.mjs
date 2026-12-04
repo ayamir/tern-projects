@@ -21,12 +21,81 @@ function percent(value) {
   return Number.isFinite(value) && value >= 0 && value <= 100 ? value : undefined;
 }
 
-async function commandJson(command, args) {
+async function commandText(command, args) {
   const PATH = [process.env.PATH, join(homedir(), ".local", "bin")].filter(Boolean).join(delimiter);
   const { stdout } = await run(command, args, {
     env: { ...process.env, PATH }, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
   });
-  return JSON.parse(stdout);
+  return stdout;
+}
+
+async function commandJson(command, args) {
+  return JSON.parse(await commandText(command, args));
+}
+
+function stripModelSuffix(model) {
+  return String(model ?? "").trim().replace(/\[[^\]]+\]$/, "");
+}
+
+function groupAlias(ref) {
+  const lower = ref.toLowerCase();
+  if (!lower.startsWith("auto/")) return undefined;
+  return `group/auto-${lower.slice(5).replace(/[^a-z0-9]+/g, "-")}`;
+}
+
+export function parseMagpieGroups(stdout) {
+  const groups = new Map();
+  for (const raw of String(stdout ?? "").split(/\r?\n/)) {
+    const line = raw.replace(/\s+←.*$/, "").trimEnd();
+    const match = /(?:^|\s{2,})((?:group|auto)\/\S+)\s+\S+\s+(.+)$/i.exec(line);
+    if (!match) continue;
+    const ref = match[1].toLowerCase();
+    const members = match[2].split(/\s*·\s*/).map((part) => part.trim()).filter(Boolean);
+    if (!members.length) continue;
+    groups.set(ref, members);
+    const alias = groupAlias(ref);
+    if (alias && !groups.has(alias)) groups.set(alias, members);
+  }
+  return groups;
+}
+
+async function magpieGroups() {
+  try {
+    return parseMagpieGroups(await commandText("magpie", ["groups"]));
+  } catch {
+    return new Map();
+  }
+}
+
+function expandGroupTargets(ref, groups, visited = new Set()) {
+  const key = stripModelSuffix(ref).toLowerCase();
+  if (visited.has(key)) return [];
+  const members = groups.get(key);
+  if (!members) return [];
+  visited.add(key);
+  const targets = [];
+  for (const member of members) {
+    const cleaned = stripModelSuffix(member);
+    if (/^(?:group|auto)\//i.test(cleaned)) {
+      targets.push(...expandGroupTargets(cleaned, groups, visited));
+      continue;
+    }
+    const match = /^([^/:]+)\/([^:\s]+)/.exec(cleaned);
+    if (match) targets.push({ quota_provider: match[1].toLowerCase(), quota_model: match[2] });
+  }
+  return targets;
+}
+
+function resolveProfileTargets(profile, groups) {
+  if (profile.quota_model) {
+    return [{ quota_provider: profile.quota_provider, quota_model: profile.quota_model }];
+  }
+  const baseModel = stripModelSuffix(profile.model);
+  if (profile.quota_provider !== "antigravity" && /^(?:group|auto)\//i.test(baseModel) && groups?.size) {
+    const expanded = expandGroupTargets(baseModel, groups);
+    if (expanded.length) return expanded;
+  }
+  return [{ quota_provider: profile.quota_provider, quota_model: profile.model }];
 }
 
 async function magpieSubscriptions() {
@@ -101,19 +170,36 @@ function windowScore(window, profile, now) {
   return { score: remaining / shareLeft, name: window.name, remaining, resetsAt };
 }
 
-function profileQuota(profile, accounts, now) {
+function targetQuota(target, accounts, now) {
   let best;
-  const model = profile.quota_model ?? profile.model ?? "";
+  const model = target.quota_model ?? "";
   const pool = /^gemini(?:-|$)/i.test(model) ? "gemini" : /^(?:claude|gpt)(?:-|$)/i.test(model) ? "3p" : undefined;
   for (const account of accounts) {
-    if (account.provider !== profile.quota_provider || account.error) continue;
+    if (account.provider !== target.quota_provider || account.error) continue;
     let tightest;
     for (const window of account.windows) {
       if (account.provider === "antigravity" && (!pool || window.pool !== pool)) continue;
-      const rated = windowScore(window, profile, now);
-      if (rated && (!tightest || rated.score < tightest.score)) tightest = rated;
+      const rated = windowScore(window, target, now);
+      if (rated && (!tightest || rated.score < tightest.score)) tightest = { ...rated, provider: account.provider };
     }
     if (tightest && (!best || tightest.score > best.score)) best = tightest;
+  }
+  return best;
+}
+
+function profileQuota(profile, accounts, now, groups) {
+  const targets = resolveProfileTargets(profile, groups);
+  let best;
+  for (const target of targets) {
+    const rated = targetQuota(target, accounts, now);
+    if (rated && (!best || rated.score > best.score)) best = rated;
+  }
+  if (!best && profile.quota_provider) {
+    for (const target of targets) {
+      if (target.quota_provider === profile.quota_provider) continue;
+      const rated = targetQuota({ quota_provider: profile.quota_provider, quota_model: target.quota_model }, accounts, now);
+      if (rated && (!best || rated.score > best.score)) best = rated;
+    }
   }
   return best;
 }
@@ -121,20 +207,26 @@ function profileQuota(profile, accounts, now) {
 export async function chooseProfile(candidates, defaultName) {
   const fallback = candidates.find(({ name }) => name === defaultName) ?? candidates[0];
   if (candidates.length === 1) return { profile: fallback.name, reason: "single-candidate" };
-  const { sources } = await quotaSnapshot({
-    magpie: candidates.some(({ quota_provider }) => quota_provider !== "antigravity"),
-    antigravity: candidates.some(({ quota_provider }) => quota_provider === "antigravity"),
-  });
+  const needsMagpie = candidates.some(({ quota_provider }) => quota_provider !== "antigravity");
+  const needsGroups = candidates.some((profile) =>
+    !profile.quota_model && profile.quota_provider !== "antigravity" && /^(?:group|auto)\//i.test(stripModelSuffix(profile.model)));
+  const [{ sources }, groups] = await Promise.all([
+    quotaSnapshot({
+      magpie: needsMagpie,
+      antigravity: candidates.some(({ quota_provider }) => quota_provider === "antigravity"),
+    }),
+    needsGroups ? magpieGroups() : new Map(),
+  ]);
   const accounts = sources.flatMap(({ subscriptions }) => subscriptions);
   const now = Date.now();
-  const rated = candidates.map((profile) => ({ profile, quota: profileQuota(profile, accounts, now) }));
+  const rated = candidates.map((profile) => ({ profile, quota: profileQuota(profile, accounts, now, groups) }));
   const available = rated.filter(({ quota }) => quota?.score > 0);
   if (available.length) {
     const selected = available.reduce((best, entry) =>
       entry.quota.score > best.quota.score || (entry.quota.score === best.quota.score && entry.profile.name === fallback.name) ? entry : best);
-    const { name, remaining, resetsAt, unlimited } = selected.quota;
+    const { name, remaining, resetsAt, unlimited, provider } = selected.quota;
     return {
-      profile: selected.profile.name, reason: "quota", provider: selected.profile.quota_provider,
+      profile: selected.profile.name, reason: "quota", provider: provider ?? selected.profile.quota_provider,
       window: { name, remaining, resetsAt, unlimited },
     };
   }
