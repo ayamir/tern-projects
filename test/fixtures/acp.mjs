@@ -5,15 +5,19 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const profile = process.argv[2];
+const antigravity = profile === "antigravity";
 const autoComplete = process.argv.includes("--auto-complete");
 const state = dirname(process.env.TERN_CONFIG_DIR);
-const initialMode = profile === "claude" ? "default" : "workspace-write";
+const initialMode = antigravity ? "plan" : profile === "claude" ? "default" : "workspace-write";
 const output = profile === "claude" ? "Claude fixture output\n" : "fixture output\n";
 const initialLabel = profile === "claude" ? "Manual" : "Workspace access";
 const modes = [[initialMode, initialLabel], ["plan", "Plan"]];
-if (profile === "claude") modes.push(["bypassPermissions", "Bypass permissions"]);
+if (antigravity) modes.splice(0, 1, ["default", "Default"]);
+else if (profile === "claude") modes.push(["bypassPermissions", "Bypass permissions"]);
 else modes.push(["agent-full-access", "Full access"]);
 const models = [["fixture-model", "Fixture model"], ["another-model", "Another model"]];
+const orchestrator = "gemini-pro-orchestrator";
+if (antigravity) models.push([orchestrator, "Orchestrator"]);
 const customModel = process.env.ANTHROPIC_CUSTOM_MODEL_OPTION;
 if (profile === "claude" && customModel) models.push([customModel, customModel]);
 let sessionId, promptId, pending, detail, counter = 0, mode = initialMode, model = "fixture-model", effort = "default";
@@ -29,7 +33,7 @@ const select = (id, name, currentValue, options) => ({
 const configOptions = () => [
   select("mode", "Mode", mode, modes),
   select("model", "Model", model, models),
-  select("effort", "Effort", effort, [["default", "Default"], ["high", "High"]]),
+  ...(model === orchestrator ? [] : [select(antigravity ? "thought_level" : "effort", "Effort", effort, [["default", "Default"], ["high", "High"]])]),
 ];
 
 function complete(stopReason = "end_turn") {
@@ -58,7 +62,8 @@ function report(allowed) {
 createInterface({ input: process.stdin }).on("line", (line) => {
   const { method, params, id, result } = JSON.parse(line);
   if (method === "initialize") {
-    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta: { steering: { supported: true } } });
+    const _meta = antigravity ? { antigravity: { tier: true } } : { steering: { supported: true } };
+    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta });
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     assert.equal(params.cwd, process.cwd());
     const { additionalDirectories } = JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
@@ -67,8 +72,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       const requestedMode = params.configOptions.find(({ configId }) => configId === "mode")?.value;
       assert.equal(requestedMode, customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);
       mode = requestedMode;
-    } else assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
-    for (const { configId, value } of params.configOptions ?? []) {
+    } else if (!antigravity) assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
+    for (const { configId, value } of antigravity ? [] : params.configOptions ?? []) {
       if (configId === "mode" && modes.some(([option]) => option === value)) mode = value;
       if (configId === "model" && models.some(([option]) => option === value)) model = value;
       if (configId === "effort" && value === "high") effort = value;
@@ -78,9 +83,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     reply(id, { sessionId, configOptions: configOptions() });
   } else if (method === "session/prompt") {
     assert.equal(params.sessionId, sessionId);
+    const text = params.prompt.find(({ type }) => type === "text").text;
+    if (antigravity && promptId !== undefined) {
+      appendFileSync(join(state, "steers.jsonl"), `${JSON.stringify(text)}\n`);
+      if (text === "decline steering") emit({ id, error: { code: -32602, message: "Fixture declined steering" } });
+      else reply(id, { stopReason: "end_turn" });
+      return;
+    }
     assert.equal(promptId, undefined);
     promptId = id;
-    const text = params.prompt.find(({ type }) => type === "text").text;
     appendFileSync(join(state, "prompts.jsonl"), `${JSON.stringify(text)}\n`);
     const brief = /^Read ("(?:[^"\\]|\\.)+") and (perform|continue) the task/.exec(text);
     if (brief) detail = dirname(JSON.parse(brief[1]));
@@ -94,6 +105,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       complete();
     }
   } else if (method === "_session/steering") {
+    assert.equal(antigravity, false);
     assert.equal(params.sessionId, sessionId);
     assert.equal(params._meta.steering.idleBehavior, "promptRequired");
     const text = params.prompt.find(({ type }) => type === "text").text;
@@ -105,7 +117,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (promptId !== undefined) complete();
     } else reply(id, { outcome: "injected" });
   } else if (method === "session/set_config_option" || method === "session/set_mode") {
+    if (antigravity) {
+      const { configId, value } = params;
+      const option = configOptions().find(({ id }) => id === configId);
+      if (!option?.options.some((item) => item.value === value)) {
+        emit({ id, error: { code: -32602, message: `Fixture does not offer ${configId} ${value}` } });
+        return;
+      }
+    }
     if (params.configId === "model") model = params.value;
+    else if (params.configId === "thought_level") effort = params.value;
     else mode = params.modeId ?? params.value;
     reply(id, { configOptions: configOptions() });
   } else if (method === "session/cancel" && promptId !== undefined) {

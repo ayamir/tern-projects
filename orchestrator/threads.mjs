@@ -233,7 +233,7 @@ export function restart(project, id, fresh) {
     const stored = fresh && profiles.has(profile) ? undefined : thread.agent_settings;
     const agentSettings = stored ?? profileSettings(profiles, profile);
     const program = agentExecutable(agentSettings.agent);
-    agentAdapter(agentSettings.agent, program);
+    agentAdapter(agentSettings.agent, program, agentSettings.mode);
     if (status.block) tern.close(project, thread.launch);
     try {
       return startPane(project, prepare(project, thread), {

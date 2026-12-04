@@ -6,6 +6,7 @@ description = "TP project activity, threads, pull requests, and Inbox."
 icon = "table"
 host = "host.luau"
 window = "window.luau"
+styles = ["quota.css"]
 
 [[blocks]]
 id = "board"

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { agentAdapter, agentProfile, executable } from "./config.mjs";
+import { agentAdapter, agentNames, agentProfile, executable } from "./config.mjs";
 import { REPO, git, host, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
 import { LifecycleBusy, withLifecycleLock } from "./lifecycle-lock.mjs";
 import * as gitCopy from "./working-copy.mjs";
@@ -120,7 +120,7 @@ export function dispatch(project, existing, record, options) {
   const existingSession = view.sessions.find((item) => item.name === session)
     ?? view.sessions.find((item) => item.name === legacySession);
   const profile = agentProfile(options.profile ?? "codex");
-  const adapter = agentAdapter(profile, options.program);
+  const adapter = agentAdapter(profile, options.program, options.mode);
   const command = executable(process.env.TP_TERN || "tern");
   const { socket, tern_config: configDir } = project.state();
   const id = randomUUID();
@@ -143,7 +143,7 @@ export function dispatch(project, existing, record, options) {
   writeJson(file, { ...launchConfig, identity: dirIdentity(options.cwd), id, adapter, tern: { command, socket, configDir } }, true);
   writeJson(join(nativeConfig, "settings.json"), {
     agents: {
-      custom: [{ id: agent, name: profile === "claude" ? "Claude Code" : "Codex", command: process.execPath, args: [runner, file, launchMarker(id)] }],
+      custom: [{ id: agent, name: agentNames[profile], command: process.execPath, args: [runner, file, launchMarker(id)] }],
       own_tools: [agent],
     },
   }, true);

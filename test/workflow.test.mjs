@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { agentAdapter } from "../orchestrator/config.mjs";
 import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
 import { hashIds, pendingNudges, write as writeInbox } from "../orchestrator/inbox.mjs";
 import { dirIdentity, interruptTurn, promptReceipt, queuePrompt } from "../orchestrator/tern.mjs";
@@ -112,6 +113,92 @@ test("ACP restores the configured Full access mode before resuming Codex", async
   assert.notEqual(result.configOptions.find(({ id }) => id === "model").currentValue, "another-model");
   assert.equal(readJson(join(cwd, "runtime.json")).startup_mode, "agent-full-access");
 });
+
+for (const settings of [
+  { title: "configures a new Antigravity session and steers during permission wait", model: "another-model", thinking: "high" },
+  { title: "restores the Orchestrator model without a thinking option", model: "gemini-pro-orchestrator", resume: "original-session" },
+]) {
+  test(`ACP ${settings.title}`, async (context) => {
+    const cwd = realpathSync(mkdtempSync("/tmp/tp-antigravity-"));
+    const config = join(cwd, "launch.json");
+    const native = join(cwd, "tern");
+    const sendLog = join(cwd, "tern-send.log");
+    const tern = join(cwd, "tern-command");
+    for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
+    writeFileSync(tern, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${quote(sendLog)}\n`, { mode: 0o700 });
+    const mode = "full-access";
+    const adapter = agentAdapter("antigravity", process.execPath, mode);
+    assert.deepEqual(adapter.args, ["acp", "--dangerously-skip-permissions"]);
+    writeJson(config, {
+      id: "antigravity", cwd, profile: "antigravity", identity: dirIdentity(cwd),
+      model: settings.model, thinking: settings.thinking, mode, resume: settings.resume,
+      adapter: { ...adapter, args: [acpFixture, "antigravity", ...adapter.args] },
+      tern: { command: tern },
+    });
+    const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), config, "tp-launch-antigravity"], {
+      cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "pipe", "inherit"],
+    });
+    const responses = new Map();
+    const stream = createInterface({ input: runner.stdout });
+    stream.on("line", (line) => {
+      const response = JSON.parse(line);
+      if (!response.method) responses.set(response.id, response);
+    });
+    context.after(async () => {
+      stream.close();
+      if (runner.exitCode === null && runner.signalCode === null) {
+        const exited = once(runner, "exit");
+        runner.stdin.end();
+        await exited;
+      }
+      rmSync(cwd, { force: true, recursive: true });
+    });
+    const send = (method, params, id) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    const reply = (id) => eventually(() => responses.get(id));
+    const runtime = () => readJson(join(cwd, "runtime.json"));
+    const readTexts = (file) => readFileSync(join(cwd, file), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    send("initialize", { protocolVersion: 1 }, 1);
+    assert.deepEqual((await reply(1)).result._meta, { antigravity: { tier: true }, steering: { supported: true } });
+    send(settings.resume ? "session/resume" : "session/new", { cwd, sessionId: settings.resume }, 2);
+    const { sessionId, configOptions } = (await reply(2)).result;
+    if (settings.resume) assert.equal(sessionId, settings.resume);
+    const applied = Object.fromEntries(configOptions.map(({ id, currentValue }) => [id, currentValue]));
+    assert.deepEqual(applied, { model: settings.model, mode: "default", ...(settings.thinking && { thought_level: settings.thinking }) });
+    assert.equal(runtime().state, "idle");
+    assert.equal(runtime().startup_mode, mode);
+    assert.equal(responses.size, 2);
+    if (settings.resume) return;
+
+    const prompt = (text) => ({ sessionId, prompt: [{ type: "text", text }] });
+    send("session/prompt", prompt("wait for permission"), 3);
+    const turn = await eventually(() => runtime()?.state === "blocked" && runtime().turn);
+    for (const [id, text] of [[4, "Use the updated instructions"], [5, "decline steering"]]) {
+      queuePrompt(cwd, text, text, { steer: true });
+      await eventually(() => existsSync(sendLog) && readFileSync(sendLog, "utf8").includes(text));
+      send("_session/steering", prompt(text), id);
+      const result = await reply(id);
+      assert.equal(runtime().turn, turn);
+      assert.equal(runtime().state, "blocked");
+      if (id === 4) {
+        assert.equal(result.result.outcome, "injected");
+        assert.equal(promptReceipt(cwd, text, { sentOnly: true }).text, text);
+      } else {
+        assert.equal(result.error.message, "Fixture declined steering");
+        assert.equal(promptReceipt(cwd, text, { sentOnly: true }), null);
+        assert.equal(promptReceipt(cwd, text).text, text);
+      }
+    }
+    send("session/cancel", { sessionId });
+    assert.equal((await reply(3)).result.stopReason, "cancelled");
+    send("_session/steering", prompt("decline steering"), 6);
+    assert.equal((await reply(6)).result.outcome, "promptRequired");
+    send("session/prompt", prompt("decline steering"), 7);
+    await reply(7);
+    assert.equal(promptReceipt(cwd, "decline steering", { sentOnly: true }).text, "decline steering");
+    assert.deepEqual(readTexts("steers.jsonl"), ["Use the updated instructions", "decline steering"]);
+    assert.deepEqual(readTexts("prompts.jsonl"), ["wait for permission", "decline steering"]);
+  });
+}
 
 test("project layout and canonical entry point have no daemon dependency", (context) => {
   const temp = realpathSync(mkdtempSync("/tmp/tp-layout-"));
@@ -377,6 +464,68 @@ exec /bin/cat ${quote(quota)}
   assert.deepEqual(choose("worker-claude", "worker-gpt"), { profile: "worker-gpt", reason: "quota-unavailable" });
   tp("set", "demo", "thread_profiles", "worker-gpt,worker-claude");
   assert.match(run(process.execPath, [command, "--root", root, "profile", "choose", "demo", "worker-glm"], { env, fail: true }), /profile worker-glm is not allowed for threads/);
+});
+
+test("dashboard quota and dispatch use Antigravity's matching quota pool", (context) => {
+  const root = realpathSync(mkdtempSync("/tmp/tp-quota-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const magpie = join(root, "magpie.json");
+  const antigravity = join(root, "antigravity.json");
+  const agy = join(root, "agy");
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, TP_ANTIGRAVITY: agy };
+  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args], { env });
+  writeFileSync(join(root, "magpie"), `#!/bin/sh
+[ "$*" = 'quota subscription --json' ] || exit 1
+exec /bin/cat ${quote(magpie)}
+`, { mode: 0o700 });
+  writeFileSync(agy, `#!/bin/sh
+[ "$*" = 'usage --json' ] || exit 1
+exec /bin/cat ${quote(antigravity)}
+`, { mode: 0o700 });
+  writeJson(join(root, "config.json"), { profiles: {
+    neon: { provider: "antigravity/gemini-4-neon" },
+    carbon: { provider: "antigravity/gemini-4-carbon" },
+    orchestrator: { provider: "antigravity/gemini-pro-orchestrator" },
+    "native-claude": { provider: "antigravity/claude-sonnet" },
+  } });
+  tp("new", "demo");
+  const reset = new Date(Date.now() + 604_800_000).toISOString();
+  writeJson(magpie, [{
+    provider: "codex", name: "ChatGPT", user: "test@example.test", plan: "Pro",
+    windows: [{ name: "Weekly", remaining: 35, resetsAt: reset }],
+  }]);
+  const usage = (remaining) => writeJson(antigravity, { status: "SUCCESS", command: { data: { groups: [
+    { name: "Gemini Models", buckets: [
+      { id: "gemini-weekly", window: "weekly", remaining_fraction: remaining, reset_time: reset },
+      { id: "gemini-5h", window: "5h", remaining_fraction: 0.9, reset_time: new Date(Date.now() + 18_000_000).toISOString() },
+    ] },
+    { name: "Claude and GPT models", buckets: [
+      { id: "3p-weekly", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+    ] },
+  ] } } });
+  usage(0.8);
+  const { sources } = JSON.parse(tp("quota", "--json"));
+  assert.equal(sources[0].subscriptions[0].account, "te…@example.test");
+  const windows = sources[1].subscriptions[0].windows;
+  assert.deepEqual(windows.map(({ name, group, remaining }) => [name, group, remaining]), [
+    ["Weekly", "Gemini Models", 80], ["5 hours", "Gemini Models", 90], ["Weekly", "Claude and GPT models", 100],
+  ]);
+  assert.equal(windows[2].resetsAt, undefined);
+
+  const choose = (...names) => JSON.parse(tp("profile", "choose", "demo", ...names));
+  assert.deepEqual(choose("codex", "neon"), {
+    profile: "neon", reason: "quota", provider: "antigravity", window: { name: "Weekly", remaining: 80, resetsAt: reset },
+  });
+  usage(0);
+  assert.equal(choose("codex", "orchestrator", "carbon").profile, "codex");
+  assert.deepEqual(choose("neon", "carbon"), { profile: null, reason: "quota-exhausted" });
+  assert.equal(choose("codex", "native-claude").profile, "native-claude");
+
+  rmSync(magpie);
+  usage(0.8);
+  assert.equal(choose("codex", "carbon").profile, "carbon");
+  rmSync(antigravity);
+  assert.deepEqual(choose("neon", "codex"), { profile: "codex", reason: "quota-unavailable" });
 });
 
 test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and resolution", { skip: !useTern, timeout: 120_000 }, async (context) => {

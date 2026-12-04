@@ -2,9 +2,10 @@ local ui = tern.ui
 local translate = tern.i18n.t
 local snapshot = require("./snapshot")
 local activity = require("./activity")
+local quota = require("./quota")
 local repositories = require("./repositories")
 local board_runs = {}
-local pages = { "overview", "activity", "repositories" }
+local pages = { "overview", "activity", "repositories", "quota" }
 
 local groups = {
 	{ id = "waiting-on-you", tone = "warning" },
@@ -36,6 +37,9 @@ local function live(state)
 end
 
 local function refresh(state)
+	if state.page == "quota" then
+		quota.load(state, live)
+	end
 	if state.loading then
 		return
 	end
@@ -73,6 +77,14 @@ local function refresh(state)
 	end)
 end
 
+local function refresh_page(state)
+	if state.page == "quota" then
+		quota.load(state, live, true)
+	else
+		refresh(state)
+	end
+end
+
 local function section(heading, count)
 	return ui.text({ ui.span(heading, "strong"), ui.span("  " .. count, "num muted") })
 end
@@ -86,6 +98,16 @@ local function session_cell(label, block)
 		return { button = { text = label, act = focus_action(block), variant = "quiet" } }
 	end
 	return ""
+end
+
+local function thread_cell(thread, block)
+	if block then
+		return session_cell(thread.id .. "  " .. thread.title, block)
+	end
+	return {
+		text = { ui.span(thread.id .. "  ", thread.pinned and "accent" or "num muted"), ui.span(thread.title) },
+		title = thread.title,
+	}
 end
 
 local function status_cell(label, tone)
@@ -144,7 +166,7 @@ local function board_view(project, nodes)
 		local group = groups[rank]
 		totals[rank] = (totals[rank] or 0) + 1
 		table.insert(threads, { id = thread.id, rank = rank, cells = {
-			{ text = { ui.span(thread.id .. "  ", "num muted"), ui.span(thread.title) }, title = thread.title },
+			thread_cell(thread, thread.block),
 			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
 			session_cell(translate("board.session"), thread.block),
@@ -202,7 +224,13 @@ tern.block.define("board", {
 	end,
 	view = function(state)
 		local heading = { ui.span(translate("manifest.blocks.board.title"), "title") }
-		local updated = snapshot.local_time(state.updated)
+		local on_quota = state.page == "quota"
+		local stamp, loading = state.updated, state.loading
+		if on_quota then
+			stamp = state.quota_data and state.quota_data.updated
+			loading = state.quota_loading
+		end
+		local updated = snapshot.local_time(stamp)
 		if updated ~= "" then
 			table.insert(heading, ui.span("   " .. translate("board.updated", { time = updated }), "muted"))
 		end
@@ -210,7 +238,7 @@ tern.block.define("board", {
 			ui.node("row", { key = "head", align = "center", justify = "between" }, {
 				ui.text(heading),
 				ui.button(translate("board.refresh"), {
-					key = "refresh", icon = "repeat", keys = { "r" }, busy = state.loading, actions = { click = "refresh" },
+					key = "refresh", icon = "repeat", keys = { "r" }, busy = loading, actions = { click = "refresh" },
 				}),
 			}),
 		}
@@ -219,12 +247,14 @@ tern.block.define("board", {
 			table.insert(tabs, ui.button(translate("board." .. page), { key = page, on = state.page == page, actions = { click = page } }))
 		end
 		table.insert(nodes, ui.row(tabs))
-		if state.error then
-			table.insert(nodes, ui.text({ ui.span(translate("board.refresh_failed", { detail = state.error }), "error") }))
-		end
-		if state.data then
+		if on_quota then
+			quota.view(state, nodes)
+		elseif state.data then
+			if state.error then
+				table.insert(nodes, ui.text({ ui.span(translate("board.refresh_failed", { detail = state.error }), "error") }))
+			end
 			if state.page == "activity" then
-				activity.view(state, nodes)
+				activity.view(state, nodes, thread_cell)
 			elseif state.page == "repositories" then
 				repositories.view(state, nodes)
 			else
@@ -232,6 +262,8 @@ tern.block.define("board", {
 			end
 		elseif state.loading then
 			table.insert(nodes, ui.progress(nil, translate("board.loading")))
+		elseif state.error then
+			table.insert(nodes, ui.text({ ui.span(translate("board.refresh_failed", { detail = state.error }), "error") }))
 		end
 		return { main = ui.col({ ui.node("col", { key = "page", gap = "md", max = { w = "150ch" } }, nodes) }) }
 	end,
@@ -246,7 +278,7 @@ tern.block.define("board", {
 			return true
 		end
 		if key.name == "r" and not (key.meta or key.alt or key.ctrl) then
-			refresh(state)
+			refresh_page(state)
 			return true
 		end
 		return false
@@ -261,13 +293,16 @@ tern.block.define("board", {
 			return
 		end
 		if ev.act == "refresh" then
-			refresh(state)
+			refresh_page(state)
 			return
 		end
 		if table.find(pages, ev.act) then
 			repositories.blur(state, cx)
 			state.page = ev.act
 			state.activity_filter_focused = false
+			if state.page == "quota" then
+				quota.load(state, live)
+			end
 			return
 		end
 		local block = string.match(ev.act or "", "^focus:(%d+)$")

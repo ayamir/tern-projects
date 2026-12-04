@@ -3,6 +3,7 @@ import { closeSync, openSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
+import { antigravityFullAccess } from "../orchestrator/config.mjs";
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.mjs";
 import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
 import { claimPrompt, nextPrompt, verifyLaunch } from "../orchestrator/tern.mjs";
@@ -16,6 +17,7 @@ const sessionMethods = new Set(["session/new", "session/load", "session/resume",
 const interactions = new Set(["session/request_permission", "elicitation/create"]);
 const steeringMethod = "_session/steering";
 const inputTimeout = 15_000;
+const writeFrame = (stream, frame) => stream.write(`${JSON.stringify(frame)}\n`);
 
 function writeState(state) {
   writeJson(runtime, { ...state, ui: "acp", at: now() }, true);
@@ -32,16 +34,20 @@ function send(...input) {
 
 async function relay() {
   const { command, args, env } = config.adapter;
+  const antigravity = config.profile === "antigravity";
+  const fullAccess = antigravity && config.mode === antigravityFullAccess;
   const agentEnv = { ...process.env, ...env };
   if (config.profile === "claude") {
     delete agentEnv.CLAUDECODE;
     if (config.model?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = config.model;
   }
+  const thinkingOption = antigravity ? "thought_level" : config.profile === "claude" ? "effort" : "reasoning_effort";
   const initialOptions = [
-    ["model", config.model], [config.profile === "claude" ? "effort" : "reasoning_effort", config.thinking], ["mode", config.mode],
+    ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId, value }));
   const resumedOptions = initialOptions.filter(({ configId }) => configId === "mode");
   const child = spawn(command, args, { cwd: config.cwd, env: agentEnv, stdio: lifecycleStdio() });
+  const optionRequests = new Map();
   const setups = new Map();
   const prompts = new Map();
   const dialogs = new Map();
@@ -67,11 +73,63 @@ async function relay() {
     ending = true;
     error = reason;
     clearInterval(interval);
+    for (const { timer, reject } of optionRequests.values()) {
+      clearTimeout(timer);
+      reject(new Error(reason || "ACP adapter closed during setup"));
+    }
+    optionRequests.clear();
     child.stdin.end();
     if (child.pid) {
       child.kill("SIGTERM");
       killTimer = setTimeout(() => child.kill("SIGKILL"), 1500);
       killTimer.unref();
+    }
+  }
+
+  function refuseSetup(id, reason) {
+    stop(reason);
+    return { jsonrpc: "2.0", id, error: { code: -32602, message: reason } };
+  }
+
+  function finishSetup(message, opened, expected) {
+    setups.delete(message.id);
+    if (typeof opened === "string" && opened) {
+      const options = message.result.configOptions ?? [];
+      const refused = expected.find(({ configId, value }) => options.find(({ id }) => id === configId)?.currentValue !== value);
+      if (refused) return refuseSetup(message.id, `ACP did not apply ${refused.configId} ${JSON.stringify(refused.value)}`);
+      session = opened;
+      startupMode = fullAccess ? antigravityFullAccess : options.find(({ id }) => id === "mode")?.currentValue;
+      ready = true;
+      error = "";
+    } else if (message.error) error = message.error.message ?? "Could not open ACP session";
+    status();
+    return message;
+  }
+
+  function setOption(sessionId, option) {
+    const id = `tp-option-${randomUUID()}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        optionRequests.delete(id);
+        reject(new Error(`Antigravity ACP did not respond to ${option.configId} setup`));
+      }, inputTimeout);
+      optionRequests.set(id, { timer, resolve, reject });
+      writeFrame(child.stdin, { jsonrpc: "2.0", id, method: "session/set_config_option", params: { sessionId, ...option } });
+    });
+  }
+
+  async function configureSession(message, opened, setup) {
+    try {
+      for (const option of setup.expected) {
+        if (message.result.configOptions?.find(({ id }) => id === option.configId)?.currentValue === option.value) continue;
+        const result = await setOption(opened, option);
+        if (ending || !setups.has(message.id)) return;
+        message.result.configOptions = result.configOptions;
+      }
+      writeFrame(process.stdout, finishSetup(message, opened, setup.expected));
+    } catch (failure) {
+      if (ending || !setups.has(message.id)) return;
+      writeFrame(process.stdout, refuseSetup(message.id, `Antigravity ACP setup: ${failure.message}`));
     }
   }
 
@@ -92,15 +150,16 @@ async function relay() {
           ...(message.params.additionalDirectories ?? []), ...config.additionalDirectories,
         ])];
       }
-      let expected = [];
-      if (message.method === "session/new" && !config.resume) expected = initialOptions;
-      else if (message.method !== "session/fork") expected = resumedOptions;
-      const options = (message.params.configOptions ?? []).filter(({ configId }) => !expected.some((entry) => entry.configId === configId));
-      options.push(...expected);
-      if (config.profile === "claude" && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")) {
-        options.push({ configId: "mode", value: "default" });
+      const fresh = message.method === "session/new" && !config.resume;
+      const expected = message.method === "session/fork" ? [] : fresh || antigravity ? initialOptions : resumedOptions;
+      if (!antigravity) {
+        const options = (message.params.configOptions ?? []).filter(({ configId }) => !expected.some((entry) => entry.configId === configId));
+        options.push(...expected);
+        if (config.profile === "claude" && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")) {
+          options.push({ configId: "mode", value: "default" });
+        }
+        if (options.length) message.params.configOptions = options;
       }
-      if (options.length) message.params.configOptions = options;
       setups.set(message.id, { resumed: message.params.sessionId, expected });
       status();
       return JSON.stringify(message);
@@ -110,6 +169,19 @@ async function relay() {
       && message.params.prompt.some(({ type, text }) => type === "text" && text === delivery.text)) {
       if (message.method === steeringMethod) delivery.steerId = message.id;
       else confirmDelivery();
+    }
+    if (antigravity && message.method === steeringMethod) {
+      const { sessionId, prompt } = message.params;
+      const active = [...prompts.values()].find((entry) => entry.session === sessionId);
+      if (!active) {
+        const response = { jsonrpc: "2.0", id: message.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } };
+        fromAgent(response);
+        writeFrame(process.stdout, response);
+        return false;
+      }
+      prompts.set(message.id, { ...active, steer: true });
+      status();
+      return JSON.stringify({ ...message, method: "session/prompt", params: { sessionId, prompt } });
     }
     if (message.method === "session/prompt") {
       prompts.set(message.id, { turn: randomUUID(), session: message.params.sessionId });
@@ -125,10 +197,28 @@ async function relay() {
       } else if (message.method === "$/cancel_request" && dialogs.delete(message.params?.requestId)) status();
       return;
     }
+    const optionRequest = optionRequests.get(message.id);
+    if (optionRequest) {
+      optionRequests.delete(message.id);
+      clearTimeout(optionRequest.timer);
+      if (message.result) optionRequest.resolve(message.result);
+      else optionRequest.reject(new Error(message.error?.message ?? "Could not set ACP configuration"));
+      return false;
+    }
+    let rewritten = false;
     if (initializeId !== undefined && message.id === initializeId) {
       initializeId = undefined;
+      if (antigravity && message.result) {
+        message.result._meta = { ...message.result._meta, steering: { supported: true } };
+        rewritten = true;
+      }
       steering = message.result?._meta?.steering?.supported === true;
       status();
+    }
+    const prompt = prompts.get(message.id);
+    if (prompt?.steer && message.result) {
+      message.result = { outcome: "injected" };
+      rewritten = true;
     }
     if (delivery?.steerId !== undefined && message.id === delivery.steerId) {
       const outcome = message.result?.outcome;
@@ -139,31 +229,24 @@ async function relay() {
       }
       status();
     }
-    if (setups.has(message.id)) {
-      const { resumed, expected } = setups.get(message.id);
-      setups.delete(message.id);
-      const opened = message.result?.sessionId ?? (message.result && resumed);
-      if (typeof opened === "string" && opened) {
-        if (!ready && config.resume && opened !== config.resume) throw new Error("ACP resumed a different session");
-        const options = message.result.configOptions ?? [];
-        const refused = expected.find(({ configId, value }) => options.find(({ id }) => id === configId)?.currentValue !== value);
-        if (refused) {
-          stop(`ACP did not apply ${refused.configId} ${JSON.stringify(refused.value)}`);
-          return JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error } });
-        }
-        session = opened;
-        startupMode = options.find(({ id }) => id === "mode")?.currentValue;
-        ready = true;
-        error = "";
-      } else if (message.error) error = message.error.message ?? "Could not open ACP session";
-      status();
+    const setup = setups.get(message.id);
+    if (setup) {
+      const opened = message.result?.sessionId ?? (message.result && setup.resumed);
+      if (opened && !ready && config.resume && opened !== config.resume) throw new Error("ACP resumed a different session");
+      if (antigravity && opened && setup.expected.length) {
+        void configureSession(message, opened, setup);
+        return false;
+      }
+      return JSON.stringify(finishSetup(message, opened, setup.expected));
     }
-    const prompt = prompts.get(message.id);
     if (prompt) {
       prompts.delete(message.id);
-      for (const [id, owner] of dialogs) if (owner === prompt.session) dialogs.delete(id);
+      if (![...prompts.values()].some((entry) => entry.session === prompt.session)) {
+        for (const [id, owner] of dialogs) if (owner === prompt.session) dialogs.delete(id);
+      }
       status();
     }
+    if (rewritten) return JSON.stringify(message);
   }
 
   function connect(input, output, observe) {
@@ -171,8 +254,8 @@ async function relay() {
     reader.on("line", (line) => {
       if (ending || !line.trim()) return;
       try {
-        const forwarded = observe(JSON.parse(line)) ?? line;
-        output.write(`${forwarded}\n`);
+        const forwarded = observe(JSON.parse(line));
+        if (forwarded !== false) output.write(`${forwarded ?? line}\n`);
       } catch (failure) { stop(failure.message); }
     });
     return reader;

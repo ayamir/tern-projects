@@ -3,8 +3,9 @@ local translate = tern.i18n.t
 local snapshot = require("./snapshot")
 local activity = {}
 local filter_id = "main.page.activity-filter"
+local page_size = 10
 
-local function list(state, nodes)
+local function list(state, nodes, thread_cell)
 	local query = string.lower(state.activity_query or ""):match("^%s*(.-)%s*$")
 	local items = {}
 	for _, card in state.data.activity do
@@ -24,13 +25,22 @@ local function list(state, nodes)
 		end
 		return first.card.id < second.card.id
 	end)
+	local pages = math.max(1, math.ceil(#items / page_size))
+	local page = math.clamp(state.activity_page or 1, 1, pages)
+	state.activity_page = page
+	local offset = (page - 1) * page_size
+	local blocks = {}
+	for _, thread in state.data.threads do
+		blocks[thread.id] = thread.block
+	end
 	local rows = {}
-	for _, item in items do
+	for index = offset + 1, math.min(offset + page_size, #items) do
+		local item = items[index]
 		local card = item.card
 		local attention = card.question and { badge = { text = translate("activity.kind.question"), tone = "warning", title = card.question } }
 			or card.pinned and ui.span(translate("activity.pinned"), "accent") or ""
 		table.insert(rows, { id = card.id, cells = {
-			{ text = { ui.span(card.id .. "  ", card.pinned and "accent" or "num muted"), ui.span(card.title) }, title = card.title },
+			thread_cell(card, blocks[card.id]),
 			{ text = item.text ~= "" and item.text or card.focus or "—", title = item.text },
 			attention,
 			ui.span(snapshot.local_time(card.updated, { date = true, offset = false }), "muted"),
@@ -42,6 +52,17 @@ local function list(state, nodes)
 		placeholder = translate("activity.search"),
 		actions = { outside = "activity-blur" },
 	}))
+	if pages > 1 then
+		table.insert(nodes, ui.node("row", { key = "activity-pagination", gap = "sm", justify = "end", wrap = true }, {
+			ui.button(translate("activity.previous_page"), {
+				key = "previous", variant = "quiet", disabled = page == 1, actions = { click = "activity-prev-page" },
+			}),
+			ui.text({ ui.span(translate("activity.page", { page = tostring(page), pages = tostring(pages) }), "muted") }),
+			ui.button(translate("activity.next_page"), {
+				key = "next", variant = "quiet", disabled = page == pages, actions = { click = "activity-next-page" },
+			}),
+		}))
+	end
 	table.insert(nodes, ui.table({
 		{ id = "thread", head = translate("column.thread"), grow = 2, priority = 3 },
 		{ id = "update", head = translate("column.conclusion"), grow = 3, priority = 2 },
@@ -97,11 +118,11 @@ local function detail(selection, nodes)
 	end
 end
 
-function activity.view(state, nodes)
+function activity.view(state, nodes, thread_cell)
 	if state.activity_selection then
 		detail(state.activity_selection, nodes)
 	else
-		list(state, nodes)
+		list(state, nodes, thread_cell)
 	end
 end
 
@@ -144,6 +165,9 @@ function activity.key(state, key, cx)
 	else
 		return false
 	end
+	if (state.activity_query or "") ~= query then
+		state.activity_page = 1
+	end
 	return true
 end
 
@@ -164,8 +188,11 @@ function activity.event(state, ev, cx, live, refresh)
 		state.activity_selection = nil
 	elseif ev.act == "activity-pin" or ev.act == "activity-unpin" then
 		activity.load(state, live, ev.act:sub(10), refresh)
+	elseif ev.act == "activity-prev-page" or ev.act == "activity-next-page" then
+		state.activity_page = (state.activity_page or 1) + (ev.act == "activity-next-page" and 1 or -1)
 	elseif ev.act == "clear" and ev.id == filter_id then
 		state.activity_query = ""
+		state.activity_page = 1
 	elseif ev.act == "activity-blur" and state.activity_filter_focused then
 		state.activity_filter_focused = false
 		cx:frame({ { "focus", "" } })

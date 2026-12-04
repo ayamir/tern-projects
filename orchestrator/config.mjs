@@ -2,7 +2,9 @@ import { join } from "node:path";
 import { REPO, readJson, sh } from "./lib.mjs";
 
 export const defaultRoot = () => process.env.TP_ROOT || join(REPO, "projects");
-export const agentProfiles = ["codex", "claude"];
+export const agentNames = { codex: "Codex", claude: "Claude Code", antigravity: "Google Antigravity" };
+export const agentProfiles = Object.keys(agentNames);
+export const antigravityFullAccess = "full-access";
 
 export function agentProfile(name) {
   if (!agentProfiles.includes(name)) throw new Error(`unknown local profile ${name}; use ${agentProfiles.join(" or ")}`);
@@ -17,8 +19,10 @@ export function readProfiles(root) {
     validateProfileName(name);
     if (profiles.has(name)) throw new Error(`${file}: ${name} is a built-in profile`);
     const { provider, description, thinking, mode, quota_provider, quota_model } = config ?? {};
-    const match = typeof provider === "string" && /^(codex|claude)(?:\/([^ \x00-\x1f\x7f]+))?$/.exec(provider);
-    if (!match) throw new Error(`${file}: ${name}.provider must be codex, claude, or either followed by /MODEL`);
+    const match = typeof provider === "string" && /^([^/]+)(?:\/([^ \x00-\x1f\x7f]+))?$/.exec(provider);
+    if (!match || !agentProfiles.includes(match[1])) {
+      throw new Error(`${file}: ${name}.provider must be ${agentProfiles.join(", ")} or one of them followed by /MODEL`);
+    }
     for (const [key, value] of Object.entries({ description, thinking, mode, quota_provider, quota_model })) {
       if (value !== undefined && (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value))) {
         throw new Error(`${file}: ${name}.${key} must be a nonempty string`);
@@ -54,11 +58,16 @@ export function profileSettings(profiles, name) {
 
 export function agentExecutable(profile) {
   const name = agentProfile(profile);
-  return executable(process.env[`TP_${name.toUpperCase()}`] || name);
+  return executable(process.env[`TP_${name.toUpperCase()}`] || (name === "antigravity" ? "agy" : name));
 }
 
-export function agentAdapter(profile, program) {
+export function agentAdapter(profile, program, mode) {
   const name = agentProfile(profile);
+  if (name === "antigravity") {
+    const args = ["acp"];
+    if (mode === antigravityFullAccess) args.push("--dangerously-skip-permissions");
+    return { command: program, args, env: {} };
+  }
   const override = process.env[`TP_${name.toUpperCase()}_ACP`];
   const env = name === "claude"
     ? { CLAUDE_CODE_EXECUTABLE: program }

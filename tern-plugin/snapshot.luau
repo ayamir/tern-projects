@@ -116,6 +116,18 @@ function snapshot.load_project(cwd, done)
 	end)
 end
 
+function snapshot.load_quota(done)
+	request(function()
+		return { "quota", "--json" }
+	end, function(data, err)
+		if data and type(data.sources) ~= "table" then
+			done(nil, translate("error.invalid_data"))
+		else
+			done(data, err)
+		end
+	end)
+end
+
 function snapshot.activity(cwd, action, id, done)
 	request(function(config)
 		return { "activity", action, require_project(config, cwd), id, "--json" }

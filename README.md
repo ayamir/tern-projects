@@ -33,11 +33,11 @@ node bin/tp.mjs thread resolve billing t-0001
 
 ## Tern 项目看板
 
-在 TP 仓库运行一次 `node bin/tp.mjs dashboard install`。切到某个 TP 项目的 Tern 会话，从命令面板选择 **TP 项目看板**，即可在快捷终端打开该项目自己的看板。概览显示该项目的协调者、未结案线程、PR 和待处理 Inbox。点击 **协调者** 或 **会话** 可跳回对应标签。
+在 TP 仓库运行一次 `node bin/tp.mjs dashboard install`。切到某个 TP 项目的 Tern 会话，从命令面板选择 **TP 项目看板**，即可在快捷终端打开该项目自己的看板。概览显示该项目的协调者、未结案线程、PR 和待处理 Inbox。单击 **协调者** 或线程的编号与标题可跳到对应标签。
 
 可用 `node bin/tp.mjs dashboard install chipos-fullstack` 设置默认项目，供在普通 Tern 会话中打开看板时使用。
 
-切到 **项目动态** 查看各线程的最新结论和待决定问题。点 **历史** 展开历次报告、协调者结论和决定，也可以打开原始报告或置顶该线程。置顶线程排在列表顶部，可以用线程编号、标题或关注的问题搜索。报告和决定保存在项目的 `activity/` 下，结案及移除 WorkTree 后仍可查看。
+切到 **项目动态** 分页查看各线程的最新结论和待决定问题。单击仍有标签的线程编号或标题即可跳到该标签。点 **历史** 展开历次报告、协调者结论和决定，也可以打开原始报告或置顶该线程。置顶线程排在列表顶部，可以用线程编号、标题或关注的问题搜索。报告和决定保存在项目的 `activity/` 下，结案及移除 WorkTree 后仍可查看。
 
 切到 **仓库** 查看当前项目可用于派工的本地 Git 仓库。可添加仓库、修改路径或移除登记。保存后，TP 会更新项目 `PROJECT.md` 中的 `[[repos]]`。
 
@@ -45,15 +45,17 @@ Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归�
 
 打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。更换 Node 或 TP 安装位置后重新运行安装命令。
 
+**订阅额度**显示本机 Magpie 订阅和 Antigravity 各模型组的剩余比例及重置时间。打开该页时读取额度，停留时约每两分钟更新一次。可点击 **刷新** 或在终端运行 `tp quota --json`。
+
 看板和命令面板的文案跟随 Tern 的界面语言，目前提供简体中文和英文，其他语言回退到英文。刷新时间、项目动态和线程历史按运行看板的宿主时区显示。看板顶部的刷新时间和线程历史会标出对应时刻的 UTC 偏移。
 
 安装插件后，协调者标签为红色，执行线程为蓝色，复审线程为绿色，使用 `research-*` 档位的研究线程为紫色。线程标签显示线程编号、Agent 最近汇报的进度、PR 编号和英文状态，例如 `t-0005 100% #95 Open`。标签每 30 秒更新，优先显示线程自己的 PR，其次显示正在复审的 PR。
 
 ## 选择 Agent
 
-协调员和任务线程都支持 `codex` 与 `claude`，默认使用 `codex`。TP 用 `tern acp` 启动 Tern 内置 Agent，通过独立的启动配置接入 Provider，并从 ACP 连接读取会话和任务状态。模型和模式选项由 Provider 提供。Codex 初始使用 **Workspace access**，由用户处理升级审批。Claude Code 初始使用 **Manual** 模式（ACP 的 `default`）。
+协调员和任务线程都支持 `codex`、`claude` 和 `antigravity`，默认使用 `codex`。TP 用 `tern acp` 打开各 Provider 的界面，并从 ACP 连接读取会话和任务状态。Codex 初始使用 **Workspace access**，由用户处理升级审批。Claude Code 初始使用 **Manual** 模式（ACP 的 `default`）。Antigravity 通过 `agy acp` 启动，复用本机 `agy` 的登录。
 
-用 `TP_CODEX` 或 `TP_CLAUDE` 指定对应的 CLI 可执行文件。Agent 从本机登录配置和运行环境读取凭据。用 `TP_CODEX_ACP` 或 `TP_CLAUDE_ACP` 可指定兼容的 ACP 适配器。
+用 `TP_CODEX`、`TP_CLAUDE` 或 `TP_ANTIGRAVITY` 指定对应的 CLI 可执行文件。Agent 从本机登录配置和运行环境读取凭据。用 `TP_CODEX_ACP` 或 `TP_CLAUDE_ACP` 可指定兼容的 ACP 适配器。
 
 ```sh
 node bin/tp.mjs doctor --profile claude
@@ -66,7 +68,7 @@ node bin/tp.mjs open billing --profile claude
 
 ### 命名档位与配额
 
-在 TP 数据根目录的 `config.json` 加入 `profiles` 和可选的 `defaults`。`provider` 使用 `AGENT/MODEL`，其中 `AGENT` 为 `codex` 或 `claude`，`MODEL` 使用对应 ACP 适配器的模型 ID。可以通过 `description` 描述适合的任务。
+在 TP 数据根目录的 `config.json` 加入 `profiles` 和可选的 `defaults`。`provider` 使用 `AGENT/MODEL`，其中 `AGENT` 为 `codex`、`claude` 或 `antigravity`，`MODEL` 使用对应 ACP 服务的模型 ID。可以通过 `description` 描述适合的任务。
 
 ```json
 {
@@ -86,11 +88,13 @@ node bin/tp.mjs open billing --profile claude
 }
 ```
 
-项目中的 `coordinator_profile` 和 `thread_profile` 优先于根目录默认值。`tp context` 显示可用档位。首次启动时，TP 将命名档位的模型、可选 `thinking` 和可选 `mode` 传给 ACP 并核对结果。`mode` 使用适配器的选项 ID，如 Codex 的 `agent-full-access` 或 Claude Code 的 `bypassPermissions`。Claude Code 档位可使用 `claude/group/advanced` 等网关模型。恢复会话时采用会话的模型和思考设置，并在继续任务前重新应用和核对已配置的权限模式。
+项目中的 `coordinator_profile` 和 `thread_profile` 优先于根目录默认值。`tp context` 显示可用档位。首次启动时，TP 将命名档位的模型、可选 `thinking` 和可选 `mode` 传给 ACP 并核对结果。`mode` 可以使用 Codex 的 `agent-full-access` 或 Claude Code 的 `bypassPermissions`。Claude Code 档位可使用 `claude/group/advanced` 等网关模型。Codex 和 Claude Code 恢复时重新应用已配置的权限模式。
+
+Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`，并用 `thinking` 选择 `high` 等思考等级。Orchestrator 档位可以使用 `antigravity/gemini-pro-orchestrator`，该档位省略 `thinking`。为 Antigravity 显式配置 `mode: "full-access"` 会通过 `--dangerously-skip-permissions` 启动 `agy acp`，自动批准工具请求。TP 在新建和恢复会话后应用档位的模型、思考等级和权限，再投递任务。
 
 在 `PROJECT.md` 的 front matter 用 `start_threads = "auto"` 让协调员直接派发用户要求的工作。默认值 `propose` 会先等用户确认派工。`coordinator_profiles` 和 `thread_profiles` 可分别限制协调员与线程可启动的档位，例如 `coordinator_profiles = ["opus"]`。空列表允许所有已配置档位。也可用 `tp set <slug> start_threads auto` 或 `tp set <slug> coordinator_profiles opus` 修改。多个档位用逗号分隔。
 
-协调员先按任务挑选候选档位。多个档位同样合适时，用 `tp profile choose <slug> <name> <name> ...` 读取 Magpie 订阅配额，再把返回的档位用于 `thread start --profile`。`quota_provider` 可指定订阅 ID，默认取 Agent 类型。`quota_model` 可指定匹配模型专属窗口的名称。每个账户按最紧的窗口评分，已用尽的候选不会入选。配额不可读时在可用候选中优先项目默认档位。
+协调员先按任务挑选候选档位。多个档位同样合适时，用 `tp profile choose <slug> <name> <name> ...` 比较 Magpie 订阅与 Antigravity 模型组的配额，再把返回的档位用于 `thread start --profile`。`quota_provider` 可指定订阅 ID，默认取 Agent 类型。`quota_model` 可指定匹配模型专属窗口的名称。每个账户按最紧的窗口评分。已知有余量的候选优先入选，其次考虑配额不可读的候选，并优先使用项目默认档位。
 
 由旧版 TP 启动的对话可以在空闲时升级。协调员用 `tp open <slug>`，线程用 `tp thread restart <slug> <id>`。TP 会在原目录用相同的 Profile 和 Provider 会话 ID 恢复对话。
 

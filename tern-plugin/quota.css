@@ -1,0 +1,62 @@
+[data-role="tp.quota.providers"] {
+	gap: 8px;
+}
+
+[data-role="tp.quota.provider"] {
+	box-sizing: border-box;
+	flex: 1 1 120px;
+	min-width: 0;
+	min-height: 160px;
+	padding: 18px 8px;
+	border: 1px solid var(--l2);
+	border-radius: 8px;
+	text-align: center;
+}
+
+[data-role="tp.quota.provider"] .sf-text {
+	font-size: 12px;
+	line-height: 1.3;
+	overflow-wrap: anywhere;
+}
+
+[data-role="tp.quota.provider"] > .sf-text:first-child {
+	font-size: 13px;
+}
+
+[data-role="tp.quota.windows"] {
+	justify-content: center;
+}
+
+[data-role="tp.quota.pool"] {
+	border-top: 1px solid var(--l2);
+	padding-top: 6px;
+}
+
+[data-role="tp.quota.window"] {
+	flex: 1 1 46px;
+	max-width: 72px;
+}
+
+.sf-meter[data-role="tp.quota.meter"] {
+	position: relative;
+	width: 100%;
+	height: 72px;
+}
+
+.sf-meter[data-role="tp.quota.meter"] .sf-mt-ring {
+	width: 100%;
+	height: 100%;
+}
+
+.sf-meter[data-role="tp.quota.meter"] .sf-mt-lbl {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--t1);
+	font-size: 17px;
+	font-weight: 550;
+	font-variant-numeric: tabular-nums;
+	line-height: 1;
+}

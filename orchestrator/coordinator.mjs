@@ -33,7 +33,7 @@ export function open(project, fresh = false, requested) {
     const agentSettings = (resume ? record?.agent_settings : undefined) ?? profileSettings(profiles, profile);
     const { agent, ...options } = agentSettings;
     const program = agentExecutable(agent);
-    agentAdapter(agent, program);
+    agentAdapter(agent, program, options.mode);
     const cwd = realpathSync(project.dir);
     if (cwd !== project.dir || !lstatSync(project.dir).isDirectory()) throw new Error("project directory changed");
     if (record) tern.close(project, record.launch);

@@ -15,7 +15,7 @@ import * as inbox from "../orchestrator/inbox.mjs";
 import * as routines from "../orchestrator/routines.mjs";
 import * as dashboard from "../orchestrator/dashboard.mjs";
 import * as activity from "../orchestrator/activity.mjs";
-import { chooseProfile } from "../orchestrator/quota.mjs";
+import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.mjs";
 
 const text = { type: "string" }, flag = { type: "boolean" };
 const options = {
@@ -35,6 +35,7 @@ tp context [<slug>] [--json]
 tp board <slug> [--json]
 tp dashboard [<slug>] --json
 tp dashboard install [<slug>]
+tp quota --json
 tp profile choose <slug> <name> [name ...]
 tp coordinator prompt <slug> --text TEXT
 tp set <slug> KEY VALUE [--json]
@@ -230,11 +231,16 @@ async function main() {
     } else throw new Error("use tp dashboard [<slug>] --json or tp dashboard install [<slug>]");
     return;
   }
+  if (command === "quota") {
+    if (rest.length || !args.json) throw new Error("use tp quota --json");
+    nice(await quotaSnapshot());
+    return;
+  }
   if (command === "profile" && rest[0] === "choose") {
     const { settings, profiles } = openProject(rest[1]).read();
     const names = [...new Set(rest.slice(2))];
     if (!names.length) throw new Error("profile choose requires at least one profile name");
-    nice(chooseProfile(names.map((name) => namedProfile(profiles, requireAllowedProfile(settings, "thread", name))), settings.thread_profile));
+    nice(await chooseProfile(names.map((name) => namedProfile(profiles, requireAllowedProfile(settings, "thread", name))), settings.thread_profile));
     return;
   }
   if (command === "ticker") {
@@ -261,9 +267,9 @@ async function main() {
       console.log(`${program} · ${executable(program)}`);
     }
     for (const name of new Set(names)) {
-      const { agent } = namedProfile(profiles, name);
+      const { agent, mode } = namedProfile(profiles, name);
       const program = agentExecutable(agent);
-      agentAdapter(agent, program);
+      agentAdapter(agent, program, mode);
       console.log(`${name} · ${program}`);
     }
     const version = sh([process.env.TP_TERN || "tern", "--version"]);
