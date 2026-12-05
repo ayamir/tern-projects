@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { createInterface } from "node:readline";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 let threadId = "fixture-session", turn, detail, nextId = 0;
 const emit = (message) => console.log(JSON.stringify(message));
 const respond = (id, result) => emit({ id, result });
 const event = (method, params) => emit({ method, params: { threadId, ...params } });
+const quota = process.env.TP_FIXTURE_CODEX_QUOTA;
+let initialized = false;
 
 function complete(status = "completed") {
   event("item/agentMessage/delta", { delta: "Fixture done" });
@@ -17,6 +19,13 @@ function complete(status = "completed") {
 createInterface({ input: process.stdin }).on("line", (line) => {
   const { method, params, id, result } = JSON.parse(line);
   if (method === "initialize") respond(id, {});
+  if (method === "initialized") initialized = true;
+  if (method === "account/rateLimits/read" && quota) {
+    assert.equal(initialized, true);
+    assert.equal(process.env.MODEL_PROVIDER, "openai");
+    try { respond(id, JSON.parse(readFileSync(quota, "utf8"))); }
+    catch { emit({ id, error: { code: -32000, message: "Fixture quota unavailable" } }); }
+  }
   if (method === "thread/start" || method === "thread/resume") {
     threadId = params.threadId ?? `fixture-${process.pid}`;
     respond(id, { cwd: process.cwd(), thread: { id: threadId } });

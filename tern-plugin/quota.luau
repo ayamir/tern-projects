@@ -5,10 +5,9 @@ local quota = {}
 
 local poll_ms = 120000
 local providers = {
-	{ id = "claude", name = "Claude", source = "magpie" },
-	{ id = "codex", name = "GPT", source = "magpie" },
-	{ id = "antigravity", name = "Gemini", source = "antigravity" },
-	{ id = "zcode", name = "GLM", source = "magpie" },
+	{ id = "claude", name = "Claude", command = "claude" },
+	{ id = "codex", name = "GPT", command = "codex" },
+	{ id = "antigravity", name = "Gemini", command = "agy" },
 }
 local window_labels = { ["5 hours"] = "five_hours", ["7 days"] = "seven_days", daily = "daily", weekly = "weekly" }
 
@@ -139,7 +138,7 @@ local function provider_view(provider, subscriptions, source_error)
 		}),
 	}
 	if source_error then
-		table.insert(nodes, quota_status(source_error, provider.source == "antigravity" and "agy" or provider.source))
+		table.insert(nodes, quota_status(source_error, provider.command))
 	elseif #subscriptions == 0 then
 		table.insert(nodes, ui.text({ ui.span(translate("quota.empty"), "muted") }))
 	end
@@ -179,7 +178,7 @@ function quota.view(state, nodes)
 	end
 	local cards = {}
 	for _, provider in providers do
-		table.insert(cards, provider_view(provider, subscriptions[provider.id] or {}, errors[provider.source]))
+		table.insert(cards, provider_view(provider, subscriptions[provider.id] or {}, errors[provider.id]))
 	end
 	table.insert(nodes, usage_legend())
 	table.insert(nodes, ui.node("row", {

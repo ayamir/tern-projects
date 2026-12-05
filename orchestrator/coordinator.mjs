@@ -30,7 +30,7 @@ export function open(project, fresh = false, requested) {
     if (!fresh && requested === undefined && active.includes(status.state) && status.state !== "idle") {
       throw new Error(`wait for the ${previousProfile} coordinator to finish its current turn before opening ${profile}`);
     }
-    const agentSettings = (resume ? record?.agent_settings : undefined) ?? profileSettings(profiles, profile);
+    const agentSettings = profileSettings(profiles, profile, resume ? record?.agent_settings : undefined);
     const { agent, ...options } = agentSettings;
     const program = agentExecutable(agent);
     agentAdapter(agent, program, options.mode);

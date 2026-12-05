@@ -71,11 +71,26 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       emit({ id, error: { code: -32602, message: "Fixture session expired" } });
       return;
     }
-    const { additionalDirectories } = JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
+    const { additionalDirectories, native } = JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
     if (additionalDirectories) assert.deepEqual(params.additionalDirectories, additionalDirectories);
+    if (native && profile === "codex") {
+      assert.equal(process.env.MODEL_PROVIDER, "openai");
+      assert.equal(process.env.OPENAI_BASE_URL, undefined);
+      assert.equal(process.env.OPENAI_API_KEY, undefined);
+      assert.equal(JSON.parse(process.env.CODEX_CONFIG).model_provider, "openai");
+    }
     if (profile === "claude") {
       const requestedMode = params.configOptions.find(({ configId }) => configId === "mode")?.value;
-      assert.equal(requestedMode, customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);
+      assert.equal(requestedMode, native || customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);
+      if (native) {
+        const { env, settings } = params._meta.claudeCode.options;
+        for (const variables of [process.env, env, settings.env]) {
+          assert.equal(variables.ANTHROPIC_BASE_URL, "");
+          assert.equal(variables.ANTHROPIC_AUTH_TOKEN, "");
+          assert.equal(variables.ANTHROPIC_CUSTOM_MODEL_OPTION, settings.model);
+        }
+        assert.equal(settings.apiKeyHelper, "");
+      }
       mode = requestedMode;
     } else if (!antigravity) assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
     for (const { configId, value } of antigravity ? [] : params.configOptions ?? []) {

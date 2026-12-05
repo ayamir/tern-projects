@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync, realpathSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
-import { antigravityFullAccess } from "../orchestrator/config.mjs";
+import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.mjs";
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.mjs";
 import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
 import { claimPrompt, nextPrompt, verifyLaunch } from "../orchestrator/tern.mjs";
@@ -18,6 +18,24 @@ const interactions = new Set(["session/request_permission", "elicitation/create"
 const steeringMethod = "_session/steering";
 const inputTimeout = 15_000;
 const writeFrame = (stream, frame) => stream.write(`${JSON.stringify(frame)}\n`);
+
+const nativeClaudeEnv = {
+  ANTHROPIC_BASE_URL: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "",
+  ANTHROPIC_CUSTOM_HEADERS: "", ANTHROPIC_MODEL: "", CLAUDE_CODE_MODEL_CAPABILITIES: "",
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "", ANTHROPIC_DEFAULT_SONNET_MODEL: "", ANTHROPIC_DEFAULT_HAIKU_MODEL: "", ANTHROPIC_SMALL_FAST_MODEL: "",
+  CLAUDE_CODE_USE_BEDROCK: "0", CLAUDE_CODE_USE_VERTEX: "0", CLAUDE_CODE_USE_FOUNDRY: "0",
+};
+
+function useNativeClaude(params, env) {
+  const meta = params._meta ??= {};
+  const claude = meta.claudeCode ??= {};
+  const options = claude.options ?? {};
+  const settings = typeof options.settings === "string" ? readJson(resolve(config.cwd, options.settings), {}) : options.settings;
+  claude.options = {
+    ...options, env: { ...options.env, ...env },
+    settings: { ...settings, ...(config.model && { model: config.model }), apiKeyHelper: "", env: { ...settings?.env, ...env } },
+  };
+}
 
 function writeState(state) {
   writeJson(runtime, { ...state, ui: "acp", at: now() }, true);
@@ -35,17 +53,22 @@ function send(...input) {
 async function relay() {
   const { command, args, env } = config.adapter;
   const antigravity = config.profile === "antigravity";
+  const claude = config.profile === "claude";
   const fullAccess = antigravity && config.mode === antigravityFullAccess;
-  const agentEnv = { ...process.env, ...env };
-  if (config.profile === "claude") {
+  const inheritedEnv = { ...process.env, ...env };
+  const agentEnv = config.native && config.profile === "codex" ? nativeCodexEnv(inheritedEnv) : inheritedEnv;
+  const claudeEnv = claude && config.native
+    ? { ...nativeClaudeEnv, ANTHROPIC_CUSTOM_MODEL_OPTION: config.model ?? "" } : undefined;
+  if (claude) {
     delete agentEnv.CLAUDECODE;
-    if (config.model?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = config.model;
+    if (claudeEnv) Object.assign(agentEnv, claudeEnv);
+    else if (config.model?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = config.model;
   }
-  const thinkingOption = antigravity ? "thought_level" : config.profile === "claude" ? "effort" : "reasoning_effort";
+  const thinkingOption = antigravity ? "thought_level" : claude ? "effort" : "reasoning_effort";
   const initialOptions = [
     ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId, value }));
-  const resumedOptions = initialOptions.filter(({ configId }) => configId === "mode");
+  const resumedOptions = config.native ? initialOptions : initialOptions.filter(({ configId }) => configId === "mode");
   const child = spawn(command, args, { cwd: config.cwd, env: agentEnv, stdio: lifecycleStdio() });
   const optionRequests = new Map();
   const setups = new Map();
@@ -182,12 +205,13 @@ async function relay() {
           ...(message.params.additionalDirectories ?? []), ...config.additionalDirectories,
         ])];
       }
+      if (claudeEnv) useNativeClaude(message.params, claudeEnv);
       const fresh = message.method === "session/new" && !config.resume;
-      const expected = message.method === "session/fork" ? [] : fresh || antigravity ? initialOptions : resumedOptions;
+      const expected = message.method === "session/fork" && !config.native ? [] : fresh || antigravity ? initialOptions : resumedOptions;
       if (!antigravity) {
         const options = (message.params.configOptions ?? []).filter(({ configId }) => !expected.some((entry) => entry.configId === configId));
         options.push(...expected);
-        if (config.profile === "claude" && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")) {
+        if (claude && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")) {
           options.push({ configId: "mode", value: "default" });
         }
         if (options.length) message.params.configOptions = options;

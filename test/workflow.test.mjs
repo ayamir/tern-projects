@@ -7,7 +7,8 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { agentAdapter } from "../orchestrator/config.mjs";
+import { agentAdapter, profileSettings } from "../orchestrator/config.mjs";
+import { chooseProfile, claudeUsageWindows, codexUsageWindows } from "../orchestrator/quota.mjs";
 import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
 import { hashIds, pendingNudges, write as writeInbox } from "../orchestrator/inbox.mjs";
 import { dirIdentity, interruptTurn, promptReceipt, queuePrompt } from "../orchestrator/tern.mjs";
@@ -76,43 +77,57 @@ test("ACP records delivery of a queued prompt with an image attachment", async (
   await eventually(() => runtime()?.state === "idle");
 });
 
-test("ACP restores the configured Full access mode before resuming Codex", async (context) => {
-  const cwd = realpathSync(mkdtempSync("/tmp/tp-acp-mode-"));
-  const config = join(cwd, "launch.json");
-  const native = join(cwd, "tern");
-  const sessionId = "original-session";
-  for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
-  writeJson(config, {
-    id: "mode", cwd, profile: "codex", identity: dirIdentity(cwd), resume: sessionId, mode: "agent-full-access", model: "another-model",
-    adapter: { command: process.execPath, args: [acpFixture, "codex"], env: { INITIAL_AGENT_MODE: "workspace-write" } },
-    tern: { command: "/usr/bin/true" },
+for (const { profile, native, mode } of [
+  { profile: "codex", native: false, mode: "agent-full-access" },
+  { profile: "codex", native: true, mode: "agent-full-access" },
+  { profile: "claude", native: true, mode: "bypassPermissions" },
+]) {
+  test(`ACP restores the ${native ? "native" : "legacy"} ${profile} session configuration`, async (context) => {
+    const cwd = realpathSync(mkdtempSync("/tmp/tp-acp-mode-"));
+    const config = join(cwd, "launch.json");
+    const ternConfig = join(cwd, "tern");
+    const sessionId = "original-session";
+    for (const directory of [ternConfig, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
+    const env = profile === "codex" ? {
+      INITIAL_AGENT_MODE: "workspace-write", MODEL_PROVIDER: "magpie", CODEX_CONFIG: '{"model_provider":"magpie"}',
+      OPENAI_BASE_URL: "http://127.0.0.1:3425", OPENAI_API_KEY: "fixture-key",
+    } : {
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:3425", ANTHROPIC_AUTH_TOKEN: "fixture-key",
+    };
+    writeJson(config, {
+      id: "mode", cwd, profile, native, identity: dirIdentity(cwd), resume: sessionId, mode, model: "another-model",
+      adapter: { command: process.execPath, args: [acpFixture, profile], env },
+      tern: { command: "/usr/bin/true" },
+    });
+    const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), config, "tp-launch-mode"], {
+      cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: ternConfig }, stdio: ["pipe", "pipe", "inherit"],
+    });
+    const responses = createInterface({ input: runner.stdout });
+    context.after(async () => {
+      responses.close();
+      if (runner.exitCode === null && runner.signalCode === null) {
+        const exited = once(runner, "exit");
+        runner.stdin.end();
+        await exited;
+      }
+      rmSync(cwd, { force: true, recursive: true });
+    });
+    let reply;
+    responses.on("line", (line) => {
+      const message = JSON.parse(line);
+      if (message.id === 1) reply = message;
+    });
+    const configOptions = [{ configId: "mode", value: "plan" }, { configId: "model", value: "fixture-model" }];
+    const settings = { env, apiKeyHelper: "/bad/gateway-key-helper" };
+    const params = { cwd, sessionId, configOptions, _meta: { claudeCode: { options: { env, settings } } } };
+    runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/load", params })}\n`);
+    const { result } = await eventually(() => reply, 3500);
+    assert.equal(result.sessionId, sessionId);
+    assert.equal(result.configOptions.find(({ id }) => id === "mode").currentValue, mode);
+    assert.equal(result.configOptions.find(({ id }) => id === "model").currentValue, native ? "another-model" : "fixture-model");
+    assert.equal(readJson(join(cwd, "runtime.json")).startup_mode, mode);
   });
-  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), config, "tp-launch-mode"], {
-    cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "pipe", "inherit"],
-  });
-  const responses = createInterface({ input: runner.stdout });
-  context.after(async () => {
-    responses.close();
-    if (runner.exitCode === null && runner.signalCode === null) {
-      const exited = once(runner, "exit");
-      runner.stdin.end();
-      await exited;
-    }
-    rmSync(cwd, { force: true, recursive: true });
-  });
-  let reply;
-  responses.on("line", (line) => {
-    const message = JSON.parse(line);
-    if (message.id === 1) reply = message;
-  });
-  const configOptions = [{ configId: "mode", value: "workspace-write" }];
-  runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/load", params: { cwd, sessionId, configOptions } })}\n`);
-  const result = (await eventually(() => reply, 3500)).result;
-  assert.equal(result.sessionId, sessionId);
-  assert.equal(result.configOptions.find(({ id }) => id === "mode").currentValue, "agent-full-access");
-  assert.notEqual(result.configOptions.find(({ id }) => id === "model").currentValue, "another-model");
-  assert.equal(readJson(join(cwd, "runtime.json")).startup_mode, "agent-full-access");
-});
+}
 
 for (const settings of [
   { title: "configures a new Antigravity session and steers during permission wait", model: "another-model", thinking: "high" },
@@ -420,159 +435,115 @@ test("project activity files report versions and keeps questions and decisions a
   assert.equal(unpinned.focus, pinned.focus);
 });
 
-test("named profiles and Magpie quota selection through the CLI", (context) => {
+test("native profiles restrict dispatch and migrate saved agent settings", (context) => {
   const root = realpathSync(mkdtempSync("/tmp/tp-profiles-"));
   context.after(() => rmSync(root, { recursive: true, force: true }));
-  const quota = join(root, "quota.json");
-  const env = { ...process.env, PATH: `${root}:${process.env.PATH}` };
-  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args], { env });
-  writeJson(join(root, "config.json"), {
+  const args = [command, "--root", root];
+  const tp = (...input) => run(process.execPath, [...args, ...input]);
+  const config = join(root, "config.json");
+  writeJson(config, {
+    native: true,
     profiles: {
-      "worker-gpt": { provider: "codex/group/worker-gpt" },
-      "worker-claude": { provider: "claude/group/worker-claude" },
-      "worker-glm": { provider: "claude/group/worker-glm", quota_provider: "zcode" },
-      fable: { provider: "claude/claude-fable" },
+      "worker-gpt": { provider: "codex/gpt-6.2-sol", thinking: "high" },
+      fable: { provider: "claude/claude-fable-5-2[1m]", thinking: "high" },
+      "manual-claude": { provider: "claude/claude-opus-5-5", mode: "default" },
     },
-    defaults: { thread_profile: "worker-gpt" },
+    defaults: { thread_profile: "worker-gpt", modes: { codex: "agent", claude: "auto", antigravity: "auto" } },
   });
-  writeFileSync(join(root, "magpie"), `#!/bin/sh
-[ "$*" = 'quota subscription --json' ] || exit 1
-exec /bin/cat ${quote(quota)}
-`, { mode: 0o700 });
   tp("new", "demo");
   const project = Project.open(root, "demo");
-  assert.equal(project.read().settings.thread_profile, "worker-gpt");
-  assert.deepEqual(project.read().profiles.get("worker-gpt").model, "group/worker-gpt");
+  const { profiles, settings } = project.read();
+  assert.equal(settings.thread_profile, "worker-gpt");
+  assert.deepEqual(["codex", "claude", "antigravity"].map((name) => profiles.get(name).mode), ["agent", "auto", "auto"]);
+  assert.equal(profiles.get("fable").mode, "auto");
+  assert.equal(profiles.get("manual-claude").mode, "default");
+  assert.deepEqual(profileSettings(profiles, "worker-gpt", { agent: "codex", model: "group/worker-gpt" }), {
+    agent: "codex", model: "gpt-6.2-sol", thinking: "high", mode: "agent", native: true,
+  });
+  assert.throws(() => profileSettings(profiles, "worker-gpt", { agent: "claude" }), /restart with --fresh/);
   tp("set", "demo", "coordinator_profile", "fable");
   tp("set", "demo", "coordinator_profiles", "fable");
   tp("set", "demo", "start_threads", "auto");
-  const { settings } = project.read();
-  assert.equal(settings.coordinator_profile, "fable");
-  assert.deepEqual(settings.coordinator_profiles, ["fable"]);
-  assert.equal(settings.start_threads, "auto");
-  assert.match(run(process.execPath, [command, "--root", root, "open", "demo", "--profile", "codex"], { env, fail: true }), /profile codex is not allowed for coordinators/);
+  assert.equal(project.read().settings.coordinator_profile, "fable");
+  assert.deepEqual(project.read().settings.coordinator_profiles, ["fable"]);
+  assert.equal(project.read().settings.start_threads, "auto");
+  assert.match(run(process.execPath, [...args, "open", "demo", "--profile", "codex"], { fail: true }), /profile codex is not allowed for coordinators/);
+  tp("set", "demo", "thread_profiles", "worker-gpt,fable");
+  assert.match(run(process.execPath, [...args, "profile", "choose", "demo", "antigravity"], { fail: true }), /profile antigravity is not allowed for threads/);
 
-  const choose = (...names) => JSON.parse(tp("profile", "choose", "demo", ...names));
-  const window = (name, remaining, hours = 168) => ({
-    name, remaining, resetsAt: new Date(Date.now() + hours * 3_600_000).toISOString(),
-  });
-  writeJson(quota, [
-    { provider: "codex", windows: [window("7 days", 90), window("5 hours", 50, 5)] },
-    { provider: "claude", windows: [window("7 days", 40, 84), window("7 days · Fable", 0)] },
-    { provider: "zcode", windows: [window("Weekly", 0)] },
-  ]);
-  const choice = choose("worker-gpt", "worker-claude", "worker-glm");
-  assert.equal(choice.profile, "worker-claude");
-  assert.equal(choice.window.remaining, 40);
-  assert.deepEqual(choose("fable", "worker-glm"), { profile: null, reason: "quota-exhausted" });
-  assert.equal(choose("fable", "worker-gpt").profile, "worker-gpt");
-  rmSync(quota);
-  assert.deepEqual(choose("worker-claude", "worker-gpt"), { profile: "worker-gpt", reason: "quota-unavailable" });
-  tp("set", "demo", "thread_profiles", "worker-gpt,worker-claude");
-  assert.match(run(process.execPath, [command, "--root", root, "profile", "choose", "demo", "worker-glm"], { env, fail: true }), /profile worker-glm is not allowed for threads/);
+  writeJson(config, { native: true, profiles: { gateway: { provider: "codex/group/worker-gpt" } } });
+  assert.throws(() => project.read(), /gateway\.provider must specify a native model ID/);
 });
 
-test("Magpie group quota resolves member models, nested groups, and multi-provider failover", (context) => {
-  const root = realpathSync(mkdtempSync("/tmp/tp-magpie-groups-"));
-  context.after(() => rmSync(root, { recursive: true, force: true }));
-  const quota = join(root, "quota.json");
-  const groups = join(root, "groups.txt");
-  const env = { ...process.env, PATH: `${root}:${process.env.PATH}` };
-  const tp = (...args) => run(process.execPath, [command, "--root", root, ...args], { env });
-  writeJson(join(root, "config.json"), {
-    profiles: {
-      "research-claude": { provider: "claude/group/research-claude[1m]" },
-      "reviewer-claude": { provider: "claude/group/reviewer-claude[1m]" },
-      "worker-l2-claude": { provider: "claude/group/worker-l2-claude[1m]" },
-      "research-gpt": { provider: "codex/group/research-gpt" },
-      "group-advanced": { provider: "claude/group/advanced" },
-      "worker-l1-glm": { provider: "claude/group/worker-l1-glm[1m]" },
-      "worker-l0-glm": { provider: "claude/group/worker-l0-glm[1m]", quota_provider: "zcode" },
-    },
+test("direct account quota uses shared and model-specific limits", async () => {
+  const reset = new Date(Math.floor(Date.now() / 1000) * 1000 + 604_800_000).toISOString();
+  const claude = claudeUsageWindows({
+    seven_day: { utilization: 55, resets_at: reset },
+    seven_day_opus: { utilization: 40, resets_at: reset },
+    limits: [
+      { kind: "weekly_all", group: "weekly", percent: 45, resets_at: reset },
+      { kind: "weekly_scoped", group: "weekly", percent: 103, resets_at: reset, scope: { model: { display_name: "Claude Fable 5.2" } } },
+      { kind: "weekly_scoped", group: "weekly", percent: 100, scope: { surface: { display_name: "Cowork" } } },
+    ],
   });
-  writeFileSync(groups, [
-    "  高级智能组            group/advanced          usage  claude/claude-fable-5-1 · codex/gpt-6.2-sol:max:fast",
-    "  L0 简单任务 · GLM     group/worker-l0-glm     usage  zai/glm-5.3-flash:max",
-    "  L1 常规任务 · GLM     group/worker-l1-glm     smart  group/auto-glm-5-4",
-    "  L2 复杂任务 · Claude  group/worker-l2-claude  usage  claude/claude-opus-5-5",
-    "  research-gpt          group/research-gpt      usage  codex/gpt-6.2-astra  ← Codex",
-    "  GLM-5.4               auto/glm-5.4            smart  zai/glm-5.4:max · zcode/GLM-5.4:max",
-    "  reviewer-claude       group/reviewer-claude   smart  claude/claude-fable-5-1",
-    "  research-claude       group/research-claude   smart  claude/claude-fable-5-2",
-    "",
-    "  removed: auto-glm-5-2",
-  ].join("\n"));
-  writeFileSync(join(root, "magpie"), `#!/bin/sh
-if [ "$*" = 'quota subscription --json' ]; then exec /bin/cat ${quote(quota)}; fi
-if [ "$*" = 'groups' ]; then exec /bin/cat ${quote(groups)}; fi
-exit 1
-`, { mode: 0o700 });
-  tp("new", "demo");
-
-  const choose = (...names) => JSON.parse(tp("profile", "choose", "demo", ...names));
-  const window = (name, remaining, hours = 168) => ({
-    name, remaining, resetsAt: new Date(Date.now() + hours * 3_600_000).toISOString(),
-  });
-  writeJson(quota, [
-    { provider: "claude", windows: [window("7 days", 22, 30), window("7 days · Fable", 0, 30)] },
-    { provider: "codex", windows: [window("7 days", 71, 140)] },
-    { provider: "zcode", windows: [window("Weekly", 90, 72)] },
+  assert.deepEqual(claude.map(({ name, remaining }) => [name, remaining]), [
+    ["7 days", 55], ["7 days · Opus", 60], ["7 days · Claude Fable 5.2", 0],
   ]);
-
-  assert.deepEqual(choose("research-claude", "reviewer-claude"), { profile: null, reason: "quota-exhausted" });
-  const researchPick = choose("research-claude", "research-gpt");
-  assert.equal(researchPick.profile, "research-gpt");
-  assert.equal(researchPick.provider, "codex");
-
-  const opusPick = choose("research-claude", "worker-l2-claude");
-  assert.equal(opusPick.profile, "worker-l2-claude");
-  assert.equal(opusPick.window.name, "7 days");
-  assert.equal(opusPick.window.remaining, 22);
-
-  const failoverPick = choose("research-claude", "group-advanced");
-  assert.equal(failoverPick.profile, "group-advanced");
-  assert.equal(failoverPick.provider, "codex");
-  assert.equal(failoverPick.window.remaining, 71);
-
-  const nestedGlm = choose("research-claude", "worker-l1-glm");
-  assert.equal(nestedGlm.profile, "worker-l1-glm");
-  assert.equal(nestedGlm.provider, "zcode");
-  assert.equal(nestedGlm.window.remaining, 90);
-
-  const fallbackProviderGlm = choose("research-claude", "worker-l0-glm");
-  assert.equal(fallbackProviderGlm.profile, "worker-l0-glm");
-  assert.equal(fallbackProviderGlm.provider, "zcode");
-  assert.equal(fallbackProviderGlm.window.remaining, 90);
+  const rate = (usedPercent) => ({ primary: { usedPercent, windowDurationMins: 10080, resetsAt: Date.parse(reset) / 1000 } });
+  const codex = codexUsageWindows({ rateLimits: rate(65), rateLimitsByLimitId: {
+    codex: rate(65), codex_gpt_6_2_astra: rate(100), code_review: rate(100),
+  } });
+  assert.deepEqual(codex, [
+    { name: "7 days", remaining: 35, resetsAt: reset },
+    { name: "7 days · gpt-6-2-astra", remaining: 0, resetsAt: reset },
+  ]);
+  const subscriptions = [{ provider: "claude", windows: claude }, { provider: "codex", windows: codex }];
+  const opus = { name: "opus", model: "claude-opus-5-5[1m]", quota_provider: "claude" };
+  const fable = { name: "fable", model: "claude-fable-5-2[1m]", quota_provider: "claude" };
+  const sol = { name: "sol", model: "gpt-6.2-sol", quota_provider: "codex" };
+  const astra = { name: "astra", model: "gpt-6.2-astra", quota_provider: "codex" };
+  const choose = (...profiles) => chooseProfile(profiles, "sol", async ({ providers }) => ({
+    sources: [{ subscriptions: subscriptions.filter(({ provider }) => providers.includes(provider)) }],
+  }));
+  assert.equal((await choose(fable, sol)).profile, "sol");
+  assert.equal((await choose(opus, sol)).profile, "opus");
+  assert.deepEqual(await choose(fable, astra), { profile: null, reason: "quota-exhausted" });
 });
 
-test("dashboard quota and dispatch use Antigravity's matching quota pool", (context) => {
+test("dashboard quota and dispatch use native Codex and the matching Antigravity pool", (context) => {
   const root = realpathSync(mkdtempSync("/tmp/tp-quota-"));
   context.after(() => rmSync(root, { recursive: true, force: true }));
-  const magpie = join(root, "magpie.json");
+  const codexQuota = join(root, "codex.json");
+  const codex = join(root, "codex");
   const antigravity = join(root, "antigravity.json");
   const agy = join(root, "agy");
-  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, TP_ANTIGRAVITY: agy };
+  const magpieCalled = join(root, "magpie-called");
+  const env = {
+    ...process.env, PATH: `${root}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: root,
+    TP_CODEX: codex, TP_ANTIGRAVITY: agy, TP_FIXTURE_CODEX_QUOTA: codexQuota,
+  };
   const tp = (...args) => run(process.execPath, [command, "--root", root, ...args], { env });
   writeFileSync(join(root, "magpie"), `#!/bin/sh
-[ "$*" = 'quota subscription --json' ] || exit 1
-exec /bin/cat ${quote(magpie)}
+touch ${quote(magpieCalled)}
+exit 1
+`, { mode: 0o700 });
+  writeFileSync(codex, `#!/bin/sh
+exec ${quote(process.execPath)} ${quote(fileURLToPath(new URL("fixtures/codex.mjs", import.meta.url)))} "$@"
 `, { mode: 0o700 });
   writeFileSync(agy, `#!/bin/sh
 [ "$*" = 'usage --json' ] || exit 1
 exec /bin/cat ${quote(antigravity)}
 `, { mode: 0o700 });
-  writeJson(join(root, "config.json"), { profiles: {
+  writeJson(join(root, "config.json"), { native: true, profiles: {
     neon: { provider: "antigravity/gemini-4-neon" },
     carbon: { provider: "antigravity/gemini-4-carbon" },
-    orchestrator: { provider: "antigravity/gemini-pro-orchestrator" },
     "native-claude": { provider: "antigravity/claude-sonnet" },
   } });
   tp("new", "demo");
-  const reset = new Date(Date.now() + 604_800_000).toISOString();
-  writeJson(magpie, [{
-    provider: "codex", name: "ChatGPT", user: "test@example.test", plan: "Pro",
-    windows: [{ name: "Weekly", remaining: 35, resetsAt: reset }],
-  }]);
+  const reset = new Date(Math.floor(Date.now() / 1000) * 1000 + 604_800_000).toISOString();
+  writeJson(codexQuota, { rateLimits: {
+    limitId: "codex", planType: "pro", primary: { usedPercent: 65, windowDurationMins: 10080, resetsAt: Date.parse(reset) / 1000 },
+  } });
   const usage = (remaining) => writeJson(antigravity, { status: "SUCCESS", command: { data: { groups: [
     { name: "Gemini Models", buckets: [
       { id: "gemini-weekly", window: "weekly", remaining_fraction: remaining, reset_time: reset },
@@ -584,8 +555,10 @@ exec /bin/cat ${quote(antigravity)}
   ] } } });
   usage(0.8);
   const { sources } = JSON.parse(tp("quota", "--json"));
-  assert.equal(sources[0].subscriptions[0].account, "te…@example.test");
-  const windows = sources[1].subscriptions[0].windows;
+  assert.deepEqual(sources.map(({ id }) => id), ["claude", "codex", "antigravity"]);
+  assert.equal(sources[0].error, "unavailable");
+  assert.equal(sources[1].subscriptions[0].windows[0].remaining, 35);
+  const windows = sources[2].subscriptions[0].windows;
   assert.deepEqual(windows.map(({ name, group, remaining }) => [name, group, remaining]), [
     ["Weekly", "Gemini Models", 80], ["5 hours", "Gemini Models", 90], ["Weekly", "Claude and GPT models", 100],
   ]);
@@ -596,15 +569,16 @@ exec /bin/cat ${quote(antigravity)}
     profile: "neon", reason: "quota", provider: "antigravity", window: { name: "Weekly", remaining: 80, resetsAt: reset },
   });
   usage(0);
-  assert.equal(choose("codex", "orchestrator", "carbon").profile, "codex");
+  assert.equal(choose("codex", "neon", "carbon").profile, "codex");
   assert.deepEqual(choose("neon", "carbon"), { profile: null, reason: "quota-exhausted" });
   assert.equal(choose("codex", "native-claude").profile, "native-claude");
 
-  rmSync(magpie);
+  rmSync(codexQuota);
   usage(0.8);
   assert.equal(choose("codex", "carbon").profile, "carbon");
   rmSync(antigravity);
   assert.deepEqual(choose("neon", "codex"), { profile: "codex", reason: "quota-unavailable" });
+  assert.equal(existsSync(magpieCalled), false);
 });
 
 test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and resolution", { skip: !useTern, timeout: 120_000 }, async (context) => {

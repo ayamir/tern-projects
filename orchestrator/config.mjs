@@ -13,28 +13,45 @@ export function agentProfile(name) {
 
 export function readProfiles(root) {
   const file = join(root, "config.json");
-  const { profiles: configured = {}, defaults = {} } = readJson(file, {});
-  const profiles = new Map(agentProfiles.map((agent) => [agent, { name: agent, agent, provider: agent, quota_provider: agent }]));
+  const { profiles: configured = {}, defaults = {}, native = false } = readJson(file, {});
+  if (typeof native !== "boolean") throw new Error(`${file}: native must be a boolean`);
+  const { modes = {} } = defaults;
+  if (!modes || typeof modes !== "object" || Array.isArray(modes)) throw new Error(`${file}: defaults.modes must be an object`);
+  for (const [agent, mode] of Object.entries(modes)) {
+    if (!agentProfiles.includes(agent)) throw new Error(`${file}: defaults.modes.${agent} is not a supported agent`);
+    if (!profileText(mode)) throw new Error(`${file}: defaults.modes.${agent} must be a nonempty string`);
+  }
+  const routing = native ? { native } : {};
+  const profiles = new Map(agentProfiles.map((agent) => [agent, {
+    name: agent, agent, provider: agent, quota_provider: agent, ...(modes[agent] && { mode: modes[agent] }), ...routing,
+  }]));
   for (const [name, config] of Object.entries(configured)) {
     validateProfileName(name);
-    if (profiles.has(name)) throw new Error(`${file}: ${name} is a built-in profile`);
+    if (agentProfiles.includes(name)) throw new Error(`${file}: ${name} is a built-in profile`);
     const { provider, description, thinking, mode, quota_provider, quota_model } = config ?? {};
     const match = typeof provider === "string" && /^([^/]+)(?:\/([^ \x00-\x1f\x7f]+))?$/.exec(provider);
     if (!match || !agentProfiles.includes(match[1])) {
       throw new Error(`${file}: ${name}.provider must be ${agentProfiles.join(", ")} or one of them followed by /MODEL`);
     }
     for (const [key, value] of Object.entries({ description, thinking, mode, quota_provider, quota_model })) {
-      if (value !== undefined && (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value))) {
+      if (value !== undefined && !profileText(value)) {
         throw new Error(`${file}: ${name}.${key} must be a nonempty string`);
       }
     }
     const [, agent, model] = match;
-    profiles.set(name, { name, agent, provider, model, description, thinking, mode, quota_provider: quota_provider ?? agent, quota_model });
+    if (native && /[/\\]/.test(model ?? "")) throw new Error(`${file}: ${name}.provider must specify a native model ID`);
+    profiles.set(name, {
+      name, agent, provider, model, description, thinking, mode: mode ?? modes[agent], quota_provider: quota_provider ?? agent, quota_model, ...routing,
+    });
   }
   for (const key of ["coordinator_profile", "thread_profile"]) {
     if (defaults[key] !== undefined) namedProfile(profiles, defaults[key]);
   }
   return { profiles, defaults };
+}
+
+function profileText(value) {
+  return typeof value === "string" && value.trim() && !/[\x00-\x1f\x7f]/.test(value);
 }
 
 export function namedProfile(profiles, name) {
@@ -51,9 +68,23 @@ export function requireAllowedProfile(settings, role, name) {
   return name;
 }
 
-export function profileSettings(profiles, name) {
-  const { agent, model, thinking, mode } = namedProfile(profiles, name);
-  return { agent, model, thinking, mode };
+export function profileSettings(profiles, name, stored) {
+  if (stored && !profiles.get("codex")?.native) return stored;
+  const { agent, model, thinking, mode, native } = namedProfile(profiles, name);
+  if (stored && stored.agent !== agent) throw new Error(`profile ${name} changed agent; restart with --fresh`);
+  return { agent, model, thinking, mode, ...(native && { native }) };
+}
+
+export function nativeCodexEnv(env) {
+  const next = { ...env, MODEL_PROVIDER: "openai" };
+  delete next.OPENAI_API_KEY;
+  delete next.OPENAI_BASE_URL;
+  delete next.CODEX_API_KEY;
+  delete next.DEFAULT_AUTH_REQUEST;
+  if (next.CODEX_CONFIG) {
+    next.CODEX_CONFIG = JSON.stringify({ ...JSON.parse(next.CODEX_CONFIG), model_provider: "openai" });
+  }
+  return next;
 }
 
 export function agentExecutable(profile) {

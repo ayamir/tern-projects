@@ -192,7 +192,7 @@ export function start(project, options) {
     }
     if (thread?.launch?.confirmed || thread?.status === "resolved" || (thread && isDeferred(thread))) return thread;
     requireAllowedProfile(settings, "thread", profile);
-    const agentSettings = thread?.agent_settings ?? profileSettings(profiles, profile);
+    const agentSettings = profileSettings(profiles, profile, thread?.agent_settings);
     const program = thread?.launch ? undefined : agentExecutable(agentSettings.agent);
     const view = tern.inspect(project);
     if (!thread) {
@@ -250,7 +250,7 @@ function reopenPane(project, thread, status, fresh, newRound = false) {
     const { settings, profiles } = project.read();
     requireAllowedProfile(settings, "thread", profile);
     const stored = fresh && !thread.recheck && profiles.has(profile) ? undefined : thread.agent_settings;
-    const agentSettings = stored ?? profileSettings(profiles, profile);
+    const agentSettings = profileSettings(profiles, profile, stored);
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
     if (status.block) tern.close(project, thread.launch);
