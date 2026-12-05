@@ -98,6 +98,20 @@ node bin/tp.mjs open billing --profile claude
 
 根目录的 `defaults.modes` 可按 Agent 设置默认权限模式。内置档位和省略 `mode` 的命名档位继承这个映射。例如 `"modes": { "codex": "agent", "claude": "auto", "antigravity": "auto" }` 分别启用 Codex Auto Review、Claude Code Auto 和 Antigravity Auto。
 
+要让使用原生登录的协调员和线程在下次启动时默认使用 Full Access，将以下设置合并进数据根目录的 `config.json`。
+
+```json
+{
+  "defaults": {
+    "modes": {
+      "codex": "agent-full-access",
+      "claude": "bypassPermissions",
+      "antigravity": "full-access"
+    }
+  }
+}
+```
+
 `"native": true` 让此数据根目录的 Codex、Claude Code 和 Antigravity 会话使用客户端的原生登录，并限制档位使用原生模型 ID。Codex 和 Claude Code 的网关覆盖在 TP 启动的 ACP 进程内清除。重开同一 Agent 的原生会话会重新应用当前档位的模型、effort 和权限。切换 Agent 时需要新会话。
 
 Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`，并用 `thinking` 选择 `high` 等思考等级。Orchestrator 档位可以使用 `antigravity/gemini-pro-orchestrator`，该档位省略 `thinking`。为 Antigravity 显式配置 `mode: "full-access"` 会通过 `--dangerously-skip-permissions` 启动 `agy acp`，自动批准工具请求。TP 在新建和恢复会话后应用档位的模型、思考等级和权限，再投递任务。
