@@ -4,14 +4,14 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
-  "bin": { "tp": "bin/tp.mjs" },
+  "bin": { "tp": "bin/tp" },
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "0.113.0",
     "@agentclientprotocol/codex-acp": "2.12.1",
     "@stencil-hq/tern": "0.2.0"
   },
   "scripts": {
-    "tp": "node bin/tp.mjs",
+    "tp": "bin/tp",
     "test": "node --test test/*.test.mjs",
     "test:tern": "TP_REAL_TERN=1 node --test test/workflow.test.mjs"
   }

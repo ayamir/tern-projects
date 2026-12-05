@@ -4,7 +4,7 @@ import { closeSync, mkdirSync, openSync, realpathSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { executable } from "./config.mjs";
-import { REPO, now, quote, readJson, readText, secondsSince, sha256, sh, writeJson } from "./lib.mjs";
+import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, writeJson } from "./lib.mjs";
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
 import { Project, listSlugs, prefix } from "./project.mjs";
 import * as tern from "./tern.mjs";
@@ -19,12 +19,12 @@ const states = new Set(["starting", "working", "blocked", "unknown", "uncertain"
 const routineState = (project) => project.path(".state", "routines-approved.json");
 
 function contextCommand(project) {
-  const entry = join(REPO, "bin", "tp.mjs");
   try {
-    if (realpathSync(executable("tp")) === realpathSync(entry)) return "tp context";
+    if (realpathSync(executable("tp")) === realpathSync(TP_LAUNCHER)) return "tp context";
   } catch {}
-  const local = relative(project.dir, entry);
-  return `${quote(process.execPath)} ${quote(local.length < entry.length ? local : entry)} context`;
+  const local = relative(project.dir, TP_LAUNCHER);
+  const command = local.startsWith(".") ? local : `./${local}`;
+  return `${quote(command.length < TP_LAUNCHER.length ? command : TP_LAUNCHER)} context`;
 }
 
 export function status(root) {
@@ -41,7 +41,7 @@ export async function start(root) {
   const token = randomUUID(), fd = openSync(tickerPath(root, "log"), "a", 0o600);
   let child;
   try {
-    child = spawn(process.execPath, [join(REPO, "bin", "tp.mjs"), "--root", root, "--ticker-token", token, "ticker", "run"], {
+    child = spawn(TP_LAUNCHER, ["--root", root, "--ticker-token", token, "ticker", "run"], {
       cwd: root, detached: true, stdio: ["ignore", fd, fd],
     });
     child.unref();

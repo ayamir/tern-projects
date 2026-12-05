@@ -1,15 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { lifecycleStdio } from "./lifecycle-lock.mjs";
 
 export const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
+export const TP_LAUNCHER = join(REPO, "bin", "tp");
 export const now = () => new Date().toISOString();
 export const secondsSince = (stamp, at = Date.now()) => (at - (Date.parse(stamp) || at)) / 1000;
 export const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 export const quote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
+
 export const host = {
   shell(script, cwd, stdin, timeout) {
     const env = Object.fromEntries(Object.keys(process.env).filter((key) => key.startsWith("GIT_")).map((key) => [key, undefined]));

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { REPO, readJson, sh } from "./lib.mjs";
+import { REPO, TP_LAUNCHER, readJson, sh } from "./lib.mjs";
 
 export const defaultRoot = () => process.env.TP_ROOT || join(REPO, "projects");
 export const agentNames = { codex: "Codex", claude: "Claude Code", antigravity: "Google Antigravity" };
@@ -107,8 +107,8 @@ export function agentAdapter(profile, program, mode) {
   const adapter = name === "claude" ? "claude-agent-acp" : "codex-acp";
   const dir = join(REPO, "node_modules", "@agentclientprotocol", adapter);
   const entry = readJson(join(dir, "package.json"))?.bin?.[adapter];
-  if (!entry) throw new Error(`ACP adapter ${adapter} is missing; run npm ci in ${REPO}`);
-  return { command: process.execPath, args: [join(dir, entry)], env };
+  if (!entry) throw new Error(`ACP adapter ${adapter} is missing; run mise exec -- npm ci in ${REPO}`);
+  return { command: TP_LAUNCHER, args: ["--node", join(dir, entry)], env };
 }
 
 export function validateProfileName(name) {

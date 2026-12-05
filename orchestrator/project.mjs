@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { defaultRoot, namedProfile, readProfiles, validateProfileName } from "./config.mjs";
-import { REPO, git, humanize, now, parseToml, quote, readJson, readText, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
+import { TP_LAUNCHER, git, humanize, now, parseToml, quote, readJson, readText, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
 
 const DEFAULTS = {
@@ -22,7 +22,7 @@ export function rootOf(value = defaultRoot()) {
   catch (error) { if (error.code === "ENOENT") return root; throw error; }
 }
 
-export const prefix = (root) => `${quote(process.execPath)} ${quote(join(REPO, "bin", "tp.mjs"))} --root ${quote(root)}`;
+export const prefix = (root) => `${quote(TP_LAUNCHER)} --root ${quote(root)}`;
 
 export class Project {
   constructor(root, slug) {

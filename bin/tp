@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+
+case "$0" in
+    /*) tp_script=$0 ;;
+    *) tp_script=$PWD/$0 ;;
+esac
+while [ -L "$tp_script" ]; do
+    tp_target=$(readlink "$tp_script")
+    case "$tp_target" in
+        /*) tp_script=$tp_target ;;
+        *) tp_script=$(dirname "$tp_script")/$tp_target ;;
+    esac
+done
+tp_repo=$(cd "$(dirname "$tp_script")/.." >/dev/null && pwd -P)
+
+tp_mise=$(command -v mise || true)
+if [ -z "$tp_mise" ]; then
+    for tp_candidate in "${HOME:-}/.local/bin/mise" /opt/homebrew/bin/mise /usr/local/bin/mise; do
+        if [ -x "$tp_candidate" ]; then
+            tp_mise=$tp_candidate
+            break
+        fi
+    done
+fi
+if [ -z "$tp_mise" ]; then
+    printf '%s\n' 'TP requires mise to select its Node runtime.' >&2
+    exit 1
+fi
+if ! tp_node=$("$tp_mise" --cd "$tp_repo" which node); then
+    printf 'Run mise install in %s to install the TP Node runtime.\n' "$tp_repo" >&2
+    exit 1
+fi
+
+if [ "${1:-}" = --node ]; then
+    shift
+else
+    set -- "$tp_repo/bin/tp.mjs" "$@"
+fi
+exec "$tp_node" "$@"

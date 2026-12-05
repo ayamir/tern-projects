@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -226,7 +226,7 @@ test("project layout and canonical entry point have no daemon dependency", (cont
   const listing = tp("list", "--json");
   assert.deepEqual(JSON.parse(listing), [{ slug: "sample", name: "Sample", status: "active" }]);
   assert.equal(run(process.execPath, [join(base, "bin", "pp.mjs"), "--root", root, "list", "--json"]), listing);
-  assert.ok(readFileSync(join(root, "sample", "AGENTS.md"), "utf8").includes(quote(command)));
+  assert.ok(readFileSync(join(root, "sample", "AGENTS.md"), "utf8").includes(quote(join(base, "bin", "tp"))));
   assert.equal(readJson(join(root, "sample", ".state", "project.json")).backend, "tern");
   assert.match(readFileSync(join(root, "sample", "PROJECT.md"), "utf8"), /^goal = "A goal containing # and \["$/m);
   const sample = Project.open(root, "sample");
@@ -295,6 +295,59 @@ test("Library groups resolved threads and preserves historical artifact paths", 
     assert.equal(readFileSync(project.path("library", id, "result.txt"), "utf8"), id);
   }
   assert.deepEqual(JSON.parse(tp("library", "organize", "demo")), []);
+});
+
+test("dashboard and ticker use the project launcher with mise", (context) => {
+  const temp = realpathSync(mkdtempSync("/tmp/tp-launcher-"));
+  context.after(() => rmSync(temp, { recursive: true, force: true }));
+  const plugins = join(temp, "plugins");
+  const root = join(temp, "projects");
+  const tools = join(temp, "tools");
+  const tern = join(temp, "tern");
+  const launcher = join(base, "bin", "tp");
+  const linked = join(tools, "linked-tp");
+  const launch = { id: "fixture-coordinator", confirmed: true, ui: "acp" };
+  for (const directory of [plugins, tools]) mkdirSync(directory);
+  symlinkSync(launcher, linked);
+  writeFileSync(join(tools, "node"), "#!/bin/sh\nexit 92\n", { mode: 0o755 });
+  writeFileSync(join(tools, "mise"), `#!/bin/sh
+test "$1" = --cd && test "$2" = ${quote(join(base, "."))} && test "$3 $4" = 'which node' || exit 1
+printf '%s\\n' ${quote(process.execPath)}
+`, { mode: 0o755 });
+  writeFileSync(join(plugins, "tp-dashboard.path"), join(base, "tern-plugin"));
+  const inventory = { sessions: [], panes: [{ pane: 1, args: [`tp-launch-${launch.id}`] }] };
+  writeFileSync(tern, `#!/bin/sh
+case "$*" in
+  'plugin dir --json') printf '%s\\n' ${quote(JSON.stringify({ dir: plugins }))} ;;
+  'inspect --json') printf '%s\\n' ${quote(JSON.stringify(inventory))} ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const env = { ...process.env, TP_TERN: tern, TERN_CONFIG_DIR: temp, PATH: `${tools}:/usr/bin:/bin` };
+  const tp = (...args) => run(linked, ["--root", root, ...args], { env, cwd: temp });
+  assert.equal(run(linked, ["--node", "-p", "process.cwd()"], { env, cwd: temp }), temp);
+
+  tp("new", "demo");
+  tp("dashboard", "install", "demo");
+  const config = readJson(join(temp, "plugin-data", "tp-dashboard", "tp.json"));
+  assert.equal(config.tp, launcher);
+  assert.equal(config.node, undefined);
+  assert.equal(JSON.parse(run(config.tp, ["--root", root, "dashboard", "demo", "--json"], { env })).project.slug, "demo");
+
+  const project = Project.open(root, "demo");
+  project.setCoordinator({ launch, profile: "codex" });
+  const location = project.path(".state", "panes", launch.id);
+  for (const folder of ["queue", "sent"]) mkdirSync(join(location, folder), { recursive: true });
+  writeJson(join(location, "runtime.json"), { state: "idle" });
+  const item = writeInbox(project, "thread-completion", "t-0001", "completed", "Fixture completion");
+  tp("ticker", "tick", "demo");
+  const receipt = readJson(join(location, "queue", `${sha256(`inbox:${hashIds([item])}`)}.json`));
+  const [notice, followUp] = receipt.text.split("\n");
+  assert.equal(notice, "[tp inbox] t-0001 completed");
+  assert.ok([launcher, relative(project.dir, launcher)].some(path => followUp === `Run ${quote(path)} context`));
+  const contextResult = run("/bin/sh", ["-c", `${followUp.slice("Run ".length)} --json`], { env, cwd: project.dir });
+  assert.equal(JSON.parse(contextResult).slug, "demo");
+  assert.ok(readFileSync(project.path("AGENTS.md"), "utf8").includes(quote(launcher)));
 });
 
 test("dashboard scopes threads, activity and Inbox to one project and leaves Inbox unread", (context) => {

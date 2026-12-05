@@ -132,7 +132,7 @@ reviewed = "Review {label}"
 
 [error]
 focus_session = "Could not find TP session"
-install = "Run node bin/tp.mjs dashboard install from the TP repository."
+install = "Run bin/tp dashboard install from the TP repository."
 invalid_board = "TP returned invalid dashboard data."
 invalid_data = "TP returned invalid data."
 load_activity = "Could not load project activity."

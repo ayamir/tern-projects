@@ -6,13 +6,14 @@
 
 ## 开始
 
-需要运行中的 Stencil Tern、所选 Agent 的本机 CLI 及其登录凭据、Node.js 22 以上、Git、Perl 和 rsync。跟进 GitHub PR 时还需要已登录的 `gh`。`npm ci` 会安装 TP 使用的 ACP 适配器。Tern 的 **Settings › Terminal › Programs › Native program surfaces** 需保持开启。已在 Tern `0.9.41 (efce075)` 上验证。
+需要运行中的 Stencil Tern、所选 Agent 的本机 CLI 及其登录凭据、mise、Git、Perl 和 rsync。跟进 GitHub PR 时还需要已登录的 `gh`。`mise.toml` 固定 TP 的 Node 版本，`mise exec -- npm ci` 安装 ACP 适配器。Tern 的 **Settings › Terminal › Programs › Native program surfaces** 需保持开启。已在 Tern `0.9.41 (efce075)` 上验证。
 
 ```sh
-npm ci
-node bin/tp.mjs doctor
-node bin/tp.mjs new billing --name 'Billing' --goal 'Ship invoices' --repo "$HOME/dev/billing"
-node bin/tp.mjs open billing
+mise install
+mise exec -- npm ci
+bin/tp doctor
+bin/tp new billing --name 'Billing' --goal 'Ship invoices' --repo "$HOME/dev/billing"
+bin/tp open billing
 ```
 
 在 Tern 的会话切换器中打开 `tp-billing-…`，选中 **Billing · coordinator** 标签页。在底部输入任务，按 Enter 发送，按 Shift+Enter 换行。协调员给出派工提案后，在同一对话里回复确认。线程标签页以编号命名，例如 `t-0001`。
@@ -21,21 +22,21 @@ node bin/tp.mjs open billing
 
 ```sh
 printf '检查为何发票金额四舍五入错误，并在报告里记录如何验证。' |
-  node bin/tp.mjs thread start billing --title '发票舍入' \
+  bin/tp thread start billing --title '发票舍入' \
     --repo "$HOME/dev/billing" --task-file - --request-id billing-rounding
-node bin/tp.mjs thread show billing t-0001
-node bin/tp.mjs thread focus billing t-0001
-node bin/tp.mjs thread prompt billing t-0001 --text '加上负数金额的覆盖。'
-node bin/tp.mjs thread resolve billing t-0001
+bin/tp thread show billing t-0001
+bin/tp thread focus billing t-0001
+bin/tp thread prompt billing t-0001 --text '加上负数金额的覆盖。'
+bin/tp thread resolve billing t-0001
 ```
 
-也可用 `npm run tp -- help` 查看命令。已有 TP 项目可继续使用原数据和 Tern 会话，旧指令中的 `bin/pp.mjs` 路径仍能运行。
+也可用 `mise exec -- npm run tp -- help` 查看命令。CLI、ticker 和 Tern ACP 共用 `bin/tp`，从仓库的 mise 配置选择 Node，并在调用者的原工作目录执行。已有 TP 项目可继续使用原数据和 Tern 会话，旧指令中的 `bin/pp.mjs` 路径仍能运行。
 
 ## Tern 项目看板
 
-在 TP 仓库运行一次 `node bin/tp.mjs dashboard install`。切到某个 TP 项目的 Tern 会话，从命令面板选择 **TP 项目看板**，即可在快捷终端打开该项目自己的看板。概览显示该项目的协调者、未结案线程、PR 和待处理 Inbox。单击 **协调者** 或线程的编号与标题可跳到对应标签。
+在 TP 仓库运行一次 `bin/tp dashboard install`。切到某个 TP 项目的 Tern 会话，从命令面板选择 **TP 项目看板**，即可在快捷终端打开该项目自己的看板。概览显示该项目的协调者、未结案线程、PR 和待处理 Inbox。单击 **协调者** 或线程的编号与标题可跳到对应标签。
 
-可用 `node bin/tp.mjs dashboard install chipos-fullstack` 设置默认项目，供在普通 Tern 会话中打开看板时使用。
+可用 `bin/tp dashboard install chipos-fullstack` 设置默认项目，供在普通 Tern 会话中打开看板时使用。
 
 切到 **项目动态** 分页查看各线程的最新结论和待决定问题。单击仍有标签的线程编号或标题即可跳到该标签。点 **历史** 展开历次报告、协调者结论和决定，也可以打开原始报告或置顶该线程。置顶线程排在列表顶部，可以用线程编号、标题或关注的问题搜索。报告和决定保存在项目的 `activity/` 下，结案及移除 WorkTree 后仍可查看。
 
@@ -43,7 +44,7 @@ node bin/tp.mjs thread resolve billing t-0001
 
 Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归档后，Ticker 会在协调者空闲时合并发送待提醒的线程编号。同一线程的同一份报告只提醒一次。协调者对话也会收到线程阻塞、审批和已配置的例行任务提醒。对话里可以请协调者汇总近况、记录决定或置顶一个问题，也可用 `tp activity list <slug>` 和 `tp activity show <slug> <id>` 查阅。
 
-打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。更换 Node 或 TP 安装位置后重新运行安装命令。
+打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。移动 TP 仓库或从旧版迁移时，重新运行安装命令更新看板的启动入口。
 
 **订阅额度**显示 Claude Code、Codex 和 Antigravity 当前登录账号的额度和重置时间。TP 分别读取 Anthropic 订阅用量、Codex `account/rateLimits/read` 和 `agy usage --json`。打开该页时读取额度，停留时约每两分钟更新一次。可点击 **刷新** 或运行 `tp quota --json`。
 
@@ -58,10 +59,10 @@ Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归�
 用 `TP_CODEX`、`TP_CLAUDE` 或 `TP_ANTIGRAVITY` 指定对应的 CLI 可执行文件。Agent 从本机登录配置和运行环境读取凭据。用 `TP_CODEX_ACP` 或 `TP_CLAUDE_ACP` 可指定兼容的 ACP 适配器。
 
 ```sh
-node bin/tp.mjs doctor --profile claude
-node bin/tp.mjs set billing coordinator_profile claude
-node bin/tp.mjs set billing thread_profile claude
-node bin/tp.mjs open billing --profile claude
+bin/tp doctor --profile claude
+bin/tp set billing coordinator_profile claude
+bin/tp set billing thread_profile claude
+bin/tp open billing --profile claude
 ```
 
 创建时可用 `tp new <slug> --coordinator-profile claude --thread-profile claude` 设置默认值。`tp open` 会复用仍在运行的协调员。可用 `--profile` 切换协调员，或用 `--fresh` 以项目默认 profile 新开会话。单条任务可用 `tp thread start <slug> --profile claude …` 指定 Agent，也可用 `--from-task` 继承 `TASKS.md` 中的 `(claude)`。
@@ -146,7 +147,7 @@ tp thread recheck chipos-fullstack t-0001 --ref BUMP_COMMIT
 
 Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协调者确认后显式结案。
 
-关闭 Tern 窗口时会话继续运行。Tern 意外退出后，重新打开 Tern 并运行 `tp recover <slug>`，例如 `node bin/tp.mjs recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。
+关闭 Tern 窗口时会话继续运行。Tern 意外退出后，重新打开 Tern 并运行 `tp recover <slug>`，例如 `bin/tp recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。
 
 恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
 
@@ -162,6 +163,6 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 ## 验证
 
-- `npm test` 检查项目文件与 CLI 入口。
-- `npm run test:tern` 用隔离的 Tern daemon、Tern 内置 Agent 界面、ACP 模拟器和临时 Git 仓库验证输入、审批、中断、派工、恢复、PR 跟进和结案。
+- `mise exec -- npm test` 检查项目文件与 CLI 入口。
+- `mise exec -- npm run test:tern` 用隔离的 Tern daemon、Tern 内置 Agent 界面、ACP 模拟器和临时 Git 仓库验证输入、审批、中断、派工、恢复、PR 跟进和结案。
 - 本机 Claude Code 与 Codex 的 ACP 会话均已通过初始化验证。

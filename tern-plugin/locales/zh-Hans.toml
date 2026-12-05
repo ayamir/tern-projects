@@ -132,7 +132,7 @@ reviewed = "复审 {label}"
 
 [error]
 focus_session = "无法定位 TP 会话"
-install = "请在 TP 仓库运行 node bin/tp.mjs dashboard install。"
+install = "请在 TP 仓库运行 bin/tp dashboard install。"
 invalid_board = "TP 返回了无效的看板数据。"
 invalid_data = "TP 返回了无效的数据。"
 load_activity = "读取项目动态失败。"

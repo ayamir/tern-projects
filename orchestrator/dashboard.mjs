@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { executable } from "./config.mjs";
 import { board } from "./coordinator.mjs";
-import { REPO, now, readText, sh, writeJson } from "./lib.mjs";
+import { REPO, TP_LAUNCHER, now, readText, sh, writeJson } from "./lib.mjs";
 import { listSlugs, Project } from "./project.mjs";
 import { validPrUrl } from "./pr.mjs";
 import { sessionNames } from "./tern.mjs";
@@ -71,5 +71,5 @@ export function install(root, slug) {
     : dirname(dir);
   const data = join(state, "plugin-data", plugin);
   mkdirSync(data, { recursive: true });
-  writeJson(join(data, "tp.json"), { node: process.execPath, tern, root, quickProject }, true);
+  writeJson(join(data, "tp.json"), { tp: TP_LAUNCHER, tern, root, quickProject }, true);
 }
