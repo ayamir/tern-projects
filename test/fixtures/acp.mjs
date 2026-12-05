@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const profile = process.argv[2];
@@ -73,6 +74,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     const { additionalDirectories, native } = JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
     if (additionalDirectories) assert.deepEqual(params.additionalDirectories, additionalDirectories);
+    if (native) assert.ok(process.env.PATH.split(delimiter).includes(join(homedir(), ".local", "bin")));
     if (native && profile === "codex") {
       assert.equal(process.env.MODEL_PROVIDER, "openai");
       assert.equal(process.env.OPENAI_BASE_URL, undefined);

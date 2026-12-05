@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync, realpathSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.mjs";
@@ -56,6 +57,9 @@ async function relay() {
   const claude = config.profile === "claude";
   const fullAccess = antigravity && config.mode === antigravityFullAccess;
   const inheritedEnv = { ...process.env, ...env };
+  const localBin = join(homedir(), ".local", "bin");
+  const searchPath = (inheritedEnv.PATH ?? "/usr/bin:/bin").split(delimiter);
+  if (!searchPath.includes(localBin)) inheritedEnv.PATH = [...searchPath, localBin].join(delimiter);
   const agentEnv = config.native && config.profile === "codex" ? nativeCodexEnv(inheritedEnv) : inheritedEnv;
   const claudeEnv = claude && config.native
     ? { ...nativeClaudeEnv, ANTHROPIC_CUSTOM_MODEL_OPTION: config.model ?? "" } : undefined;

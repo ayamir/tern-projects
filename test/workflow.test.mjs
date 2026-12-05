@@ -100,7 +100,7 @@ for (const { profile, native, mode } of [
       tern: { command: "/usr/bin/true" },
     });
     const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), config, "tp-launch-mode"], {
-      cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: ternConfig }, stdio: ["pipe", "pipe", "inherit"],
+      cwd, env: { ...process.env, PATH: "/usr/bin:/bin", TERN_PANE: "1", TERN_CONFIG_DIR: ternConfig }, stdio: ["pipe", "pipe", "inherit"],
     });
     const responses = createInterface({ input: runner.stdout });
     context.after(async () => {
