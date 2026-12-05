@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const profile = process.argv[2];
 const antigravity = profile === "antigravity";
 const autoComplete = process.argv.includes("--auto-complete");
-const state = dirname(process.env.TERN_CONFIG_DIR);
+let state = process.env.TERN_CONFIG_DIR && dirname(process.env.TERN_CONFIG_DIR);
 const initialMode = antigravity ? "plan" : profile === "claude" ? "default" : "workspace-write";
 const output = profile === "claude" ? "Claude fixture output\n" : "fixture output\n";
 const initialLabel = profile === "claude" ? "Manual" : "Workspace access";
@@ -72,7 +73,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       emit({ id, error: { code: -32602, message: "Fixture session expired" } });
       return;
     }
-    const { additionalDirectories, native } = JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
+    const sandboxed = !process.env.TERN_CONFIG_DIR;
+    if (sandboxed) {
+      const threadDir = params.additionalDirectories[0];
+      state = mkdtempSync(join(threadDir, "fixture-acp-"));
+      writeFileSync(join(threadDir, "fixture-transcript"), state);
+    }
+    const { additionalDirectories, native } = sandboxed ? {} : JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
     if (additionalDirectories) assert.deepEqual(params.additionalDirectories, additionalDirectories);
     if (native) assert.ok(process.env.PATH.split(delimiter).includes(join(homedir(), ".local", "bin")));
     if (native && profile === "codex") {
@@ -121,6 +128,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const brief = /^Read ("(?:[^"\\]|\\.)+") and (perform|continue) the task/.exec(text);
     if (brief) detail = dirname(JSON.parse(brief[1]));
     if (brief?.[2] === "perform" && autoComplete) {
+      if (!process.env.TERN_CONFIG_DIR) {
+        // Exercise the same progress entry point the generated brief gives a sandboxed worker.
+        const projectDir = dirname(dirname(dirname(detail)));
+        const tp = process.env.TP_FIXTURE_CLI;
+        execFileSync(tp, ["--root", dirname(projectDir), "report", "--thread",
+          `${basename(projectDir)}/${basename(detail)}`, "--percent", "90", "--activity", "Checking"]);
+      }
       report(true);
       complete();
     } else if (brief?.[2] === "perform" || text === "wait for permission") askPermission();

@@ -1,0 +1,2 @@
+(allow file-read* file-write* (home-subpath "/.gemini/antigravity-cli"))
+(allow file-read* (home-subpath "/.gemini/config") (home-literal "/.gemini/GEMINI.md"))

@@ -7,9 +7,12 @@ import { randomUUID } from "node:crypto";
 import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.mjs";
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.mjs";
 import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
+import { sandboxWorker } from "../orchestrator/safehouse.mjs";
 import { claimPrompt, nextPrompt, verifyLaunch } from "../orchestrator/tern.mjs";
 
 const config = readJson(process.argv[2]);
+// Older thread launch records carry the brief but predate the sandbox field.
+const sandboxed = config.sandbox === "safehouse" || Boolean(config.brief);
 const location = dirname(process.argv[2]);
 const runtime = join(location, "runtime.json");
 const shutdown = join(location, "shutdown.json");
@@ -52,7 +55,7 @@ function send(...input) {
 }
 
 async function relay() {
-  const { command, args, env } = config.adapter;
+  const { env } = config.adapter;
   const antigravity = config.profile === "antigravity";
   const claude = config.profile === "claude";
   const fullAccess = antigravity && config.mode === antigravityFullAccess;
@@ -73,7 +76,10 @@ async function relay() {
     ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId, value }));
   const resumedOptions = config.native ? initialOptions : initialOptions.filter(({ configId }) => configId === "mode");
-  const child = spawn(command, args, { cwd: config.cwd, env: agentEnv, stdio: lifecycleStdio() });
+  const launch = sandboxed
+    ? sandboxWorker(config, resolve(location, "../../.."), agentEnv)
+    : { ...config.adapter, env: agentEnv };
+  const child = spawn(launch.command, launch.args, { cwd: config.cwd, env: launch.env, stdio: lifecycleStdio() });
   const optionRequests = new Map();
   const setups = new Map();
   const prompts = new Map();
@@ -185,7 +191,13 @@ async function relay() {
       if (dialogs.delete(message.id)) status();
       return;
     }
-    if (message.method === "initialize") initializeId = message.id;
+    if (message.method === "initialize") {
+      initializeId = message.id;
+      if (sandboxed) {
+        message.params.clientCapabilities = { ...message.params.clientCapabilities, fs: {}, terminal: false };
+        return JSON.stringify(message);
+      }
+    }
     if (message.method === "$/cancel_request") {
       const requestId = message.params?.requestId;
       if (setups.delete(requestId)) status();
@@ -252,6 +264,11 @@ async function relay() {
   }
 
   function fromAgent(message) {
+    if (sandboxed && /^(fs|terminal)\//.test(message.method)) {
+      if (message.id !== undefined) writeFrame(child.stdin, { jsonrpc: "2.0", id: message.id,
+        error: { code: -32601, message: "Worker filesystem and terminal tools must run inside Safehouse" } });
+      return false;
+    }
     if (message.method) {
       if (interactions.has(message.method)) {
         dialogs.set(message.id, message.params?.sessionId);

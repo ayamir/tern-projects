@@ -1,0 +1,2 @@
+(allow file-read* file-write* (home-subpath "/.codex"))
+(deny file-write* (home-subpath "/.codex/packages"))

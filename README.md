@@ -9,6 +9,7 @@
 需要运行中的 Stencil Tern、所选 Agent 的本机 CLI 及其登录凭据、mise、Git、Perl 和 rsync。跟进 GitHub PR 时还需要已登录的 `gh`。`mise.toml` 固定 TP 的 Node 版本，`mise exec -- npm ci` 安装 ACP 适配器。Tern 的 **Settings › Terminal › Programs › Native program surfaces** 需保持开启。已在 Tern `0.9.41 (efce075)` 上验证。
 
 ```sh
+brew install eugene1g/safehouse/agent-safehouse
 mise install
 mise exec -- npm ci
 bin/tp doctor
@@ -17,6 +18,12 @@ bin/tp open billing
 ```
 
 在 Tern 的会话切换器中打开 `tp-billing-…`，选中 **Billing · coordinator** 标签页。在底部输入任务，按 Enter 发送，按 Shift+Enter 换行。协调员给出派工提案后，在同一对话里回复确认。线程标签页以编号命名，例如 `t-0001`。
+
+macOS 上新派工、重启和恢复的任务线程都通过 Agent Safehouse 启动。沙盒启动失败时线程会报错。Codex、Claude Code 和 Antigravity 的 Full Access 设置仅在沙盒内生效。协调者仍在宿主机运行，已启动的线程要在下次实际启动进程时才会使用新策略。
+
+线程可以写入分配的工作目录、报告、Library 和 scratch。Safehouse 还允许使用 Agent 的本地状态、部分开发工具缓存和当前仓库的共享 Git 元数据。TP 额外保护了 `~/.config`、常用 shell 启动文件以及 Neovim 插件目录。可用 `tp doctor` 检查 Safehouse 安装。[Agent Safehouse](https://github.com/eugene1g/agent-safehouse)
+
+需要 Docker 的任务在 `tp thread start` 加 `--docker`。线程只获得 Colima 实例 `chipos-linux-x64` 的 Docker socket，重启线程时保留授权。该实例需用 `colima start chipos-linux-x64 --mount none` 启动。工作目录里的文件可通过构建上下文或 `docker cp` 传入容器，数据可放在命名卷中。同一实例里的容器、镜像和卷由获准线程共享。
 
 也可以从 CLI 派工。
 

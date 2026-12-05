@@ -649,8 +649,10 @@ test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and reso
   mkdirSync(repo);
   writeFileSync(codex, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   writeFileSync(claude, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(legacyFixture)} "$@"\n`, { mode: 0o700 });
+  const workerFixture = join(temp, "acp.mjs");
+  writeFileSync(workerFixture, readFileSync(acpFixture));
   for (const [profile, program] of [["codex", codexAcp], ["claude", claudeAcp]]) {
-    writeFileSync(program, `#!/bin/sh\nexport TP_FIXTURE_EXPIRED_SESSION=${quote(expiredSession)}\nexec ${quote(process.execPath)} ${quote(acpFixture)} ${profile} --auto-complete\n`, { mode: 0o700 });
+    writeFileSync(program, `#!/bin/sh\nexport TP_FIXTURE_EXPIRED_SESSION=${quote(expiredSession)}\nexport TP_FIXTURE_CLI=${quote(join(base, "bin", "tp"))}\nexec ${quote(process.execPath)} ${quote(workerFixture)} ${profile} --auto-complete\n`, { mode: 0o700 });
   }
   writeFileSync(gh, `#!/bin/sh
 case "$*" in
@@ -774,7 +776,9 @@ exec ${quote(ternBinary)} "$@"
   const paneState = (thread, ...parts) => join(stateDir, thread.launch.id, ...parts);
   const runtime = (thread) => readJson(paneState(thread, "runtime.json"));
   const receivedText = (thread, filename) => {
-    const file = paneState(thread, filename);
+    const pointer = thread.thread_dir && join(thread.thread_dir, "fixture-transcript");
+    if (pointer && !existsSync(pointer)) return [];
+    const file = pointer ? join(readFileSync(pointer, "utf8"), filename) : paneState(thread, filename);
     return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
   };
   const prompts = (thread) => receivedText(thread, "prompts.jsonl");

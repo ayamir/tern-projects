@@ -1,0 +1,17 @@
+;; Keep personal configuration and tools protected even where a built-in
+;; toolchain profile normally allows updates.
+(deny file-write*
+  (home-literal "")
+  (home-subpath "/.config")
+  (home-subpath "/.local/bin")
+  (home-subpath "/.local/share/nvim")
+  (home-subpath "/.local/share/mise/installs")
+  (home-subpath "/.vim")
+  (home-literal "/.vimrc")
+  (home-literal "/.zshrc")
+  (home-literal "/.zshenv")
+  (home-literal "/.zprofile")
+  (home-literal "/.zlogin")
+  (home-literal "/.profile")
+  (home-literal "/.bashrc")
+  (home-literal "/.bash_profile"))

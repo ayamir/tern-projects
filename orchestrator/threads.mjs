@@ -13,6 +13,7 @@ import * as inbox from "./inbox.mjs";
 import * as activity from "./activity.mjs";
 import { worktreeDisposal } from "./git-disposal.cjs";
 import { lifecycleStdio } from "./lifecycle-lock.mjs";
+import { safehouseExecutable } from "./safehouse.mjs";
 import { threadRole } from "./thread-role.mjs";
 
 const idPattern = /^t-\d{4,}$/;
@@ -131,6 +132,7 @@ export function writeBrief(project, thread, restart = false) {
       `- Report \`${report}\``,
       `- Library \`${library}\``,
       `- Scratch \`${scratch}\``,
+      ...(thread.docker ? ["- Docker uses chipos-linux-x64. Send files via the build context or docker cp. Host directories are not mounted."] : []),
       ...(thread.working_copy ? [`- Worktree retention \`${join(thread.thread_dir, "cleanup.json")}\``] : []),
       `- Project uploads (read-only input) \`${project.path("uploads")}\``,
       `- Progress \`${prefix(project.root)} report --thread ${project.slug}/${thread.id} --percent N --activity '…'\`. After writing the final report, run this command with \`--percent 100\`.`,
@@ -148,7 +150,8 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
     thread = save(project, thread, { launch, agent_settings: agentSettings });
   }, {
     ...options,
-    title: thread.id,
+    title: thread.id, sandbox: "safehouse",
+    docker: thread.docker === true,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
     cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: agent, program,
     recheckCommit: thread.recheck?.commit,
@@ -186,6 +189,7 @@ export function start(project, options) {
     const profile = requested ?? (thread ? thread.profile ?? "codex" : settings.thread_profile);
     const inputs = [title, task, kind, repo, options.base, options.reviews, options.fromTask];
     if (profile !== "codex") inputs.push(profile);
+    if (options.docker) inputs.push({ docker: true });
     const fingerprint = sha256(JSON.stringify(inputs));
     if (!options.requestId) thread = threads.find((item) => isOpen(item) && item.fingerprint === fingerprint);
     if (thread && ((thread.profile ?? "codex") !== profile || (thread.fingerprint && thread.fingerprint !== fingerprint))) {
@@ -194,6 +198,7 @@ export function start(project, options) {
     if (thread?.launch?.confirmed || thread?.status === "resolved" || (thread && isDeferred(thread))) return thread;
     requireAllowedProfile(settings, "thread", profile);
     const agentSettings = profileSettings(profiles, profile, thread?.agent_settings);
+    safehouseExecutable();
     const program = thread?.launch ? undefined : agentExecutable(agentSettings.agent);
     const view = tern.inspect(project);
     if (!thread) {
@@ -213,6 +218,7 @@ export function start(project, options) {
       thread = {
         id, title, repo, origin, branch: workingCopy ? branch : "", base, status: "starting", kind,
         profile, agent_settings: agentSettings, cwd, thread_dir: project.agentPath("threads", id),
+        docker: options.docker === true,
         directory: kind === "checkout" ? tern.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
         created: now(), fingerprint, request_id: options.requestId ?? "", reviews: options.reviews ?? "",
       };
@@ -252,6 +258,7 @@ function reopenPane(project, thread, status, fresh, newRound = false) {
     requireAllowedProfile(settings, "thread", profile);
     const stored = fresh && !thread.recheck && profiles.has(profile) ? undefined : thread.agent_settings;
     const agentSettings = profileSettings(profiles, profile, stored);
+    safehouseExecutable();
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
     if (status.block) tern.close(project, thread.launch);

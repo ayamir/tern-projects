@@ -10,6 +10,7 @@ import { Project, create, listSlugs, rootOf, set } from "../orchestrator/project
 import * as coordinator from "../orchestrator/coordinator.mjs";
 import * as threads from "../orchestrator/threads.mjs";
 import * as tern from "../orchestrator/tern.mjs";
+import { safehouseExecutable } from "../orchestrator/safehouse.mjs";
 import * as ticker from "../orchestrator/ticker.mjs";
 import * as inbox from "../orchestrator/inbox.mjs";
 import * as routines from "../orchestrator/routines.mjs";
@@ -21,7 +22,7 @@ const text = { type: "string" }, flag = { type: "boolean" };
 const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
-  github: text, ref: text,
+  github: text, ref: text, docker: flag,
   reviews: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
 };
@@ -43,7 +44,7 @@ tp set <slug> KEY VALUE [--json]
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
-    [--kind worktree|tab|checkout] [--profile NAME] [--from-task TITLE] [--reviews URL] [--request-id ID]
+    [--kind worktree|tab|checkout] [--profile NAME] [--docker] [--from-task TITLE] [--reviews URL] [--request-id ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
@@ -88,7 +89,7 @@ function threadCommand(project, action, id, args) {
     return showThread(threads.start(project, {
       title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
-      requestId: args["request-id"], reviews: args.reviews, fromTask: args["from-task"],
+      requestId: args["request-id"], reviews: args.reviews, fromTask: args["from-task"], docker: args.docker,
     }), args.json);
   }
   if (action === "list") {
@@ -278,6 +279,7 @@ async function main() {
     for (const program of [process.env.TP_TERN || "tern", "git", "perl", "rsync", "gh"]) {
       console.log(`${program} · ${executable(program)}`);
     }
+    console.log(`worker sandbox · ${safehouseExecutable()}`);
     for (const name of new Set(names)) {
       const { agent, mode } = namedProfile(profiles, name);
       const program = agentExecutable(agent);
