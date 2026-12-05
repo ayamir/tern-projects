@@ -1,0 +1,19 @@
+html {
+	--tp-sidebar-size: min(var(--tp-sidebar-width, 265px), 50vw);
+}
+
+html.tabs-v {
+	--vt-w: var(--tp-sidebar-size);
+}
+
+html.lay-rail.tabs-h #tabbar {
+	width: var(--tp-sidebar-size);
+}
+
+html.lay-rail.tabs-h #panel {
+	left: calc(var(--tp-sidebar-size) * var(--tn-zoom, 1));
+}
+
+html.lay-rail.tabs-h.tn-widgets #widgetbar {
+	left: var(--tp-sidebar-size);
+}

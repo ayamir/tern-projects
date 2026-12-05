@@ -4,8 +4,52 @@ local block = "tp-dashboard.board"
 local quick_window = "quick"
 local open_prefix = tern.plugin.data .. "/open-board/"
 local color_priority = { red = 4, green = 3, purple = 2, blue = 1 }
+local sidebar_width_key = "sidebar_width"
+local sidebar_width
 local thread_tabs = {}
 local opening_quick = false
+
+local function valid_sidebar_width(width)
+	return type(width) == "number" and width > 0 and width % 1 == 0
+end
+
+local function read_sidebar_width()
+	local ok, width = pcall(tern.kv.get, sidebar_width_key)
+	if not ok then
+		return sidebar_width
+	end
+	return valid_sidebar_width(width) and width or nil
+end
+
+local function apply_sidebar_width(width)
+	if width == sidebar_width then
+		return
+	end
+	local source = width and ("html { --tp-sidebar-width: %.0fpx; }"):format(width) or ""
+	tern.css("sidebar-width", source)
+	sidebar_width = width
+end
+
+local function set_sidebar_width(cx)
+	local saved_width = read_sidebar_width()
+	cx:prompt({ value = saved_width and tostring(saved_width), placeholder = translate("sidebar.pixels"), icon = "sidebar" })
+		:next(function(value, _, fresh_cx)
+			if value == nil then
+				return
+			end
+			local width = tonumber(value)
+			if not valid_sidebar_width(width) then
+				fresh_cx:toast("error", translate("sidebar.invalid_width"))
+				return
+			end
+			local ok, err = pcall(tern.kv.set, sidebar_width_key, width)
+			if not ok then
+				fresh_cx:toast("error", translate("sidebar.save_failed"), tostring(err))
+				return
+			end
+			apply_sidebar_width(width)
+		end)
+end
 
 local function update_tabs(data, cx)
 	local titles, colors = {}, {}
@@ -48,6 +92,7 @@ local function update_tabs(data, cx)
 end
 
 local function refresh_thread_tabs(cx)
+	apply_sidebar_width(read_sidebar_width())
 	if cx:window_key() == quick_window then
 		return
 	end
@@ -63,6 +108,7 @@ tern.chrome.tab_title(function(tab)
 	return thread_tabs[tab.pane]
 end)
 
+apply_sidebar_width(read_sidebar_width())
 tern.timer(0, refresh_thread_tabs)
 
 local function read_config(cx)
@@ -220,14 +266,20 @@ local function open_dashboard(cx)
 	open_in_quick(cx, config, slug)
 end
 
-local function register_open_command()
+local function register_commands()
 	tern.command({
 		id = "open",
 		title = translate("manifest.blocks.board.title"),
 		icon = "table",
 		run = open_dashboard,
 	})
+	tern.command({
+		id = "sidebar_width",
+		title = translate("sidebar.title"),
+		icon = "sidebar",
+		run = set_sidebar_width,
+	})
 end
 
-register_open_command()
-tern.on("locale", register_open_command)
+register_commands()
+tern.on("locale", register_commands)

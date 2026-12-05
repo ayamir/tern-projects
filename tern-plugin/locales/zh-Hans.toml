@@ -1,6 +1,12 @@
 [manifest.blocks.board]
 title = "TP 项目看板"
 
+[sidebar]
+title = "TP 侧边栏宽度"
+pixels = "宽度（像素）"
+invalid_width = "请输入大于零的整数像素值"
+save_failed = "无法保存侧边栏宽度"
+
 [board]
 activity = "项目动态"
 empty_inbox = "没有待处理消息"

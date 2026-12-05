@@ -1,6 +1,12 @@
 [manifest.blocks.board]
 title = "TP Project Dashboard"
 
+[sidebar]
+title = "TP Sidebar Width"
+pixels = "Width in pixels"
+invalid_width = "Enter a positive whole number in pixels"
+save_failed = "Could not save the sidebar width"
+
 [board]
 activity = "Project Activity"
 empty_inbox = "No pending messages"
