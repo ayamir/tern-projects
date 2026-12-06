@@ -4,9 +4,9 @@
 // Namespace imports keep each case reporting its own gap on a baseline without these exports.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import { REPO, splitFront, writeJson } from "../orchestrator/lib.mjs";
 import { Project, create, set } from "../orchestrator/project.mjs";
@@ -14,6 +14,7 @@ import * as release from "../orchestrator/release-runtime.mjs";
 import * as safehouse from "../orchestrator/safehouse.mjs";
 import { resolveGrant } from "../orchestrator/threads.mjs";
 import * as permissions from "../orchestrator/worker-permissions.mjs";
+import { validateHdiutilArgs } from "../orchestrator/worker-hdiutil.mjs";
 import { startWorkerServices } from "../orchestrator/worker-services.mjs";
 
 const mac = process.platform === "darwin";
@@ -108,6 +109,7 @@ test("#11-1 each project's release workflow binds only its own inputs, instance 
     { workflow: "pack", slot: "app", id: "app-src", kind: "git-checkout-read", repo: "app", path: acme.app, access: "read", pinsNode: true },
     { workflow: "pack", slot: "engine-src", id: "engine-src", kind: "git-checkout-read", repo: "engine", path: acme.engine, access: "read" },
     { workflow: "pack", slot: "instance", id: "release-vm", kind: "colima-release", path: acme.workspace, instance: "acme-release", access: "use" },
+    { workflow: "pack", slot: "script", id: "scripts", kind: "workflow-repo", repo: "scripts", path: acme.scripts, access: "run" },
   ]);
   const flat = permissions.launchGrants(packing);
   assert.deepEqual(flat.releaseInputs, { app: acme.app, "engine-src": acme.engine });
@@ -138,12 +140,13 @@ test("#11-1 each project's release workflow binds only its own inputs, instance 
   assert.equal(legacyFlat.releaseWorkspace, join(root, "chipos", ".tp-release-work"));
   assert.match(permissions.grantInstructions(legacy).join("\n"), /TP_RELEASE_CLI_TUI_REPO, TP_RELEASE_HARNESS_REPO, TP_RELEASE_IDE_REPO are read-only inputs/);
   assert.deepEqual(capabilities(resolveGrant(chiposProject, { repo: chipos.ide })), []);
-  // A launch recorded before grant records compares equal to the same legacy binding.
+  // A launch recorded before grant records matches the legacy inputs and instance; only the script
+  // identity it never recorded differs, so it is rebuilt once.
   const old = {
     profile: "codex", testRuntime: true, testRuntimeVersion: 1, releasePackaging: true, releasePackagingVersion: 1,
     releaseRepos: { ide: chipos.ide, cliTui: chipos.cliTui, harness: chipos.harness },
   };
-  assert.deepEqual(permissions.grantDrift(legacy, permissions.effectiveGrant(old)), []);
+  assert.deepEqual(permissions.grantDrift(legacy, permissions.effectiveGrant(old)), [`resource release-packaging/script none -> global_script:${chipos.script}`]);
 
   // Neither project sees the other's resources.
   assert.ok(!JSON.stringify(packing).includes("chipos"));
@@ -162,6 +165,13 @@ test("#11-1 release declarations name only host-implemented resources with a saf
   for (const [options, error] of attempts) {
     declare(acmeProject, acmeFront(acme, options));
     assert.throws(() => resolveGrant(acmeProject, { repo: acme.scripts }), error, JSON.stringify(options));
+  }
+  // S2: the workspace must be declared by its canonical path, not through a symbolic link.
+  const alias = join(dirname(acme.workspace), "release-alias");
+  symlinkSync(acme.workspace, alias);
+  for (const workspace of [alias, join(alias, "."), acme.workspace + "/"]) {
+    declare(acmeProject, acmeFront(acme, { workspace }));
+    assert.throws(() => resolveGrant(acmeProject, { repo: acme.scripts }), /release-vm: workspace .* must be its canonical path .* without symbolic links/, workspace);
   }
   const front = acmeFront(acme);
   declare(acmeProject, front.replace('inputs = ["app-src", "engine-src", "release-vm"]', 'inputs = ["app-src", "engine-src"]'));
@@ -198,56 +208,106 @@ test("#11-3 changing the script, an input, the instance or the workspace only to
   // Moving the workflow to another script repository moves the grant with it.
   declare(acmeProject, acmeFront(acme, { scripts: "tools" }));
   assert.deepEqual(capabilities(resolveGrant(acmeProject, thread)), []);
-  assert.deepEqual(capabilities(resolveGrant(acmeProject, { repo: acme.tools })), ["releasePackaging", "testRuntime"]);
+  const moved = resolveGrant(acmeProject, { repo: acme.tools });
+  assert.deepEqual(capabilities(moved), ["releasePackaging", "testRuntime"]);
+  // S1: the script repository is part of the grant record, so its fingerprint and drift name it.
+  assert.notEqual(moved.fingerprint, before.fingerprint);
+  assert.deepEqual(permissions.grantDrift(moved, before), [`resource pack/script scripts:${acme.scripts} -> tools:${acme.tools}`]);
 
   assert.equal(resolveGrant(chiposProject, { repo: chipos.script }).fingerprint, chiposBefore, "acme's changes never touch chipos");
 });
 
-test("#11-2 the host checks the declared instance's config and live mounts and the workspace boundary", { skip: !mac }, (t) => {
-  const { root, acme, acmeProject } = twoProjects(t);
-  const home = join(root, "home");
-  const instanceDir = join(home, ".colima", "acme-release");
-  mkdirSync(instanceDir, { recursive: true });
-  writeFileSync(join(instanceDir, "colima.yaml"), `mounts:\n  - location: ${acme.workspace}\n    writable: true\n`);
-  const live = (stdout, ok = true) => (args) => {
-    assert.deepEqual(args.slice(0, 4), ["ssh", "-p", "acme-release", "--"]);
-    return { ok, stdout };
-  };
-  assert.equal(release.releaseDockerHost(home, "acme-release", acme.workspace, live(`${acme.workspace} virtiofs mount0\n`)),
-    `unix://${instanceDir}/docker.sock`);
-  assert.throws(() => release.releaseDockerHost(home, "acme-release", acme.workspace, live(`${acme.workspace} virtiofs mount0\n/Users virtiofs mount1\n`)),
-    /acme-release must be running with only/);
-  assert.throws(() => release.releaseDockerHost(home, "acme-release", acme.workspace, live("", false)), /acme-release live mount check failed/);
-  writeFileSync(join(instanceDir, "colima.yaml"), `mounts:\n  - location: ${root}\n`);
-  assert.throws(() => release.releaseDockerHost(home, "acme-release", acme.workspace, () => assert.fail("config is checked first")),
-    /acme-release colima.yaml must mount only/);
-  assert.throws(() => release.releaseDockerHost(home, "../x", acme.workspace, () => assert.fail()), /invalid Colima instance name/);
-
-  // The declared workspace root may be neither the home directory nor overlap an input.
-  writeFileSync(join(acme.app, ".nvmrc"), `${process.versions.node}\n`);
-  const config = (workspace) => ({
-    ...permissions.grantedLaunch({ cwd: acme.scripts, profile: "codex", title: "t-0001", adapter: { command: "/usr/bin/true", args: [] },
-      grant: resolveGrant(acmeProject, { repo: acme.scripts }) }),
-    releaseWorkspace: workspace,
-  });
-  const unreachable = () => assert.fail("the Docker host is checked after the workspace");
-  for (const workspace of [home, join(root, "acme")]) {
-    assert.throws(() => release.prepareReleasePackaging(config(workspace), home, process.env, unreachable), /unsafe release workspace root/, workspace);
-  }
-  assert.throws(() => release.prepareReleasePackaging(config(join(home, ".colima")), home, process.env, unreachable), /unsafe release workspace root/);
-});
-
-// A fake host HOME with the Node version pinned by the first input and the declared instance.
+// A fake host HOME with the Node version pinned by the first input, a host build cache and the
+// declared instance's saved config.
 function releaseHost(root, acme) {
   const home = join(root, "home");
   const nodeBin = join(home, ".local/share/mise/installs/node", process.versions.node, "bin");
   mkdirSync(nodeBin, { recursive: true });
+  mkdirSync(join(home, "Library/Caches/electron"), { recursive: true });
   writeFileSync(join(nodeBin, "node"), "#!/bin/sh\n", { mode: 0o700 });
   writeFileSync(join(acme.app, ".nvmrc"), `${process.versions.node}\n`);
-  mkdirSync(join(home, ".colima", "acme-release"), { recursive: true });
-  writeFileSync(join(home, ".colima", "acme-release", "colima.yaml"), `mounts:\n  - location: ${acme.workspace}\n`);
-  return { home, nodeBin };
+  const instanceDir = join(home, ".colima", "acme-release");
+  mkdirSync(instanceDir, { recursive: true });
+  writeFileSync(join(instanceDir, "colima.yaml"), `mounts:\n  - location: ${acme.workspace}\n    writable: true\n`);
+  return { home, nodeBin, instanceDir };
 }
+
+const releaseConfig = (project, repo, overrides = {}) => ({
+  ...permissions.grantedLaunch({ cwd: repo, profile: "codex", title: "t-0001", adapter: { command: "/usr/bin/true", args: [] },
+    grant: resolveGrant(project, { repo }) }),
+  ...overrides,
+});
+
+test("#11-2 S3 the host checks the declared instance's writable config and live mounts", { skip: !mac }, (t) => {
+  const { root, acme } = twoProjects(t);
+  const { home, instanceDir } = releaseHost(root, acme);
+  const live = (stdout, ok = true) => (args) => {
+    assert.deepEqual(args, ["ssh", "-p", "acme-release", "--", "findmnt", "-rn", "-t", "virtiofs,9p,sshfs,fuse.sshfs", "-o", "TARGET,FSTYPE,SOURCE,OPTIONS"]);
+    return { ok, stdout };
+  };
+  const share = `${acme.workspace} virtiofs mount0 rw,relatime\n`;
+  assert.equal(release.releaseDockerHost(home, "acme-release", acme.workspace, live(share)), `unix://${instanceDir}/docker.sock`);
+  assert.throws(() => release.releaseDockerHost(home, "acme-release", acme.workspace, live(`${share}/Users virtiofs mount1 rw\n`)),
+    /acme-release must be running with only/);
+  assert.throws(() => release.releaseDockerHost(home, "acme-release", acme.workspace, live(share.replace("rw,", "ro,"))),
+    /acme-release mounts .* read-only; packaging needs it writable/);
+  assert.throws(() => release.releaseDockerHost(home, "acme-release", acme.workspace, live("", false)), /acme-release live mount check failed/);
+  for (const yaml of [`mounts:\n  - location: ${root}\n    writable: true\n`, `mounts:\n  - location: ${acme.workspace}\n`,
+    `mounts:\n  - location: ${acme.workspace}\n    writable: false\n`]) {
+    writeFileSync(join(instanceDir, "colima.yaml"), yaml);
+    assert.throws(() => release.releaseDockerHost(home, "acme-release", acme.workspace, () => assert.fail("config is checked first")),
+      /acme-release colima.yaml must mount only .* with writable: true/, yaml);
+  }
+  assert.throws(() => release.releaseDockerHost(home, "../x", acme.workspace, () => assert.fail()), /invalid Colima instance name/);
+});
+
+test("#11-2 M2 a workspace root reaching any read-only path is refused before anything is created", { skip: !mac }, (t) => {
+  const { root, data, acme, acmeProject } = twoProjects(t);
+  const { home, nodeBin } = releaseHost(root, acme);
+  const unreachable = () => assert.fail("the Docker host is checked after the workspace");
+  const outside = [acmeProject.path(), acme.scripts];
+  const refused = [
+    [home, /unsafe release workspace root/], [join(home, ".colima"), /unsafe release workspace root/],
+    // Containers would write: the inputs, the pinned Node, a host build cache, the project or the script checkout.
+    [join(root, "acme"), /overlaps .*acme\/(app|engine)/], [join(home, ".local/share/mise"), /overlaps .*installs\/node/],
+    [join(home, "Library/Caches"), /overlaps .*Caches\/electron/], [data, /overlaps .*data\/acme/],
+    [join(acme.app, "dist"), /overlaps .*acme\/app/], [join(dirname(nodeBin), "lib"), /overlaps .*installs\/node/],
+  ];
+  for (const [workspace, error] of refused) {
+    mkdirSync(workspace, { recursive: true });
+    const before = readdirSync(workspace).sort();
+    assert.throws(() => release.prepareReleasePackaging(releaseConfig(acmeProject, acme.scripts, { releaseWorkspace: workspace }), home, process.env, unreachable, outside),
+      error, workspace);
+    assert.deepEqual(readdirSync(workspace).sort(), before, `nothing was created in ${workspace}`);
+  }
+});
+
+test("#11-1 M1 every launch, restart and project gets its own workspace directory and cannot write the others", { skip: !mac }, (t) => {
+  const { root, chipos, acme, chiposProject, acmeProject } = twoProjects(t);
+  const { home } = releaseHost(root, acme);
+  writeFileSync(join(chipos.ide, ".nvmrc"), `${process.versions.node}\n`);
+  const host = () => "unix:///fixture.sock";
+  // acme starts, restarts and runs a parallel launch; chipos registers the same root and thread number.
+  const configs = [
+    releaseConfig(acmeProject, acme.scripts), releaseConfig(acmeProject, acme.scripts), releaseConfig(acmeProject, acme.scripts),
+    releaseConfig(chiposProject, chipos.script, { releaseWorkspace: acme.workspace }),
+  ];
+  const launches = configs.map((config) => release.prepareReleasePackaging(config, home, process.env, host));
+  const dirs = launches.map(({ workDir }) => workDir);
+  assert.equal(new Set(dirs).size, dirs.length, dirs.join("\n"));
+  for (const { workDir, policy } of launches) {
+    assert.equal(dirname(workDir), acme.workspace);
+    assert.match(basename(workDir), /^t-0001-/);
+    assert.equal(statSync(workDir).mode & 0o777, 0o700);
+    assert.deepEqual(readdirSync(workDir), [], "a launch never inherits an earlier launch's files");
+    assert.ok(policy.includes(`(deny file-write* (require-all (subpath "${acme.workspace}") (require-not (subpath "${workDir}"))))`));
+    for (const other of dirs.filter((dir) => dir !== workDir)) {
+      mkdirSync(join(workDir, "payload"), { recursive: true });
+      assert.throws(() => validateHdiutilArgs(["create", "-volname", "X", "-srcfolder", join(workDir, "payload"), "-fs", "HFS+", "-format", "UDZO", "-ov", join(other, "x.dmg")], [workDir]),
+        /outside this thread's writable directories/);
+    }
+  }
+});
 
 test("#11-1 #11-2 only the release launch gets its tools, hdiutil bridge and instance socket; failures release services", { skip: !darwinSafehouse }, async (t) => {
   const { root, chipos, acme, acmeProject } = twoProjects(t);
@@ -257,8 +317,8 @@ test("#11-1 #11-2 only the release launch gets its tools, hdiutil bridge and ins
   const base = { cwd: acme.scripts, profile: "codex", title: "t-0001", brief: join(threadDir, "brief.md"),
     additionalDirectories: [threadDir], adapter: { command: "/usr/bin/true", args: [] } };
   const location = (name) => { const path = acmeProject.path(".state", "panes", name); mkdirSync(path, { recursive: true }); return path; };
-  const prepare = (stdout) => (config, _home, env) => release.prepareReleasePackaging(config, home, env,
-    (actualHome, instance, workspace) => release.releaseDockerHost(actualHome, instance, workspace, () => ({ ok: true, stdout })));
+  const prepare = (stdout) => (config, _home, env, _host, outside) => release.prepareReleasePackaging(config, home, env,
+    (actualHome, instance, workspace) => release.releaseDockerHost(actualHome, instance, workspace, () => ({ ok: true, stdout })), outside);
   const grant = resolveGrant(acmeProject, { repo: acme.scripts, agent_settings: { agent: "codex" } });
   const runtimes = () => readdirSync("/private/tmp").filter((name) => name.startsWith("tp-run-")).sort();
   const servers = () => process.getActiveResourcesInfo().filter((name) => name === "TCPServerWrap").length;
@@ -272,11 +332,12 @@ test("#11-1 #11-2 only the release launch gets its tools, hdiutil bridge and ins
   let seen;
   const packLocation = location("pack");
   await safehouse.withWorkerSandbox({ ...base, grant }, packLocation, process.env, async (launch) => {
-    const workDir = join(acme.workspace, "t-0001");
+    const workDir = launch.env.TP_RELEASE_WORKSPACE;
+    assert.equal(dirname(workDir), acme.workspace);
+    assert.match(basename(workDir), /^t-0001-/);
     seen = { url: `http://127.0.0.1:${launch.env.TP_SERVICE_PORT}`, runtime: launch.env.TMPDIR };
     assert.deepEqual(launch.env.PATH.split(delimiter).slice(0, 2), [packagingTools, nodeBin]);
     assert.equal(launch.env.DOCKER_HOST, `unix://${home}/.colima/acme-release/docker.sock`);
-    assert.equal(launch.env.TP_RELEASE_WORKSPACE, workDir);
     assert.equal(launch.env.TP_RELEASE_APP_REPO, acme.app);
     assert.equal(launch.env.TP_RELEASE_ENGINE_SRC_REPO, acme.engine);
     assert.ok(launch.args.includes(`--add-dirs=${threadDir}:${workDir}`));
@@ -297,7 +358,7 @@ test("#11-1 #11-2 only the release launch gets its tools, hdiutil bridge and ins
       assert.match(await response.text(), /outside this thread's writable directories/);
     }
     assert.equal((await post(seen.url, token, ["attach", join(workDir, "x.dmg")])).status, 400);
-  }, prepare(`${acme.workspace} virtiofs mount0\n`));
+  }, prepare(`${acme.workspace} virtiofs mount0 rw\n`));
   await assert.rejects(fetch(seen.url));
   assert.equal(existsSync(seen.runtime), false);
 
@@ -320,12 +381,12 @@ test("#11-1 #11-2 only the release launch gets its tools, hdiutil bridge and ins
   // A failed live mount check blocks the launch before anything runs; a failing run releases services.
   let ran = false;
   await assert.rejects(safehouse.withWorkerSandbox({ ...base, grant }, location("bad-mounts"), process.env, async () => { ran = true; },
-    prepare(`${acme.workspace} virtiofs mount0\n${home} virtiofs mount1\n`)), /acme-release must be running with only/);
+    prepare(`${acme.workspace} virtiofs mount0 rw\n${home} virtiofs mount1 rw\n`)), /acme-release must be running with only/);
   assert.equal(ran, false);
   await assert.rejects(safehouse.withWorkerSandbox({ ...base, grant }, location("failing"), process.env, async (launch) => {
     seen = { url: `http://127.0.0.1:${launch.env.TP_SERVICE_PORT}`, runtime: launch.env.TMPDIR };
     throw new Error("packaging crashed");
-  }, prepare(`${acme.workspace} virtiofs mount0\n`)), /packaging crashed/);
+  }, prepare(`${acme.workspace} virtiofs mount0 rw\n`)), /packaging crashed/);
   await assert.rejects(fetch(seen.url));
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(runtimes(), idle.runtimes);

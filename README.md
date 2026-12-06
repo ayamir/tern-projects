@@ -58,7 +58,7 @@ repo = "scripts"
 inputs = ["app-src", "release-vm"]
 ```
 
-工作区根须为已存在的规范目录，不能是 HOME 或其祖先、`~/.ssh` 等受保护目录，也不能与输入、线程可写目录或只读目录重叠。启动前同时核验实例的 `colima.yaml` 只挂载该根、实际 `findmnt` 只有该根（可附 Rosetta），再为本次启动生成只放行该实例 socket 的 Seatbelt 规则；线程只能写 `<工作区根>/<线程 ID>`，`hdiutil` 只接受该启动可写目录内的 `create`/`verify`。任一校验失败即终止启动、释放服务，不退回宿主执行。改换脚本仓库、输入或实例只改本项目登记，并作为授权差异在空闲重启时生效。未迁移的旧项目沿用 `chipos-release-x64` 与 `ide-dsh` 旁的 `.tp-release-work`。
+工作区根须按真实路径登记（不能经符号链接或带结尾斜杠），不能是 HOME 或其祖先、`~/.ssh` 等受保护目录，也不能包含或位于任何发布输入、固定的 Node 目录、宿主构建缓存、项目目录、TP 运行文件或线程目录之中；这些检查都在创建任何目录、启动服务和生成 socket 规则之前完成。启动前同时核验实例的 `colima.yaml` 只挂载该根且写明 `writable: true`，以及实际 `findmnt` 只有该根并以 `rw` 挂载（可附 Rosetta）。随后为本次启动生成只放行该实例 socket 的 Seatbelt 规则。每次启动在工作区根下新建一个私有目录 `<线程 ID>-<随机后缀>`（0700），作为 `$TP_RELEASE_WORKSPACE`；重启、并行启动和其他项目都拿不到同一目录，Seatbelt 只允许写本次目录，`hdiutil` 只接受该启动可写目录内的 `create`/`verify`。产物目录在退出后保留，供取回构建结果。任一校验失败即终止启动、释放服务，不退回宿主执行。授权记录包含发布脚本仓库的身份（`script`），改换脚本仓库、输入或实例只改本项目登记，并作为授权差异在空闲重启时生效。若需要容器之间的隔离，各项目应登记各自的实例和工作区根。未迁移的旧项目沿用 `global_script`、`chipos-release-x64` 与 `ide-dsh` 旁的 `.tp-release-work`；若登记了多个同名发布仓库，则拒绝猜测，须声明 `repos.id` 与 `release-packaging` 工作流。
 
 私有 HOME 的 PATH 包含已授权的 Codex CLI，Codex 状态和扩展控制文件均写入临时目录。IDE 构建从当前工作树的 `.build/builtInExtensions` 复用版本匹配的内置扩展。IDE 与 Gateway 可用 `ps` 和 `lsof` 核对进程和端口。ChipOS 渲染进程继承外层 Safehouse，主进程可在本次启动的 `/tmp/chipos-dev-<UUID>/user/` 监听 IPC。更新授权或安装新版 TP 后，可用 `tp thread restart <slug> <id>` 让空闲线程加载对应策略。
 

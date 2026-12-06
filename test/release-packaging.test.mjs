@@ -5,7 +5,7 @@ import {
   rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { REPO } from "../orchestrator/lib.mjs";
@@ -45,10 +45,11 @@ test("release packaging is scoped to global_script and requires each registered 
     cliTui: join(root, "ide-dsh-cli-tui"),
     harness: join(root, "harness-cordis-based"),
   };
-  const repos = Object.values(releaseRepos).map(path => ({ path }));
   const thread = { repo: join(root, "global_script") };
+  const repos = [...Object.values(releaseRepos), thread.repo].map(path => ({ path }));
   const settings = { release_packaging: true, repos };
   for (const task of [{}, { repo: releaseRepos.ide }, { repo: join(root, "global_script-other") }]) {
+    // Without the release workflow nothing is bound, so unregistered checkouts are irrelevant here.
     const grants = workerLaunchGrants(settings, task);
     assert.equal(grants.releasePackaging, false);
     assert.equal(grants.testRuntime, false);
@@ -67,6 +68,13 @@ test("release packaging is scoped to global_script and requires each registered 
     releaseInputs: { ide: releaseRepos.ide, "cli-tui": releaseRepos.cliTui, harness: releaseRepos.harness },
     releaseNode: releaseRepos.ide, releaseInstance: "chipos-release-x64", releaseWorkspace: join(root, ".tp-release-work"),
   });
+  // A second checkout with a legacy name is ambiguous: the compatibility layer refuses to guess.
+  for (const [name, path] of [["ide-dsh", releaseRepos.ide], ["global_script", thread.repo]]) {
+    const twin = join(root, "copy", name);
+    execFileSync("git", ["init", "--quiet", twin]);
+    assert.throws(() => workerLaunchGrants({ ...settings, repos: [...repos, { path: twin }] }, thread),
+      { message: `release_packaging: ${path}, ${realpathSync(twin)} are all named ${name}; give the repositories a repos.id and declare a release-packaging [[workflows]] entry` });
+  }
   rmSync(join(releaseRepos.ide, ".git"), { recursive: true });
   assert.throws(() => workerLaunchGrants(settings, thread), /invalid registered ide-dsh repository/);
 });
@@ -75,26 +83,30 @@ test("release Colima requires an explicit sole workspace mount in the saved conf
   const root = "/Users/fixture/projects/.tp-release-work";
   const item = `  - location: "${root}/"\n`;
   assert.doesNotThrow(() => validateReleaseColimaConfig(`vmType: vz\nmounts:\n${item}    writable: true\n`, root));
-  assert.doesNotThrow(() => validateReleaseColimaConfig(`mounts: [{location: '${root}'}]\n`, root));
+  assert.doesNotThrow(() => validateReleaseColimaConfig(`mounts: [{location: '${root}', writable: true}]\n`, root));
   for (const yaml of [
+    `mounts: [{location: '${root}'}]\n`, `mounts: [{location: '${root}', writable: false}]\n`, `mounts:\n${item}    writable: "true"\n`,
     "mounts: []", "mounts: null", "mounts:\n  - location: /Users/fixture", "mounts:\n  - location: ~/",
     `mounts:\n${item}  - location: /tmp\n`, `mounts:\n${item}mounts: null\n`,
     "mounts: [{writable: true}]", "vmType: vz",
-  ]) assert.throws(() => validateReleaseColimaConfig(yaml, root), /colima.yaml must mount only/);
+  ]) assert.throws(() => validateReleaseColimaConfig(yaml, root), /colima.yaml must mount only .* with writable: true/, yaml);
 });
 
 test("release Colima live check accepts only the workspace and optional Rosetta mount", () => {
   const root = "/Users/fixture/projects with spaces/.tp-release-work";
-  const share = root.replaceAll(" ", "\\x20") + " virtiofs mount0\n";
-  const rosetta = "/mnt/lima-rosetta virtiofs vz-rosetta\n";
+  const share = root.replaceAll(" ", "\\x20") + " virtiofs mount0 rw,relatime\n";
+  const rosetta = "/mnt/lima-rosetta virtiofs vz-rosetta ro,relatime\n";
   for (const output of [share, rosetta + share, share + rosetta]) {
     assert.doesNotThrow(() => validateReleaseMounts(output, root));
   }
   for (const output of [
-    "", rosetta, "/Users/fixture virtiofs mount0\n", share + "/extra 9p mount1\n",
-    share + "/mnt/lima-rosetta virtiofs mount1\n", share + share, share + rosetta + rosetta,
-    share + "/extra fuse.sshfs source-name\n", share + "malformed\n",
+    "", rosetta, "/Users/fixture virtiofs mount0 rw\n", share + "/extra 9p mount1 rw\n",
+    share + "/mnt/lima-rosetta virtiofs mount1 rw\n", share + share, share + rosetta + rosetta,
+    share + "/extra fuse.sshfs source-name rw\n", share + "malformed\n", share.replace(" rw,relatime", ""),
   ]) assert.throws(() => validateReleaseMounts(output, root), /must be running with only/);
+  for (const options of ["ro,relatime", "relatime", "rwx"]) {
+    assert.throws(() => validateReleaseMounts(share.replace("rw,relatime", options), root), /mounts .* read-only; packaging needs it writable/, options);
+  }
 });
 
 test("release Docker host requires both the persisted and live checks", t => {
@@ -106,13 +118,16 @@ test("release Docker host requires both the persisted and live checks", t => {
   const alias = join(home, "release");
   symlinkSync(root, alias);
   const yaml = join(config, "colima.yaml");
-  writeFileSync(yaml, `mounts:\n  - location: ${alias}\n`);
+  writeFileSync(yaml, `mounts:\n  - location: ${alias}\n    writable: true\n`);
   assert.equal(releaseDockerHost(home, "chipos-release-x64", root, args => {
-    assert.deepEqual(args, ["ssh", "-p", "chipos-release-x64", "--", "findmnt", "-rn", "-t", "virtiofs,9p,sshfs,fuse.sshfs", "-o", "TARGET,FSTYPE,SOURCE"]);
-    return { ok: true, stdout: `${root} virtiofs mount0\n` };
+    assert.deepEqual(args, ["ssh", "-p", "chipos-release-x64", "--", "findmnt", "-rn", "-t", "virtiofs,9p,sshfs,fuse.sshfs", "-o", "TARGET,FSTYPE,SOURCE,OPTIONS"]);
+    return { ok: true, stdout: `${root} virtiofs mount0 rw\n` };
   }), "unix://" + join(config, "docker.sock"));
-  assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => ({ ok: false, stdout: `${root} virtiofs mount0\n` })), /live mount check failed/);
+  assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => ({ ok: false, stdout: `${root} virtiofs mount0 rw\n` })), /live mount check failed/);
   assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => ({ ok: true, stdout: "" })), /chipos-release-x64 must be running with only/);
+  assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => ({ ok: true, stdout: `${root} virtiofs mount0 ro\n` })), /read-only/);
+  writeFileSync(yaml, `mounts:\n  - location: ${alias}\n    writable: false\n`);
+  assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => assert.fail("must check YAML first")), /writable: true/);
   writeFileSync(yaml, "mounts: null\n");
   assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => assert.fail("must check YAML first")), /chipos-release-x64 colima.yaml must mount only/);
 });
@@ -148,7 +163,9 @@ test("release sandbox orders its tools and grants only its own writable packagin
     assert.equal(actualRoot, workspaceRoot);
     return socket;
   });
-  const workDir = join(workspaceRoot, config.title);
+  const { workDir } = release;
+  assert.equal(dirname(workDir), workspaceRoot);
+  assert.match(basename(workDir), /^t-0180-/);
   assert.equal(statSync(workDir).mode & 0o777, 0o700);
   const runtime = prepareTestRuntime(thread, undefined, release.policy);
   t.after(() => runtime.close());
@@ -192,9 +209,7 @@ test("release sandbox orders its tools and grants only its own writable packagin
     project, env, services, runtime, release, docker), /read-only inputs overlap/);
   assert.throws(() => sandboxWorker({ ...config, additionalDirectories: [workspaceRoot] },
     project, env, services, runtime, release, docker), /workspace overlaps/);
-  const wrongThread = join(workspaceRoot, "t-0181");
-  symlinkSync(cwd, wrongThread);
-  assert.throws(() => prepareReleasePackaging({ ...config, title: "t-0181" }, home, env, () => socket), /private release workspace/);
+  assert.notEqual(prepareReleasePackaging(config, home, env, () => socket).workDir, workDir, "each launch gets its own directory");
   writeFileSync(join(releaseRepos.ide, ".nvmrc"), "lts/*\n");
   assert.throws(() => prepareReleasePackaging(config, home, env, () => socket), /expected an exact Node version/);
 });

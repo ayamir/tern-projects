@@ -282,8 +282,8 @@ test("Safehouse release packaging creates and verifies DMGs within the thread's 
     t.after(() => rmSync(runtime, { recursive: true, force: true }));
     const { stdout } = await promisify(execFile)(launch.command, launch.args, { cwd, env: launch.env, timeout: 90000 });
     assert.match(stdout, /created and verified DMG; attach, outside paths and read-only writes denied/);
-  }, (cfg, _home, env) => prepareReleasePackaging(cfg, fakeHome, env,
-    () => "unix://" + join(fakeHome, ".colima/chipos-release-x64/docker.sock")));
+  }, (cfg, _home, env, _host, outside) => prepareReleasePackaging(cfg, fakeHome, env,
+    () => "unix://" + join(fakeHome, ".colima/chipos-release-x64/docker.sock"), outside));
 });
 
 test("Safehouse worker shell can write its workspace but cannot overwrite or unlink a home file", {

@@ -83,14 +83,16 @@ function bindWorkflow(capability, workflow, resources, repos) {
     const fitting = Object.keys(slots).filter((slot) => slots[slot] === resource.kind);
     const extra = resource.kind === open;
     const slot = extra ? resource.slot ?? resource.id : resource.slot ?? (fitting.length === 1 ? fitting[0] : undefined);
-    if (extra ? !openSlot.test(slot) || Object.hasOwn(slots, slot) : !slot || slots[slot] !== resource.kind) {
-      throw new Error(`${where}: input ${input} (${resource.kind}) needs a slot ${extra ? "of lowercase letters, digits and - other than " + Object.keys(slots).join(", ") : "among " + (fitting.join(", ") || "none")}`);
+    if (extra ? !openSlot.test(slot) || Object.hasOwn(slots, slot) || slot === "script" : !slot || slots[slot] !== resource.kind) {
+      throw new Error(`${where}: input ${input} (${resource.kind}) needs a slot ${extra ? "of lowercase letters, digits and - other than script, " + Object.keys(slots).join(", ") : "among " + (fitting.join(", ") || "none")}`);
     }
     if (bound[slot]) throw new Error(`${where}: inputs ${bound[slot].id} and ${input} both fill ${slot}`);
     if (resource.kind === "colima-release") {
       let path;
       try { path = realpathSync.native(resource.workspace); }
       catch (error) { throw new Error(`${where}: input ${input}: ${error.message}`, { cause: error }); }
+      // The instance mounts the declared path; an alias would let the registration and the mount disagree.
+      if (path !== resource.workspace) throw new Error(`${where}: input ${input}: workspace ${resource.workspace} must be its canonical path ${path} without symbolic links`);
       bound[slot] = { workflow: workflow.id, slot, id: resource.id, kind: resource.kind, path, instance: resource.instance, access: "use" };
       continue;
     }
@@ -106,6 +108,7 @@ function bindWorkflow(capability, workflow, resources, repos) {
   const missing = Object.keys(slots).filter((slot) => !bound[slot]);
   if (missing.length) throw new Error(`${where}: no input fills ${missing.join(", ")}`);
   if (open && !Object.values(bound).some((resource) => resource.kind === open)) throw new Error(`${where}: no ${open} input`);
+  if (capability === "release-packaging") bound.script = scriptResource(workflow.id, workflow.repo, repos.get(workflow.repo).path, where);
   return Object.values(bound);
 }
 
@@ -115,6 +118,14 @@ const LEGACY = { "ide-test": "ide-dsh", "release-packaging": "global_script" };
 const legacyResource = (capability, slot, kind, name, path) => ({ workflow: capability, slot, id: name, kind, repo: name, path, access: "read" });
 
 const dockerResource = (id, instance) => ({ workflow: "docker", slot: "instance", id, kind: "colima-docker", instance, access: "use" });
+
+// The packaging script repository the release workflow runs in, so moving it is grant drift.
+function scriptResource(workflow, repo, registered, where) {
+  let path;
+  try { path = realpathSync.native(repoPath(registered)); }
+  catch (error) { throw new Error(`${where}: script repository ${repo}: ${error.message}`, { cause: error }); }
+  return { workflow, slot: "script", id: repo, kind: "workflow-repo", repo, path, access: "run" };
+}
 
 // Legacy release: the chipos-release-x64 instance mounting .tp-release-work beside ide-dsh.
 const LEGACY_RELEASE = "chipos-release-x64";
@@ -144,8 +155,13 @@ function bindLegacy(capability, settings) {
     return legacyResources({ gatewayRepo: gateways[0].path });
   }
   const releaseRepo = (name) => {
-    const path = settings.repos?.find((repo) => typeof repo?.path === "string" && basename(repo.path) === name)?.path;
-    if (!path) throw new Error(`release_packaging requires a registered ${name} repository`);
+    const named = (settings.repos ?? []).filter((repo) => typeof repo?.path === "string" && basename(repo.path) === name);
+    if (!named.length) throw new Error(`release_packaging requires a registered ${name} repository`);
+    // A directory name cannot tell two checkouts apart; only a declared workflow can.
+    if (named.length > 1) {
+      throw new Error(`release_packaging: ${named.map(({ path }) => path).join(", ")} are all named ${name}; give the repositories a repos.id and declare a release-packaging [[workflows]] entry`);
+    }
+    const { path } = named[0];
     try {
       const canonical = realpathSync.native(repoPath(path));
       if (basename(canonical) !== name) throw new Error("repository resolves to a different name");
@@ -154,7 +170,11 @@ function bindLegacy(capability, settings) {
       throw new Error(`release_packaging: invalid registered ${name} repository: ${error.message}`, { cause: error });
     }
   };
-  return legacyResources({ releaseRepos: { ide: releaseRepo("ide-dsh"), cliTui: releaseRepo("ide-dsh-cli-tui"), harness: releaseRepo("harness-cordis-based") } });
+  const script = releaseRepo(LEGACY["release-packaging"]);
+  return [
+    ...legacyResources({ releaseRepos: { ide: releaseRepo("ide-dsh"), cliTui: releaseRepo("ide-dsh-cli-tui"), harness: releaseRepo("harness-cordis-based") } }),
+    scriptResource("release-packaging", LEGACY["release-packaging"], script, "release_packaging"),
+  ];
 }
 
 function canonical({ client, capabilities = {}, resources = [] }) {
@@ -274,7 +294,7 @@ export function grantDrift(desired, effective) {
 
 // Launch configuration taken from its recorded grant. A record that does not match its own
 // fingerprint, policy or client blocks the launch rather than falling back to the flat fields.
-const REQUIRED = { ideTest: ["gateway"], releasePackaging: ["instance"], docker: ["instance"] };
+const REQUIRED = { ideTest: ["gateway"], releasePackaging: ["instance", "script"], docker: ["instance"] };
 
 export function grantedLaunch(config) {
   if (config.grant === undefined) return config;

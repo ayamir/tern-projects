@@ -70,6 +70,12 @@ function workerWritableDirectories(config, home, releaseWorkDir) {
   return writable;
 }
 
+// Read-only grants every worker gets, before capability-specific inputs.
+const baseReadonly = (config, projectDir) => [
+  ...["bin", "orchestrator", "skill", "node_modules", "mise.toml", "package.json"].map(part => join(REPO, part)),
+  projectDir, dirname(process.execPath), config.adapter.command, config.program,
+].filter(Boolean);
+
 export function sandboxWorker(config, projectDir, env, services, runtime, release, dockerAccess) {
   const command = safehouseExecutable();
   const home = realpathSync.native(homedir());
@@ -101,7 +107,6 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
     Object.assign(launcherEnv, services.env);
     pass.push(...Object.keys(services.env));
   }
-  const runtimePaths = ["bin", "orchestrator", "skill", "node_modules", "mise.toml", "package.json"].map(part => join(REPO, part));
   if (testRuntime) {
     if (!runtime) throw new Error("missing test runtime");
     launcherEnv.PATH = [join(REPO, "bin/runtime-tools"), runtime.tools, launcherEnv.PATH].filter(Boolean).join(":");
@@ -118,7 +123,7 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
       }
     }
   }
-  const readonly = [...runtimePaths, projectDir, dirname(process.execPath), config.adapter.command, config.program].filter(Boolean);
+  const readonly = baseReadonly(config, projectDir);
   if (config.ideTest) {
     const inputs = ideRuntimeInputs(config, home, runtime.instanceId, env);
     readonly.push(...inputs.readonly);
@@ -168,7 +173,9 @@ export async function withWorkerSandbox(config, location, env, run, prepareRelea
   try {
     config = grantedLaunch(config);
     const home = realpathSync.native(homedir());
-    const release = config.releasePackaging === true ? prepareRelease(config, home, env) : undefined;
+    const projectDir = resolve(location, "../../..");
+    const release = config.releasePackaging === true ? prepareRelease(config, home, env, undefined,
+      [...baseReadonly(config, projectDir), config.cwd, ...(config.additionalDirectories ?? [])]) : undefined;
     const docker = release ? { host: release.env.DOCKER_HOST, policy: writeDockerPolicy(location, config.releaseInstance) }
       : config.docker === true ? workerDocker(config, home, location) : undefined;
     if (config.testRuntime || release) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined, release?.policy);
@@ -179,7 +186,7 @@ export async function withWorkerSandbox(config, location, env, run, prepareRelea
         uploadRoots: roots, hdiutilRoots: roots, hdiutilOptions: { developerDir: release?.env.DEVELOPER_DIR },
       });
     }
-    const launch = sandboxWorker(config, resolve(location, "../../.."), env, services, runtime, release, docker);
+    const launch = sandboxWorker(config, projectDir, env, services, runtime, release, docker);
     return await run(launch);
   } finally {
     try { await services?.close(); } finally { runtime?.close(); }
