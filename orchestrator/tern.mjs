@@ -5,6 +5,7 @@ import { agentAdapter, agentNames, agentProfile, executable } from "./config.mjs
 import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
 import { released } from "./lifecycle-lock.mjs";
 import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
+import { cancelTurn } from "./interactions.mjs";
 import { dirIdentity } from "./working-copy.mjs";
 import * as frontends from "./frontends.mjs";
 
@@ -191,9 +192,11 @@ export function focus(project, launch) {
   return state.block;
 }
 
-export function interrupt(project, launch) {
+export function interrupt(project, launch, turn) {
   const state = live(project, launch, inspect(project));
   if (!state.turn || !["working", "blocked"].includes(state.state)) throw new Error(`there is no active turn (${state.state})`);
+  if (turn !== undefined && turn !== state.turn) throw new Error(`turn ${turn} is not the active turn ${state.turn}`);
+  cancelTurn(panePath(project, launch.id), state.turn);
   interruptTurn(panePath(project, launch.id), state.turn);
 }
 

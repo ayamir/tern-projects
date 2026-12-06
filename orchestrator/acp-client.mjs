@@ -1,13 +1,14 @@
 // In-process ACP client for a runner without a frontend. It opens the session and sends the
-// runner's queued prompts itself. Requests that need a person stay pending for a later
-// answer; other client methods are refused. Every frame is kept in the launch transcript,
+// runner's queued prompts itself. Requests that need a person stay pending until a connection
+// answers them (interactions.mjs); other client methods are refused. It declares form questions
+// but no host file or terminal access. Every frame is kept in the launch transcript,
 // numbered by a per-launch sequence that event cursors refer to.
 import { appendFileSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
+import { methods as personal } from "./interactions.mjs";
 import { readText, writeAtomic } from "./lib.mjs";
 
-const personal = new Set(["session/request_permission", "elicitation/create"]);
 
 export function headlessClient({ cwd, resume, transcript }) {
   const input = new PassThrough(), output = new PassThrough(), waiting = new Map();
@@ -54,7 +55,7 @@ export function headlessClient({ cwd, resume, transcript }) {
     async open() {
       await request("initialize", {
         protocolVersion: 1, clientInfo: { name: "tp", version: "1" },
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } },
       });
       const params = { cwd, mcpServers: [] };
       await (resume ? request("session/load", { ...params, sessionId: resume }) : request("session/new", params));
@@ -66,6 +67,8 @@ export function headlessClient({ cwd, resume, transcript }) {
       sessionId, prompt: [{ type: "text", text }], _meta: { steering: { idleBehavior: "promptRequired" } },
     }, id).catch(() => {}),
     cancel: (sessionId) => write({ method: "session/cancel", params: { sessionId } }),
+    // The runner's reply to a request from the agent, once a connection decided it.
+    respond: (frame) => write(frame),
   };
 }
 
