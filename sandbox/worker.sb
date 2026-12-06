@@ -19,3 +19,6 @@
 ;; A worker can only reach the control socket granted to its own relay.
 (deny network-outbound
   (remote unix-socket (path-regex (string-append "^" HOME_DIR "/\\.ssh/tp-worker-[^/]+/ctl$"))))
+
+;; The browser reads attachment copies outside Safehouse, including after setFiles returns.
+(deny file-read* file-write* (home-prefix "/.tp-ego-upload-"))

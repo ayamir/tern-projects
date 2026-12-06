@@ -1,20 +1,21 @@
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { workerBrowser } from "./worker-browser.mjs";
+import { browserUploads } from "./browser-uploads.mjs";
 import { internalSsh } from "./internal-ssh.mjs";
 
-export async function startWorkerServices(config) {
+export async function startWorkerServices(config, { uploadRoots = [], uploadParent, runBrowserCommand } = {}) {
   const token = randomBytes(32).toString("hex");
-  const browser = config.browser ? workerBrowser() : undefined;
+  const uploads = config.browser ? browserUploads(uploadRoots, uploadParent) : undefined;
+  const browser = config.browser ? workerBrowser(runBrowserCommand, uploads) : undefined;
   const ssh = config.internalSsh === true ? internalSsh() : undefined;
-  let busy = false;
+  let browserCommand;
   const server = createServer(async (request, response) => {
     if (request.method !== "POST" || request.url !== "/" || request.headers.origin ||
         request.headers.authorization !== "Bearer " + token || request.headers["content-type"] !== "application/json") {
       response.writeHead(403).end();
       return;
     }
-    let browserRequest = false;
     try {
       const chunks = [];
       let size = 0;
@@ -30,12 +31,12 @@ export async function startWorkerServices(config) {
         return;
       }
       if (!browser) { response.writeHead(403).end(); return; }
-      if (busy) { response.writeHead(409).end("browser is busy"); return; }
-      browserRequest = busy = true;
-      response.end(await browser(action, args));
+      if (browserCommand) { response.writeHead(409).end("browser is busy"); return; }
+      browserCommand = browser(action, args);
+      try { response.end(await browserCommand); } finally { browserCommand = undefined; }
     } catch (error) {
       response.writeHead(400).end(error.message);
-    } finally { if (browserRequest) busy = false; }
+    }
   });
   try {
     await new Promise((resolve, reject) => {
@@ -50,6 +51,13 @@ export async function startWorkerServices(config) {
   return {
     env: { TP_SERVICE_PORT: String(server.address().port), TP_SERVICE_TOKEN: token, ...(ssh && { TP_SSH_CONFIG: ssh.config }) },
     sshPolicy: ssh?.policy,
-    async close() { server.close(); server.closeAllConnections(); await ssh?.close(); },
+    async close() {
+      server.close();
+      server.closeAllConnections();
+      try {
+        await browserCommand?.catch(() => {});
+        uploads?.close();
+      } finally { await ssh?.close(); }
+    },
   };
 }

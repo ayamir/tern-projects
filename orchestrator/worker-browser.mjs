@@ -32,6 +32,7 @@ const operations = new Map([
     if (selection.exceptionDetails) throw new Error("could not select an option using this CSS selector");
     if (selection.result.value) throw new Error(selection.result.value);
   `]],
+  ["setFiles", [2, "await page.setFiles(args[0], args.slice(1))"]],
   ["press", [2, "await page.press(args[0], args[1])"]],
   ["wait", [1, "await page.waitForSelector(args[0])"]],
   ["viewport", [2, ""]],
@@ -49,13 +50,19 @@ function viewportMetrics([width, height, dpr = "1"]) {
   return { width: Number(width), height: Number(height), deviceScaleFactor: Number(dpr), mobile: false };
 }
 
-function scriptFor(space, action, args, viewport) {
+async function scriptFor(space, action, args, viewport, uploads) {
   const operation = operations.get(action);
   if (!operation || !Array.isArray(args) || !args.every(arg => typeof arg === "string") ||
-      (args.length !== operation[0] && !(action === "viewport" && args.length === 3))) {
+      (args.length !== operation[0] && !(action === "viewport" && args.length === 3) &&
+        !(action === "setFiles" && args.length > 2))) {
     throw new Error("invalid browser command");
   }
   if (action === "open" && !["http:", "https:"].includes(new URL(args[0]).protocol)) throw new Error("HTTP(S) URL required");
+  if (action === "setFiles") {
+    if (!uploads) throw new Error("setFiles is unavailable");
+    const [selector, ...files] = args;
+    args = [selector, ...(await uploads.stage(files))];
+  }
   const metrics = action === "viewport" ? viewportMetrics(args) : viewport;
   const script = `const task = await taskSpace(${JSON.stringify(space)});
     const args = ${JSON.stringify(args)};
@@ -67,11 +74,11 @@ function scriptFor(space, action, args, viewport) {
   return { script, metrics };
 }
 
-export function workerBrowser(runCommand = run) {
+export function workerBrowser(runCommand = run, uploads) {
   const space = "TP worker " + randomUUID();
   let viewport;
   return async function execute(action, args) {
-    const { script, metrics } = scriptFor(space, action, args, viewport);
+    const { script, metrics } = await scriptFor(space, action, args, viewport, uploads);
     const { stdout, stderr } = await runCommand(join(homedir(), ".local/bin/ego-browser"), ["nodejs", "-e", script], {
       cwd: homedir(), timeout: 60000, maxBuffer: 32 * 1024 * 1024,
     }).catch(error => { throw new Error(error.stderr?.trim().slice(-1500) || "Ego Lite command failed"); });
@@ -80,7 +87,10 @@ export function workerBrowser(runCommand = run) {
     if (!line) throw new Error("Ego Lite returned no result");
     const result = JSON.parse(line.slice(prefix.length));
     if (action === "viewport") viewport = metrics;
-    if (action === "finish") viewport = undefined;
+    if (action === "finish") {
+      viewport = undefined;
+      uploads?.close();
+    }
     return action === "screenshot" ? Buffer.from(result, "base64") : result;
   };
 }

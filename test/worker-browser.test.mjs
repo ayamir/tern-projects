@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, sep } from "node:path";
 import { buffer } from "node:stream/consumers";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -23,8 +25,8 @@ async function listen(t, server) {
   return server.address().port;
 }
 
-function fakeEgo(page) {
-  return workerBrowser(async (_file, [command, flag, script]) => {
+function egoRunner(page) {
+  return async (_file, [command, flag, script]) => {
     assert.equal(command, "nodejs");
     assert.equal(flag, "-e");
     const logs = [];
@@ -37,7 +39,36 @@ function fakeEgo(page) {
       throw Object.assign(new Error(error.message), { stderr: String(error) });
     }
     return { stdout: logs.join("\n"), stderr: "" };
+  };
+}
+
+function fakeEgo(page) {
+  return workerBrowser(egoRunner(page));
+}
+
+async function browserRequest(service, action, args, token = service.env.TP_SERVICE_TOKEN) {
+  const res = await fetch("http://127.0.0.1:" + service.env.TP_SERVICE_PORT, {
+    method: "POST", redirect: "error",
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    body: JSON.stringify({ action, args }),
   });
+  return { status: res.status, body: await res.text() };
+}
+
+function uploadFixture(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-ego-upload-test-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const roots = ["workspace", "library", "runtime"].map(name => join(root, name));
+  const outside = join(root, "workspace-other");
+  for (const directory of [...roots, outside]) mkdirSync(directory);
+  const files = roots.map((directory, index) => {
+    const file = join(directory, index ? "same name.png" : '图";片.png');
+    writeFileSync(file, "fixture-" + index);
+    return file;
+  });
+  const outsideFile = join(outside, "outside.png");
+  writeFileSync(outsideFile, "unrelated fixture");
+  return { root, roots, files, outside, outsideFile };
 }
 
 test("viewport uses the requested DPR through navigation and defaults to 1", async () => {
@@ -103,21 +134,90 @@ test("select treats selectors and option values as data and emits native events"
 test("browser service requires the thread token and accepts only supported browser operations", async t => {
   const service = await startWorkerServices({ browser: true });
   t.after(() => service.close());
-  const url = "http://127.0.0.1:" + service.env.TP_SERVICE_PORT;
-  async function request(action, args, token = service.env.TP_SERVICE_TOKEN) {
-    const res = await fetch(url, { method: "POST", redirect: "error",
-      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-      body: JSON.stringify({ action, args }),
-    });
-    await res.text();
-    return res.status;
-  }
+  const request = async (...args) => (await browserRequest(service, ...args)).status;
   assert.equal(await request("snapshot", [], "wrong-thread"), 403);
   assert.equal(await request("nodejs", ["console.log(1)"]), 400);
   assert.equal(await request("open", ["file:///"]), 400);
   assert.equal(await request("viewport", ["600", "300", "5"]), 400);
   assert.equal(await request("select", ["#choice"]), 400);
   assert.equal(await request("ssh-connect", []), 400);
+});
+
+test("setFiles passes a single file or a batch from the workspace, library and runtime as data", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const { root, roots, files, outsideFile } = uploadFixture(t);
+  const selector = 'input[data-key="one;two"]:is([multiple])';
+  const calls = [];
+  const runBrowserCommand = egoRunner({
+    async setFiles(input, attached) {
+      calls.push({ input, files: Array.from(attached) });
+    },
+  });
+  const service = await startWorkerServices({ browser: true }, { uploadRoots: roots, uploadParent: root, runBrowserCommand });
+  t.after(() => service.close());
+  assert.equal((await browserRequest(service, "setFiles", [selector, files[0]])).status, 200);
+  assert.equal((await browserRequest(service, "setFiles", [selector, ...files])).status, 200);
+  assert.equal(calls.length, 2);
+  for (const [call, submitted] of [[calls[0], files.slice(0, 1)], [calls[1], files]]) {
+    assert.equal(call.input, selector);
+    assert.deepEqual(call.files.map(file => basename(file)), submitted.map(file => basename(file)));
+    for (const file of call.files) {
+      assert.ok(file.startsWith(root + sep));
+      assert.ok(roots.every(directory => !file.startsWith(directory + sep)));
+    }
+  }
+  assert.notEqual(calls[1].files[1], calls[1].files[2]);
+  unlinkSync(files[0]);
+  symlinkSync(outsideFile, files[0]);
+  assert.deepEqual(calls[1].files.map(file => readFileSync(file, "utf8")), ["fixture-0", "fixture-1", "fixture-2"]);
+  await service.close();
+  assert.ok(calls.flatMap(call => call.files).every(file => !existsSync(file)));
+});
+
+test("setFiles rejects the entire request for disallowed attachments before calling Ego Lite", async t => {
+  const { root, roots, files, outside, outsideFile } = uploadFixture(t);
+  const [workspace] = roots;
+  const escaped = join(workspace, "escaped.png");
+  const escapedDirectory = join(workspace, "elsewhere");
+  const hardlinked = join(workspace, "hardlinked.png");
+  const fifo = join(workspace, "not-a-file");
+  symlinkSync(outsideFile, escaped);
+  symlinkSync(outside, escapedDirectory);
+  linkSync(outsideFile, hardlinked);
+  await run("mkfifo", [fifo]);
+  let calls = 0;
+  const service = await startWorkerServices({ browser: true }, {
+    uploadRoots: roots, uploadParent: root,
+    runBrowserCommand: async () => { calls++; return { stdout: 'TP_EGO_RESULT ""', stderr: "" }; },
+  });
+  t.after(() => service.close());
+  const selector = "input[type=file]";
+  assert.equal((await browserRequest(service, "setFiles", [selector, files[0]], "wrong-thread")).status, 403);
+  const excluded = [
+    "relative.png",
+    join(homedir(), ".ssh/id_ed25519"),
+    join(homedir(), ".codex/auth.json"),
+    "/etc/hosts",
+    workspace,
+    fifo,
+    escaped,
+    join(escapedDirectory, basename(outsideFile)),
+    hardlinked,
+    workspace + "/../workspace-other/outside.png",
+    outsideFile,
+    join(workspace, "missing.png"),
+  ];
+  for (const path of excluded) {
+    const result = await browserRequest(service, "setFiles", [selector, files[0], path]);
+    assert.ok([400, 403].includes(result.status), path);
+    assert.ok(!result.body.includes(path), "validation errors should omit host paths");
+  }
+  for (const args of [[], [selector], [selector, {}]]) {
+    assert.equal((await browserRequest(service, "setFiles", args)).status, 400);
+  }
+  assert.equal(calls, 0);
+  assert.ok(readdirSync(root).every(name => !name.startsWith(".tp-ego-upload-")));
 });
 
 test("the TP browser CLI bypasses environment proxies for its loopback bridge", async t => {
@@ -137,11 +237,49 @@ test("the TP browser CLI bypasses environment proxies for its loopback bridge", 
   const invoke = (...args) => run(process.execPath, [wrapper, ...args], { env, timeout: 5000 });
   assert.equal((await invoke("viewport", "500", "280", "2")).stdout.trim(), "ok");
   assert.equal((await invoke("select", "#choice", 'a";b')).stdout.trim(), "ok");
+  assert.equal((await invoke("setFiles", "#attachments", "/fixture/a.png", "/fixture/b c.png")).stdout.trim(), "ok");
   assert.equal(proxied, 0);
   assert.deepEqual(commands, [
     { action: "viewport", args: ["500", "280", "2"] },
     { action: "select", args: ["#choice", 'a";b'] },
+    { action: "setFiles", args: ["#attachments", "/fixture/a.png", "/fixture/b c.png"] },
   ]);
+});
+
+test("installed Ego Lite sets and uploads multiple files from a native file input", {
+  skip: process.platform !== "darwin" || process.env.TP_TEST_EGO !== "1",
+  timeout: 90000,
+}, async t => {
+  const { roots, files } = uploadFixture(t);
+  const uploaded = Promise.withResolvers();
+  const port = await listen(t, createServer(async (req, res) => {
+    if (req.method === "POST" && req.url === "/upload") {
+      uploaded.resolve((await buffer(req)).toString());
+      res.end("ok");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<title>TP upload fixture</title>
+      <form method="post" action="/upload" enctype="multipart/form-data">
+        <label>Attachments <input name="attachments" id="attachments" type="file" multiple></label>
+        <button type="submit" id="submit">Upload</button>
+      </form>`);
+  }));
+  const service = await startWorkerServices({ browser: true }, { uploadRoots: roots });
+  const env = { ...process.env, ...service.env };
+  const invoke = (...args) => run(process.execPath, [wrapper, ...args], { env, timeout: 65000 });
+  let opened = false;
+  t.after(async () => {
+    try { if (opened) await invoke("finish"); } finally { await service.close(); }
+  });
+  await invoke("open", "http://127.0.0.1:" + port);
+  opened = true;
+  await invoke("setFiles", "#attachments", ...files.slice(1));
+  await invoke("click", "#submit");
+  const body = await uploaded.promise;
+  assert.equal((body.match(/filename="same name\.png"/g) ?? []).length, 2);
+  assert.match(body, /fixture-1/);
+  assert.match(body, /fixture-2/);
 });
 
 test("installed Ego Lite opens a loopback page, changes its select and captures at 2x", {

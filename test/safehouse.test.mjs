@@ -19,7 +19,7 @@ test("local and IDE runtime grants migrate the launch for worker and reviewer pr
     assert.equal(runtime.testRuntime, true);
     assert.equal(runtime.testRuntimeVersion, 1);
     assert.equal(runtime.ideTest, false);
-    assert.equal(runtime.browserRuntimeVersion, 1);
+    assert.equal(runtime.browserRuntimeVersion, 2);
   }
   const ide = workerGrants({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" });
   assert.equal(ide.testRuntime, true);
@@ -229,6 +229,29 @@ test("Safehouse worker shell can write its workspace but cannot overwrite or unl
   assert.equal(result.status, 0, result.stderr);
   assert.equal(readFileSync(join(cwd, "result"), "utf8"), "ok");
   assert.equal(readFileSync(marker, "utf8"), "intact");
+});
+
+test("Safehouse protects Ego Lite upload copies from worker reads and writes", {
+  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
+}, t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-upload-boundary-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const staging = mkdtempSync(join(realpathSync(homedir()), ".tp-ego-upload-"));
+  t.after(() => rmSync(staging, { recursive: true, force: true }));
+  const marker = join(staging, "attachment.txt");
+  writeFileSync(marker, "fixture", { mode: 0o600 });
+  const probe = `
+    import assert from "node:assert/strict";
+    import { accessSync, constants } from "node:fs";
+    for (const mode of [constants.R_OK, constants.W_OK]) {
+      assert.throws(() => accessSync(process.argv[1], mode), { code: "EPERM" });
+    }
+  `;
+  const config = { cwd, profile: "claude", additionalDirectories: [staging],
+    adapter: { command: process.execPath, args: ["--input-type=module", "-e", probe, marker] } };
+  const launch = sandboxWorker(config, cwd, process.env);
+  const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
 test("IDE acceptance runtime survives dev-private PATH ordering and launches a renderer", {

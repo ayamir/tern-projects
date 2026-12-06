@@ -27,6 +27,8 @@ macOS 上新派工、重启和恢复的任务线程都通过 Agent Safehouse 启
 
 用 `tp set <slug> lark true` 和 `tp set <slug> browser true` 分别为项目持久启用飞书 CLI 和 Ego Lite。新启动的 Worker 和 Reviewer 自动继承，已有线程可在空闲时用 `tp thread restart <slug> <id>` 加载。也可在 `tp thread start` 或 `restart` 时用 `--lark`、`--browser` 为单个线程授权。飞书 CLI 使用本机已登录身份，能访问该身份授权的资源。浏览器线程运行 `ego-browser skill` 查看操作。用 `ego-browser viewport WIDTH HEIGHT [DPR]` 设置截图尺寸与像素比（默认 1，范围 0.5–4），用 `ego-browser select CSS_SELECTOR VALUE` 选择原生下拉框选项。打开本地应用后可用 `ego-browser wait SELECTOR` 等待应用就绪，并用 `ego-browser screenshot FILE.png` 保存截图。
 
+用 `ego-browser setFiles SELECTOR FILE [FILE ...]` 为浏览器文件控件选取一个或多个普通文件。请使用当前线程工作树、library、scratch 或本次启动私有 `$TMPDIR` 内的绝对路径。提交页面上的表单后，再运行 `ego-browser finish`。
+
 项目持续需要访问 `internal-server` 时，运行 `tp set <slug> internal_server_ssh true`。新启动的 Worker 通过 `ssh internal-server`、`scp` 或 `sftp` 复用宿主 OpenSSH 建立的目标连接。首次使用时认证，连接空闲十分钟后可按需重建。项目设置保存在 `PROJECT.md`。关闭时将设置改为 `false`。已运行线程通过 `tp thread restart <slug> <id>` 在空闲时加载新权限，重启会按原任务书继续任务。
 
 用 `tp set <slug> local_test_runtime true` 启用隔离测试。每次启动 Claude、Codex 或 Antigravity Worker 和 Reviewer 都会得到专属短路径 `$TMPDIR`。保留该变量，使 `tsx` 的 IPC 和其他测试 Unix socket 可在此监听和连接。Gateway 测试使用该目录下的独立 root，从 PATH 调用的 `ps -axo pid=,args=` 枚举沙盒可见进程。若宿主已安装 `~/.local/bin/codex`，测试线程可从 PATH 执行它，只读访问解析出的 standalone 版本包，并使用 `$TMPDIR` 内的 `CODEX_HOME`。原生 Codex Worker 的会话适配器使用其自身的登录和会话权限。

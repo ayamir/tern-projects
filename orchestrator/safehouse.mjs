@@ -26,15 +26,20 @@ export function safehouseExecutable() {
   return executable("safehouse");
 }
 
-export function sandboxWorker(config, projectDir, env, services, runtime) {
-  const command = safehouseExecutable();
-  const home = realpathSync(homedir());
+function workerWritableDirectories(config, home) {
   const writable = [config.cwd, ...(config.additionalDirectories ?? [])];
   for (const path of writable) {
     if (path !== realpathSync(path) || path.includes(":") || path === "/" || path === home || home.startsWith(path + sep)) {
       throw new Error(`unsafe Safehouse write grant: ${path}`);
     }
   }
+  return writable;
+}
+
+export function sandboxWorker(config, projectDir, env, services, runtime) {
+  const command = safehouseExecutable();
+  const home = realpathSync(homedir());
+  const writable = workerWritableDirectories(config, home);
   if (!["codex", "claude", "antigravity"].includes(config.profile)) throw new Error("unsupported sandbox agent");
   // Do not inherit machine-level policy grants or shell startup hooks.
   const launcherEnv = {};
@@ -103,11 +108,15 @@ export function sandboxWorker(config, projectDir, env, services, runtime) {
 export async function withWorkerSandbox(config, location, env, run) {
   let services, runtime;
   try {
-    if (config.browser || config.internalSsh) services = await startWorkerServices(config);
     if (config.testRuntime) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined);
+    if (config.browser || config.internalSsh) {
+      const uploadRoots = config.browser ? workerWritableDirectories(config, realpathSync(homedir())) : [];
+      if (config.browser && runtime) uploadRoots.push(runtime.dir);
+      services = await startWorkerServices(config, { uploadRoots });
+    }
     const launch = sandboxWorker(config, resolve(location, "../../.."), env, services, runtime);
     return await run(launch);
   } finally {
-    try { runtime?.close(); } finally { await services?.close(); }
+    try { await services?.close(); } finally { runtime?.close(); }
   }
 }
