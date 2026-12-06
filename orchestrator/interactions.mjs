@@ -4,7 +4,8 @@
 // The one decision is <id>.decision.json, created exclusively: of several connections answering,
 // or the runner cancelling or expiring the request, exactly one decides, and it never changes.
 // Whether an answer reached the agent is recorded apart, by the runner, after it sent the reply:
-// <id>.delivery.json is "delivered", or "withdrawn" when the agent stopped waiting first. Only the
+// <id>.delivery.json is "delivered" once the write to the agent completed, "failed" when that
+// write failed, or "withdrawn" when the agent stopped waiting first. Only the
 // decision, checked against what the request offered, reaches the agent. The Worker cannot write
 // here: its sandbox gets the project directory read-only.
 import { randomUUID } from "node:crypto";
@@ -20,7 +21,8 @@ const permission = (record) => record.method === "session/request_permission";
 
 // The public view of a request: what it asks, the options or input it takes, and where it stands:
 // pending, cancelled or expired (no answer will be taken), decided (answer not yet sent), answered
-// (sent to the agent) or withdrawn (the agent stopped waiting before the answer was sent).
+// (written to the agent), failed (the write to the agent failed) or withdrawn (the agent stopped
+// waiting before the answer was sent).
 function view({ params = {}, method, ...record }, decision, delivery) {
   const state = !decision ? "pending" : decision.outcome ?? (delivery?.state === "delivered" ? "answered" : delivery?.state ?? "decided");
   return {
@@ -112,9 +114,36 @@ const choices = (schema) => (schema.enum ?? schema.oneOf?.map((entry) => entry.c
 const formats = {
   email: (value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value),
   uri: (value) => URL.canParse(value),
-  date: (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value)),
-  "date-time": (value) => /^\d{4}-\d{2}-\d{2}T/.test(value) && !Number.isNaN(Date.parse(value)),
+  date: (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && calendarDay(value),
+  // RFC 3339: a real calendar date and time with a required offset (Z or ±HH:MM).
+  "date-time": (value) => {
+    const parts = /^(\d{4}-\d{2}-\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$/.exec(value);
+    if (!parts) return false;
+    const [, day, hour, minute, second, offsetHour = "0", offsetMinute = "0"] = parts;
+    return calendarDay(day) && Number(hour) < 24 && Number(minute) < 60 && Number(second) <= 60
+      && Number(offsetHour) < 24 && Number(offsetMinute) < 60;
+  },
 };
+
+// A YYYY-MM-DD date that exists in the Gregorian calendar (no rollover such as 2025-02-29).
+function calendarDay(value) {
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  date.setUTCFullYear(year);
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+// Whether `value` is a whole multiple of `step`, compared as exact decimals (0.3 is a multiple of 0.1).
+function multipleOf(value, step) {
+  const places = (number) => {
+    const [digits, exponent = "0"] = String(number).toLowerCase().split("e");
+    return Math.max(0, (digits.split(".")[1] ?? "").length - Number(exponent));
+  };
+  const scale = Math.max(places(value), places(step));
+  if (step <= 0 || Math.abs(value) >= 1e21 || step >= 1e21 || scale > 100) return step > 0 && Number.isInteger(value / step);
+  const exact = (number) => BigInt(number.toFixed(scale).replace(".", ""));
+  return exact(value) % exact(step) === 0n;
+}
 const given = (bound) => bound !== undefined && bound !== null;
 
 // One form field against the constraints its schema declares (ACP v1 property schemas).
@@ -141,7 +170,7 @@ function field(name, schema, value) {
     if (given(schema.maximum) && number > schema.maximum) fail(`at most ${schema.maximum}`);
     if (given(schema.exclusiveMinimum) && number <= schema.exclusiveMinimum) fail(`greater than ${schema.exclusiveMinimum}`);
     if (given(schema.exclusiveMaximum) && number >= schema.exclusiveMaximum) fail(`less than ${schema.exclusiveMaximum}`);
-    if (given(schema.multipleOf) && !Number.isInteger(number / schema.multipleOf)) fail(`a multiple of ${schema.multipleOf}`);
+    if (given(schema.multipleOf) && !multipleOf(number, schema.multipleOf)) fail(`a multiple of ${schema.multipleOf}`);
     return number;
   }
   if (schema.type === "boolean") {

@@ -501,6 +501,7 @@ export function answer(project, id, flags) {
     if (outcome) throw new Error(`interaction ${id} was ${outcome}${reason ? ` (${reason})` : ""}; it can no longer be answered`);
     const chosen = interactions.describe(record.decision);
     if (!interactions.same(record.decision, decision)) throw new Error(`interaction ${id} was already answered with ${chosen}`);
+    if (record.state === "failed") throw new Error(`interaction ${id} was answered with ${chosen} but it could not be sent (${record.delivery.reason})`);
     if (record.state === "withdrawn") throw new Error(`interaction ${id} was answered with ${chosen} but withdrawn before it was sent (${record.delivery.reason})`);
     if (record.state === "uncertain") throw new Error(`interaction ${id} was answered with ${chosen}; delivery is uncertain: ${record.reason}`);
     return { ...record, thread };
