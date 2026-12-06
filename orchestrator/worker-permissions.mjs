@@ -10,7 +10,7 @@ export function workerGrants(settings, thread) {
     internalSsh: settings.internal_server_ssh === true,
     testRuntime,
     ideTest,
-    ...(browser ? { browserRuntimeVersion: 2 } : {}),
+    ...(browser ? { browserRuntimeVersion: 3 } : {}),
     ...(testRuntime ? { testRuntimeVersion: 1 } : {}),
     ...(ideTest ? { ideRuntimeVersion: 5 } : {}),
   };

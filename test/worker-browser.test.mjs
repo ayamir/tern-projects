@@ -150,7 +150,7 @@ test("setFiles passes a single file or a batch from the workspace, library and r
   const selector = 'input[data-key="one;two"]:is([multiple])';
   const calls = [];
   const runBrowserCommand = egoRunner({
-    async setFiles(input, attached) {
+    async setInputFiles(input, attached) {
       calls.push({ input, files: Array.from(attached) });
     },
   });

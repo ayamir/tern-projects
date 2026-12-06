@@ -32,7 +32,7 @@ const operations = new Map([
     if (selection.exceptionDetails) throw new Error("could not select an option using this CSS selector");
     if (selection.result.value) throw new Error(selection.result.value);
   `]],
-  ["setFiles", [2, "await page.setFiles(args[0], args.slice(1))"]],
+  ["setFiles", [2, "await page.setInputFiles(args[0], args.slice(1))"]],
   ["press", [2, "await page.press(args[0], args[1])"]],
   ["wait", [1, "await page.waitForSelector(args[0])"]],
   ["viewport", [2, ""]],
