@@ -147,13 +147,15 @@ test("#9-1 a declared release workflow binds its inputs by slot instead of by di
   const resources = [["ide", "editor"], ["cli-tui", "terminal"], ["harness", "runtime"]]
     .map(([slot, repo]) => `[[resources]]\nid = "${repo}-src"\nkind = "git-checkout-read"\nrepo = "${repo}"\nslot = "${slot}"`).join("\n\n");
   const repos = Object.entries(paths).map(([id, path]) => `[[repos]]\nid = "${id}"\npath = "${path}"`).join("\n\n");
-  const workflow = '[[workflows]]\nid = "pack"\ncapability = "release-packaging"\nrepo = "scripts"\ninputs = ["editor-src", "terminal-src", "runtime-src"]';
-  declare(project, `release_packaging = true\n\n${repos}\n\n${resources}\n\n${workflow}`);
+  const work = realpathSync(mkdtempSync(join(root, "work-")));
+  const instance = `[[resources]]\nid = "vm"\nkind = "colima-release"\ninstance = "pack-vm"\nworkspace = "${work}"`;
+  const workflow = '[[workflows]]\nid = "pack"\ncapability = "release-packaging"\nrepo = "scripts"\ninputs = ["editor-src", "terminal-src", "runtime-src", "vm"]';
+  declare(project, `release_packaging = true\n\n${repos}\n\n${resources}\n\n${instance}\n\n${workflow}`);
   const grant = resolve(project, { repo: paths.scripts });
   assert.deepEqual(capabilities(grant), ["releasePackaging", "testRuntime"]);
-  assert.deepEqual(permissions.launchGrants(grant).releaseRepos, { ide: paths.editor, cliTui: paths.terminal, harness: paths.runtime });
-  declare(project, `release_packaging = true\n\n${repos}\n\n${resources.replace('slot = "harness"', "")}\n\n${workflow}`);
-  assert.throws(() => resolve(project, { repo: paths.scripts }), /workflow pack: input runtime-src \(git-checkout-read\) needs a slot among ide, cli-tui, harness/);
+  assert.deepEqual(permissions.launchGrants(grant).releaseInputs, { ide: paths.editor, "cli-tui": paths.terminal, harness: paths.runtime });
+  declare(project, `release_packaging = true\n\n${repos}\n\n${resources.replace('slot = "harness"', 'slot = "ide"')}\n\n${instance}\n\n${workflow}`);
+  assert.throws(() => resolve(project, { repo: paths.scripts }), /workflow pack: inputs editor-src and runtime-src both fill ide/);
 });
 
 test("#9-2 browser, SSH, Lark, Docker and the private test runtime follow each project and request", (t) => {

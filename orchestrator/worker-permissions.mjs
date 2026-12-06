@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { sha256 } from "./lib.mjs";
 import { repoIds, repoPath } from "./project.mjs";
 
@@ -9,21 +9,25 @@ export const GRANT_POLICY = 1;
 const CAPABILITIES = ["lark", "browser", "internalSsh", "testRuntime", "docker", "ideTest", "releasePackaging"];
 const REVISIONS = { browser: 4, testRuntime: 1, ideTest: 5, releasePackaging: 1 };
 const VERSION_FLAGS = { browser: "browserRuntimeVersion", testRuntime: "testRuntimeVersion", ideTest: "ideRuntimeVersion", releasePackaging: "releasePackagingVersion" };
-const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read", "colima-docker"];
+const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read", "colima-docker", "colima-release"];
 const FIELDS = {
   resources: ["id", "kind", "repo", "slot", "description"], workflows: ["id", "repo", "capability", "inputs", "description"],
   "colima-docker": ["id", "kind", "instance", "description"],
+  // A Colima instance whose only host mount is the release workspace root.
+  "colima-release": ["id", "kind", "instance", "workspace", "description"],
 };
 // A Colima profile name that stays one path component inside ~/.colima and one Seatbelt string.
 export const dockerInstanceName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
 const LEGACY_DOCKER = "chipos-linux-x64";
+// `open` names the kind of any number of extra inputs, each in the slot its resource names.
 const WORKFLOWS = {
   "ide-test": { flag: "ideTest", setting: "ide_test_runtime", slots: { gateway: "git-objects-read" } },
   "release-packaging": {
-    flag: "releasePackaging", setting: "release_packaging",
-    slots: { ide: "git-checkout-read", "cli-tui": "git-checkout-read", harness: "git-checkout-read" },
+    flag: "releasePackaging", setting: "release_packaging", slots: { instance: "colima-release" }, open: "git-checkout-read",
   },
 };
+// A slot becomes part of an environment variable name such as TP_RELEASE_CLI_TUI_REPO.
+const openSlot = /^[a-z][a-z0-9-]{0,31}$/;
 
 function declarations(settings) {
   const table = (name) => {
@@ -33,8 +37,8 @@ function declarations(settings) {
     for (const item of list) {
       const where = `[[${name}]] ${typeof item?.id === "string" ? item.id : ""}`.trimEnd();
       if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${where} must be a table`);
-      const docker = name === "resources" && item.kind === "colima-docker";
-      const extra = Object.keys(item).find((key) => !FIELDS[docker ? "colima-docker" : name].includes(key));
+      const docker = name === "resources" && ["colima-docker", "colima-release"].includes(item.kind);
+      const extra = Object.keys(item).find((key) => !FIELDS[docker ? item.kind : name].includes(key));
       if (extra) throw new Error(`${where}: unsupported field ${extra}; project files can only reference host-implemented resources and workflows`);
       if (typeof item.id !== "string" || !item.id) throw new Error(`${where}: id is required`);
       if (seen.has(item.id)) throw new Error(`${where}: duplicate id`);
@@ -42,6 +46,9 @@ function declarations(settings) {
       if (docker) {
         if (typeof item.instance !== "string" || !dockerInstanceName.test(item.instance)) {
           throw new Error(`${where}: instance must be a Colima profile name of letters, digits, - and _`);
+        }
+        if (item.kind === "colima-release" && (typeof item.workspace !== "string" || !isAbsolute(item.workspace) || /[\x00-\x1f\x7f:]/.test(item.workspace))) {
+          throw new Error(`${where}: workspace must be an absolute path without colons or control characters`);
         }
       } else if (typeof item.repo !== "string" || !item.repo) throw new Error(`${where}: repo must name a registered repository ID`);
     }
@@ -67,25 +74,41 @@ function declarations(settings) {
 
 // Declared bindings: the workflow's inputs fill its capability's slots with registered repositories.
 function bindWorkflow(capability, workflow, resources, repos) {
-  const { setting, slots } = WORKFLOWS[capability];
+  const { setting, slots, open } = WORKFLOWS[capability];
   const where = `${setting}: workflow ${workflow.id}`;
   const bound = {};
   for (const input of workflow.inputs ?? []) {
     const resource = resources.find((item) => item.id === input);
     if (!resource) throw new Error(`${where}: input ${input} is not a registered resource`);
     const fitting = Object.keys(slots).filter((slot) => slots[slot] === resource.kind);
-    const slot = resource.slot ?? (fitting.length === 1 ? fitting[0] : undefined);
-    if (!slot || slots[slot] !== resource.kind) throw new Error(`${where}: input ${input} (${resource.kind}) needs a slot among ${fitting.join(", ") || "none"}`);
+    const extra = resource.kind === open;
+    const slot = extra ? resource.slot ?? resource.id : resource.slot ?? (fitting.length === 1 ? fitting[0] : undefined);
+    if (extra ? !openSlot.test(slot) || Object.hasOwn(slots, slot) || slot === "script" : !slot || slots[slot] !== resource.kind) {
+      throw new Error(`${where}: input ${input} (${resource.kind}) needs a slot ${extra ? "of lowercase letters, digits and - other than script, " + Object.keys(slots).join(", ") : "among " + (fitting.join(", ") || "none")}`);
+    }
     if (bound[slot]) throw new Error(`${where}: inputs ${bound[slot].id} and ${input} both fill ${slot}`);
+    if (resource.kind === "colima-release") {
+      let path;
+      try { path = realpathSync.native(resource.workspace); }
+      catch (error) { throw new Error(`${where}: input ${input}: ${error.message}`, { cause: error }); }
+      // The instance mounts the declared path; an alias would let the registration and the mount disagree.
+      if (path !== resource.workspace) throw new Error(`${where}: input ${input}: workspace ${resource.workspace} must be its canonical path ${path} without symbolic links`);
+      bound[slot] = { workflow: workflow.id, slot, id: resource.id, kind: resource.kind, path, instance: resource.instance, access: "use" };
+      continue;
+    }
     const repo = repos.get(resource.repo);
     if (!repo) throw new Error(`${where}: input ${input} references unregistered repository ID ${resource.repo}`);
     let path;
     try { path = realpathSync.native(repoPath(repo.path)); }
     catch (error) { throw new Error(`${where}: input ${input}: ${error.message}`, { cause: error }); }
     bound[slot] = { workflow: workflow.id, slot, id: resource.id, kind: resource.kind, repo: resource.repo, path, access: "read" };
+    // The first declared release input pins the Node version through its .nvmrc.
+    if (extra && !Object.values(bound).some((item) => item.pinsNode)) bound[slot].pinsNode = true;
   }
   const missing = Object.keys(slots).filter((slot) => !bound[slot]);
   if (missing.length) throw new Error(`${where}: no input fills ${missing.join(", ")}`);
+  if (open && !Object.values(bound).some((resource) => resource.kind === open)) throw new Error(`${where}: no ${open} input`);
+  if (capability === "release-packaging") bound.script = scriptResource(workflow.id, workflow.repo, repos.get(workflow.repo).path, where);
   return Object.values(bound);
 }
 
@@ -96,14 +119,27 @@ const legacyResource = (capability, slot, kind, name, path) => ({ workflow: capa
 
 const dockerResource = (id, instance) => ({ workflow: "docker", slot: "instance", id, kind: "colima-docker", instance, access: "use" });
 
+// The packaging script repository the release workflow runs in, so moving it is grant drift.
+function scriptResource(workflow, repo, registered, where) {
+  let path;
+  try { path = realpathSync.native(repoPath(registered)); }
+  catch (error) { throw new Error(`${where}: script repository ${repo}: ${error.message}`, { cause: error }); }
+  return { workflow, slot: "script", id: repo, kind: "workflow-repo", repo, path, access: "run" };
+}
+
+// Legacy release: the chipos-release-x64 instance mounting .tp-release-work beside ide-dsh.
+const LEGACY_RELEASE = "chipos-release-x64";
+
 function legacyResources({ gatewayRepo, releaseRepos, dockerInstance }) {
   return [
     ...(dockerInstance ? [dockerResource(LEGACY_DOCKER, dockerInstance)] : []),
     ...(gatewayRepo ? [legacyResource("ide-test", "gateway", "git-objects-read", "chipos-gateway", gatewayRepo)] : []),
     ...(releaseRepos ? [
-      legacyResource("release-packaging", "ide", "git-checkout-read", "ide-dsh", releaseRepos.ide),
+      { ...legacyResource("release-packaging", "ide", "git-checkout-read", "ide-dsh", releaseRepos.ide), pinsNode: true },
       legacyResource("release-packaging", "cli-tui", "git-checkout-read", "ide-dsh-cli-tui", releaseRepos.cliTui),
       legacyResource("release-packaging", "harness", "git-checkout-read", "harness-cordis-based", releaseRepos.harness),
+      { workflow: "release-packaging", slot: "instance", id: LEGACY_RELEASE, kind: "colima-release",
+        path: join(dirname(releaseRepos.ide), ".tp-release-work"), instance: LEGACY_RELEASE, access: "use" },
     ] : []),
   ];
 }
@@ -119,8 +155,13 @@ function bindLegacy(capability, settings) {
     return legacyResources({ gatewayRepo: gateways[0].path });
   }
   const releaseRepo = (name) => {
-    const path = settings.repos?.find((repo) => typeof repo?.path === "string" && basename(repo.path) === name)?.path;
-    if (!path) throw new Error(`release_packaging requires a registered ${name} repository`);
+    const named = (settings.repos ?? []).filter((repo) => typeof repo?.path === "string" && basename(repo.path) === name);
+    if (!named.length) throw new Error(`release_packaging requires a registered ${name} repository`);
+    // A directory name cannot tell two checkouts apart; only a declared workflow can.
+    if (named.length > 1) {
+      throw new Error(`release_packaging: ${named.map(({ path }) => path).join(", ")} are all named ${name}; give the repositories a repos.id and declare a release-packaging [[workflows]] entry`);
+    }
+    const { path } = named[0];
     try {
       const canonical = realpathSync.native(repoPath(path));
       if (basename(canonical) !== name) throw new Error("repository resolves to a different name");
@@ -129,15 +170,19 @@ function bindLegacy(capability, settings) {
       throw new Error(`release_packaging: invalid registered ${name} repository: ${error.message}`, { cause: error });
     }
   };
-  return legacyResources({ releaseRepos: { ide: releaseRepo("ide-dsh"), cliTui: releaseRepo("ide-dsh-cli-tui"), harness: releaseRepo("harness-cordis-based") } });
+  const script = releaseRepo(LEGACY["release-packaging"]);
+  return [
+    ...legacyResources({ releaseRepos: { ide: releaseRepo("ide-dsh"), cliTui: releaseRepo("ide-dsh-cli-tui"), harness: releaseRepo("harness-cordis-based") } }),
+    scriptResource("release-packaging", LEGACY["release-packaging"], script, "release_packaging"),
+  ];
 }
 
 function canonical({ client, capabilities = {}, resources = [] }) {
   return {
     policy: GRANT_POLICY, client: client ?? "codex",
     capabilities: Object.fromEntries(CAPABILITIES.filter((name) => Object.hasOwn(capabilities, name)).map((name) => [name, capabilities[name]])),
-    resources: resources.map(({ workflow, slot, id, kind, repo, path, instance, access }) => Object.fromEntries(
-      Object.entries({ workflow, slot, id, kind, repo, path, instance, access }).filter(([, value]) => value !== undefined)))
+    resources: resources.map(({ workflow, slot, id, kind, repo, path, instance, access, pinsNode }) => Object.fromEntries(
+      Object.entries({ workflow, slot, id, kind, repo, path, instance, access, pinsNode }).filter(([, value]) => value !== undefined)))
       .sort((first, second) => `${first.workflow}/${first.slot}`.localeCompare(`${second.workflow}/${second.slot}`)),
   };
 }
@@ -196,11 +241,18 @@ export function resolveWorkerGrant(settings, thread, { legacy = false, client = 
 // Launch fields of a grant record, in the shape Safehouse and launch.json have always used.
 export function launchGrants(record) {
   const has = (name) => Object.hasOwn(record.capabilities, name);
-  const slot = (name) => record.resources.find((resource) => resource.slot === name)?.path;
+  const of = (kind) => record.resources.filter((resource) => resource.kind === kind);
   const grants = Object.fromEntries(CAPABILITIES.filter((name) => name !== "docker").map((name) => [name, has(name)]));
   for (const [name, key] of Object.entries(VERSION_FLAGS)) if (has(name)) grants[key] = record.capabilities[name];
-  if (has("ideTest") && slot("gateway")) grants.gatewayRepo = slot("gateway");
-  if (has("releasePackaging") && slot("ide")) grants.releaseRepos = { ide: slot("ide"), cliTui: slot("cli-tui"), harness: slot("harness") };
+  const gateway = of("git-objects-read").find((resource) => resource.slot === "gateway");
+  if (has("ideTest") && gateway) grants.gatewayRepo = gateway.path;
+  const instance = of("colima-release")[0];
+  if (has("releasePackaging") && instance) {
+    grants.releaseInputs = Object.fromEntries(of("git-checkout-read").map(({ slot, path }) => [slot, path]));
+    grants.releaseNode = of("git-checkout-read").find((resource) => resource.pinsNode)?.path;
+    grants.releaseInstance = instance.instance;
+    grants.releaseWorkspace = instance.path;
+  }
   const docker = record.resources.find((resource) => resource.kind === "colima-docker");
   if (has("docker") && docker) grants.dockerInstance = docker.instance;
   return grants;
@@ -231,7 +283,8 @@ export function grantDrift(desired, effective) {
     if (next.capabilities[name] !== prior.capabilities[name]) changes.push(`${name} ${prior.capabilities[name] ?? "off"} -> ${next.capabilities[name] ?? "off"}`);
   }
   const key = (resource) => `${resource.workflow}/${resource.slot}`;
-  const describe = (resource) => (!resource ? "none" : resource.instance ? `colima:${resource.instance}` : `${resource.repo}:${resource.path}`);
+  const describe = (resource) => (!resource ? "none"
+    : resource.instance ? `colima:${resource.instance}${resource.path ? "@" + resource.path : ""}` : `${resource.repo}:${resource.path}`);
   for (const name of new Set([...prior.resources, ...next.resources].map(key))) {
     const before = prior.resources.find((resource) => key(resource) === name), after = next.resources.find((resource) => key(resource) === name);
     if (JSON.stringify(before) !== JSON.stringify(after)) changes.push(`resource ${name} ${describe(before)} -> ${describe(after)}`);
@@ -241,7 +294,7 @@ export function grantDrift(desired, effective) {
 
 // Launch configuration taken from its recorded grant. A record that does not match its own
 // fingerprint, policy or client blocks the launch rather than falling back to the flat fields.
-const REQUIRED = { ideTest: ["gateway"], releasePackaging: ["ide", "cli-tui", "harness"], docker: ["instance"] };
+const REQUIRED = { ideTest: ["gateway"], releasePackaging: ["instance", "script"], docker: ["instance"] };
 
 export function grantedLaunch(config) {
   if (config.grant === undefined) return config;
@@ -261,7 +314,8 @@ export function grantedLaunch(config) {
   if (grant.client !== (config.profile ?? "codex")) throw new Error(`launch grant is for ${grant.client}, not ${config.profile}`);
   // Only the record binds resources; flat fields beside it never reach the sandbox.
   return {
-    ...config, gatewayRepo: undefined, releaseRepos: undefined, dockerInstance: undefined,
+    ...config, gatewayRepo: undefined, releaseRepos: undefined, releaseInputs: undefined, releaseNode: undefined, releaseInstance: undefined,
+    releaseWorkspace: undefined, dockerInstance: undefined,
     ...launchGrants(grant), docker: Object.hasOwn(grant.capabilities, "docker"),
   };
 }
@@ -271,6 +325,10 @@ export function grantedLaunch(config) {
 export const workerGrants = (settings, thread) => launchGrants(resolveWorkerGrant(settings, thread, { legacy: true, bind: false }));
 export const workerLaunchGrants = (settings, thread) => launchGrants(resolveWorkerGrant(settings, thread, { legacy: true }));
 
+// Environment variable naming each release input's read-only checkout, from its slot.
+export const releaseInputVariable = (slot) => `TP_RELEASE_${slot.toUpperCase().replaceAll("-", "_")}_REPO`;
+const releaseEnv = (grant) => grant.resources.filter((resource) => resource.kind === "git-checkout-read").map(({ slot }) => releaseInputVariable(slot));
+
 export function grantInstructions(grant) {
   const has = (name) => Object.hasOwn(grant.capabilities, name);
   return [
@@ -279,6 +337,6 @@ export function grantInstructions(grant) {
     ...(has("browser") ? ["- Run ego-browser skill for browser commands. Use ego-browser viewport WIDTH HEIGHT [DPR], ego-browser select CSS_SELECTOR VALUE and ego-browser screenshot FILE. To attach files, use ego-browser setFiles SELECTOR FILE [FILE ...] with absolute paths inside your worktree, library, scratch or private test runtime; it works for a file input or a button that opens a file chooser. Use ego-browser chooseFiles SELECTOR FILE [FILE ...] to click a button and attach to the chooser it opens. Wait for an app selector before capturing a local service."] : []),
     ...(has("testRuntime") ? ["- Keep the launch-specific short $TMPDIR for tsx and other Unix sockets. Create Gateway test roots under it and use ps from PATH for the writer check. If the host standalone Codex CLI is installed, codex --version is available through PATH with a read-only release and private Codex state."] : []),
     ...(has("ideTest") ? ["- Run IDE build, startup and teardown through tp-ide-test in the same launch, e.g. tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE. It supplies a private HOME and Codex state, pinned Node/Corepack, a read-only Apple C/C++ toolchain with validated DEVELOPER_DIR, build caches and a Gateway checkout with two private loopback ports. To choose ports, set GW_DEV_DATA_PORT and GW_DEV_MGMT_PORT on the first tp-ide-test invocation."] : []),
-    ...(has("releasePackaging") ? ["- With release_packaging, run tp-release-pack ./build-offline.sh all from global_script. Use $TP_RELEASE_WORKSPACE for Docker bind mounts and writable packaging copies. The TP_RELEASE_*_REPO paths are read-only inputs. The wrapper supplies a private HOME and caches, the pinned Node and Apple toolchain, the release Docker profile, and hdiutil create/verify."] : []),
+    ...(has("releasePackaging") ? [`- With release_packaging, run this repository's packaging command through tp-release-pack, e.g. tp-release-pack ./build-offline.sh all. Use $TP_RELEASE_WORKSPACE for Docker bind mounts and writable packaging copies. ${releaseEnv(grant).join(", ")} are read-only inputs. The wrapper supplies a private HOME and caches, the Node version pinned by the first input, the Apple toolchain, Docker on the Colima instance ${grant.resources.find((resource) => resource.kind === "colima-release")?.instance}, and hdiutil create/verify.`] : []),
   ];
 }

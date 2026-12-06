@@ -39,14 +39,17 @@ export function dockerPolicy(instance) {
   ].join("\n");
 }
 
-// Checks the granted instance and writes its policy into the host-owned launch directory.
-// Launches recorded before grant records used chipos-linux-x64.
-export function workerDocker(config, home, location, findMounts) {
-  const instance = config.dockerInstance ?? "chipos-linux-x64";
-  const host = dockerHost(home, instance, findMounts);
+// Writes the socket policy of this launch's one instance into its host-owned launch directory.
+function writeDockerPolicy(location, instance) {
   const policy = join(location, "docker.sb");
   writeFileSync(policy, dockerPolicy(instance), { mode: 0o600 });
-  return { host, policy };
+  return policy;
+}
+
+// Checks the granted instance and writes its policy. Launches recorded before grant records used chipos-linux-x64.
+export function workerDocker(config, home, location, findMounts) {
+  const instance = config.dockerInstance ?? "chipos-linux-x64";
+  return { host: dockerHost(home, instance, findMounts), policy: writeDockerPolicy(location, instance) };
 }
 
 export function safehouseExecutable() {
@@ -67,13 +70,19 @@ function workerWritableDirectories(config, home, releaseWorkDir) {
   return writable;
 }
 
+// Read-only grants every worker gets, before capability-specific inputs.
+const baseReadonly = (config, projectDir) => [
+  ...["bin", "orchestrator", "skill", "node_modules", "mise.toml", "package.json"].map(part => join(REPO, part)),
+  projectDir, dirname(process.execPath), config.adapter.command, config.program,
+].filter(Boolean);
+
 export function sandboxWorker(config, projectDir, env, services, runtime, release, dockerAccess) {
   const command = safehouseExecutable();
   const home = realpathSync.native(homedir());
   const releasePackaging = config.releasePackaging === true;
   const testRuntime = config.testRuntime || releasePackaging;
   const docker = config.docker === true && !releasePackaging;
-  if (releasePackaging && !release) throw new Error("missing release packaging runtime");
+  if (releasePackaging && (!release || !dockerAccess)) throw new Error("missing release packaging runtime");
   const writable = workerWritableDirectories(config, home, releasePackaging ? release.workDir : undefined);
   if (!["codex", "claude", "antigravity"].includes(config.profile)) throw new Error("unsupported sandbox agent");
   // Do not inherit machine-level policy grants or shell startup hooks.
@@ -98,7 +107,6 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
     Object.assign(launcherEnv, services.env);
     pass.push(...Object.keys(services.env));
   }
-  const runtimePaths = ["bin", "orchestrator", "skill", "node_modules", "mise.toml", "package.json"].map(part => join(REPO, part));
   if (testRuntime) {
     if (!runtime) throw new Error("missing test runtime");
     launcherEnv.PATH = [join(REPO, "bin/runtime-tools"), runtime.tools, launcherEnv.PATH].filter(Boolean).join(":");
@@ -115,7 +123,7 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
       }
     }
   }
-  const readonly = [...runtimePaths, projectDir, dirname(process.execPath), config.adapter.command, config.program].filter(Boolean);
+  const readonly = baseReadonly(config, projectDir);
   if (config.ideTest) {
     const inputs = ideRuntimeInputs(config, home, runtime.instanceId, env);
     readonly.push(...inputs.readonly);
@@ -127,8 +135,12 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
     if (release.readonly.some(input => writableRoots.some(dir => pathsOverlap(dir, input)))) {
       throw new Error("release packaging read-only inputs overlap a writable directory");
     }
-    if (writable.slice(0, -1).some(dir => pathsOverlap(dir, dirname(release.workDir)))) {
+    if (writable.slice(0, -1).some(dir => pathsOverlap(dir, release.workspaceRoot))) {
       throw new Error("release packaging workspace overlaps another writable directory");
+    }
+    // Containers can write the whole workspace root, so it must not reach anything the worker only reads.
+    if (readonly.some(path => pathsOverlap(path, release.workspaceRoot))) {
+      throw new Error("release packaging workspace overlaps a read-only directory");
     }
     readonly.push(...release.readonly);
     Object.assign(launcherEnv, release.env);
@@ -147,8 +159,7 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
     ...(testRuntime ? [`--append-profile=${runtime.policy}`] : []),
     ...(config.browser === true ? [`--append-profile=${join(REPO, "sandbox", "ego-skill.sb")}`] : []),
     ...(config.internalSsh === true ? [`--append-profile=${services.sshPolicy}`] : []),
-    ...(docker ? [`--append-profile=${dockerAccess.policy}`] : []),
-    ...(releasePackaging ? [`--append-profile=${join(REPO, "sandbox", "chipos-release-docker.sb")}`] : []),
+    ...(docker || releasePackaging ? [`--append-profile=${dockerAccess.policy}`] : []),
     ...(pass.length ? [`--env-pass=${pass.join(",")}`] : []),
     "--", ...(testRuntime ? ["/usr/bin/env", `TMPDIR=${runtime.dir}`] : []), config.adapter.command, ...config.adapter.args,
   ];
@@ -162,8 +173,11 @@ export async function withWorkerSandbox(config, location, env, run, prepareRelea
   try {
     config = grantedLaunch(config);
     const home = realpathSync.native(homedir());
-    const release = config.releasePackaging === true ? prepareRelease(config, home, env) : undefined;
-    const docker = config.docker === true && !release ? workerDocker(config, home, location) : undefined;
+    const projectDir = resolve(location, "../../..");
+    const release = config.releasePackaging === true ? prepareRelease(config, home, env, undefined,
+      [...baseReadonly(config, projectDir), config.cwd, ...(config.additionalDirectories ?? [])]) : undefined;
+    const docker = release ? { host: release.env.DOCKER_HOST, policy: writeDockerPolicy(location, config.releaseInstance) }
+      : config.docker === true ? workerDocker(config, home, location) : undefined;
     if (config.testRuntime || release) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined, release?.policy);
     if (config.browser || config.internalSsh || release) {
       const roots = config.browser || release ? workerWritableDirectories(config, home, release?.workDir) : [];
@@ -172,7 +186,7 @@ export async function withWorkerSandbox(config, location, env, run, prepareRelea
         uploadRoots: roots, hdiutilRoots: roots, hdiutilOptions: { developerDir: release?.env.DEVELOPER_DIR },
       });
     }
-    const launch = sandboxWorker(config, resolve(location, "../../.."), env, services, runtime, release, docker);
+    const launch = sandboxWorker(config, projectDir, env, services, runtime, release, docker);
     return await run(launch);
   } finally {
     try { await services?.close(); } finally { runtime?.close(); }
