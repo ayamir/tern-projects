@@ -124,6 +124,12 @@ function settlement(location) {
   if (!claims.length || !released(location)) return settled;
   const transcript = existsSync(join(location, "events.jsonl")) ? readEvents(join(location, "events.jsonl")) : undefined;
   for (const { file, record } of claims) {
+    // A runner that stopped between writing sent/ and removing claimed/: the acceptance stands.
+    const accepted = readJson(join(location, "sent", file));
+    if (accepted) {
+      settled.set(file, { folder: "sent", record: accepted, kept: true });
+      continue;
+    }
     const ids = [deliveryRpc(file, "prompt"), deliveryRpc(file, "steer")];
     const frames = (transcript ?? []).filter(({ message }) => ids.includes(message.id));
     const replies = frames.filter(({ direction, message }) => direction === "in" && !message.method);
@@ -141,8 +147,8 @@ function settlement(location) {
 
 // Records the settlement of claims whose runner has exited; each is settled once and never resent.
 export function reconcile(location) {
-  for (const [file, { folder, record }] of settlement(location)) {
-    writeJson(join(location, folder, file), record, true);
+  for (const [file, { folder, record, kept }] of settlement(location)) {
+    if (!kept) writeJson(join(location, folder, file), record, true);
     if (folder === "sent") rmSync(join(location, "claimed", file), { force: true });
   }
 }

@@ -473,7 +473,8 @@ async function main() {
   }
   if (command === "routine") {
     const project = openProject(rest[1]);
-    if (rest[0] === "list") nice(routines.loadAll(project));
+    // `pending`: claims still recorded and lost results awaiting reconciliation, as in the Inbox.
+    if (rest[0] === "list") nice({ ...routines.loadAll(project), pending: ticker.pendingRoutines(project) });
     else if (rest[0] === "approve") await approve(project, rest[2]);
     else throw new Error("routine takes list or approve");
     return;

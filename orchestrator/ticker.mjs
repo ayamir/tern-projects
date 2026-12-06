@@ -4,8 +4,8 @@ import { closeSync, mkdirSync, openSync, realpathSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { executable } from "./config.mjs";
-import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, writeJson } from "./lib.mjs";
-import { LifecycleBusy, released, withLifecycleLock } from "./lifecycle-lock.mjs";
+import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, validateSlug, writeJson } from "./lib.mjs";
+import { lifecycleStdio, released, withLifecycleLock } from "./lifecycle-lock.mjs";
 import { Project, SCHEMA_VERSION, listSlugs, prefix } from "./project.mjs";
 import { promptReceipt } from "./prompt-queue.mjs";
 import { fault, owns } from "./runs.mjs";
@@ -21,8 +21,9 @@ const tickerPath = (root, suffix) => join(root, `.ticker.${suffix}`);
 const states = new Set(["starting", "working", "blocked", "unknown", "uncertain"]);
 const routineState = (project) => project.path(".state", "routines-approved.json");
 const tickerState = (project) => project.path(".state", "ticker.json");
-// Held by the process running a routine's command, from its claim until its result is recorded.
-const routineLock = (name) => `routine-${name}.lock`;
+// Held from a claim until its result is recorded, by the ticker and the command it runs (and
+// that command's children). A free lock with the claim still recorded means the result is lost.
+const claimLock = (name, id) => `routine-${name}-${id}.lock`;
 
 function contextCommand(project) {
   try {
@@ -104,28 +105,36 @@ export function approveRoutine(project, name, command) {
   });
 }
 
-// A claimed command whose runner exited before recording its result may or may not have run:
-// it is reported once and never run again for that schedule.
-function uncertain(project, name, prior) {
-  inbox.write(project, "routine", name, "uncertain",
+// Settles a recorded claim once nothing holds its lock: the command may or may not have run, so
+// it is reported once (Inbox and routine list) and that claim is never run again. Returns false
+// while the claim's command or one of its children still runs.
+function settleClaim(project, name, prior) {
+  const lock = claimLock(name, prior.claim.id);
+  if (!released(project.path(".state"), lock)) return false;
+  const item = inbox.write(project, "routine", name, "uncertain",
     `${name}: the command claimed at ${prior.claim.at} may have run, but its result was not recorded. Check its effects before running it by hand.`,
     "", `uncertain:${prior.claim.id}`);
-  prior.uncertain = prior.claim;
+  prior.uncertain = { ...prior.claim, item };
   delete prior.claim;
+  rmSync(project.path(".state", lock), { force: true });
+  return true;
 }
 
 // Prompt routines are written here. Due commands are returned to run outside the project lock.
 function runRoutines(project, state, at) {
+  // Recorded claims are settled whatever the routine's current configuration: one that was
+  // disabled or removed after its command ran still gets its reconciliation item.
+  for (const [name, prior] of Object.entries(state.routines)) {
+    try { validateSlug(name); } catch { continue; }
+    if (prior?.claim) settleClaim(project, name, prior);
+  }
   const { routines: scheduled, broken } = routines.loadAll(project);
   for (const item of broken) inbox.write(project, "routine", item.file, "config error", item.error, "", item.hash);
   const commands = [];
   for (const routine of scheduled) {
     if (!routine.enabled || !routine.trigger.schedule) continue;
     const prior = state.routines[routine.name] ??= { last_run: new Date(at).toISOString() };
-    if (prior.claim) {
-      if (!released(project.path(".state"), routineLock(routine.name))) continue;
-      uncertain(project, routine.name, prior);
-    }
+    if (prior.claim) continue;
     if (!routines.isDue(routine.trigger.schedule, new Date(prior.last_run), new Date(at))) continue;
     if (routine.command) {
       commands.push(routine.name);
@@ -141,19 +150,21 @@ function runRoutines(project, state, at) {
 }
 
 // Claims a due command in a short commit, runs it with no project lock held (it may call this
-// project's CLI), then records its output if the claim is still the current one. A second ticker
-// skips the routine while the first holds its lock.
+// project's CLI), then records its output if the claim is still the current one. The claim's lock
+// is taken before the claim is written, so another ticker sees a live claim and skips it.
 function runCommand(project, name, at) {
-  let entered = false;
+  // A newer format gets no lock file; the commit below checks again under the project lock.
+  if (!project.writable) return;
+  const id = randomUUID(), lock = claimLock(name, id);
+  let recorded = false;
   try {
     withLifecycleLock({ root: project.path(".state") }, () => {
-      entered = true;
       const claim = project.lock(() => {
         const routine = routines.loadAll(project).routines.find((entry) => entry.name === name);
         if (project.status !== "active" || !routine?.enabled || !routine.command || !routine.trigger.schedule) return;
         const state = readJson(tickerState(project), { routines: {} });
         const prior = state.routines[name] ??= { last_run: new Date(at).toISOString() };
-        if (prior.claim) uncertain(project, name, prior);
+        if (prior.claim && !settleClaim(project, name, prior)) return;
         let claimed;
         if (routines.isDue(routine.trigger.schedule, new Date(prior.last_run), new Date(at))) {
           prior.last_run = new Date(at).toISOString();
@@ -162,27 +173,44 @@ function runCommand(project, name, at) {
               `Approve the command with ${prefix(project.root)} routine approve ${project.slug} ${name}`,
               "", `command:${sha256(routine.command)}`);
           } else {
-            prior.claim = { id: randomUUID(), at: now(), command: sha256(routine.command) };
-            claimed = { routine, id: prior.claim.id };
+            prior.claim = { id, at: now(), command: sha256(routine.command) };
+            claimed = routine;
           }
         }
         writeJson(tickerState(project), state, true);
+        recorded = Boolean(claimed);
         return claimed;
       });
       if (!claim) return;
-      const output = routines.runCommand(project, claim.routine);
+      // The command inherits only this claim's lock: a child it leaves running keeps this claim
+      // live until the result is recorded, but never holds back a later claim.
+      const output = routines.runCommand(project, claim, lifecycleStdio({ innermost: true }));
       fault("routine-before-record");
       project.lock(() => {
         const state = readJson(tickerState(project), { routines: {} });
-        if (state.routines[name]?.claim?.id !== claim.id) return;
-        inbox.write(project, "routine", name, "output", `${name}: ${output.exit}`, `${claim.routine.prompt}\n\n${output.block}`, output.outputHash);
+        if (state.routines[name]?.claim?.id !== id) return;
+        inbox.write(project, "routine", name, "output", `${name}: ${output.exit}`, `${claim.prompt}\n\n${output.block}`, output.outputHash);
         delete state.routines[name].claim;
         writeJson(tickerState(project), state, true);
+        recorded = false;
       });
-    }, routineLock(name));
-  } catch (error) {
-    if (entered || !(error instanceof LifecycleBusy)) throw error;
+    }, lock);
+  } finally {
+    // Kept only while a recorded claim may need it as evidence.
+    if (!recorded) rmSync(project.path(".state", lock), { force: true });
   }
+}
+
+// Routine runs that still need attention: a recorded claim, or a lost result whose Inbox item
+// is unhandled. Includes routines since disabled or removed.
+export function pendingRoutines(project) {
+  const { routines: state = {} } = readJson(tickerState(project), { routines: {} });
+  const open = new Set(inbox.unhandled(project).map(({ id }) => id));
+  return Object.entries(state).flatMap(([name, prior]) => {
+    if (prior?.claim) return [{ name, state: "claimed", claimed_at: prior.claim.at }];
+    if (prior?.uncertain && open.has(prior.uncertain.item)) return [{ name, state: "uncertain", claimed_at: prior.uncertain.at, item: prior.uncertain.item }];
+    return [];
+  });
 }
 
 function otherPrs(project, thread, ...excluded) {
@@ -342,7 +370,10 @@ export function tick(project, options = {}) {
     try { threads.cleanup(project, thread.id, false, observer.viewFor(thread.launch)); }
     catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${error.message}`); }
   }
-  for (const name of commands) runCommand(project, name, at);
+  for (const name of commands) {
+    try { runCommand(project, name, at); }
+    catch (error) { console.error(`${now()} ${project.slug}/routine ${name}: ${error.message}`); }
+  }
 }
 
 function tickRecords(project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() } = {}) {

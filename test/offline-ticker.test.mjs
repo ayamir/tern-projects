@@ -1,7 +1,7 @@
 // #12: with no frontend running, the ticker advances completion reminders, PR follow-up,
 // routines, reports and the Library from run records and receipts alone.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -217,4 +217,132 @@ test("#5 S1: delivery queries leave a newer-format project unchanged and project
   writeJson(projectFile, registration);
   assert.equal(json(["thread", "delivery", "epsilon", thread.id, "--request-id", "lost"]).state, projected.state);
   assert.equal(readJson(claimed).state, projected.state);
+});
+
+// Round 2 review (t-0221). Routines written and approved as a user would, then made due.
+function routineTools(run, slug) {
+  const { root, json } = run;
+  const add = (name, command, { enabled = true } = {}) => {
+    writeFileSync(join(root, slug, "routines", `${name}.md`),
+      `+++\nschedule = "every 1m"\nenabled = ${enabled}\ncommand = ${JSON.stringify(command)}\n+++\n\nCheck ${name}.\n`);
+    if (enabled) approveRoutine(Project.open(root, slug), name, command);
+  };
+  // Makes routines due while keeping any claim the ticker recorded.
+  const schedule = (last_run, names) => {
+    const file = join(root, slug, ".state", "ticker.json");
+    const state = readJson(file, { routines: {} });
+    for (const name of names) state.routines[name] = { ...state.routines[name], last_run };
+    writeJson(file, state);
+  };
+  const due = (...names) => schedule("2000-01-01T00:00:00.000Z", names);
+  const notDue = (...names) => schedule(new Date().toISOString(), names);
+  const items = (name, event) => json(["inbox", "list", slug]).filter((item) => item.subject === name && item.event === event);
+  const locks = (name) => readdirSync(join(root, slug, ".state")).filter((file) => file.startsWith(`routine-${name}`));
+  return { add, due, notDue, items, locks };
+}
+
+for (const change of ["disabled", "removed"]) {
+  test(`M1: a claim left by a crash is reported once after its routine is ${change}; routine list shows it`, async (context) => {
+    const run = fixture(context);
+    const { root, tp, json, fail, temp } = run;
+    tp(["new", "zeta"]);
+    const { add, due, items } = routineTools(run, "zeta");
+    const counter = join(temp, "runs.txt");
+    const command = `printf x >> ${quote(counter)}`;
+    add("sync", command);
+    due("sync");
+    assert.equal(fail(["ticker", "tick", "zeta"], { env: { TP_FAULT_POINT: "routine-before-record" } }).status, 86);
+    if (change === "disabled") add("sync", command, { enabled: false });
+    else rmSync(join(root, "zeta", "routines", "sync.md"));
+    for (let round = 0; round < 3; round++) tp(["ticker", "tick", "zeta"]);
+    assert.equal(readFileSync(counter, "utf8"), "x");
+    const reported = items("sync", "uncertain");
+    assert.equal(reported.length, 1);
+    // S2: routine list shows what still needs reconciliation, like the Inbox does.
+    assert.deepEqual(json(["routine", "list", "zeta"]).pending.map(({ name, state, item }) => [name, state, item]),
+      [["sync", "uncertain", reported[0].id]]);
+    tp(["inbox", "done", "zeta", reported[0].id]);
+    assert.deepEqual(json(["routine", "list", "zeta"]).pending, []);
+  });
+}
+
+test("M3: a background child of a recorded command does not hold back the next run; a command outliving its ticker is neither uncertain nor rerun", async (context) => {
+  const run = fixture(context);
+  const { root, tp, env, temp } = run;
+  tp(["new", "eta"]);
+  const { add, due, notDue, items, locks } = routineTools(run, "eta");
+  const counter = join(temp, "bg.txt"), pidFile = join(temp, "bg.pid");
+  context.after(() => { try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch {} });
+  add("bg", `printf x >> ${quote(counter)}; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > ${quote(pidFile)}`);
+  due("bg");
+  tp(["ticker", "tick", "eta"]);
+  assert.equal(items("bg", "output").length, 1);
+  due("bg");
+  tp(["ticker", "tick", "eta"]);
+  assert.equal(readFileSync(counter, "utf8"), "xx", "the next run went ahead while the first run's child still lives");
+  assert.deepEqual(locks("bg"), []);
+
+  // The ticker dies while its command still runs: the claim stays running, then is reported once.
+  const slow = join(temp, "slow.txt");
+  add("slow", `printf x >> ${quote(slow)}; sleep 3`);
+  due("slow");
+  const ticker = spawn(process.execPath, [join(base, "bin", "tp.mjs"), "--root", root, "ticker", "tick", "eta"], { env, stdio: "ignore" });
+  await eventually(() => existsSync(slow));
+  ticker.kill("SIGKILL");
+  due("slow");
+  tp(["ticker", "tick", "eta"]);
+  assert.deepEqual(items("slow", "uncertain"), []);
+  assert.deepEqual(run.json(["routine", "list", "eta"]).pending.map(({ name, state }) => [name, state]), [["slow", "claimed"]]);
+  // Its result is lost once the command ends; that claim is reported, not rerun (the next schedule may run).
+  notDue("slow");
+  await eventually(() => { tp(["ticker", "tick", "eta"]); return items("slow", "uncertain").length === 1; });
+  assert.equal(readFileSync(slow, "utf8"), "x");
+});
+
+test("S1: a project that turns to a newer format mid-tick gets no routine lock file and runs nothing more", (context) => {
+  const run = fixture(context);
+  const { root, tp, exec, temp } = run;
+  tp(["new", "theta"]);
+  const { add, due, locks } = routineTools(run, "theta");
+  const file = join(root, "theta", ".state", "project.json");
+  add("a-bump", `${quote(process.execPath)} -e 'const f=process.argv[1],fs=require("fs");fs.writeFileSync(f,JSON.stringify({...JSON.parse(fs.readFileSync(f)),schemaVersion:3}))' ${quote(file)}`);
+  const counter = join(temp, "later.txt");
+  add("b-later", `printf x >> ${quote(counter)}`);
+  due("a-bump", "b-later");
+  exec(["ticker", "tick", "theta"]);
+  assert.equal(readJson(file).schemaVersion, 3);
+  assert.equal(existsSync(counter), false);
+  assert.deepEqual(locks("b-later"), []);
+});
+
+test("M2: with both sent/ and claimed/ on disk the delivery is accepted, in schemaVersion 2 and 3 alike", async (context) => {
+  const run = fixture(context);
+  const { root, tp, json, repo } = run;
+  const source = repo("iota-repo");
+  tp(["new", "iota", "--repo", source]);
+  const thread = await idleThread(run, "iota", source);
+  process.kill(thread.live.pid, "SIGTERM");
+  await eventually(() => json(["thread", "show", "iota", thread.id]).live.state === "exited");
+  // A runner that died between writing sent/ and removing claimed/.
+  const location = join(root, "iota", ".state", "runs", thread.launch.id);
+  const name = `${sha256("both")}.json`;
+  const base = { key: "both", text: "Summary", fingerprint: sha256("Summary"), at: Date.now() };
+  const accepted = { ...base, state: "accepted", accepted_at: "2026-01-01T00:00:00.000Z", completed: { at: "2026-01-01T00:00:01.000Z", stopReason: "end_turn" } };
+  writeJson(join(location, "sent", name), accepted);
+  writeJson(join(location, "claimed", name), { ...base, state: "delivering", claimed_at: "2026-01-01T00:00:00.000Z" });
+  const files = () => ["sent", "claimed"].map((folder) => existsSync(join(location, folder, name)) && readFileSync(join(location, folder, name), "utf8"));
+  const projectFile = join(root, "iota", ".state", "project.json");
+  const registration = readJson(projectFile);
+  const check = () => {
+    const one = json(["thread", "delivery", "iota", thread.id, "--request-id", "both"]);
+    assert.deepEqual([one.state, one.accepted_at, one.completed?.stopReason], ["accepted", accepted.accepted_at, "end_turn"]);
+    assert.deepEqual(json(["thread", "delivery", "iota", thread.id]).filter(({ key }) => key === "both").map(({ state }) => state), ["accepted"]);
+  };
+  writeJson(projectFile, { ...registration, schemaVersion: 3 });
+  const before = files();
+  check();
+  assert.deepEqual(files(), before, "a read-only query wrote to a newer-format project");
+  writeJson(projectFile, registration);
+  check();
+  assert.deepEqual(files(), [before[0], false], "reconciliation keeps sent/ and drops the stale claim");
 });
