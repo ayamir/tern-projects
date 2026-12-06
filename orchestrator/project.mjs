@@ -65,7 +65,8 @@ export class Project {
     return lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() ? join(directory, ...parts) : this.path(...parts);
   }
   // Every project writer takes this lock, so a newer format is refused before any write.
-  lock(fn) { return withLifecycleLock(this, () => { this.assertWritable(); return fn(); }); }
+  // Commits are short, so a writer waits briefly for a concurrent one instead of failing.
+  lock(fn) { return withLifecycleLock(this, () => { this.assertWritable(); return fn(); }, undefined, { wait: 15_000 }); }
   assertWritable() {
     const version = this.state().schemaVersion;
     if (Number.isSafeInteger(version) && version > SCHEMA_VERSION) {

@@ -1,0 +1,50 @@
+// Routes each launch to the executor that owns it: an independent runner (ui "run", runs.mjs)
+// or a legacy Tern pane (tern.mjs). Tern is inspected at most once per observer, only for
+// Tern launches and only while a Tern frontend is enabled.
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import * as frontends from "./frontends.mjs";
+import { queuePrompt } from "./prompt-queue.mjs";
+import * as runs from "./runs.mjs";
+import * as tern from "./tern.mjs";
+
+export const location = (project, launch) => runs.owns(launch) ? runs.runPath(project, launch.id) : tern.panePath(project, launch.id);
+// For records that kept only a launch ID.
+export const locationOf = (project, id) => existsSync(runs.runPath(project, id)) ? runs.runPath(project, id) : tern.panePath(project, id);
+
+// Live state from a Tern view the caller already has; without one a Tern launch is unknown.
+export const live = (project, launch, view) => runs.owns(launch) ? runs.live(project, launch) : tern.live(project, launch, view);
+
+// For callers that have not inspected Tern: the first Tern launch observed triggers one inspection.
+export function observer(project, view) {
+  let inspected = view !== undefined, error;
+  const ternView = () => {
+    if (!inspected) {
+      inspected = true;
+      if (!frontends.active(project.root, "tern")) error = "no Tern frontend is enabled";
+      else try { view = tern.inspect(project); } catch (failure) { error = failure.message; }
+    }
+    return view;
+  };
+  return {
+    live: (launch) => live(project, launch, launch && !runs.owns(launch) ? ternView() : undefined),
+    get view() { return ternView(); },
+    get error() { return error; },
+  };
+}
+
+export function queue(project, launch, text, key = randomUUID(), view, options) {
+  if (!runs.owns(launch)) return tern.queue(project, launch, text, key, view, options);
+  const status = runs.live(project, launch);
+  if (!["starting", "idle", "working", "blocked"].includes(status.state)) throw new Error(`launch is ${status.state}; restart it before prompting`);
+  queuePrompt(runs.runPath(project, launch.id), text, key, options);
+}
+
+// The executor for a new launch without a previous one: the root's preferred frontend.
+export function defaultExecutor(root) {
+  try { return frontends.select(root, undefined, {}, { fallback: false }).adapter === "tern" ? "tern" : "run"; }
+  catch { return "tern"; }
+}
+
+export const interrupt = (project, launch) => runs.owns(launch) ? runs.interrupt(project, launch) : tern.interrupt(project, launch);
+export const close = (project, launch, options) => runs.owns(launch) ? runs.close(project, launch) : tern.close(project, launch, options);

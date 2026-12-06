@@ -8,6 +8,7 @@ import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, 
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
 import { Project, listSlugs, prefix } from "./project.mjs";
 import * as tern from "./tern.mjs";
+import * as launches from "./launches.mjs";
 import * as threads from "./threads.mjs";
 import * as inbox from "./inbox.mjs";
 import * as pr from "./pr.mjs";
@@ -179,7 +180,7 @@ function followReviewedPr(project, thread) {
 }
 
 function followups(project, thread, view) {
-  if (!thread.pr_followups?.length || tern.live(project, thread.launch, view).state !== "idle") return thread;
+  if (!thread.pr_followups?.length || launches.live(project, thread.launch, view).state !== "idle") return thread;
   for (const entry of thread.pr_followups) {
     threads.prompt(project, thread.id, entry.text, entry.key, { view });
     inbox.write(project, "routine", entry.name, "sent to thread", `${entry.name} queued a follow-up for ${thread.id}`, "", entry.key);
@@ -189,7 +190,7 @@ function followups(project, thread, view) {
 
 function updateThread(project, thread, view, { pollPrs, settings, at, started, active }) {
   if (thread.status !== "open" && thread.launch) {
-    const state = tern.live(project, thread.launch, view);
+    const state = launches.live(project, thread.launch, view);
     if (state.block && ["starting", "working", "blocked", "idle"].includes(state.state)) {
       thread = threads.save(project, thread, { status: "open", error: "", launch: { ...thread.launch, confirmed: true, block: state.block } });
     }
@@ -254,12 +255,12 @@ function updateThread(project, thread, view, { pollPrs, settings, at, started, a
 
 function completionNudgePending(project, batch, activeLaunch) {
   for (const launch of new Set([batch.launch, activeLaunch].filter(Boolean))) {
-    if (tern.promptReceipt(tern.panePath(project, launch), batch.key, { sentOnly: true })) {
+    if (tern.promptReceipt(launches.locationOf(project, launch), batch.key, { sentOnly: true })) {
       inbox.markSeen(project, batch.ids);
       return false;
     }
   }
-  return Boolean(activeLaunch && tern.promptReceipt(tern.panePath(project, activeLaunch), batch.key));
+  return Boolean(activeLaunch && tern.promptReceipt(launches.locationOf(project, activeLaunch), batch.key));
 }
 
 export function tick(project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() } = {}) {
@@ -297,15 +298,15 @@ export function tick(project, { forcePr = false, at = Date.now(), started = new 
       delete state.completion_nudge;
     }
     const messages = settings.nudge && active && view && !state.completion_nudge ? inbox.pendingNudges(project) : [];
-    if (messages.length && tern.live(project, coordinator?.launch, view).state === "idle") {
+    if (messages.length && launches.live(project, coordinator?.launch, view).state === "idle") {
       const key = `inbox:${inbox.hashIds(messages.map((item) => item.id))}`;
       const completionIds = messages.filter(({ kind }) => kind === "thread-completion").map(({ id }) => id);
       if (completionIds.length) {
         state.completion_nudge = { launch: coordinator.launch.id, key, ids: completionIds };
         writeJson(path, state, true);
       }
-      if (!tern.promptReceipt(tern.panePath(project, coordinator.launch.id), key)) {
-        tern.queue(project, coordinator.launch, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key, view);
+      if (!tern.promptReceipt(launches.location(project, coordinator.launch), key)) {
+        launches.queue(project, coordinator.launch, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key, view);
       }
     }
     if (pollPrs) {
