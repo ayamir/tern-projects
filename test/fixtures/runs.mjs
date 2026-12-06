@@ -1,0 +1,101 @@
+// Shared fixture for independent-run tests: a data root on a host without Tern, a recording
+// Safehouse stand-in and ACP fixture agents (acp-complete, acp-wait, and acp-nosteer, which
+// does not declare steering).
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { quote, readJson } from "../../orchestrator/lib.mjs";
+
+export const base = fileURLToPath(new URL("../..", import.meta.url));
+const command = join(base, "bin", "tp.mjs");
+const acpFixture = fileURLToPath(new URL("acp.mjs", import.meta.url));
+// A host without Tern: no PATH entry provides it and no Tern endpoint is configured.
+const hostPath = process.env.PATH.split(delimiter).filter((dir) => dir && !existsSync(join(dir, "tern"))).join(delimiter);
+
+export function fixture(context) {
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), "tp-run-")));
+  const root = join(temp, "projects"), tools = join(temp, "tools"), sandboxLog = join(temp, "safehouse.log");
+  mkdirSync(tools);
+  // Records the arguments built by the Safehouse launcher, then runs the sandboxed command.
+  writeFileSync(join(tools, "safehouse"), `#!/bin/sh
+printf '%s\\n' "$*" >> ${quote(sandboxLog)}
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+`, { mode: 0o755 });
+  writeFileSync(join(tools, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  for (const [name, extra, env = ""] of [["acp-complete", " --auto-complete"], ["acp-wait", ""], ["acp-nosteer", "", "export TP_FIXTURE_NO_STEERING=1\n"]]) {
+    writeFileSync(join(tools, name), `#!/bin/sh
+export TP_FIXTURE_CLI=${quote(join(base, "bin", "tp"))}
+${env}exec ${quote(process.execPath)} ${quote(acpFixture)} codex${extra}
+`, { mode: 0o755 });
+  }
+  const env = { ...process.env, PATH: `${tools}${delimiter}${hostPath}`, TP_CODEX: join(tools, "codex"), TP_CODEX_ACP: join(tools, "acp-complete") };
+  for (const key of ["TP_TERN", "TERN_DAEMON_SOCKET", "TERN_CONFIG_DIR", "TERN_PANE", "TERN_WINDOW_KEY", "TP_FAULT_POINT"]) delete env[key];
+  const runners = new Set();
+  context.after(async () => {
+    for (const project of existsSync(root) ? readdirSync(root) : []) {
+      const runs = join(root, project, ".state", "runs");
+      for (const id of existsSync(runs) ? readdirSync(runs) : []) {
+        const pid = readJson(join(runs, id, "runtime.json"))?.pid;
+        if (pid) runners.add(pid);
+      }
+    }
+    for (const pid of runners) try { process.kill(-pid, "SIGKILL"); } catch {}
+    await sleep(100);
+    rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const exec = (args, extra = {}) => spawnSync(process.execPath, [command, "--root", root, ...args],
+    { env: { ...env, ...extra.env }, input: extra.input, encoding: "utf8", timeout: 30_000 });
+  const tp = (args, extra) => {
+    const result = exec(args, extra);
+    assert.equal(result.status, 0, `tp ${args.join(" ")}\n${result.stdout}${result.stderr}`);
+    return result.stdout.trim();
+  };
+  const json = (args, extra) => JSON.parse(tp(args.includes("--json") ? args : [...args, "--json"], extra));
+  const fail = (args, extra) => {
+    const result = exec(args, extra);
+    assert.notEqual(result.status, 0, `tp ${args.join(" ")} should fail\n${result.stdout}`);
+    return result;
+  };
+  // Starts a CLI without waiting, as a second concurrent caller would.
+  const background = (args, extra = {}) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [command, "--root", root, ...args], { env: { ...env, ...extra.env } });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+    if (extra.input !== undefined) child.stdin.end(extra.input);
+  });
+  const repo = (name) => {
+    const path = join(temp, name);
+    mkdirSync(path);
+    const git = (...args) => assert.equal(spawnSync("git", ["-C", path, ...args]).status, 0, args.join(" "));
+    git("init", "-q", "-b", "main");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "--allow-empty", "-m", "base");
+    return realpathSync(path);
+  };
+  const runDirs = (slug) => {
+    const runs = join(root, slug, ".state", "runs");
+    return existsSync(runs) ? readdirSync(runs).sort() : [];
+  };
+  const threadFiles = (slug) => readdirSync(join(root, slug, "threads")).filter((name) => name.endsWith(".json")).sort();
+  return { temp, root, env, tp, json, fail, exec, background, repo, runDirs, threadFiles, sandboxLog, tools };
+}
+
+export async function eventually(check, timeout = 15_000) {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    const result = check();
+    if (result) return result;
+    await sleep(150);
+  }
+  assert.fail(`timed out waiting for ${check.toString()}`);
+}
+
+export const startArgs = (slug, repo, requestId, title = "Fixture work") =>
+  ["thread", "start", slug, "--title", title, "--repo", repo, "--task-file", "-", "--request-id", requestId, "--json"];

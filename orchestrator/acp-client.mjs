@@ -1,23 +1,35 @@
 // In-process ACP client for a runner without a frontend. It opens the session and sends the
 // runner's queued prompts itself. Requests that need a person stay pending for a later
-// answer; other client methods are refused. Every frame is kept in the launch transcript.
-import { appendFileSync } from "node:fs";
+// answer; other client methods are refused. Every frame is kept in the launch transcript,
+// numbered by a per-launch sequence that event cursors refer to.
+import { appendFileSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
+import { readText, writeAtomic } from "./lib.mjs";
 
 const personal = new Set(["session/request_permission", "elicitation/create"]);
 
 export function headlessClient({ cwd, resume, transcript }) {
   const input = new PassThrough(), output = new PassThrough(), waiting = new Map();
-  let next = 0;
-  const log = (direction, message) => appendFileSync(transcript, `${JSON.stringify({ at: new Date().toISOString(), direction, message })}\n`);
+  // TP_EVENTS_LIMIT (bytes) lets tests shrink the retained transcript.
+  const limit = Number(process.env.TP_EVENTS_LIMIT) || 8 * 1024 * 1024;
+  let next = 0, seq = 0, size = 0;
+  const log = (direction, message) => {
+    const line = `${JSON.stringify({ seq: ++seq, at: new Date().toISOString(), direction, message })}\n`;
+    appendFileSync(transcript, line);
+    if ((size += Buffer.byteLength(line)) <= limit) return;
+    // Retention: keep the newer half; a reader whose cursor fell out of it gets a snapshot instead.
+    const lines = readFileSync(transcript, "utf8").split("\n").slice(0, -1);
+    const kept = lines.slice(Math.floor(lines.length / 2)).map((entry) => `${entry}\n`).join("");
+    writeAtomic(transcript, kept);
+    size = Buffer.byteLength(kept);
+  };
   const write = (frame) => {
     const message = { jsonrpc: "2.0", ...frame };
     log("out", message);
     input.write(`${JSON.stringify(message)}\n`);
   };
-  const request = (method, params) => new Promise((resolve, reject) => {
-    const id = `tp-client-${++next}`;
+  const request = (method, params, id = `tp-client-${++next}`) => new Promise((resolve, reject) => {
     waiting.set(id, { resolve, reject });
     write({ id, method, params });
   });
@@ -47,8 +59,20 @@ export function headlessClient({ cwd, resume, transcript }) {
       const params = { cwd, mcpServers: [] };
       await (resume ? request("session/load", { ...params, sessionId: resume }) : request("session/new", params));
     },
-    // The relay observes the prompt frame to confirm delivery and tracks the turn's outcome.
-    prompt: (sessionId, text) => request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }).catch(() => {}),
+    // The relay observes these frames to confirm delivery and tracks the turn's outcome; `id`
+    // ties the transcript to the delivery record.
+    prompt: (sessionId, text, id) => request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }, id).catch(() => {}),
+    steer: (sessionId, text, id) => request("_session/steering", {
+      sessionId, prompt: [{ type: "text", text }], _meta: { steering: { idleBehavior: "promptRequired" } },
+    }, id).catch(() => {}),
     cancel: (sessionId) => write({ method: "session/cancel", params: { sessionId } }),
   };
+}
+
+// A transcript's complete lines in order. Lines written before sequence numbers count from 1.
+export function readEvents(file) {
+  return readText(file).split("\n").slice(0, -1).map((line, index) => {
+    const event = JSON.parse(line);
+    return { ...event, seq: event.seq ?? index + 1 };
+  });
 }

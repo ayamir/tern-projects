@@ -9,7 +9,7 @@ import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-loc
 import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
 import { withWorkerSandbox } from "../orchestrator/safehouse.mjs";
 import { headlessClient } from "../orchestrator/acp-client.mjs";
-import { claimPrompt, nextPrompt } from "../orchestrator/prompt-queue.mjs";
+import { acceptDelivery, beginDelivery, completeDelivery, deliveryRpc, endDelivery, nextPrompt } from "../orchestrator/prompt-queue.mjs";
 import { verifyLaunch } from "../orchestrator/working-copy.mjs";
 
 const config = readJson(process.argv[2]);
@@ -97,7 +97,10 @@ async function relay(launch, claudeEnv) {
   const exited = Promise.withResolvers();
   let session = config.resume, ready = false, ending = false, ended = false, error = "";
   let startupMode, resumeFailed;
-  let initializeId, steering = false, delivery, deliveryError = "", killTimer, interval;
+  let initializeId, steering = false, delivery, deliveryError = "", killTimer, interval, crashed = false;
+  // Deliveries accepted into each turn, recorded as completed when that turn ends.
+  const turnDeliveries = new Map();
+  const currentTurn = () => prompts.values().next().value?.turn;
 
   function status() {
     const state = ended ? (error ? "error" : "exited") : dialogs.size ? "blocked"
@@ -108,18 +111,39 @@ async function relay(launch, claudeEnv) {
     });
   }
 
-  function confirmDelivery() {
-    claimPrompt(location, delivery.file);
+  // Test hook (TP_RUNNER_FAULT=after-send:<request ID>): the runner dies after handing that
+  // delivery to ACP but before recording it, optionally TP_RUNNER_FAULT_DELAY ms later.
+  function crashAfterSend() {
+    if (process.env.TP_RUNNER_FAULT !== `after-send:${delivery.key}`) return false;
+    crashed = true;
+    setTimeout(() => process.exit(87), Number(process.env.TP_RUNNER_FAULT_DELAY) || 0);
+    return true;
+  }
+
+  function confirmDelivery(turn) {
+    if (!crashAfterSend()) {
+      acceptDelivery(location, delivery.file);
+      if (turn) turnDeliveries.set(turn, [...turnDeliveries.get(turn) ?? [], delivery.file]);
+    }
     delivery = undefined;
     deliveryError = "";
+  }
+
+  function completeTurn(turn, message) {
+    const files = turnDeliveries.get(turn) ?? [];
+    turnDeliveries.delete(turn);
+    if (crashed) return;
+    for (const file of files) completeDelivery(location, file, { stopReason: message.result?.stopReason, error: message.error?.message });
   }
 
   function recordSteeringDelivery(message) {
     if (delivery?.steerId === undefined || delivery.steerId !== message.id) return;
     const outcome = message.result?.outcome;
-    if (outcome === "injected" || outcome === "startedNewTurn") confirmDelivery();
+    if (outcome === "injected" || outcome === "startedNewTurn") confirmDelivery(currentTurn());
     else {
+      // Not steered: the text waits to go out as an ordinary prompt once the turn ends.
       delete delivery.steerId;
+      delete delivery.attempt;
       if (outcome !== "promptRequired") deliveryError = message.error?.message ?? "ACP could not steer the active turn";
     }
     status();
@@ -197,6 +221,7 @@ async function relay(launch, claudeEnv) {
   }
 
   function fromTern(message) {
+    let accepted;
     if (!message.method) {
       if (dialogs.delete(message.id)) status();
       return;
@@ -250,7 +275,7 @@ async function relay(launch, claudeEnv) {
       && delivery && delivery.steerId === undefined && message.params.sessionId === session
       && message.params.prompt.some(({ type, text }) => type === "text" && text === delivery.text)) {
       if (message.method === steeringMethod) delivery.steerId = message.id;
-      else confirmDelivery();
+      else accepted = delivery;
     }
     if (antigravity && message.method === steeringMethod) {
       const { sessionId, prompt } = message.params;
@@ -268,7 +293,9 @@ async function relay(launch, claudeEnv) {
       return false;
     }
     if (message.method === "session/prompt") {
-      prompts.set(message.id, { turn: randomUUID(), session: message.params.sessionId });
+      const turn = randomUUID();
+      prompts.set(message.id, { turn, session: message.params.sessionId });
+      if (accepted) confirmDelivery(turn);
       status();
     }
   }
@@ -334,6 +361,7 @@ async function relay(launch, claudeEnv) {
     }
     if (prompt) {
       prompts.delete(message.id);
+      if (![...prompts.values()].some((entry) => entry.turn === prompt.turn)) completeTurn(prompt.turn, message);
       if (![...prompts.values()].some((entry) => entry.session === prompt.session)) {
         for (const [id, owner] of dialogs) if (owner === prompt.session) dialogs.delete(id);
       }
@@ -358,6 +386,12 @@ async function relay(launch, claudeEnv) {
     return reader;
   }
 
+  // Headless: steer into the active turn, otherwise send an ordinary prompt.
+  function handOver() {
+    delivery.attempt = prompts.size ? "steer" : "prompt";
+    client[delivery.attempt](session, delivery.text, deliveryRpc(delivery.file, delivery.attempt));
+  }
+
   function poll() {
     if (readJson(shutdown)) { stop(); return; }
     const request = readJson(interrupt);
@@ -369,17 +403,19 @@ async function relay(launch, claudeEnv) {
       }
     }
     if (delivery) {
+      // The headless client may confirm synchronously, clearing `delivery`.
+      if (client && !delivery.attempt && !prompts.size) return handOver();
       if (prompts.size) delivery.deadline = Date.now() + inputTimeout;
       else if (Date.now() >= delivery.deadline) throw new Error("Tern ACP did not accept the queued prompt");
       return;
     }
-    if (!ready || setups.size || (prompts.size ? !steering || client : dialogs.size)) return;
+    if (crashed || !ready || setups.size || (prompts.size ? !steering : dialogs.size)) return;
     const queued = nextPrompt(location, { steerOnly: prompts.size > 0 });
-    if (!queued) return;
+    if (!queued || !beginDelivery(location, queued.file)) return;
     delivery = { ...queued, deadline: Date.now() + inputTimeout };
     status();
     if (client) {
-      client.prompt(session, queued.text);
+      handOver();
       return;
     }
     const event = { ev: "send", sf: "acp", id: "dock.composer.line.input", text: queued.text };
@@ -398,6 +434,10 @@ async function relay(launch, claudeEnv) {
     stop(code === 0 ? "" : `ACP adapter exited (${signal ?? code})`);
     clearTimeout(killTimer);
     ended = true;
+    // The relay never forwarded a pending prompt; a steer it forwarded may have been applied.
+    if (delivery && !crashed) {
+      endDelivery(location, delivery.file, delivery.steerId === undefined ? "failed" : "uncertain", error || "the runner stopped");
+    }
     dialogs.clear();
     prompts.clear();
     status();
