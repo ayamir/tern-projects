@@ -19,6 +19,7 @@ import * as routines from "../orchestrator/routines.mjs";
 import * as dashboard from "../orchestrator/dashboard.mjs";
 import * as frontends from "../orchestrator/frontends.mjs";
 import * as activity from "../orchestrator/activity.mjs";
+import * as migrate from "../orchestrator/migrate.mjs";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.mjs";
 
 const text = { type: "string" }, flag = { type: "boolean" };
@@ -78,9 +79,13 @@ tp frontend list [--json]
 tp frontend add <id> --adapter cli|tern [--update]
 tp frontend enable|disable <id>
 tp doctor [slug] [--profile NAME]
+tp migrate preview|apply [<slug> ...] [--json]
+tp migrate rollback <slug> [--json]
 
 Run tp context from a project directory to omit the slug.
-Use --root PATH to select a TP root. Use --task-file - or --text-file -
+Use --root PATH to select a TP root. migrate preview only reads the root;
+apply moves legacy projects to schemaVersion 2 and rollback restores a
+migration's snapshot while no newer data exists. Use --task-file - or --text-file -
 to pass multiline text on standard input. Thread prompt and next --line steer
 active turns and start a turn in idle panes. Approvals appear in the Tern block.
 With the cli frontend each Worker and coordinator runs in its own local process
@@ -288,6 +293,32 @@ async function approve(project, name) {
   console.log(`approved ${name}`);
 }
 
+function migrationPreview({ ticker, legacyWriters, frontend, foreign, projects }) {
+  console.log(`ticker · ${ticker.upgraded ? "ready" : `pid ${ticker.pid} writes an older format; restart it with this TP before apply`}`);
+  if (legacyWriters) console.log("legacy writers · on; upgrade older TP versions and run tp legacy-writers off before apply");
+  if (frontend.planned) console.log(`frontend · default becomes ${frontend.planned}`);
+  for (const { slug, reason } of foreign) console.log(`foreign · ${slug} · ${reason}`);
+  for (const project of projects) {
+    console.log(`\n${project.slug} · ${project.status} · ${project.action} · ${project.threads.length} threads · ${project.launches.length} launches`);
+    for (const blocker of project.blockers ?? []) console.log(`  blocked · ${blocker}`);
+    for (const note of project.notes ?? []) console.log(`  note · ${note}`);
+    for (const { id, capability, repo, inputs } of project.plan?.workflows ?? []) console.log(`  workflow ${id} · ${capability} · ${repo} · ${inputs.join(", ")}`);
+    for (const { id, kind, repo, instance } of project.plan?.resources ?? []) console.log(`  resource ${id} · ${kind} · ${repo ?? instance}`);
+    if (project.plan?.endpoint) console.log(`  endpoint · ${JSON.stringify(project.plan.endpoint)}`);
+    if (project.endpoints.differs) console.log(`  endpoints differ · ${JSON.stringify({ legacy: project.endpoints.legacy, own: project.endpoints.own, frontend: project.endpoints.frontend })}`);
+    const counts = (receipts) => Object.entries(receipts).filter(([, count]) => count).map(([state, count]) => `${state} ${count}`).join(", ");
+    const total = {};
+    for (const { receipts } of project.launches) for (const [state, count] of Object.entries(receipts)) total[state] = (total[state] ?? 0) + count;
+    console.log(`  history · ${project.launches.length} launches · ${counts(total) || "no receipts"}`);
+    // Only launches that still need attention: not ended, unsettled receipts or unknown files.
+    for (const { id, executor, owner, ended, receipts, unknown } of project.launches) {
+      if (ended && !unknown.length && !receipts.queued && !receipts.delivering && !receipts.uncertain && !receipts.failed) continue;
+      console.log(`  launch ${id} · ${executor} · ${owner ?? "history"} · ${ended ? "ended" : "not ended"}${counts(receipts) ? ` · ${counts(receipts)}` : ""}${unknown.length ? ` · unknown ${unknown.join(", ")}` : ""}`);
+    }
+    for (const { target, launchId, state, approval } of project.handoff) console.log(`  handoff · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""}`);
+  }
+}
+
 async function main() {
   const { positionals, values: args } = parseArgs({ options, allowPositionals: true, strict: true });
   const [command, ...rest] = positionals;
@@ -319,6 +350,20 @@ async function main() {
       nice(frontends.register(root, id, requireOne(args.adapter, "--adapter"), { replace: args.update }));
     } else if (["enable", "disable"].includes(action) && rest.length === 2) nice(frontends.setEnabled(root, id, action === "enable"));
     else throw new Error("use tp frontend list, add <id> --adapter ADAPTER, enable <id> or disable <id>");
+    return;
+  }
+  if (command === "migrate") {
+    const [action, ...slugs] = rest;
+    let result;
+    if (action === "preview") result = migrate.preview(root, slugs);
+    else if (action === "apply") result = migrate.apply(root, slugs);
+    else if (action === "rollback" && slugs.length === 1) result = migrate.rollback(openProject(slugs[0]));
+    else throw new Error("use tp migrate preview|apply [<slug> ...] or tp migrate rollback <slug>");
+    if (args.json) nice(result);
+    else if (action === "rollback") console.log(`${result.slug} · ${result.outcome} · ${result.files.join(", ")}`);
+    else if (action === "apply") for (const { slug, outcome, blockers = [], error } of result.projects) console.log([slug, outcome, ...blockers, error].filter(Boolean).join(" · "));
+    else migrationPreview(result);
+    if (action === "apply" && result.projects.some(({ outcome }) => outcome === "error")) process.exitCode = 1;
     return;
   }
   if (command === "list") {

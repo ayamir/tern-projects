@@ -177,6 +177,69 @@ function bindLegacy(capability, settings) {
   ];
 }
 
+// Migration: the schemaVersion 2 declarations that bind exactly what the rules above bind for
+// a legacy project, named like the legacy grant so the grant fingerprint stays the same. Only
+// capabilities without a declared workflow are generated. File system reads only.
+export function legacyDeclarations(settings) {
+  const { resources, workflows } = declarations(settings);
+  const repos = settings.repos ?? [];
+  const ids = repoIds(repos);
+  const blockers = [], notes = [], idFor = [], plannedResources = [], plannedWorkflows = [];
+  // The one repository with this directory name, as the legacy rules require; its ID must equal the name.
+  const find = (name) => {
+    const named = repos.map((repo, index) => ({ ...repo, index })).filter((repo) => typeof repo.path === "string" && basename(repo.path) === name);
+    if (named.length !== 1) return { problem: named.length ? `${named.map(({ path }) => path).join(", ")} are all named ${name}` : `no registered ${name} repository` };
+    const [{ path, index }] = named;
+    if (ids[index] !== name) return { problem: `${path} has repos.id ${ids[index] ?? "(ambiguous)"}, not ${name}` };
+    return { path, index };
+  };
+  const plan = (capability, setting, build) => {
+    if (workflows.some((workflow) => workflow.capability === capability)) return;
+    const found = build();
+    const problem = found.find((item) => item.problem)?.problem;
+    if (problem) (settings[setting] === true ? blockers : notes).push(`${setting}: ${problem}`);
+    else return found;
+  };
+  const ide = plan("ide-test", "ide_test_runtime", () => [find(LEGACY["ide-test"]), find("chipos-gateway")]);
+  if (ide) {
+    idFor.push(...ide);
+    plannedResources.push({ id: "chipos-gateway", kind: "git-objects-read", repo: "chipos-gateway" });
+    plannedWorkflows.push({ id: "ide-test", capability: "ide-test", repo: LEGACY["ide-test"], inputs: ["chipos-gateway"] });
+  }
+  const inputs = { ide: "ide-dsh", "cli-tui": "ide-dsh-cli-tui", harness: "harness-cordis-based" };
+  const release = plan("release-packaging", "release_packaging", () => {
+    const found = [find(LEGACY["release-packaging"]), ...Object.values(inputs).map(find)];
+    if (found.some((item) => item.problem)) return found;
+    // The legacy workspace beside ide-dsh; a declared workspace must already exist at its canonical path.
+    let workspace;
+    try {
+      workspace = join(dirname(realpathSync.native(found[1].path)), ".tp-release-work");
+      if (realpathSync.native(workspace) !== workspace) return [{ problem: `release workspace ${workspace} is not its canonical path` }];
+    } catch (error) { return [{ problem: `release workspace: ${error.message}` }]; }
+    return [...found, { workspace }];
+  });
+  if (release) {
+    idFor.push(...release.filter((item) => item.path));
+    plannedResources.push(
+      ...Object.entries(inputs).map(([slot, name]) => ({ id: name, kind: "git-checkout-read", repo: name, slot })),
+      { id: LEGACY_RELEASE, kind: "colima-release", instance: LEGACY_RELEASE, workspace: release.at(-1).workspace },
+    );
+    plannedWorkflows.push({
+      id: "release-packaging", capability: "release-packaging", repo: LEGACY["release-packaging"], inputs: [...Object.values(inputs), LEGACY_RELEASE],
+    });
+  }
+  // Legacy --docker used this instance for any thread that asked; the request flag stays required.
+  if (!resources.some((resource) => resource.kind === "colima-docker")) {
+    plannedResources.push({ id: LEGACY_DOCKER, kind: "colima-docker", instance: LEGACY_DOCKER });
+  }
+  const taken = plannedResources.find((planned) => resources.some((resource) => resource.id === planned.id));
+  if (taken) blockers.push(`[[resources]] ${taken.id} is already declared`);
+  return {
+    repoIds: [...new Map(idFor.map(({ index }) => [index, { index, path: repos[index].path, id: basename(repos[index].path), write: repos[index].id === undefined }])).values()],
+    resources: plannedResources, workflows: plannedWorkflows, blockers, notes,
+  };
+}
+
 function canonical({ client, capabilities = {}, resources = [] }) {
   return {
     policy: GRANT_POLICY, client: client ?? "codex",
