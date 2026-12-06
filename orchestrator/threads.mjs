@@ -455,7 +455,8 @@ function findInteraction(project, id) {
   for (const owner of owners) {
     const location = launches.location(project, owner.launch);
     const record = interactions.read(location, id);
-    if (record) return { ...owner, location, record, launchState: () => launches.observer(project).live(owner.launch).state };
+    // An independent launch's state needs no frontend.
+    if (record) return { ...owner, location, record, launchState: () => (runs.owns(owner.launch) ? runs.live(project, owner.launch) : launches.observer(project).live(owner.launch)).state };
   }
   for (const kind of ["runs", "panes"]) {
     const dir = project.path(".state", kind);
@@ -477,6 +478,7 @@ export function interaction(project, id) {
 // coordinator's) in a short commit under the project lock. The first decision wins and never
 // changes; repeating it returns its result while it is in force. An answer to a cancelled, expired
 // or other launch's request is refused, and so is a retry whose delivery cannot be confirmed.
+// `flags` are the CLI's --option/--text, or `reply`: a frontend's native ACP reply.
 export function answer(project, id, flags) {
   if (!interactions.idPattern.test(id ?? "")) throw new Error("expected an interaction ID");
   return project.lock(() => {
@@ -484,7 +486,7 @@ export function answer(project, id, flags) {
     if (found.earlier) throw new Error(`interaction ${id} belongs to an earlier launch and can no longer be answered`);
     const { location, thread } = found;
     let record = found.record;
-    const decision = interactions.check(record, interactions.fromFlags(record, flags));
+    const decision = interactions.check(record, flags.reply ? interactions.fromReply(record, flags.reply) : interactions.fromFlags(record, flags));
     const launchState = found.launchState();
     if (record.state === "pending") {
       if (launchState !== "blocked") throw new Error(`interaction ${id} expired: its launch is ${launchState}`);

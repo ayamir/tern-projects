@@ -145,9 +145,9 @@ export function select(root, requested, probes = {}, { fallback = true } = {}) {
   };
   const wanted = all.find(({ id }) => id === preferred);
   const reason = why(wanted);
-  if (!reason) return { id: wanted.id, adapter: wanted.adapter };
+  if (!reason) return { id: wanted.id, adapter: wanted.adapter, settings: wanted.settings };
   if (requested !== undefined || !fallback) throw new Error(`frontend ${preferred} is unavailable: ${reason}`);
   const cli = all.find((entry) => entry.adapter === "cli" && entry.id !== preferred && !why(entry));
   if (!cli) throw new Error(`no frontend is available: ${reason}`);
-  return { id: cli.id, adapter: cli.adapter, fallback: { from: preferred, reason } };
+  return { id: cli.id, adapter: cli.adapter, settings: cli.settings, fallback: { from: preferred, reason } };
 }

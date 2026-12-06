@@ -13,6 +13,7 @@ import { released } from "./lifecycle-lock.mjs";
 import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { dirIdentity } from "./working-copy.mjs";
+import { isOpen, load } from "./thread-records.mjs";
 
 // TP_RUNNER: test hook for a stand-in that holds the launch's agent lock and start marker like the runner.
 const runner = () => process.env.TP_RUNNER || join(REPO, "bin", "acp-agent.mjs");
@@ -129,6 +130,20 @@ export function interrupt(project, launch, turn) {
   // Accepting the stop decides the turn's open requests, so a later answer cannot approve them.
   cancelTurn(runPath(project, launch.id), state.turn);
   interruptTurn(runPath(project, launch.id), state.turn);
+}
+
+// A view acts on a launch only while it is still its owner's current, running launch: callers
+// hold the project lock, so a restart, resolve or newer-format upgrade in between is seen here.
+export function assertCurrent(project, id) {
+  project.assertWritable();
+  const { thread, coordinator } = readJson(runPath(project, id, "launch.json"))?.binding ?? {};
+  const owner = thread ? load(project, thread) : coordinator ? project.coordinator() : undefined;
+  const name = thread ?? "the coordinator";
+  if (owner?.launch?.id !== id) throw new Error(`launch ${id} is no longer the current launch of ${name}`);
+  if (thread && !isOpen(owner)) throw new Error(`${thread} is resolved`);
+  const { state } = live(project, owner.launch);
+  if (!["starting", "idle", "working", "blocked"].includes(state)) throw new Error(`launch ${id} is ${state}; restart ${name} with tp`);
+  return owner.launch;
 }
 
 // Ends the runner and waits until its agent lock is free. An intent that never started is

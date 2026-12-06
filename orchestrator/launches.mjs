@@ -25,7 +25,8 @@ export function live(project, launch, view) {
   return { ...state, interactions: interactions.list(location(project, launch)).filter((record) => record.state === "pending") };
 }
 
-const viewed = (project, launch) => existsSync(tern.viewPath(project, launch.id, "view.json"));
+// A view at the active Tern frontend's endpoint, the one observers inspect.
+const viewed = (project, launch) => Boolean(tern.viewRecord(project, launch));
 
 // For callers that have not inspected Tern: the first Tern launch observed triggers one inspection.
 // `probed` tells whether Tern itself was asked, so its outage can be told from its absence.
@@ -67,7 +68,7 @@ export const interrupt = (project, launch, turn) => runs.owns(launch) ? runs.int
 export function close(project, launch, options = {}) {
   if (!runs.owns(launch)) return tern.close(project, launch, options);
   runs.close(project, launch);
-  if (!viewed(project, launch) || !frontends.active(project.root, "tern")) return;
+  if (!tern.viewRecords(project, launch).length || !frontends.active(project.root, "tern")) return;
   try { tern.detach(project, launch, options); }
   catch (error) { if (options.withAttachments) throw error; }
 }

@@ -2,7 +2,8 @@
 // root, never the user's Tern). Workers launched from Tern keep running when their panes close and
 // Tern quits; the CLI observes, continues and approves them; reattaching shows the same launch in a
 // new native view, and native and CLI answers race to one decision. Every launch ID, decision and
-// report is written to TP_REAL_TERN_EVIDENCE when set.
+// report is written to TP_REAL_TERN_EVIDENCE when set. A second test keeps the legacy Tern-owned
+// ACP bridge (launches from before #7) working.
 // TP_REAL_TERN_BIN names the tern program when PATH lookup cannot be used.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -12,37 +13,54 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { TP_LAUNCHER, quote, readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
+import { Project } from "../orchestrator/project.mjs";
+import * as runs from "../orchestrator/runs.mjs";
 import { eventually, fixture, startArgs } from "./fixtures/runs.mjs";
 
 const ternBin = process.env.TP_REAL_TERN_BIN
   || process.env.PATH.split(delimiter).map((dir) => join(dir, "tern")).find((path) => existsSync(path));
+const skip = process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1";
 
-test("#7 real Tern: close panes and quit Tern while working and awaiting approval; the CLI continues the same launches and a reattached view answers natively", {
-  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1", timeout: 240_000,
-}, async (context) => {
+// An isolated Tern daemon and a data root that uses it. TP talks to Tern through a shim that can
+// lose the reply of the next `tern new` (dropReply) or leave one block open on `close` (keepBlock).
+function realTern(context) {
   const run = fixture(context);
-  const { root, tools, repo, runDirs } = run;
   const temp = realpathSync(mkdtempSync(join(tmpdir(), "tp-real-tern-")));
   const socket = join(temp, "sock"), config = join(temp, "config"), trace = join(temp, "attach.jsonl");
+  const shim = join(temp, "tern-shim"), drop = join(temp, "drop-reply"), keep = join(temp, "keep-block");
   mkdirSync(config);
-  const ternEnv = { TP_TERN: ternBin, TERN_DAEMON_SOCKET: socket, TERN_CONFIG_DIR: config, STENCIL_LOG_DIR: join(temp, "logs"), TP_ATTACH_TRACE: trace };
+  writeFileSync(shim, `#!/bin/sh
+if [ "$1" = new ] && [ -f ${quote(drop)} ]; then
+  rm ${quote(drop)}
+  ${quote(ternBin)} "$@" >/dev/null || exit "$?"
+  echo 'fixture: launch reply lost' >&2
+  exit 123
+fi
+if [ "$1" = close ] && [ -f ${quote(keep)} ] && [ "$2" = "$(cat ${quote(keep)})" ]; then exit 0; fi
+exec ${quote(ternBin)} "$@"
+`, { mode: 0o755 });
+  // Only `tp new` gets the endpoint, which the project then keeps (.state/tern.json); launches
+  // started by tp do not inherit it.
+  const endpoint = { TERN_DAEMON_SOCKET: socket, TERN_CONFIG_DIR: config };
+  const ternEnv = { TP_TERN: shim, STENCIL_LOG_DIR: join(temp, "logs"), TP_ATTACH_TRACE: trace };
   const env = (extra = {}) => ({ env: { ...ternEnv, ...extra } });
   const tp = (args, extra) => run.tp(args, { ...extra, env: { ...ternEnv, ...extra?.env } });
   const json = (args, extra) => run.json(args, { ...extra, env: { ...ternEnv, ...extra?.env } });
   const fail = (args, extra) => run.fail(args, { ...extra, env: { ...ternEnv, ...extra?.env } });
   const background = (args, extra) => run.background(args, { ...extra, env: { ...ternEnv, ...extra?.env } });
   const tern = (...args) => {
-    const result = spawnSync(ternBin, args, { env: { ...process.env, ...ternEnv, TERN_PANE: "", TERN_WINDOW_KEY: "" }, encoding: "utf8", timeout: 15_000 });
+    const result = spawnSync(ternBin, args, { env: { ...process.env, ...ternEnv, ...endpoint, TERN_PANE: "", TERN_WINDOW_KEY: "" }, encoding: "utf8", timeout: 15_000 });
     assert.equal(result.status, 0, `tern ${args.join(" ")}\n${result.stdout}${result.stderr}`);
     return result.stdout;
   };
   let daemon;
   const startTern = async () => {
-    daemon = spawn(ternBin, ["daemon", "--socket", socket], { env: { ...process.env, ...ternEnv, TERN_PANE: "", TERN_WINDOW_KEY: "" }, stdio: "ignore" });
+    daemon = spawn(ternBin, ["daemon", "--socket", socket], { env: { ...process.env, ...ternEnv, ...endpoint, TERN_PANE: "", TERN_WINDOW_KEY: "" }, stdio: "ignore" });
     await eventually(() => existsSync(socket));
   };
   const quitTern = async () => {
-    spawnSync(ternBin, ["daemon", "stop", "--socket", socket], { env: { ...process.env, ...ternEnv }, timeout: 15_000 });
+    spawnSync(ternBin, ["daemon", "stop", "--socket", socket], { env: { ...process.env, ...ternEnv, ...endpoint }, timeout: 15_000 });
     if (daemon.exitCode === null && daemon.signalCode === null) await once(daemon, "exit");
   };
   context.after(async () => {
@@ -53,16 +71,32 @@ test("#7 real Tern: close panes and quit Tern while working and awaiting approva
     .filter((entry) => entry.launchId === launchId);
   const shown = (launchId, text) => frames(launchId).some(({ direction, frame }) => direction === "out"
     && frame.method === "session/update" && frame.params.update.content?.text === text);
-  const panes = () => JSON.parse(tern("inspect", "--json")).panes.map(({ pane }) => pane);
+  const inventory = () => JSON.parse(tern("inspect", "--json")).panes;
+  const panes = () => inventory().map(({ pane }) => pane);
+  // Panes running a launch's view (or a legacy launch).
+  const panesOf = (launchId) => inventory().filter(({ args }) => args?.some((arg) => arg.includes(`tp-launch-${launchId}`))).map(({ pane }) => pane);
   const show = (slug, id) => json(["thread", "show", slug, id]);
   const state = (slug, id, wanted) => eventually(() => show(slug, id).live.state === wanted, 30_000);
+  // Submits text from a pane's native composer, as a person would.
+  const submit = (block, text) => tern("send", String(block), "text", `\x1b_tsp;e;${JSON.stringify({ ev: "send", sf: "acp", id: "dock.composer.line.input", text })}\x1b\\`);
+  const project = (slug, source) => tp(["new", slug, "--repo", source], { env: endpoint });
+  return {
+    ...run, fixtureEnv: run.env, temp, socket, config, ternEnv, env, tp, project, json, fail, background, tern, startTern, quitTern, frames, shown, panes, panesOf, show, state, submit,
+    dropReply: () => writeFileSync(drop, ""), keepBlock: (block) => block ? writeFileSync(keep, String(block)) : rmSync(keep, { force: true }),
+  };
+}
+
+test("#7 real Tern: close panes and quit Tern while working and awaiting approval; the CLI continues the same launches and a reattached view answers natively", {
+  skip, timeout: 300_000,
+}, async (context) => {
+  const { tools, repo, runDirs, temp, env, tp, project, json, fail, background, tern, startTern, quitTern, frames, shown, panes, panesOf, show, state, submit, dropReply, keepBlock } = realTern(context);
   const evidence = { tern: tern("--version").trim(), steps: [] };
   const note = (step, data) => evidence.steps.push({ step, at: new Date().toISOString(), ...data });
 
   await startTern();
   const chipos = repo("chipos-repo"), other = repo("other-repo");
-  tp(["new", "chipos", "--repo", chipos]);
-  tp(["new", "other", "--repo", other]);
+  project("chipos", chipos);
+  project("other", other);
   const waiting = env({ TP_CODEX_ACP: join(tools, "acp-wait") });
 
   // Tern opens the coordinator and two Workers: one waiting for approval, one working.
@@ -103,13 +137,15 @@ test("#7 real Tern: close panes and quit Tern while working and awaiting approva
   note("CLI continued", { approval: json(["interaction", "show", "chipos", request.id]) });
 
   // Tern again: new views of the same launches show what happened meanwhile; nothing is dispatched.
+  // The reply to the first pane Tern creates is lost; that view is still found and recorded once.
   await startTern();
   const launchesBefore = runDirs("chipos");
+  dropReply();
   for (const thread of [blocked, working]) {
     const attached = json(["thread", "attach", "chipos", thread.id, "--frontend", "tern"]);
     assert.equal(attached.thread.launch.id, thread.launch.id);
     assert.equal(attached.view.reused, false);
-    assert.ok(panes().includes(attached.view.block));
+    assert.deepEqual(panesOf(thread.launch.id), [attached.view.block]);
     thread.view = attached.view;
   }
   await eventually(() => shown(blocked.launch.id, "Fixture done") && shown(working.launch.id, "Question answered"), 30_000);
@@ -117,10 +153,33 @@ test("#7 real Tern: close panes and quit Tern while working and awaiting approva
   note("reattached", { threads: [blocked, working].map(({ id, launch, view }) => ({ id, launchId: launch.id, block: view.block })) });
 
   // Native input from the reattached view reaches the same launch.
-  const submit = { ev: "send", sf: "acp", id: "dock.composer.line.input", text: "Summary" };
-  tern("send", String(working.view.block), "text", `\x1b_tsp;e;${JSON.stringify(submit)}\x1b\\`);
+  submit(working.view.block, "Summary");
   const native = await eventually(() => json(["thread", "delivery", "chipos", working.id]).find(({ key, completed }) => key.startsWith("tern-") && completed), 30_000);
   note("native input", { key: native.key, completed: native.completed });
+
+  // Native steering: a second native input while the first native turn is still running is
+  // injected into that turn, which then completes.
+  const inFrame = (launchId, method, text) => frames(launchId).find(({ direction, frame }) => direction === "in" && frame.method === method
+    && frame.params?.prompt?.some((part) => part.text === text))?.frame;
+  const replyTo = (launchId, id) => frames(launchId).find(({ direction, frame }) => direction === "out" && frame.id === id && !frame.method)?.frame;
+  const initialized = frames(working.launch.id).find(({ direction, frame }) => direction === "out" && frame.result?.protocolVersion)?.frame.result;
+  assert.deepEqual(initialized._meta, { steering: { supported: true } });
+  submit(working.view.block, "hold for steering");
+  const held = await eventually(() => inFrame(working.launch.id, "session/prompt", "hold for steering"), 30_000);
+  const { turn } = await eventually(() => { const live = show("chipos", working.id).live; return live.state === "working" && live.turn && live; }, 30_000);
+  submit(working.view.block, "steer me");
+  const steer = await eventually(() => inFrame(working.launch.id, "_session/steering", "steer me"), 30_000);
+  const injected = await eventually(() => replyTo(working.launch.id, steer.id), 30_000);
+  assert.deepEqual(injected.result, { outcome: "injected" });
+  assert.equal(replyTo(working.launch.id, held.id), undefined, "the native turn is still active");
+  assert.equal(show("chipos", working.id).live.turn, turn);
+  submit(working.view.block, "steer as turn ends");
+  const ended = await eventually(() => replyTo(working.launch.id, held.id), 30_000);
+  assert.equal(ended.result.stopReason, "end_turn");
+  await state("chipos", working.id, "idle");
+  const steered = json(["thread", "delivery", "chipos", working.id]).find(({ text }) => text === "steer me");
+  assert.deepEqual([steered.state, steered.steer, steered.key.startsWith("tern-")], ["accepted", true, true]);
+  note("native steering", { launchId: working.launch.id, turn, prompt: held, steering: steer, reply: injected, turnEnd: ended, delivery: steered });
 
   // An answer from the CLI first: the view withdraws the request and a late native answer changes nothing.
   const denied = json([...startArgs("chipos", chipos, "denied", "Denied"), "--frontend", "tern"], { input: "Fixture task.", ...waiting });
@@ -151,10 +210,18 @@ test("#7 real Tern: close panes and quit Tern while working and awaiting approva
   assert.match(show("chipos", raced.id).report, decided.decision.option === "allow" ? /Approved in fixture/ : /Denied in fixture/);
   note("native and CLI race", { launchId: raced.launch.id, decision: decided.decision });
 
-  // The other project's t-0001 stays its own, in Tern and in the CLI.
+  // The other project's t-0001 stays its own, in Tern and in the CLI. Concurrent attaches of it
+  // converge on one pane.
   const second = json([...startArgs("other", other, "first"), "--frontend", "cli"], { input: "Other task." });
   assert.equal(second.id, "t-0001");
-  assert.equal(json(["thread", "attach", "other", "t-0001", "--frontend", "tern"]).thread.launch.id, second.launch.id);
+  const attaches = await Promise.all(Array.from({ length: 4 }, () => background(["thread", "attach", "other", "t-0001", "--frontend", "tern", "--json"])));
+  for (const { status, stderr } of attaches) assert.equal(status, 0, stderr);
+  const views = attaches.map(({ stdout }) => JSON.parse(stdout));
+  assert.ok(views.every(({ thread }) => thread.launch.id === second.launch.id));
+  assert.equal(new Set(views.map(({ view }) => view.block)).size, 1);
+  assert.deepEqual(panesOf(second.launch.id), [views[0].view.block]);
+  assert.equal(json(["thread", "attach", "other", "t-0001", "--frontend", "tern"]).view.reused, true);
+  note("concurrent attaches", { launchId: second.launch.id, blocks: views.map(({ view }) => view.block), panes: panesOf(second.launch.id) });
   assert.equal(json(["thread", "attach", "chipos", "t-0001", "--frontend", "cli"]).thread.launch.id, blocked.launch.id);
   // Display operations stay with Tern; the CLI refuses them by name.
   assert.match(fail(["thread", "focus", "chipos", blocked.id, "--frontend", "cli"]).stderr, /frontend cli does not support focus/);
@@ -164,10 +231,49 @@ test("#7 real Tern: close panes and quit Tern while working and awaiting approva
   const split = JSON.parse(tern("split", String(blocked.view.block), "right", ...hold)).block;
   const pip = JSON.parse(tern("split", String(blocked.view.block), "down", ...hold)).block;
   tern("pip", String(pip), "--over", String(blocked.view.block), "--json");
+  // A split Tern keeps open fails resolve and leaves the thread open; the retry completes it.
+  keepBlock(split);
+  assert.match(fail(["thread", "resolve", "chipos", blocked.id]).stderr, new RegExp(`Tern block ${split} is still open`));
+  assert.equal(show("chipos", blocked.id).status, "open");
+  keepBlock();
   tp(["thread", "resolve", "chipos", blocked.id]);
   const left = panes();
   assert.deepEqual([blocked.view.block, split, pip].filter((block) => left.includes(block)), []);
   assert.ok(left.includes(working.view.block));
   note("final", { reports: Object.fromEntries([blocked, working, denied, raced].map(({ id, launch }) => [id, { launchId: launch.id, report: show("chipos", id).report.split("\n").find((line) => /in fixture/.test(line)) }])) });
   if (process.env.TP_REAL_TERN_EVIDENCE) writeFileSync(process.env.TP_REAL_TERN_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`);
+});
+
+test("#7 real Tern: a legacy Tern-owned ACP launch is still observed, prompted and closed", { skip, timeout: 120_000 }, async (context) => {
+  const { root, fixtureEnv, repo, socket, tp, project: newProject, json, tern, startTern, panesOf, show, state } = realTern(context);
+  await startTern();
+  const source = repo("legacy-repo");
+  newProject("legacy", source);
+  const thread = json(startArgs("legacy", source, "legacy", "Legacy"), { input: "Fixture task." });
+  await state("legacy", thread.id, "idle");
+  // Rebuild it as TP before #7 dispatched Tern launches: Tern's own ACP client in a pane runs
+  // bin/acp-agent.mjs, and the thread records that pane as its launch.
+  const project = Project.open(root, "legacy");
+  runs.close(project, thread.launch);
+  const id = "00000000-0000-4000-8000-00000000000a", marker = `tp-launch-${id}`;
+  const location = project.path(".state", "panes", id), native = join(location, "tern");
+  for (const dir of ["queue", "sent", "tern"]) mkdirSync(join(location, dir), { recursive: true });
+  const { executor, ...config } = readJson(runs.runPath(project, thread.launch.id, "launch.json"));
+  assert.equal(executor, "run");
+  writeJson(join(location, "launch.json"), { ...config, id, tern: { command: ternBin, socket, configDir: "" } });
+  writeJson(join(native, "settings.json"), { agents: { custom: [{ id: marker, name: "Codex", command: TP_LAUNCHER, args: ["--node", join(import.meta.dirname, "..", "bin", "acp-agent.mjs"), join(location, "launch.json"), marker] }], own_tools: [marker] } });
+  const session = `tp-legacy-${sha256(project.dir).slice(0, 10)}`;
+  const { block, tab } = JSON.parse(tern("new", "session", session, "--json", "--keep-open", "--cwd", config.cwd, "--", "/usr/bin/env", `PATH=${fixtureEnv.PATH}`, `TERN_CONFIG_DIR=${native}`, ternBin, "acp", marker));
+  const record = project.path("threads", `${thread.id}.json`);
+  writeJson(record, { ...readJson(record), launch: { id, at: new Date().toISOString(), confirmed: true, ui: "acp", block, tab } });
+
+  await state("legacy", thread.id, "idle");
+  assert.deepEqual([show("legacy", thread.id).live.ui, show("legacy", thread.id).live.block], ["acp", block]);
+  tp(["thread", "prompt", "legacy", thread.id, "--text", "Summary", "--request-id", "legacy-summary"]);
+  const delivered = await eventually(() => json(["thread", "delivery", "legacy", thread.id, "--request-id", "legacy-summary"])?.completed, 30_000);
+  assert.equal(delivered.stopReason, "end_turn");
+  // Resolving ends the launch and closes its pane, as before #7.
+  assert.equal(json(["thread", "resolve", "legacy", thread.id]).status, "resolved");
+  assert.deepEqual(panesOf(id), []);
+  assert.equal(readJson(join(location, "runtime.json")).ended, true);
 });

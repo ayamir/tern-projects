@@ -137,11 +137,11 @@ export async function recover(project) {
   return results.map(({ launch, ...result }) => result);
 }
 
-export function prompt(project, text) {
+export function prompt(project, text, key, options) {
   return project.lock(() => {
     const record = project.coordinator();
     if (!record) throw new Error("open the coordinator first");
-    launches.queue(project, record.launch, text);
+    launches.queue(project, record.launch, text, key, undefined, options);
   });
 }
 
