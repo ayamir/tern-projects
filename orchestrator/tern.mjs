@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, renameSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { agentAdapter, agentNames, agentProfile, executable } from "./config.mjs";
 import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
 import { LifecycleBusy, withLifecycleLock } from "./lifecycle-lock.mjs";
 import { dirIdentity } from "./working-copy.mjs";
+import * as frontends from "./frontends.mjs";
 
 const runner = join(REPO, "bin", "acp-agent.mjs");
 const promptFiles = (dir) => readdirSync(dir).filter((file) => /^[a-f0-9]{64}\.json$/.test(file));
@@ -16,10 +17,16 @@ export { dirIdentity, verifyLaunch } from "./working-copy.mjs";
 
 const connectionFile = (project) => project.path(".state", "tern.json");
 
-// Legacy projects keep the Tern endpoint in project.json; newer ones in Tern's own record.
-function connection(project) {
-  const { socket = "", tern_config = "" } = readJson(connectionFile(project)) ?? project.state();
-  return { socket, configDir: tern_config };
+// Tern endpoint, per field in this fixed order: the project's own Tern record (.state/tern.json),
+// legacy project.json fields, then the active Tern frontend's registered connection. Without
+// any of them Tern uses its default endpoint.
+export function connection(project) {
+  const own = readJson(connectionFile(project)) ?? {}, legacy = project.state();
+  const frontend = frontends.active(project.root, "tern")?.settings ?? {};
+  return {
+    socket: own.socket || legacy.socket || frontend.socket || "",
+    configDir: own.tern_config || legacy.tern_config || frontend.config_dir || "",
+  };
 }
 
 // Pins the Tern endpoint a project was created from, as legacy project.json records did.
@@ -86,6 +93,8 @@ function matching(view, id) {
 }
 
 function stopped(location) {
+  // No lock file means no agent ever held it; do not create one just to look.
+  if (!lstatSync(join(location, ".agent.lock"), { throwIfNoEntry: false })) return true;
   try { return withLifecycleLock({ root: location }, () => true, ".agent.lock"); }
   catch (error) { if (error instanceof LifecycleBusy) return false; throw error; }
 }

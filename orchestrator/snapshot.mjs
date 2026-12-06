@@ -8,6 +8,9 @@ import * as tasks from "./tasks.mjs";
 import * as routines from "./routines.mjs";
 import * as activity from "./activity.mjs";
 
+// Format version of the public snapshot below; bump it when fields change meaning.
+export const SNAPSHOT_VERSION = 1;
+
 // `seen` keeps tp context's read receipt; every other caller leaves the Inbox untouched.
 export function board(project, { seen = false, observe = records.unobserved } = {}) {
   const { settings, instructions, profiles } = project.read();
@@ -26,7 +29,7 @@ export function board(project, { seen = false, observe = records.unobserved } = 
     memoryDirectory: project.recordPath("memory"),
   };
   return {
-    slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
+    snapshotVersion: SNAPSHOT_VERSION, slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
     coordinator: { ...observe(record?.launch), profile: record ? record.profile ?? "codex" : settings.coordinator_profile },
     threads: threads.map((thread) => records.row(project, thread, observe)),
     activity: activity.list(project, threads),

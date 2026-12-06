@@ -107,9 +107,9 @@ export function prompt(project, text) {
 }
 
 // Legacy board/dashboard JSON: the frontend-independent snapshot plus Tern live states and
-// ternError when the Tern frontend is enabled.
+// ternError when an enabled frontend uses the Tern adapter.
 export function board(project, { seen = false } = {}) {
-  if (!frontends.isEnabled(project.root, "tern")) return snapshot.board(project, { seen });
+  if (!frontends.active(project.root, "tern")) return snapshot.board(project, { seen });
   const { live, error } = tern.observer(project);
   return { ...snapshot.board(project, { seen, observe: live }), ternError: error };
 }

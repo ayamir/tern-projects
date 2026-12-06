@@ -4,7 +4,7 @@ import { dirname, join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
-import { listSlugs, prefix, Project, repoPath } from "./project.mjs";
+import { prefix, Project, projectDirectories, repoPath } from "./project.mjs";
 import { reviewedPrLine, validPrUrl } from "./pr.mjs";
 import * as tasks from "./tasks.mjs";
 import * as tern from "./tern.mjs";
@@ -369,6 +369,8 @@ export function progress(project, id, percent, activity) {
   if (!/^\d{1,3}$/.test(percent ?? "") || Number(percent) > 100 || !activity?.trim() || activity.length > 160) {
     throw new Error("report needs --percent 0..100 and --activity");
   }
+  // Workers report from their sandbox without the root lock, so check the format here.
+  project.assertWritable();
   const thread = load(project, id);
   if (!isOpen(thread)) throw new Error("thread is resolved");
   verify(thread);
@@ -473,7 +475,9 @@ export function captureReport(project, thread) {
 
 function cleanupDependencies(project, thread) {
   const dependencies = new Set([project.root]);
-  for (const slug of listSlugs(project.root)) {
+  for (const { slug, status } of projectDirectories(project.root)) {
+    if (status === "unreadable") throw new Error(`project ${slug} has an unreadable .state/project.json; its worktree references cannot be verified`);
+    if (status !== "registered") continue;
     const candidate = slug === project.slug ? project : new Project(project.root, slug);
     for (const repo of candidate.read().settings.repos) dependencies.add(repo.path);
     for (const other of list(candidate)) {

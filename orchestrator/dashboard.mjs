@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { executable } from "./config.mjs";
-import { requireEnabled } from "./frontends.mjs";
+import { requireActive } from "./frontends.mjs";
 import { board } from "./coordinator.mjs";
 import { REPO, TP_LAUNCHER, now, readText, sh, writeJson } from "./lib.mjs";
 import { listSlugs, Project } from "./project.mjs";
@@ -55,7 +55,7 @@ export function snapshot(root, slug) {
 }
 
 export function install(root, slug) {
-  requireEnabled(root, "tern");
+  requireActive(root, "tern");
   const project = slug === undefined ? undefined : Project.open(root, slug);
   const quickProject = project && { dir: project.dir, sessions: sessionNames(project) };
   const tern = executable(process.env.TP_TERN || "tern");

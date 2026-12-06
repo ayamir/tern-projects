@@ -6,10 +6,13 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.mjs";
+import { host, parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.mjs";
 import { write as writeInbox } from "../orchestrator/inbox.mjs";
 import { Project } from "../orchestrator/project.mjs";
+import * as worktree from "../orchestrator/working-copy.mjs";
 import { dirIdentity } from "../orchestrator/working-copy.mjs";
+import * as threads from "../orchestrator/threads.mjs";
+import * as snapshot from "../orchestrator/snapshot.mjs";
 
 const base = fileURLToPath(new URL("..", import.meta.url));
 const command = join(base, "bin", "tp.mjs");
@@ -271,4 +274,191 @@ test("project registration and read-only snapshot modules do not depend on Tern 
   for (const file of modules) visit(file);
   assert.deepEqual([...seen].filter((file) => /tern\.mjs$/.test(file)), []);
   for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos/i, file);
+});
+
+// A stand-in Tern that logs every call and answers inspect only on the expected socket.
+function ternStub(temp, socket) {
+  const log = join(temp, "tern-calls.log"), program = join(temp, "tern-stub");
+  writeFileSync(program, `#!/bin/sh
+printf '%s socket=%s\\n' "$*" "$TERN_DAEMON_SOCKET" >> ${JSON.stringify(log)}
+case "$1" in
+  --version) echo 'tern fixture 1.0' ;;
+  inspect) [ "$TERN_DAEMON_SOCKET" = ${JSON.stringify(socket)} ] || { echo 'no daemon on this socket' >&2; exit 1; }; echo '{"panes":[],"sessions":[]}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  return { program, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []) };
+}
+
+test("M1: tp report refuses newer project formats and still works for current ones", (context) => {
+  const { root, tp, fail } = fixture(context);
+  for (const slug of ["current", "future"]) {
+    tp("new", slug);
+    addThread(Project.open(root, slug), { title: `${slug} task`, percent: 10, next: "next" });
+  }
+  tp("report", "--thread", "current/t-0001", "--percent", "50", "--activity", "Halfway");
+  assert.equal(readJson(join(Project.open(root, "current").agentPath("scratch", "threads", "t-0001"), ".paseo-project", "current-t-0001", "progress.json")).percent, 50);
+
+  const future = Project.open(root, "future");
+  const progressFile = join(future.agentPath("scratch", "threads", "t-0001"), ".paseo-project", "future-t-0001", "progress.json");
+  writeFileSync(progressFile, `${JSON.stringify({ percent: 10, activity: "v3", at: "2026-01-01T00:00:00.000Z", phase: { next: true } })}\n`);
+  const stateFile = future.path(".state", "project.json");
+  writeJson(stateFile, { ...readJson(stateFile), schemaVersion: 3 });
+  const before = readFileSync(progressFile);
+  assert.match(fail("report", "--thread", "future/t-0001", "--percent", "90", "--activity", "Overwrite"), /schemaVersion 3.*upgrade/);
+  assert.deepEqual(readFileSync(progressFile), before);
+});
+
+test("M2: worktree cleanup keeps references from registered projects whose record is unreadable", (context) => {
+  const { temp, root, tp, repo } = fixture(context);
+  const source = repo("source");
+  const git = (...args) => assert.equal(spawnSync("git", ["-C", source, ...args], { encoding: "utf8" }).status, 0, args.join(" "));
+  git("-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "base");
+  tp("new", "alpha", "--repo", source);
+  tp("new", "beta");
+  const alpha = Project.open(root, "alpha"), beta = Project.open(root, "beta");
+  const planned = worktree.plan({ id: "t-0001", repo: source, branch: "tp-alpha-t-0001" }, worktree.gitBaseline(host, source, "HEAD"));
+  assert.ok(worktree.create(host, planned).ok);
+  const copy = { ...planned, phase: "ready", identity: worktree.recover(host, planned) };
+  worktree.unlockCreation(host, copy);
+  const threadDir = join(temp, "alpha-meta");
+  mkdirSync(threadDir);
+  writeJson(alpha.path("threads", "t-0001.json"), {
+    id: "t-0001", title: "Alpha", status: "resolved", kind: "worktree", repo: source, cwd: copy.path, thread_dir: threadDir,
+    directory: dirIdentity(copy.path), working_copy: copy, launch: null, archived_at: new Date().toISOString(),
+  });
+  // Archived project beta still uses alpha's worktree.
+  writeJson(beta.path("threads", "t-0001.json"), { id: "t-0001", title: "Beta", status: "open", kind: "checkout", cwd: copy.path, launch: null });
+  tp("archive", "beta");
+  // Full disposal also inspects host mounts; a sandbox that cannot lstat /Volumes reports that instead.
+  assert.match(threads.cleanup(alpha, "t-0001", true).blocked ?? "", /dependency uses this worktree|EPERM: operation not permitted, lstat '\/Volumes/);
+
+  writeFileSync(beta.path(".state", "project.json"), '{"owner": "tern-pro');
+  const blocked = threads.cleanup(alpha, "t-0001", true).blocked ?? "";
+  assert.match(blocked, /beta/);
+  assert.match(blocked, /project\.json/);
+  writeFileSync(beta.path(".state", "project.json"), "");
+  assert.match(threads.cleanup(alpha, "t-0001", true).blocked ?? "", /beta/);
+  assert.ok(existsSync(copy.path));
+  // Display entry points still hide the unreadable directory.
+  assert.deepEqual(JSON.parse(tp("list", "--json", "--all")).map(({ slug }) => slug), ["alpha"]);
+});
+
+test("M3: board, dashboard and doctor use the registered Tern adapter and its connection", (context) => {
+  const { temp, root, tp, exec } = fixture(context);
+  const socket = join(temp, "frontend.sock");
+  const stub = ternStub(temp, socket);
+  tp("new", "alpha");
+  writeJson(join(root, "config.json"), { frontends: { tern: { adapter: "tern", enabled: true, socket } } });
+  const run = (...args) => {
+    const result = spawnSync(process.execPath, [command, "--root", root, ...args], { env: { ...env, TP_TERN: stub.program }, encoding: "utf8", timeout: 30_000 });
+    return { ...result, json: () => JSON.parse(result.stdout) };
+  };
+  const tern = run("frontend", "list", "--json").json().find(({ id }) => id === "tern");
+  assert.equal(tern.available, true, tern.reason);
+  const board = run("board", "alpha", "--json").json();
+  assert.equal(board.ternError, undefined);
+  assert.equal(board.coordinator.state, "unstarted");
+  assert.equal(run("dashboard", "alpha", "--json").json().project.warning, undefined);
+  const doctor = run("doctor", "alpha");
+  assert.match(doctor.stdout, /^0 Tern panes visible$/m, doctor.stderr);
+  assert.doesNotMatch(doctor.stdout, /^tern · missing/m);
+
+  // Re-binding the tern ID to the CLI adapter stops all Tern observation.
+  assert.equal(run("frontend", "add", "tern", "--adapter", "cli", "--update").status, 0);
+  const calls = stub.calls().length;
+  const plain = run("board", "alpha", "--json").json();
+  assert.equal(Object.hasOwn(plain, "ternError"), false);
+  run("dashboard", "alpha", "--json").json();
+  assert.equal(stub.calls().length, calls);
+  assert.equal(exec(["dashboard", "install"]).status, 1);
+});
+
+test("S1: setting writes keep comments, layout and multi-line arrays with comments", (context) => {
+  const { root, tp, repo } = fixture(context);
+  const first = repo("one"), second = repo("two"), third = repo("three");
+  tp("new", "notes", "--repo", first);
+  const file = join(root, "notes", "PROJECT.md");
+  const original = `+++
+# Project settings, edited by hand.
+name = "Notes"
+goal = "Old goal" # keep this note
+
+thread_profiles = [ # allowed workers
+  "codex", # main
+  "claude",
+]
+custom = 'literal' # extension
+
+[[repos]]
+id = "main" # stable ID
+path = "${first}" # checkout
+
+# Trailing comment block.
++++
+
+Body text.
+`;
+  writeFileSync(file, original);
+  tp("set", "notes", "goal", "New goal");
+  let expected = original.replace('goal = "Old goal" # keep this note', 'goal = "New goal" # keep this note');
+  assert.equal(readFileSync(file, "utf8"), expected);
+  tp("set", "notes", "repos.replace", first, second);
+  expected = expected.replace(`path = "${first}" # checkout`, `path = "${second}" # checkout`);
+  assert.equal(readFileSync(file, "utf8"), expected);
+  tp("set", "notes", "repos.add", third);
+  const added = front(file);
+  assert.deepEqual(added.repos, [{ id: "main", path: second }, { path: third }]);
+  assert.deepEqual(added.thread_profiles, ["codex", "claude"]);
+  assert.ok(readFileSync(file, "utf8").includes("# Trailing comment block."));
+  tp("set", "notes", "repos.remove", third);
+  assert.equal(readFileSync(file, "utf8"), expected);
+  tp("set", "notes", "max_parallel_threads", "4");
+  assert.equal(readFileSync(file, "utf8"), expected.replace("custom = 'literal' # extension\n", "custom = 'literal' # extension\nmax_parallel_threads = 4\n"));
+});
+
+test("S2: read-only board observation creates no files", (context) => {
+  const { temp, root, tp } = fixture(context);
+  const stub = ternStub(temp, ""); // Tern's default endpoint
+  tp("new", "alpha");
+  const alpha = Project.open(root, "alpha");
+  addThread(alpha, { title: "Gone pane", percent: 30, next: "next" });
+  writeJson(alpha.path("threads", "t-0001.json"), { ...readJson(alpha.path("threads", "t-0001.json")), launch: { id: "l1", confirmed: true, block: 7 } });
+  mkdirSync(alpha.path(".state", "panes", "l1"), { recursive: true });
+  writeJson(alpha.path(".state", "panes", "l1", "runtime.json"), { state: "idle" });
+  const before = snapshotDir(alpha.dir);
+  const result = spawnSync(process.execPath, [command, "--root", root, "board", "alpha", "--json"], { env: { ...env, TP_TERN: stub.program }, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).threads[0].live.state, "exited");
+  assert.deepEqual(snapshotDir(alpha.dir), before);
+});
+
+test("S3: the public snapshot carries its format version and keeps legacy fields", (context) => {
+  const { root, tp } = fixture(context);
+  tp("new", "alpha");
+  const board = JSON.parse(tp("board", "alpha", "--json"));
+  assert.equal(board.snapshotVersion, 1);
+  for (const key of ["slug", "settings", "instructions", "profiles", "status", "command", "coordinator", "threads", "activity", "paths", "tasks", "memory", "inbox", "routines"]) {
+    assert.ok(Object.hasOwn(board, key), key);
+  }
+  assert.equal(snapshot.board(Project.open(root, "alpha")).snapshotVersion, 1);
+});
+
+test("O1: adapter and frontend names never resolve to prototype properties", (context) => {
+  const { root, tp, fail } = fixture(context);
+  for (const adapter of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+    assert.match(fail("frontend", "add", "odd", "--adapter", adapter), /not installed/);
+  }
+  assert.match(fail("frontend", "enable", "constructor"), /not registered/);
+  assert.match(fail("frontend", "disable", "toString"), /not registered/);
+  // Raw JSON: an object literal would turn "__proto__" into a prototype instead of a key.
+  writeFileSync(join(root, "config.json"), '{"frontends": {"tern": {"adapter": "tern", "enabled": false}, "constructor": {"adapter": "constructor"}, "valueof": {"adapter": "valueOf"}, "__proto__": {"adapter": "cli"}}}');
+  const listed = Object.create(null);
+  for (const entry of JSON.parse(tp("frontend", "list", "--json"))) listed[entry.id] = entry;
+  assert.equal(listed.cli.available, true);
+  assert.equal(listed.tern.enabled, false);
+  for (const id of ["constructor", "valueof", "__proto__"]) {
+    assert.equal(listed[id].available, false, id);
+    assert.deepEqual(listed[id].operations, [], id);
+  }
 });

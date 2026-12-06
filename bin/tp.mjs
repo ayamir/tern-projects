@@ -78,6 +78,8 @@ active turns and start a turn in idle panes. Approvals appear in the Tern block.
 
 const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }) =>
   `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
+// Each adapter's availability probe; the CLI adapter is always available.
+const probes = { tern: tern.unavailable };
 const nice = (value) => console.log(JSON.stringify(value, null, 2));
 const requireOne = (value, name) => {
   if (!value) throw new Error(`${name} is required`);
@@ -130,7 +132,7 @@ function threadCommand(project, action, id, args) {
       console.log(`${id} follow-up submitted`);
       break;
     case "focus":
-      frontends.requireEnabled(project.root, "tern");
+      frontends.requireActive(project.root, "tern");
       console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;
     case "stop":
       project.lock(() => tern.interrupt(project, threads.load(project, id).launch));
@@ -240,7 +242,7 @@ async function main() {
   if (command === "frontend") {
     const [action, id] = rest;
     if (action === "list" && rest.length === 1) {
-      const entries = frontends.list(root);
+      const entries = frontends.list(root, probes);
       if (args.json) nice(entries);
       else for (const entry of entries) console.log(frontendLine(entry));
     } else if (action === "add" && rest.length === 2) {
@@ -321,11 +323,14 @@ async function main() {
       });
     }
     console.log("\n## Frontends");
-    for (const entry of frontends.list(root)) {
+    const observed = frontends.active(root, "tern")?.id;
+    for (const entry of frontends.list(root, probes)) {
       console.log(frontendLine(entry));
-      if (entry.adapter === "tern" && entry.available) {
-        console.log(sh([process.env.TP_TERN || "tern", "--version"]).stdout.trim());
-        if (project) console.log(`${tern.inspect(project).panes.length} Tern panes visible`);
+      if (entry.id !== observed || !entry.available) continue;
+      console.log(sh([process.env.TP_TERN || "tern", "--version"]).stdout.trim());
+      if (project) {
+        try { console.log(`${tern.inspect(project).panes.length} Tern panes visible`); }
+        catch (error) { console.log(`Tern panes unavailable · ${error.message}`); }
       }
     }
     return;
