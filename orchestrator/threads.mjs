@@ -157,7 +157,7 @@ const pendingGrant = (desired, changes) => (changes.length ? { fingerprint: desi
 
 // Records an independent launch intent that settle() starts outside the lock. Frontends attach
 // their own views afterwards.
-function startPane(project, thread, { program, agentSettings, resume, previous, restart = false }) {
+function startPane(project, thread, { program, agentSettings, resume, original, fresh_from, previous, restart = false }) {
   const desired = resolveGrant(project, thread, agentSettings.agent);
   const record = (launch) => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
   if (!restart && thread.launch && !runs.owns(thread.launch)) {
@@ -177,7 +177,7 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
     docker: thread.docker === true,
     ...launchGrants(grant), grant,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
-    cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: agent, program,
+    cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, original, fresh_from, previous, profile: agent, program,
     previousLocation: previous && launches.location(project, previous),
     recheckCommit: thread.recheck?.commit,
     additionalDirectories: [thread.thread_dir, scratchPath(project, thread.id)].filter((directory) => directory !== thread.cwd),
@@ -274,7 +274,15 @@ export function start(project, options) {
   }, { root: true }));
 }
 
-export const restart = (project, id, fresh, grants) => settle(project, project.lock(() => restartIntent(project, id, fresh, grants)));
+export const restart = (project, id, fresh, grants) => launched(project, project.lock(() => restartIntent(project, id, fresh, grants)));
+
+// Starts a restarted launch outside the lock and waits for its session, so a session that could
+// not be resumed (or an adapter that crashed) fails the restart with its reason.
+function launched(project, thread) {
+  thread = settle(project, thread);
+  if (runs.owns(thread.launch)) runs.ready(project, thread.launch, `${prefix(project.root)} thread restart ${project.slug} ${thread.id} --fresh`);
+  return thread;
+}
 
 // The locked part of a restart. An independent launch it records still needs settle().
 export function restartIntent(project, id, fresh, grants = {}) {
@@ -300,8 +308,14 @@ export function restartIntent(project, id, fresh, grants = {}) {
     return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant
       ? save(project, updated, { pending_grant: undefined }) : thread;
   }
-  if (status.state === "uncertain") throw new Error("original launch is unconfirmed; verify its pane before retrying");
-  if (thread.launch && !status.ended && !migrate) throw new Error("could not confirm the previous agent stopped");
+  if (["uncertain", "unknown"].includes(status.state) || (thread.launch && !status.ended && !migrate)) {
+    // It may still be running: starting another session now could leave two Workers on one thread.
+    throw new Error(`could not confirm launch ${thread.launch.id} stopped (${status.state}${status.reason ? `: ${status.reason}` : ""}); `
+      + `no new session was started. Check it, then run ${prefix(project.root)} recover ${project.slug}`);
+  }
+  if (!fresh && status.ended && !status.session) {
+    throw new Error(`launch ${thread.launch.id} has no saved session to resume; run ${prefix(project.root)} thread restart ${project.slug} ${id} --fresh to open a new one`);
+  }
   return reopenPane(project, updated, status, fresh);
 }
 
@@ -320,6 +334,9 @@ function reopenPane(project, thread, status, fresh, newRound = false) {
     launching = true;
     return startPane(project, prepare(project, thread), {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
+      original: fresh ? undefined : status.session_config,
+      // A new session replacing an earlier one keeps where it came from.
+      fresh_from: fresh && thread.launch ? { launch: thread.launch.id, session: status.session } : undefined,
       previous: fresh || newRound ? undefined : thread.launch,
     });
   } catch (error) {
@@ -398,11 +415,11 @@ export async function recheck(project, id, ref, fresh) {
   while (Date.now() < deadline) {
     const runtime = readJson(runtimePath);
     if (runtime?.ended && runtime.resume_failed) {
-      return project.lock(() => {
+      const next = project.lock(() => {
         const current = load(project, id);
-        return current.status === "open" && current.launch?.id === attempt.thread.launch.id
-          ? restart(project, id, true) : current;
+        return current.status === "open" && current.launch?.id === attempt.thread.launch.id ? restartIntent(project, id, true) : undefined;
       });
+      return next ? launched(project, next) : load(project, id);
     }
     if (runtime?.ended || ["idle", "working", "blocked"].includes(runtime?.state)) break;
     await sleep(100);

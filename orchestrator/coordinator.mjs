@@ -18,7 +18,10 @@ export function open(project, fresh = false, requested) {
   const opened = project.lock(() => openIntent(project, fresh, requested));
   settle(project, opened.record.launch);
   const record = project.coordinator();
-  return { record, status: launches.observer(project).live(record.launch) };
+  // An independent launch is observed until its session opened, as recover() does.
+  const status = runs.owns(record.launch) ? runs.ready(project, record.launch, `${prefix(project.root)} open ${project.slug} --fresh`)
+    : launches.observer(project).live(record.launch);
+  return { record, status };
 }
 
 function settle(project, launch) {
@@ -57,6 +60,8 @@ function openIntent(project, fresh, requested) {
     ...options,
     title: `${project.displayName(settings)} · coordinator`, cwd, profile: agent, program,
     resume: resume ? status.session : undefined,
+    original: resume ? status.session_config : undefined,
+    fresh_from: !resume && record?.launch ? { launch: record.launch.id, session: status.session } : undefined,
     previous: resume ? record?.launch : undefined,
     previousLocation: resume && record?.launch ? launches.location(project, record.launch) : undefined,
     prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} and follow those instructions.`,
@@ -101,14 +106,22 @@ export async function recover(project) {
     });
   });
 
-  // Independent launches are started and confirmed outside the lock.
+  // Independent launches are started and confirmed outside the lock, then observed until their
+  // session opened: one that ended first (a session not resumed as recorded, a crashed adapter) failed.
+  const command = prefix(project.root);
   for (const result of results.filter(({ launch }) => runs.owns(launch) && !launch.confirmed)) {
     try {
       if (result.id === "coordinator") settle(project, result.launch);
       else threads.settle(project, { id: result.id, launch: result.launch });
-      Object.assign(result, { state: runs.live(project, result.launch).state });
     } catch (error) {
       Object.assign(result, { state: "uncertain", outcome: "needs_reconcile", reason: error.message });
+      continue;
+    }
+    try {
+      const fresh = result.id === "coordinator" ? `${command} open ${project.slug} --fresh` : `${command} thread restart ${project.slug} ${result.id} --fresh`;
+      Object.assign(result, { state: runs.ready(project, result.launch, fresh).state });
+    } catch (error) {
+      Object.assign(result, { state: "error", outcome: "error", error: error.message });
     }
   }
   let pending = results.filter(({ launch }) => launch && !runs.owns(launch));

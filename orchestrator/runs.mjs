@@ -10,7 +10,7 @@ import { agentAdapter, agentProfile } from "./config.mjs";
 import { readEvents } from "./acp-client.mjs";
 import { REPO, now, readJson, readText, writeJson } from "./lib.mjs";
 import { released } from "./lifecycle-lock.mjs";
-import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
+import { carryPrompts, delivering, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { dirIdentity } from "./working-copy.mjs";
 import { isOpen, load } from "./thread-records.mjs";
@@ -40,7 +40,7 @@ export function dispatch(project, record, options) {
   if (previousLocation) carryPrompts(previousLocation, location);
   writeJson(join(location, "launch.json"), { ...config, identity: dirIdentity(options.cwd), id, adapter, executor: "run" }, true);
   if (options.prompt) queuePrompt(location, options.prompt, "launch");
-  const launch = { id, at: now(), confirmed: false, ui: "run" };
+  const launch = { id, at: now(), confirmed: false, ui: "run", ...(config.fresh_from && { fresh_from: config.fresh_from }) };
   record(launch);
   return launch;
 }
@@ -92,6 +92,20 @@ export function settle(project, launch, read, write, label) {
   fault("after-ack");
 }
 
+// Waits until a started runner opened its session or ended. A runner that ended meanwhile (its
+// adapter crashed, or the session could not be resumed as recorded) is an error with its reason;
+// `fresh` names the command that opens a new session instead.
+export function ready(project, launch, fresh, timeout = 15_000) {
+  let status;
+  for (const deadline = Date.now() + timeout; (status = live(project, launch)).state === "starting" && Date.now() < deadline;) pause(100);
+  if (!status.ended) return status;
+  const { resume } = readJson(runPath(project, launch.id, "launch.json"), {});
+  const reason = status.error || status.reason || `the runner ${status.state}`;
+  throw new Error(resume
+    ? `launch ${launch.id} could not resume session ${resume}: ${reason}. No other session was opened; check it, or run ${fresh} to open a new session.`
+    : `launch ${launch.id} ended before its session opened: ${reason}`);
+}
+
 export function live(project, launch) {
   if (!launch) return { state: "unstarted" };
   const location = runPath(project, launch.id);
@@ -104,7 +118,7 @@ export function live(project, launch) {
   if (running) {
     const queued = promptFiles(join(location, "queue")).length;
     const current = state.ended ? (state.state === "error" ? "error" : "exited")
-      : state.state === "idle" && queued ? "working" : state.state ?? "starting";
+      : state.state === "idle" && (queued || delivering(location)) ? "working" : state.state ?? "starting";
     return { ...state, pid, queued, state: current };
   }
   if (state.ended) return { ...state, pid, ended: true, state: state.state === "error" ? "error" : "exited" };

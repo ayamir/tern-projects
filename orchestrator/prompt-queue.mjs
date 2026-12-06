@@ -17,6 +17,10 @@ export const bootstrapFile = `${sha256("launch")}.json`;
 export const deliveryRpc = (file, kind) => `tp-${kind}-${file.slice(0, 16)}`;
 const fileOf = (key) => `${sha256(key)}.json`;
 export const stateOf = (folder, record) => folder === "queue" ? "queued" : folder === "sent" ? "accepted" : record.state ?? "delivering";
+// Whether a live runner holds a claim it has not settled. It claims a prompt (queue/ → claimed/)
+// before it records itself working, so an idle state with such a claim is still work in flight.
+export const delivering = (location) => promptFiles(join(location, "claimed"))
+  .some((file) => stateOf("claimed", readJson(join(location, "claimed", file), {})) === "delivering");
 
 // Carries undelivered and delivered prompts (except the launch prompt) into a new launch.
 export function carryPrompts(from, to) {

@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { agentNames, executable } from "./config.mjs";
 import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
 import { released, withLifecycleLock } from "./lifecycle-lock.mjs";
-import { interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
+import { delivering, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { assertCurrent, runPath } from "./runs.mjs";
 import * as frontends from "./frontends.mjs";
@@ -108,7 +108,7 @@ export function live(project, launch, view) {
   const queued = promptFiles(join(location, "queue")).length;
   return {
     ...state, queued, block: pane.pane,
-    state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && queued ? "working" : state.state ?? "starting",
+    state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && (queued || delivering(location)) ? "working" : state.state ?? "starting",
   };
 }
 

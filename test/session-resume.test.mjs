@@ -1,0 +1,348 @@
+// #8: each of the three clients records the session ID, model, mode and thinking setting it opened;
+// an explicit restart resumes exactly that session and 档位 or fails with an actionable reason;
+// --fresh opens a new session that keeps its provenance. Also #4 S-2 (recover observes the
+// restarted session) and the #6 runs.live() window between claiming a prompt and marking it working.
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
+import { dirIdentity } from "../orchestrator/working-copy.mjs";
+import { promptReceipt, queuePrompt } from "../orchestrator/prompt-queue.mjs";
+import * as runs from "../orchestrator/runs.mjs";
+import { base, eventually, fixture, startArgs } from "./fixtures/runs.mjs";
+
+const acpFixture = fileURLToPath(new URL("fixtures/acp.mjs", import.meta.url));
+const lifecycle = fileURLToPath(new URL("../orchestrator/lifecycle-lock.mjs", import.meta.url));
+
+// One non-native profile per client, each with a model, a thinking setting and (where the client
+// takes one from the profile) a mode; `expect` is what the opened session must report.
+const clients = [
+  { client: "codex", profile: "fx-codex", mode: "plan", expect: { model: "another-model", mode: "plan", thinking: "high" } },
+  { client: "claude", profile: "fx-claude", expect: { model: "another-model", mode: "default", thinking: "high" } },
+  { client: "antigravity", profile: "fx-agy", mode: "default", expect: { model: "another-model", mode: "default", thinking: "high" } },
+];
+
+function configure(root) {
+  const file = join(root, "config.json");
+  writeJson(file, { ...readJson(file, {}), profiles: Object.fromEntries(clients.map(({ client, profile, mode }) =>
+    [profile, { provider: `${client}/another-model`, thinking: "high", ...(mode && { mode }) }])) });
+}
+
+function threadTools(run, slug, id) {
+  const { json, tp, root } = run;
+  const show = () => json(["thread", "show", slug, id]);
+  const state = (...wanted) => eventually(() => { const row = show(); return wanted.includes(row.live.state) && row; });
+  const delivery = (key) => json(["thread", "delivery", slug, id, "--request-id", key]);
+  const until = (key, check) => eventually(() => { const record = delivery(key); return record && check(record) && record; });
+  const prompt = (key, text) => json(["thread", "prompt", slug, id, "--request-id", key, "--text", text]);
+  const launchFile = (launch = show().launch.id) => readJson(join(root, slug, ".state", "runs", launch, "launch.json"));
+  // Methods the runner's client sent in the current launch, optionally only those carrying `text`.
+  const outbound = (text) => json(["thread", "events", slug, id]).events
+    .filter(({ direction, message }) => direction === "out" && message.method
+      && (text === undefined || message.params?.prompt?.some((part) => part.text === text)))
+    .map(({ message }) => message);
+  const kill = async () => {
+    process.kill(-show().live.pid, "SIGKILL");
+    await state("gone");
+  };
+  return { show, state, delivery, until, prompt, launchFile, outbound, kill, stop: () => tp(["thread", "stop", slug, id]) };
+}
+
+for (const { client, profile, expect } of clients) {
+  test(`#8 ${client}: new and resumed sessions keep their ID and 档位; steering, a declined steer and a stopped turn; a mismatched resume is refused and --fresh keeps provenance`, async (context) => {
+    const run = fixture(context);
+    const { tp, json, fail, repo, runDirs } = run;
+    const source = repo(`${client}-repo`);
+    tp(["new", "alpha", "--repo", source]);
+    configure(run.root);
+    const started = json([...startArgs("alpha", source, "first"), "--profile", profile], { input: "Fixture task." });
+    const t = threadTools(run, "alpha", started.id);
+
+    // New session: its ID, model, mode and thinking setting are recorded.
+    const opened = await t.state("idle");
+    const original = opened.live.session;
+    assert.match(original ?? "", /^[0-9a-f-]{36}$/);
+    assert.deepEqual(opened.live.session_config, expect);
+    assert.equal(t.launchFile().resume, undefined);
+    assert.deepEqual(t.outbound().filter(({ method }) => method.startsWith("session/") && method !== "session/prompt").map(({ method }) => method), ["session/new"]);
+
+    // A steer joins the running turn; a steer the client declines goes out as an ordinary prompt
+    // once the stopped turn ends, and the session takes the next turn.
+    t.prompt("held", "hold for steering");
+    await t.until("held", ({ state }) => state === "accepted");
+    t.prompt("steer", "Use the updated instructions");
+    const steered = await t.until("steer", ({ state }) => state === "accepted");
+    assert.equal(steered.completed, undefined);
+    assert.deepEqual(t.outbound("Use the updated instructions").map(({ method }) => method), ["_session/steering"]);
+    t.prompt("declined", "decline steering");
+    await eventually(() => t.outbound("decline steering").length === 1);
+    t.stop();
+    assert.equal((await t.until("held", ({ completed }) => completed)).completed.stopReason, "cancelled");
+    assert.equal((await t.until("declined", ({ completed }) => completed)).completed.stopReason, "end_turn");
+    assert.deepEqual(t.outbound("decline steering").map(({ method }) => method), ["_session/steering", "session/prompt"]);
+    t.prompt("next", "Summary");
+    assert.equal((await t.until("next", ({ completed }) => completed)).completed.stopReason, "end_turn");
+    await t.state("idle");
+
+    // Resume: the original session with its original configuration.
+    await t.kill();
+    const first = t.show().launch.id;
+    const resumed = json(["thread", "restart", "alpha", started.id]);
+    assert.notEqual(resumed.launch.id, first);
+    assert.equal(t.launchFile().resume, original);
+    const back = await t.state("idle");
+    assert.equal(back.live.session, original);
+    assert.deepEqual(back.live.session_config, expect);
+    assert.deepEqual(t.outbound().filter(({ method }) => ["session/new", "session/load"].includes(method))
+      .map(({ method, params }) => [method, params.sessionId]), [["session/load", original]]);
+
+    // The client answers the load with another session: refused, nothing new is opened.
+    await t.kill();
+    const other = fail(["thread", "restart", "alpha", started.id], { env: run.adapter(client, { TP_FIXTURE_RESUME_OTHER: "1" }) });
+    assert.match(other.stderr, /resumed a different session/);
+    assert.match(other.stderr, /--fresh/);
+    const refused = t.show();
+    assert.equal(refused.live.state, "error");
+    assert.equal(refused.live.session, original);
+    assert.equal(t.outbound().filter(({ method }) => method === "session/new").length, 0);
+
+    // The client loses the session's configuration on load: Codex and Claude resume only the
+    // session (and mode), so the drift is refused; Antigravity re-applies the profile and recovers it.
+    const drift = ["thread", "restart", "alpha", started.id];
+    if (client === "antigravity") {
+      json(drift, { env: run.adapter(client, { TP_FIXTURE_RESUME_DRIFT: "1" }) });
+      const restored = await t.state("idle");
+      assert.equal(restored.live.session, original);
+      assert.deepEqual(restored.live.session_config, expect);
+      await t.kill();
+    } else {
+      const changed = fail(drift, { env: run.adapter(client, { TP_FIXTURE_RESUME_DRIFT: "1" }) });
+      assert.match(changed.stderr, new RegExp(`${original}.*model "fixture-model".*"another-model"`));
+      assert.match(changed.stderr, /--fresh/);
+      assert.equal(t.show().live.state, "error");
+    }
+
+    // --fresh: a new session that records where it came from.
+    const previous = t.show().launch.id;
+    const before = runDirs("alpha").length;
+    const fresh = json([...drift, "--fresh"]);
+    assert.equal(runDirs("alpha").length, before + 1);
+    assert.deepEqual(fresh.launch.fresh_from, { launch: previous, session: original });
+    assert.deepEqual(t.launchFile().fresh_from, { launch: previous, session: original });
+    assert.equal(t.launchFile().resume, undefined);
+    const renewed = await t.state("idle");
+    assert.notEqual(renewed.live.session, original);
+    assert.deepEqual(renewed.live.session_config, expect);
+  });
+}
+
+test("#8: Codex and Claude without declared steering refuse a follow-up during a turn visibly; the stopped turn leaves the session usable", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, repo } = run;
+  const source = repo("nosteer-repo");
+  for (const { client, profile } of clients.filter(({ client }) => client !== "antigravity")) {
+    tp(["new", client, "--repo", source]);
+    configure(run.root);
+    const started = json([...startArgs(client, source, "first"), "--profile", profile], { input: "Fixture task.", env: run.adapter(client, { TP_FIXTURE_NO_STEERING: "1" }) });
+    const t = threadTools(run, client, started.id);
+    assert.equal((await t.state("idle")).live.steering, false);
+    t.prompt("held", "hold for steering");
+    await t.until("held", ({ state }) => state === "accepted");
+    assert.match(fail(["thread", "prompt", client, started.id, "--request-id", "steer", "--text", "Use the updated instructions"]).stderr,
+      /does not support steering/);
+    assert.equal(t.delivery("steer"), null);
+    t.stop();
+    assert.equal((await t.until("held", ({ completed }) => completed)).completed.stopReason, "cancelled");
+    t.prompt("next", "Summary");
+    assert.equal((await t.until("next", ({ completed }) => completed)).completed.stopReason, "end_turn");
+  }
+});
+
+test("#8 S-2: recover observes each restarted session; an expired session or a crashed adapter fails with its reason and exit code, never a new session", async (context) => {
+  const run = fixture(context);
+  const { temp, root, tp, json, fail, repo, tools } = run;
+  const source = repo("recover-repo");
+  tp(["new", "alpha", "--repo", source]);
+  const coordinator = json(["open", "alpha", "--frontend", "cli", "--no-ticker"]).coordinator.launchId;
+  const thread = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "alpha", thread.id);
+  const original = (await t.state("idle")).live.session;
+  const runtime = (id) => readJson(join(root, "alpha", ".state", "runs", id, "runtime.json"));
+  await eventually(() => runtime(coordinator)?.state === "idle");
+  const coordinatorSession = runtime(coordinator).session;
+  const killAll = async () => {
+    for (const id of [readJson(join(root, "alpha", ".state", "coordinator.json")).launch.id, t.show().launch.id]) {
+      const pid = runtime(id)?.pid;
+      if (pid && !runtime(id).ended) try { process.kill(-pid, "SIGKILL"); } catch {}
+    }
+    await eventually(() => !["idle", "working", "starting"].includes(t.show().live.state));
+  };
+  const newSessions = (id) => readFileSync(join(root, "alpha", ".state", "runs", id, "events.jsonl"), "utf8")
+    .split("\n").filter((line) => line.includes('"session/new"')).length;
+  const recover = (env) => {
+    const result = fail(["recover", "alpha", "--json"], { env });
+    return { result, targets: Object.fromEntries(JSON.parse(result.stdout).map((target) => [target.id, target])) };
+  };
+
+  await killAll();
+  const expired = join(temp, "expired");
+  writeFileSync(expired, "");
+  const lost = recover(run.adapter("codex", { TP_FIXTURE_EXPIRED_SESSION: expired }));
+  assert.equal(lost.result.status, 1);
+  for (const id of ["coordinator", thread.id]) {
+    const target = lost.targets[id];
+    assert.equal(target.outcome, "error", JSON.stringify(target));
+    assert.equal(target.state, "error");
+    assert.match(target.error, /Fixture session expired/);
+    assert.match(target.error, /--fresh/);
+    assert.equal(newSessions(target.launchId), 0);
+  }
+  rmSync(expired);
+
+  // The restarted launches ended with the original session, so the next recover resumes it again.
+  const crashed = recover({ TP_CODEX_ACP: join(tools, "acp-crash") });
+  for (const id of ["coordinator", thread.id]) assert.match(crashed.targets[id].error, /ACP adapter exited \(3\)/);
+
+  const healed = Object.fromEntries(json(["recover", "alpha"]).map((target) => [target.id, target]));
+  for (const id of ["coordinator", thread.id]) {
+    assert.equal(healed[id].outcome, "restarted");
+    assert.ok(["idle", "working"].includes(healed[id].state), healed[id].state);
+  }
+  assert.equal(runtime(healed.coordinator.launchId).session, coordinatorSession);
+  assert.equal(t.show().live.session, original);
+
+  // Reopening an ended coordinator resumes it the same way: a session that cannot be resumed fails the open.
+  await eventually(() => runtime(healed.coordinator.launchId)?.state === "idle");
+  process.kill(-runtime(healed.coordinator.launchId).pid, "SIGKILL");
+  await eventually(() => json(["board", "alpha"]).coordinator.state === "gone");
+  writeFileSync(expired, "");
+  const reopened = fail(["open", "alpha", "--frontend", "cli", "--no-ticker"], { env: run.adapter("codex", { TP_FIXTURE_EXPIRED_SESSION: expired }) });
+  assert.match(reopened.stderr, new RegExp(`could not resume session ${coordinatorSession}: ACP session: Fixture session expired`));
+  assert.match(reopened.stderr, /open alpha --fresh/);
+});
+
+test("#8: a research recheck whose session cannot be resumed keeps its controlled fallback to a fresh session and records the provenance", async (context) => {
+  const run = fixture(context);
+  const { temp, tp, json, repo } = run;
+  const source = repo("recheck-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "gamma", thread.id);
+  const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; })).live.session;
+  tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
+  const deferredLaunch = t.show().launch.id;
+  const expired = join(temp, "expired");
+  writeFileSync(expired, "");
+  const rechecked = json(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: run.adapter("codex", { TP_FIXTURE_EXPIRED_SESSION: expired }) });
+  assert.equal(rechecked.recheck.commit, thread.base);
+  const resumeAttempt = rechecked.launch.fresh_from?.launch;
+  assert.ok(resumeAttempt && resumeAttempt !== deferredLaunch);
+  assert.equal(t.launchFile(resumeAttempt).resume, original);
+  assert.deepEqual(rechecked.launch.fresh_from, { launch: resumeAttempt, session: original });
+  const renewed = await t.state("idle");
+  assert.notEqual(renewed.live.session, original);
+});
+
+for (const { client } of clients) {
+  test(`#8 ${client}: a frontend prompt with an image attachment reaches the client and its delivery is recorded`, async (context) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-attach-")));
+    const config = join(cwd, "launch.json");
+    const native = join(cwd, "tern");
+    for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
+    writeJson(config, {
+      id: "attach", cwd, profile: client, identity: dirIdentity(cwd),
+      adapter: { command: process.execPath, args: [acpFixture, client], env: client === "codex" ? { INITIAL_AGENT_MODE: "workspace-write" } : {} },
+      tern: { command: "/usr/bin/true" },
+    });
+    const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), config, "tp-launch-attach"], {
+      cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "ignore", "inherit"],
+    });
+    context.after(async () => {
+      if (runner.exitCode === null && runner.signalCode === null) {
+        const exited = once(runner, "exit");
+        runner.stdin.end();
+        await exited;
+      }
+      rmSync(cwd, { force: true, recursive: true });
+    });
+    const request = (id, method, params) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    const runtime = () => readJson(join(cwd, "runtime.json"));
+    request(1, "session/new", { cwd });
+    const sessionId = await eventually(() => runtime()?.state === "idle" && runtime().session);
+    const text = "Compare with the attached screenshot";
+    queuePrompt(cwd, text, "attached");
+    await eventually(() => runtime()?.state === "working");
+    request(2, "session/prompt", { sessionId, prompt: [
+      { type: "text", text },
+      { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aBC0AAAAASUVORK5CYII=" },
+    ] });
+    await eventually(() => existsSync(join(cwd, "attachments.jsonl")));
+    assert.deepEqual(JSON.parse(readFileSync(join(cwd, "attachments.jsonl"), "utf8")), [{ type: "image", mimeType: "image/png" }]);
+    assert.equal(promptReceipt(cwd, "attached", { sentOnly: true })?.text, text);
+    await eventually(() => runtime()?.state === "idle");
+  });
+}
+
+test("#6 race: a prompt the runner claimed but has not yet marked working keeps the launch working, not idle", async (context) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "tp-live-")));
+  const id = "00000000-0000-4000-8000-000000000001";
+  const project = { path: (...parts) => join(dir, ...parts) };
+  const location = runs.runPath(project, id);
+  for (const folder of ["queue", "claimed", "sent"]) mkdirSync(join(location, folder), { recursive: true });
+  writeJson(join(location, "launch.json"), { id, executor: "run" });
+  // The runner's last state write was idle; it has since moved the prompt from queue/ to claimed/.
+  writeJson(join(location, "runtime.json"), { state: "idle", session: "s", ended: false });
+  const file = `${sha256("next")}.json`;
+  writeJson(join(location, "claimed", file), { key: "next", text: "Next", at: Date.now(), state: "delivering" });
+  // The runner holds the launch's agent lock for its whole life.
+  const ready = join(dir, "ready");
+  const holder = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { writeFileSync } from "node:fs";
+    import { withLifecycleLock } from ${JSON.stringify(lifecycle)};
+    withLifecycleLock({ root: ${JSON.stringify(location)} }, () => { writeFileSync(${JSON.stringify(ready)}, ""); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000); }, ".agent.lock");
+  `], { stdio: "inherit" });
+  context.after(() => { holder.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
+  writeFileSync(join(location, "started"), String(holder.pid));
+  await eventually(() => existsSync(ready));
+  const launch = { id, confirmed: true, ui: "run" };
+  assert.equal(runs.live(project, launch).state, "working");
+  // A claim that ended (the client never got it) no longer counts as work in flight.
+  writeJson(join(location, "claimed", file), { key: "next", text: "Next", at: Date.now(), state: "failed" });
+  assert.equal(runs.live(project, launch).state, "idle");
+});
+
+test("#8: a configuration change a frontend makes during the session is what a later resume must match", async (context) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-config-")));
+  const config = join(cwd, "launch.json");
+  const native = join(cwd, "tern");
+  for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
+  writeJson(config, {
+    id: "config", cwd, profile: "codex", identity: dirIdentity(cwd),
+    adapter: { command: process.execPath, args: [acpFixture, "codex"], env: { INITIAL_AGENT_MODE: "workspace-write" } },
+    tern: { command: "/usr/bin/true" },
+  });
+  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), config, "tp-launch-config"], {
+    cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "ignore", "inherit"],
+  });
+  context.after(async () => {
+    if (runner.exitCode === null && runner.signalCode === null) {
+      const exited = once(runner, "exit");
+      runner.stdin.end();
+      await exited;
+    }
+    rmSync(cwd, { force: true, recursive: true });
+  });
+  const request = (id, method, params) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+  const runtime = () => readJson(join(cwd, "runtime.json"));
+  request(1, "session/new", { cwd });
+  const sessionId = await eventually(() => runtime()?.state === "idle" && runtime().session);
+  assert.deepEqual(runtime().session_config, { model: "fixture-model", mode: "workspace-write", thinking: "default" });
+  request(2, "session/set_config_option", { sessionId, configId: "model", value: "another-model" });
+  await eventually(() => runtime()?.session_config?.model === "another-model");
+  assert.deepEqual(runtime().session_config, { model: "another-model", mode: "workspace-write", thinking: "default" });
+});

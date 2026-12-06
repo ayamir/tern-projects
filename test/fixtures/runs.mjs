@@ -1,6 +1,7 @@
 // Shared fixture for independent-run tests: a data root on a host without Tern, a recording
 // Safehouse stand-in and ACP fixture agents (acp-complete, acp-wait, and acp-nosteer, which
-// does not declare steering).
+// does not declare steering; acp-claude and agy for the other two clients; acp-crash, an
+// adapter that exits at once).
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -28,13 +29,18 @@ shift
 exec "$@"
 `, { mode: 0o755 });
   writeFileSync(join(tools, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-  for (const [name, extra, env = ""] of [["acp-complete", " --auto-complete"], ["acp-wait", ""], ["acp-nosteer", "", "export TP_FIXTURE_NO_STEERING=1\n"]]) {
+  for (const [name, extra, env = "", client = "codex"] of [["acp-complete", " --auto-complete"], ["acp-wait", ""],
+    ["acp-nosteer", "", "export TP_FIXTURE_NO_STEERING=1\n"], ["acp-claude", " --auto-complete", "", "claude"], ["agy", " --auto-complete", "", "antigravity"]]) {
     writeFileSync(join(tools, name), `#!/bin/sh
 export TP_FIXTURE_CLI=${quote(join(base, "bin", "tp"))}
-${env}exec ${quote(process.execPath)} ${quote(acpFixture)} codex${extra}
+${env}exec ${quote(process.execPath)} ${quote(acpFixture)} ${client}${extra}
 `, { mode: 0o755 });
   }
-  const env = { ...process.env, PATH: `${tools}${delimiter}${hostPath}`, TP_CODEX: join(tools, "codex"), TP_CODEX_ACP: join(tools, "acp-complete") };
+  writeFileSync(join(tools, "acp-crash"), "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  const env = {
+    ...process.env, PATH: `${tools}${delimiter}${hostPath}`, TP_CODEX: join(tools, "codex"), TP_CODEX_ACP: join(tools, "acp-complete"),
+    TP_CLAUDE: join(tools, "codex"), TP_CLAUDE_ACP: join(tools, "acp-claude"), TP_ANTIGRAVITY: join(tools, "agy"),
+  };
   for (const key of ["TP_TERN", "TERN_DAEMON_SOCKET", "TERN_CONFIG_DIR", "TERN_PANE", "TERN_WINDOW_KEY", "TP_FAULT_POINT"]) delete env[key];
   const runners = new Set();
   context.after(async () => {
@@ -84,7 +90,17 @@ ${env}exec ${quote(process.execPath)} ${quote(acpFixture)} codex${extra}
     return existsSync(runs) ? readdirSync(runs).sort() : [];
   };
   const threadFiles = (slug) => readdirSync(join(root, slug, "threads")).filter((name) => name.endsWith(".json")).sort();
-  return { temp, root, env, tp, json, fail, exec, background, repo, runDirs, threadFiles, sandboxLog, tools };
+  // A fixture adapter for `client` with extra fixture environment (Safehouse passes the Worker no
+  // other variables). Returns the CLI environment that selects it for new launches.
+  const adapter = (client, extra = {}) => {
+    const name = `acp-${client}-${Object.keys(extra).join("-").toLowerCase()}`;
+    writeFileSync(join(tools, name), `#!/bin/sh
+export TP_FIXTURE_CLI=${quote(join(base, "bin", "tp"))}
+${Object.entries(extra).map(([key, value]) => `export ${key}=${quote(value)}\n`).join("")}exec ${quote(process.execPath)} ${quote(acpFixture)} ${client} --auto-complete
+`, { mode: 0o755 });
+    return { [client === "antigravity" ? "TP_ANTIGRAVITY" : `TP_${client.toUpperCase()}_ACP`]: join(tools, name) };
+  };
+  return { temp, root, env, tp, json, fail, exec, background, repo, runDirs, threadFiles, sandboxLog, tools, adapter };
 }
 
 export async function eventually(check, timeout = 15_000) {

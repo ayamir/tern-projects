@@ -22,7 +22,12 @@ const orchestrator = "gemini-pro-orchestrator";
 if (antigravity) models.push([orchestrator, "Orchestrator"]);
 const customModel = process.env.ANTHROPIC_CUSTOM_MODEL_OPTION;
 if (profile === "claude" && customModel) models.push([customModel, customModel]);
+const thinkingId = antigravity ? "thought_level" : profile === "claude" ? "effort" : "reasoning_effort";
 let sessionId, promptId, pending, detail, capabilities, counter = 0, mode = initialMode, model = "fixture-model", effort = "default";
+// Like a real adapter, a loaded session comes back with the configuration it was saved with.
+// TP_FIXTURE_RESUME_DRIFT loses it; TP_FIXTURE_RESUME_OTHER answers a load with another session.
+let sessions;
+const saveSession = () => sessions && writeFileSync(sessions, JSON.stringify({ ...JSON.parse(existsSync(sessions) ? readFileSync(sessions, "utf8") : "{}"), [sessionId]: { mode, model, effort } }));
 
 const emit = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 const reply = (id, result) => emit({ id, result });
@@ -35,7 +40,7 @@ const select = (id, name, currentValue, options) => ({
 const configOptions = () => [
   select("mode", "Mode", mode, modes),
   select("model", "Model", model, models),
-  ...(model === orchestrator ? [] : [select(antigravity ? "thought_level" : "effort", "Effort", effort, [["default", "Default"], ["high", "High"]])]),
+  ...(model === orchestrator ? [] : [select(thinkingId, "Effort", effort, [["default", "Default"], ["high", "High"]])]),
 ];
 
 function complete(stopReason = "end_turn") {
@@ -93,6 +98,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       state = mkdtempSync(join(threadDir ?? process.cwd(), "fixture-acp-"));
       if (threadDir) writeFileSync(join(threadDir, "fixture-transcript"), state);
     }
+    sessions = join(params.additionalDirectories?.[0] ?? (sandboxed ? process.cwd() : state), "fixture-sessions.json");
+    const saved = params.sessionId && !process.env.TP_FIXTURE_RESUME_DRIFT && existsSync(sessions)
+      ? JSON.parse(readFileSync(sessions, "utf8"))[params.sessionId] : undefined;
+    if (saved) ({ mode, model, effort } = saved);
     const { additionalDirectories, native } = sandboxed ? {} : JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
     if (additionalDirectories) assert.deepEqual(params.additionalDirectories, additionalDirectories);
     if (native) assert.ok(process.env.PATH.split(delimiter).includes(join(homedir(), ".local", "bin")));
@@ -119,9 +128,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     for (const { configId, value } of antigravity ? [] : params.configOptions ?? []) {
       if (configId === "mode" && modes.some(([option]) => option === value)) mode = value;
       if (configId === "model" && models.some(([option]) => option === value)) model = value;
-      if (configId === "effort" && value === "high") effort = value;
+      if (configId === thinkingId && value === "high") effort = value;
     }
-    sessionId = params.sessionId ?? randomUUID();
+    sessionId = params.sessionId && !process.env.TP_FIXTURE_RESUME_OTHER ? params.sessionId : randomUUID();
+    saveSession();
     if (params.sessionId) chunk("Replayed fixture history");
     reply(id, { sessionId, configOptions: configOptions() });
   } else if (method === "session/prompt") {
@@ -139,6 +149,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     assert.equal(promptId, undefined);
     promptId = id;
     appendFileSync(join(state, "prompts.jsonl"), `${JSON.stringify(text)}\n`);
+    const attachments = params.prompt.filter(({ type }) => type !== "text");
+    if (attachments.length) appendFileSync(join(state, "attachments.jsonl"), `${JSON.stringify(attachments.map(({ type, mimeType }) => ({ type, mimeType })))}\n`);
     const brief = /^Read ("(?:[^"\\]|\\.)+") and (perform|continue) the task/.exec(text);
     if (brief) detail = dirname(JSON.parse(brief[1]));
     if (brief?.[2] === "perform" && autoComplete) {
@@ -182,6 +194,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (params.configId === "model") model = params.value;
     else if (params.configId === "thought_level") effort = params.value;
     else mode = params.modeId ?? params.value;
+    saveSession();
     reply(id, { configOptions: configOptions() });
   } else if (method === "session/cancel" && promptId !== undefined) {
     if (pending) emit({ method: "$/cancel_request", params: { requestId: pending.id } });
