@@ -14,7 +14,8 @@ import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-
 import { cancelTurn } from "./interactions.mjs";
 import { dirIdentity } from "./working-copy.mjs";
 
-const runner = join(REPO, "bin", "acp-agent.mjs");
+// TP_RUNNER: test hook for a stand-in that holds the launch's agent lock and start marker like the runner.
+const runner = () => process.env.TP_RUNNER || join(REPO, "bin", "acp-agent.mjs");
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export const runPath = (project, id, ...parts) => project.path(".state", "runs", id, ...parts);
 export const owns = (launch) => launch?.ui === "run";
@@ -60,7 +61,7 @@ export function ensure(project, launch, timeout = 10_000) {
       for (const key of ["TP_FAULT_POINT", "TERN_PANE", "TERN_WINDOW_KEY"]) delete env[key];
       // The runner verifies it starts in the recorded working directory.
       const { cwd } = readJson(config);
-      spawn(process.execPath, [runner, config, `tp-launch-${launch.id}`], { cwd, env, detached: true, stdio: ["ignore", log, log] }).unref();
+      spawn(process.execPath, [runner(), config, `tp-launch-${launch.id}`], { cwd, env, detached: true, stdio: ["ignore", log, log] }).unref();
     } finally { closeSync(log); }
   }
   for (const deadline = Date.now() + timeout; existsSync(config) && !readText(started) && !closed() && Date.now() < deadline;) pause(50);

@@ -124,6 +124,12 @@ export function setEnabled(root, id, enabled) {
   });
 }
 
+// Display operations belong to frontends: one the selected frontend lacks is refused with what it offers.
+export function requireOperation({ id, adapter }, operation) {
+  const { operations } = adapters.get(adapter);
+  if (!operations.includes(operation)) throw new Error(`frontend ${id} does not support ${operation}; it supports ${operations.join(", ")}`);
+}
+
 // The frontend for opening or dispatching. An explicit ID must be usable now, so an unusable
 // one fails before anything is launched. Otherwise the root's preference is used; when it is
 // unusable and `fallback` allows, an available CLI frontend is chosen and the reason reported.

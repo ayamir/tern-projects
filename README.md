@@ -172,7 +172,7 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 ## 线程工作流
 
 - **派工简报**　`brief.md` 将任务正文放在最前面，附工作目录、报告、交付目录、临时目录和进度命令。通用规则和项目记忆提供文件引用，线程按任务查阅。
-- **输入和审批**　在 Tern 的审批弹窗中查看详情并选择允许或拒绝。点 **Stop** 中断当前轮。TP 排队的任务简报和后续消息会在会话空闲时通过 Tern 输入框提交。Tern `0.9.41` 中需要补充信息时可在对话里直接问答，结构化问答表单有待 Tern 支持。
+- **输入和审批**　在 Tern 的审批弹窗中查看详情并选择允许或拒绝。点 **Stop** 中断当前轮。TP 排队的任务简报和后续消息由执行进程直接交给 Agent，Tern 视图同步显示。Tern `0.9.41` 中需要补充信息时可在对话里直接问答，结构化问答表单有待 Tern 支持。
 - **工作副本**　`--base REF` 选起始提交。`--kind checkout` 明确使用共享 checkout。省略 `--repo` 会使用该线程的临时目录作为工作目录。创建 worktree 和 launch 都先落盘。重试相同的 `--request-id` 会找到原线程，同一个 ID 的输入须一致。
 - **查看和交付**　在项目目录运行 `tp context`，可查看任务、记忆、线程、Next 和 Inbox。从其他目录运行 `tp context <slug>`。`tp board --json` 提供同一份只读数据。报告同步到 `threads/<id>.md`。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
 - **后台和 PR**　`tp open` 启动一份常驻 ticker。即使 Tern 窗口关闭或没有任何前端在线，ticker 仍会按运行记录和回执同步报告、轮询 PR、转发 PR 跟进、发送完工提醒、处理 Inbox 和例行任务，只在查看 Tern 启动的会话时才询问 Tern。已批准的例行命令在项目锁外执行，可以回调本项目的 `tp`。命令已发出但结果未及记账时，Inbox 显示一次 `uncertain` 待核对，`tp routine list` 的 `pending` 也会列出，即使该例行任务随后被停用或删除。“不会自动重跑”指同一次领取（同一计划时点）的命令不会再执行；下一个计划时点照常运行。命令留下的后台子进程不会阻挡后续计划。自有 PR 根据 head 分支及仓库校验。被审 PR 通过 `--reviews URL` 或报告首段的 `Reviewed-PR:` 独立跟踪。`tp ticker tick <slug>` 可强制执行一轮。
@@ -195,7 +195,15 @@ tp thread recheck chipos-fullstack t-0001 --ref BUMP_COMMIT
 
 Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协调者确认后显式结案。
 
-关闭 Tern 窗口时会话继续运行。Tern 意外退出后，重新打开 Tern 并运行 `tp recover <slug>`，例如 `bin/tp recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。
+关闭 Tern 窗格、关闭窗口或退出 Tern 都只断开视图，协调员和 Worker 继续运行（见下文「Tern 前端：附着视图」）。执行进程本身意外退出后运行 `tp recover <slug>`，例如 `bin/tp recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。旧版由 Tern 窗格直接承载的启动仍按原方式恢复。
+
+### Tern 前端：附着视图
+
+协调员和 Worker 一律由独立执行进程承载（运行记录在 `.state/runs/<launchId>/`）。选择 Tern 前端时（`--frontend tern` 或根级偏好），`tp open`、`tp thread start` 和 `tp thread restart` 在启动确认后为它打开一个 Tern 原生聊天视图。视图窗格运行 `bin/acp-attach.mjs`：重放并跟随该启动的会话记录，把原生输入排入同一消息队列（进行中的轮次可插话时插话，结束时回复该输入），原生审批与 CLI 审批竞争同一个决定，Stop 只中断当前轮次。一个请求在别处被决定后，视图会撤回它；迟到的原生答复不会送达 Agent。视图里取消或关掉请求只影响该视图，请求仍等待其他连接作答。视图里切换模型或模式会被拒绝，改用 `tp`。
+
+关闭窗格或退出 Tern 只结束视图。之后用 `tp thread attach <slug> <id> --frontend cli` 或 `tp board` 观察，用 `tp interaction answer` 审批，用 `tp thread prompt` 追问。再次打开 Tern 后运行 `tp thread attach <slug> <id> --frontend tern`：为同一个 `launchId` 打开新视图（已有视图则复用），补上期间的状态和输出，不派新 Worker。视图位置记在 `.state/views/tern/<launchId>/`，可随时重建。
+
+焦点、标签页和画中画只属于 Tern 前端：`tp thread focus <slug> <id> [--frontend ID]` 聚焦该启动的 Tern 视图，CLI 前端明确报错并列出它支持的操作。结案或暂挂线程时，TP 关闭它的视图及该标签页内的分屏和画中画；Tern 未运行时跳过。`tp dashboard install` 安装到所登记 Tern 前端（或该项目 `.state/tern.json`）指定的 `TERN_CONFIG_DIR` 和 socket。
 
 ### 无 Tern 时用 CLI 派工
 
@@ -232,5 +240,5 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 ## 验证
 
 - `mise exec -- npm test` 检查项目文件与 CLI 入口。
-- `mise exec -- npm run test:tern` 用隔离的 Tern daemon、Tern 内置 Agent 界面、ACP 模拟器和临时 Git 仓库验证输入、审批、中断、派工、恢复、PR 跟进和结案。
+- `mise exec -- npm run test:tern` 用隔离的 Tern daemon（独立 `TERN_CONFIG_DIR`、socket 与数据根）、Tern 内置 Agent 界面和 ACP 模拟器验证：工作中和待审批时关闭窗格并退出 Tern 后 Worker 不中止，CLI 观察、追问并审批；重新附着后视图补齐输出且 `launchId` 不变；原生审批与 CLI 竞争只生效一次，迟到原生答复被丢弃；结案关闭视图及其分屏和画中画。设 `TP_REAL_TERN_EVIDENCE=<file>` 记录各步启动 ID、审批结果与最终报告。旧版由 Tern 窗格承载启动的整体流程测试已随 #7 跳过。
 - 本机 Claude Code 与 Codex 的 ACP 会话均已通过初始化验证。

@@ -155,12 +155,12 @@ export function writeBrief(project, thread, restart = false, grant = resolveGran
 
 const pendingGrant = (desired, changes) => (changes.length ? { fingerprint: desired.fingerprint, changes, at: now() } : undefined);
 
-// `executor` "run" records an independent launch intent that settle() starts outside the
-// lock; "tern" dispatches a Tern pane as before.
-function startPane(project, thread, { program, agentSettings, resume, previous, restart = false, executor = "tern" }) {
+// Records an independent launch intent that settle() starts outside the lock. Frontends attach
+// their own views afterwards.
+function startPane(project, thread, { program, agentSettings, resume, previous, restart = false }) {
   const desired = resolveGrant(project, thread, agentSettings.agent);
   const record = (launch) => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
-  if (executor !== "run" && !restart && thread.launch) {
+  if (!restart && thread.launch && !runs.owns(thread.launch)) {
     // Confirming an earlier Tern launch keeps the brief and grant it started with; changes wait for a
     // restart. An unconfirmed independent launch keeps its recorded intent through settle().
     const grant = launchGrant(project, thread.launch);
@@ -170,12 +170,8 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
   const grant = desired;
   const brief = writeBrief(project, thread, restart, grant);
   const { agent, ...options } = agentSettings;
-  const dispatch = executor === "run"
-    ? (launchOptions) => runs.dispatch(project, record, {
-      ...launchOptions, binding: { thread: thread.id, request_id: thread.request_id ?? "", fingerprint: thread.fingerprint ?? "" },
-    })
-    : (launchOptions) => tern.dispatch(project, null, record, launchOptions);
-  dispatch({
+  runs.dispatch(project, record, {
+    binding: { thread: thread.id, request_id: thread.request_id ?? "", fingerprint: thread.fingerprint ?? "" },
     ...options,
     title: thread.id, sandbox: "safehouse",
     docker: thread.docker === true,
@@ -186,7 +182,7 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
     recheckCommit: thread.recheck?.commit,
     additionalDirectories: [thread.thread_dir, scratchPath(project, thread.id)].filter((directory) => directory !== thread.cwd),
   });
-  return save(project, thread, { ...(executor !== "run" && { status: "open" }), error: "", grant, pending_grant: undefined });
+  return save(project, thread, { error: "", grant, pending_grant: undefined });
 }
 
 export function settle(project, thread) {
@@ -270,7 +266,7 @@ export function start(project, options) {
       writeAtomic(file(project, id, "task.md"), `${task}\n`, true);
       thread = save(project, thread);
     }
-    try { return startPane(project, prepare(project, thread), { program, agentSettings, executor: options.executor }); }
+    try { return startPane(project, prepare(project, thread), { program, agentSettings }); }
     catch (error) {
       save(project, load(project, thread.id), { status: "failed", error: error.message });
       throw new Error(`${thread.id}: ${error.message}`, { cause: error });
@@ -320,12 +316,11 @@ function reopenPane(project, thread, status, fresh, newRound = false) {
     safehouseExecutable();
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
-    if (status.block || (runs.owns(thread.launch) && !status.ended)) launches.close(project, thread.launch);
+    if (status.block || runs.owns(thread.launch)) launches.close(project, thread.launch);
     launching = true;
     return startPane(project, prepare(project, thread), {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
       previous: fresh || newRound ? undefined : thread.launch,
-      executor: thread.launch ? (runs.owns(thread.launch) ? "run" : "tern") : launches.defaultExecutor(project.root),
     });
   } catch (error) {
     if (newRound || launching) {

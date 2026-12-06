@@ -1,12 +1,12 @@
 // #9: project registrations and thread requests decide Worker grants through one resolver.
 // Namespace imports keep each case reporting its own gap on a baseline without these exports.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.mjs";
 import { Project, create, set } from "../orchestrator/project.mjs";
 import * as permissions from "../orchestrator/worker-permissions.mjs";
@@ -386,47 +386,27 @@ test("#9-4 roles are recorded apart from the client profile and old threads keep
   assert.equal(threadRole({ role: "researcher", profile: "codex" }), "researcher");
 });
 
-// A Tern stand-in that records panes in a JSON file, enough for start, restart and close.
-function fakeTern(root) {
-  const state = join(root, "tern-state.json");
-  writeJson(state, { panes: [], sessions: [] });
-  const program = join(root, "tern");
-  writeFileSync(program, `#!${process.execPath}
-const fs = require("node:fs");
-const file = ${JSON.stringify(state)};
-const view = JSON.parse(fs.readFileSync(file, "utf8"));
-const [command, ...args] = process.argv.slice(2);
-if (command === "inspect") process.stdout.write(JSON.stringify(view));
-else if (command === "new") {
-  const block = view.panes.length + 1;
-  view.panes.push({ pane: block, args });
-  view.sessions = [{ name: args[1], tabs: [{ id: 1, blocks: view.panes.map(({ pane }) => ({ id: pane })) }] }];
-  fs.writeFileSync(file, JSON.stringify(view));
-  process.stdout.write(JSON.stringify({ block, tab: 1 }));
-} else if (command === "close") {
-  view.panes.find(({ pane }) => pane === Number(args[0])).exited = 0;
-  fs.writeFileSync(file, JSON.stringify(view));
-}
-`, { mode: 0o755 });
-  return program;
+// Launches are independent runs; a stand-in runner holds each one's lock while the test sets its state.
+function standIn(t) {
+  const saved = { TP_RUNNER: process.env.TP_RUNNER, TP_CLAUDE: process.env.TP_CLAUDE };
+  t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
+  process.env.TP_RUNNER = fileURLToPath(new URL("fixtures/stand-in-runner.mjs", import.meta.url));
+  process.env.TP_CLAUDE = "true";
 }
 
 test("#9-4 restart applies binding changes only when idle and shows the pending grant while busy", { skip: !darwinSafehouse }, (t) => {
   const { alpha, repos } = twoProjects(t);
-  const saved = { TP_TERN: process.env.TP_TERN, TP_CLAUDE: process.env.TP_CLAUDE };
-  t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
-  process.env.TP_TERN = fakeTern(alpha.root);
-  process.env.TP_CLAUDE = "true";
+  standIn(t);
 
   let thread = threads.start(alpha, { title: "IDE check", task: "Check the IDE.", repo: repos.editor, kind: "checkout", profile: "claude", role: "reviewer" });
   assert.equal(thread.role, "reviewer");
   assert.equal(threadRole(thread), "reviewer");
-  const launchFile = (launch) => alpha.path(".state", "panes", launch.id, "launch.json");
+  const launchFile = (launch) => alpha.path(".state", "runs", launch.id, "launch.json");
   // The agent took its queued prompt and reports this state.
   const runtime = (launch, state) => {
-    const queue = alpha.path(".state", "panes", launch.id, "queue");
+    const queue = alpha.path(".state", "runs", launch.id, "queue");
     for (const name of readdirSync(queue)) rmSync(join(queue, name));
-    writeJson(alpha.path(".state", "panes", launch.id, "runtime.json"), state);
+    writeJson(alpha.path(".state", "runs", launch.id, "runtime.json"), state);
   };
   const first = thread.launch;
   assert.deepEqual(readJson(launchFile(first)).grant, thread.grant);
@@ -459,13 +439,10 @@ test("#9-4 restart applies binding changes only when idle and shows the pending 
 
 test("#9-4 S1 confirming an unconfirmed launch keeps the grant and brief it started with", { skip: !darwinSafehouse }, (t) => {
   const { alpha, repos } = twoProjects(t);
-  const saved = { TP_TERN: process.env.TP_TERN, TP_CLAUDE: process.env.TP_CLAUDE };
-  t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
-  process.env.TP_TERN = fakeTern(alpha.root);
-  process.env.TP_CLAUDE = "true";
+  standIn(t);
   const request = { title: "IDE check", task: "Check the IDE.", repo: repos.editor, kind: "checkout", profile: "claude" };
   let thread = threads.start(alpha, request);
-  const launch = readJson(alpha.path(".state", "panes", thread.launch.id, "launch.json"));
+  const launch = readJson(alpha.path(".state", "runs", thread.launch.id, "launch.json"));
   const brief = join(thread.thread_dir, "brief.md");
   const text = readFileSync(brief, "utf8");
   threads.save(alpha, thread, { launch: { ...thread.launch, confirmed: false } });
@@ -476,18 +453,15 @@ test("#9-4 S1 confirming an unconfirmed launch keeps the grant and brief it star
   assert.equal(thread.launch.confirmed, true);
   assert.deepEqual(thread.grant, launch.grant);
   assert.equal(readFileSync(brief, "utf8"), text);
-  assert.deepEqual(thread.pending_grant.changes, ["browser off -> 4"]);
+  assert.deepEqual(threads.grantStatus(alpha, thread).changes, ["browser off -> 4"]);
 });
 
 test("#10-3 --revoke rebuilds a busy IDE launch on Gateway B only after the old launch has exited", { skip: !darwinSafehouse }, async (t) => {
   const { alpha, repos } = twoProjects(t);
-  const saved = { TP_TERN: process.env.TP_TERN, TP_CLAUDE: process.env.TP_CLAUDE };
-  t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
-  process.env.TP_TERN = fakeTern(alpha.root);
-  process.env.TP_CLAUDE = "true";
+  standIn(t);
   writeFileSync(join(repos.editor, ".nvmrc"), "24.18.0\n");
-  const pane = (launch, ...parts) => alpha.path(".state", "panes", launch.id, ...parts);
-  const panes = () => readJson(join(alpha.root, "tern-state.json")).panes;
+  const pane = (launch, ...parts) => alpha.path(".state", "runs", launch.id, ...parts);
+  const launches = () => readdirSync(alpha.path(".state", "runs"));
 
   let thread = threads.start(alpha, { title: "IDE check", task: "Check the IDE.", repo: repos.editor, kind: "checkout", profile: "claude" });
   const first = thread.launch;
@@ -500,41 +474,25 @@ test("#10-3 --revoke rebuilds a busy IDE launch on Gateway B only after the old 
   writeJson(pane(first, "runtime.json"), { state: "working", turn: "turn-1", steering: false });
   const change = `resource ide-check/gateway gateway:${repos.service} -> gateway:${moved}`;
 
-  // Stand-in agent: holds the launch's .agent.lock for its life, like bin/acp-agent.mjs, and on
-  // shutdown records its end and exits only when told to obey.
-  const agent = async (obey) => {
-    const child = spawn("/usr/bin/perl", ["-e", `
-      use Fcntl qw(:flock); $| = 1;
-      open(my $lock, ">>", $ARGV[0]) or die; flock($lock, LOCK_EX) or die; print "locked\\n";
-      until ($ARGV[3] && -e $ARGV[1]) { select(undef, undef, undef, 0.02) }
-      open(my $state, ">", $ARGV[2]) or die; print $state '{"state":"exited","ended":true}'; close($state);
-    `, pane(first, ".agent.lock"), pane(first, "shutdown.json"), pane(first, "runtime.json"), obey ? "1" : ""], { stdio: ["ignore", "pipe", "inherit"] });
-    t.after(() => child.kill());
-    await once(child.stdout, "data");
-    return child;
-  };
-
-  // The agent does not stop: nothing is released or rebuilt and A stays the effective grant.
-  const stuck = await agent(false);
+  // The runner does not stop: nothing is released or rebuilt and A stays the effective grant.
+  writeFileSync(pane(first, "stuck"), "");
   assert.throws(() => threads.restart(alpha, thread.id, false, { revoke: true }), /stop could not be confirmed/);
   thread = threads.load(alpha, thread.id);
   assert.equal(thread.launch.id, first.id);
   assert.deepEqual(thread.pending_grant.changes, [change]);
   assert.equal(threads.grantStatus(alpha, thread).effective.resources[0].path, repos.service);
-  assert.equal(panes().length, 1);
-  assert.equal(panes()[0].exited, undefined);
-  stuck.kill();
-  await once(stuck, "exit");
+  assert.deepEqual(launches(), [first.id]);
+  assert.equal(threads.load(alpha, thread.id).launch.id, first.id);
 
-  // The agent exits on shutdown: one new launch bound to B replaces it.
+  // The runner exits on shutdown: one new launch bound to B replaces it.
   rmSync(pane(first, "shutdown.json"));
+  rmSync(pane(first, "stuck"));
   writeJson(pane(first, "runtime.json"), { state: "working", turn: "turn-1", steering: false });
-  const exited = once(await agent(true), "exit");
   thread = threads.restart(alpha, thread.id, false, { revoke: true });
-  await exited;
   assert.notEqual(thread.launch.id, first.id);
   assert.equal(thread.pending_grant, undefined);
-  assert.deepEqual(panes().map(({ exited }) => exited), [0, undefined]);
+  assert.equal(readJson(pane(first, "runtime.json")).ended, true);
+  assert.deepEqual(launches().sort(), [first.id, thread.launch.id].sort());
   const launch = readJson(pane(thread.launch, "launch.json"));
   assert.equal(launch.grant.resources[0].path, moved);
   const selected = execFileSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf8" }).trim();

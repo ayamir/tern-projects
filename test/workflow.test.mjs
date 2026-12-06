@@ -634,7 +634,10 @@ exec /bin/cat ${quote(antigravity)}
   assert.equal(existsSync(magpieCalled), false);
 });
 
-test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and resolution", { skip: !useTern, timeout: 120_000 }, async (context) => {
+// Since #7 Tern no longer owns launches: closing its pane or restarting its daemon leaves the
+// Worker running, which this flow asserts the opposite of. test/real-tern-attach.test.mjs covers
+// Tern with independent launches; worktree, PR, recovery and resolution flows run without Tern.
+test("real Tern: native ACP dispatch, worktrees, recovery, PR follow-up and resolution", { skip: useTern ? "Tern-owned launches were replaced by attached views in #7" : true, timeout: 120_000 }, async (context) => {
   const temp = realpathSync(mkdtempSync("/tmp/tp-flow-"));
   const root = join(temp, "projects"), socket = join(temp, "sock"), config = join(temp, "config");
   const codex = join(temp, "codex-fixture"), gh = join(temp, "gh"), ghState = join(temp, "gh.json");
