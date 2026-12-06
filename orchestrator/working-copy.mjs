@@ -1,8 +1,8 @@
 // The Git backend owns the linked worktree before an agent is started in it.
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
-import { closeSync, constants, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
-import { sh } from "./lib.mjs";
+import { closeSync, constants, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { git, host, sh } from "./lib.mjs";
 import { sameCreatedIdentity } from "./git-disposal.cjs";
 
 export const commitOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -226,4 +226,38 @@ export function unlockCreation(h, w) {
   if (w.adoption) return;
   const r = h.shell(`if [ "$(cat ${q(join(w.identity.git_dir, "locked"))} 2>/dev/null)" = ${q(lockReason(w))} ]; then git worktree unlock -- ${q(w.path)}; fi`, w.path, undefined, 5000);
   if (!r.ok) throw new Error(`could not release worktree creation lock at ${w.path}: ${r.out}`);
+}
+
+export const dirIdentity = (path) => {
+  const stat = statSync(path, { bigint: true });
+  if (!stat.isDirectory()) throw new Error(`${path} is not a directory`);
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+};
+
+export function verifyLaunch(config) {
+  if (realpathSync(process.cwd()) !== config.cwd || dirIdentity(config.cwd) !== config.identity) {
+    throw new Error("Agent started in an unexpected working directory");
+  }
+  if (config.workingCopy) {
+    verify(host, config.workingCopy);
+    if (!config.recheckCommit) {
+      const branch = host.shell("git symbolic-ref --quiet HEAD", config.cwd, undefined, 5000);
+      if (branch.code === 1 && config.resume) {
+        git(config.cwd, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}");
+      } else if (!branch.ok || branch.stdout.trimEnd() !== `refs/heads/${config.workingCopy.branch}`) {
+        throw new Error("worktree branch changed");
+      }
+    }
+  }
+  if (config.recheckCommit && gitBaseline(host, config.cwd, "HEAD") !== config.recheckCommit) {
+    throw new Error(`working directory is no longer at recheck commit ${config.recheckCommit}`);
+  }
+  if (config.brief && (!lstatSync(config.brief).isFile() || realpathSync(config.brief) !== config.brief)) {
+    throw new Error("thread brief is missing or replaced");
+  }
+  for (const directory of config.additionalDirectories ?? []) {
+    if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() || realpathSync(directory) !== directory) {
+      throw new Error(`Agent directory is missing or replaced: ${directory}`);
+    }
+  }
 }

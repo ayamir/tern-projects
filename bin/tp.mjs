@@ -15,6 +15,7 @@ import * as ticker from "../orchestrator/ticker.mjs";
 import * as inbox from "../orchestrator/inbox.mjs";
 import * as routines from "../orchestrator/routines.mjs";
 import * as dashboard from "../orchestrator/dashboard.mjs";
+import * as frontends from "../orchestrator/frontends.mjs";
 import * as activity from "../orchestrator/activity.mjs";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.mjs";
 
@@ -24,7 +25,7 @@ const options = {
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
   github: text, ref: text, docker: flag, lark: flag, browser: flag,
   reviews: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
-  add: text, line: text, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
+  add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
 };
 const help = `TP (Tern Project)
 
@@ -65,6 +66,9 @@ tp inbox list|done <slug> [id ... | --all]
 tp routine list|approve <slug> [name]
 tp ticker start|status|stop|run
 tp ticker tick <slug>
+tp frontend list [--json]
+tp frontend add <id> --adapter cli|tern [--update]
+tp frontend enable|disable <id>
 tp doctor [slug] [--profile NAME]
 
 Run tp context from a project directory to omit the slug.
@@ -72,6 +76,10 @@ Use --root PATH to select a TP root. Use --task-file - or --text-file -
 to pass multiline text on standard input. Thread prompt and next --line steer
 active turns and start a turn in idle panes. Approvals appear in the Tern block.`;
 
+const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }) =>
+  `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
+// Each adapter's availability probe; the CLI adapter is always available.
+const probes = { tern: tern.unavailable };
 const nice = (value) => console.log(JSON.stringify(value, null, 2));
 const requireOne = (value, name) => {
   if (!value) throw new Error(`${name} is required`);
@@ -123,7 +131,9 @@ function threadCommand(project, action, id, args) {
       threads.prompt(project, id, message(args), args["request-id"], { steer: true });
       console.log(`${id} follow-up submitted`);
       break;
-    case "focus": console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;
+    case "focus":
+      frontends.requireActive(project.root, "tern");
+      console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;
     case "stop":
       project.lock(() => tern.interrupt(project, threads.load(project, id).launch));
       console.log(`${id} interrupt requested`);
@@ -225,7 +235,20 @@ async function main() {
     const created = create(root, requireOne(rest[0], "project slug"), {
       name: args.name, goal: args.goal, repos: args.repo, coordinatorProfile: args["coordinator-profile"], threadProfile: args["thread-profile"],
     });
+    tern.rememberConnection(created);
     console.log(realpathSync(created.dir));
+    return;
+  }
+  if (command === "frontend") {
+    const [action, id] = rest;
+    if (action === "list" && rest.length === 1) {
+      const entries = frontends.list(root, probes);
+      if (args.json) nice(entries);
+      else for (const entry of entries) console.log(frontendLine(entry));
+    } else if (action === "add" && rest.length === 2) {
+      nice(frontends.register(root, id, requireOne(args.adapter, "--adapter"), { replace: args.update }));
+    } else if (["enable", "disable"].includes(action) && rest.length === 2) nice(frontends.setEnabled(root, id, action === "enable"));
+    else throw new Error("use tp frontend list, add <id> --adapter ADAPTER, enable <id> or disable <id>");
     return;
   }
   if (command === "list") {
@@ -279,20 +302,37 @@ async function main() {
     const project = rest[0] ? openProject(rest[0]) : undefined;
     const { settings, profiles } = project ? project.read() : readProfiles(root);
     const names = args.profile !== undefined ? [args.profile] : settings ? [settings.coordinator_profile, settings.thread_profile] : ["codex"];
-    for (const program of [process.env.TP_TERN || "tern", "git", "perl", "rsync", "gh"]) {
-      console.log(`${program} · ${executable(program)}`);
-    }
-    console.log(`worker sandbox · ${safehouseExecutable()}`);
+    // Core and Worker problems fail the check; an unavailable frontend only reports its reason.
+    const check = (label, find) => {
+      try { console.log(`${label} · ${find()}`); }
+      catch (error) {
+        console.log(`${label} · missing · ${error.message}`);
+        process.exitCode = 1;
+      }
+    };
+    console.log("## Core");
+    for (const program of ["git", "perl", "rsync", "gh"]) check(program, () => executable(program));
+    console.log("\n## Worker");
+    check("worker sandbox", safehouseExecutable);
     for (const name of new Set(names)) {
-      const { agent, mode } = namedProfile(profiles, name);
-      const program = agentExecutable(agent);
-      agentAdapter(agent, program, mode);
-      console.log(`${name} · ${program}`);
+      check(name, () => {
+        const { agent, mode } = namedProfile(profiles, name);
+        const program = agentExecutable(agent);
+        agentAdapter(agent, program, mode);
+        return program;
+      });
     }
-    const version = sh([process.env.TP_TERN || "tern", "--version"]);
-    if (!version.ok) throw new Error(version.out);
-    console.log(version.stdout.trim());
-    if (project) console.log(`${tern.inspect(project).panes.length} Tern panes visible`);
+    console.log("\n## Frontends");
+    const observed = frontends.active(root, "tern")?.id;
+    for (const entry of frontends.list(root, probes)) {
+      console.log(frontendLine(entry));
+      if (entry.id !== observed || !entry.available) continue;
+      console.log(sh([process.env.TP_TERN || "tern", "--version"]).stdout.trim());
+      if (project) {
+        try { console.log(`${tern.inspect(project).panes.length} Tern panes visible`); }
+        catch (error) { console.log(`Tern panes unavailable · ${error.message}`); }
+      }
+    }
     return;
   }
   if (command === "report") {

@@ -1,52 +1,63 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, readdirSync, renameSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { agentAdapter, agentNames, agentProfile, executable } from "./config.mjs";
-import { REPO, TP_LAUNCHER, git, host, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
+import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
 import { LifecycleBusy, withLifecycleLock } from "./lifecycle-lock.mjs";
-import * as gitCopy from "./working-copy.mjs";
+import { dirIdentity } from "./working-copy.mjs";
+import * as frontends from "./frontends.mjs";
 
 const runner = join(REPO, "bin", "acp-agent.mjs");
 const promptFiles = (dir) => readdirSync(dir).filter((file) => /^[a-f0-9]{64}\.json$/.test(file));
 const bootstrapFile = `${sha256("launch")}.json`;
 
 export const panePath = (project, id, ...parts) => project.path(".state", "panes", id, ...parts);
-export const dirIdentity = (path) => {
-  const stat = statSync(path, { bigint: true });
-  if (!stat.isDirectory()) throw new Error(`${path} is not a directory`);
-  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-};
+// Directory identity and launch checks belong to the working-copy module; re-exported for older importers.
+export { dirIdentity, verifyLaunch } from "./working-copy.mjs";
 
-export function verifyLaunch(config) {
-  if (realpathSync(process.cwd()) !== config.cwd || dirIdentity(config.cwd) !== config.identity) {
-    throw new Error("Tern started in an unexpected working directory");
-  }
-  if (config.workingCopy) {
-    gitCopy.verify(host, config.workingCopy);
-    if (!config.recheckCommit) {
-      const branch = host.shell("git symbolic-ref --quiet HEAD", config.cwd, undefined, 5000);
-      if (branch.code === 1 && config.resume) {
-        git(config.cwd, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}");
-      } else if (!branch.ok || branch.stdout.trimEnd() !== `refs/heads/${config.workingCopy.branch}`) {
-        throw new Error("worktree branch changed");
-      }
-    }
-  }
-  if (config.recheckCommit && gitCopy.gitBaseline(host, config.cwd, "HEAD") !== config.recheckCommit) {
-    throw new Error(`working directory is no longer at recheck commit ${config.recheckCommit}`);
-  }
-  if (config.brief && (!lstatSync(config.brief).isFile() || realpathSync(config.brief) !== config.brief)) {
-    throw new Error("thread brief is missing or replaced");
-  }
-  for (const directory of config.additionalDirectories ?? []) {
-    if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() || realpathSync(directory) !== directory) {
-      throw new Error(`Agent directory is missing or replaced: ${directory}`);
-    }
+const connectionFile = (project) => project.path(".state", "tern.json");
+
+// Tern endpoint, per field in this fixed order: the project's own Tern record (.state/tern.json),
+// legacy project.json fields, then the active Tern frontend's registered connection. Without
+// any of them Tern uses its default endpoint.
+export function connection(project) {
+  const own = readJson(connectionFile(project)) ?? {}, legacy = project.state();
+  const frontend = frontends.active(project.root, "tern")?.settings ?? {};
+  return {
+    socket: own.socket || legacy.socket || frontend.socket || "",
+    configDir: own.tern_config || legacy.tern_config || frontend.config_dir || "",
+  };
+}
+
+// Pins the Tern endpoint a project was created from, as legacy project.json records did.
+export function rememberConnection(project) {
+  const { TERN_DAEMON_SOCKET: socket, TERN_CONFIG_DIR: config } = process.env;
+  if (!socket && !config) return;
+  writeJson(connectionFile(project), { socket: socket ? resolve(socket) : "", tern_config: config ? resolve(config) : "" }, true);
+}
+
+// Frontend probe: why Tern cannot be used now, or undefined when it can.
+export function unavailable({ socket, config_dir: configDir } = {}) {
+  const program = process.env.TP_TERN || "tern";
+  try { executable(program); } catch { return `Tern executable not found (${program})`; }
+  const result = sh([program, "inspect", "--json"], undefined, undefined, {
+    timeout: 8000, env: { TERN_DAEMON_SOCKET: socket || undefined, TERN_CONFIG_DIR: configDir || undefined },
+  });
+  if (!result.ok) return `Tern daemon is not reachable: ${result.out || `exit ${result.code}`}`;
+}
+
+// Live states from one Tern pane inventory; the error is kept for the legacy board field.
+export function observer(project) {
+  try {
+    const view = inspect(project);
+    return { view, live: (launch) => live(project, launch, view) };
+  } catch (error) {
+    return { error: error.message, live: (launch) => live(project, launch, undefined) };
   }
 }
 
 function tern(project, args) {
-  const { socket, tern_config: config } = project.state();
+  const { socket, configDir: config } = connection(project);
   const result = sh([process.env.TP_TERN || "tern", ...args], undefined, undefined, {
     timeout: 8000,
     env: { TERN_DAEMON_SOCKET: socket || undefined, TERN_CONFIG_DIR: config || undefined, TERN_PANE: undefined, TERN_WINDOW_KEY: undefined },
@@ -82,6 +93,8 @@ function matching(view, id) {
 }
 
 function stopped(location) {
+  // No lock file means no agent ever held it; do not create one just to look.
+  if (!lstatSync(join(location, ".agent.lock"), { throwIfNoEntry: false })) return true;
   try { return withLifecycleLock({ root: location }, () => true, ".agent.lock"); }
   catch (error) { if (error instanceof LifecycleBusy) return false; throw error; }
 }
@@ -127,7 +140,7 @@ export function dispatch(project, existing, record, options) {
   const profile = agentProfile(options.profile ?? "codex");
   const adapter = agentAdapter(profile, options.program, options.mode);
   const command = executable(process.env.TP_TERN || "tern");
-  const { socket, tern_config: configDir } = project.state();
+  const { socket, configDir } = connection(project);
   const id = randomUUID();
   const location = panePath(project, id);
   const nativeConfig = join(location, "tern");

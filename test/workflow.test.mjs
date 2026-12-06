@@ -227,7 +227,7 @@ test("project layout and canonical entry point have no daemon dependency", (cont
   assert.deepEqual(JSON.parse(listing), [{ slug: "sample", name: "Sample", status: "active" }]);
   assert.equal(run(process.execPath, [join(base, "bin", "pp.mjs"), "--root", root, "list", "--json"]), listing);
   assert.ok(readFileSync(join(root, "sample", "AGENTS.md"), "utf8").includes(quote(join(base, "bin", "tp"))));
-  assert.equal(readJson(join(root, "sample", ".state", "project.json")).backend, "tern");
+  assert.deepEqual(Object.keys(readJson(join(root, "sample", ".state", "project.json"))), ["owner", "schemaVersion", "status", "created"]);
   assert.match(readFileSync(join(root, "sample", "PROJECT.md"), "utf8"), /^goal = "A goal containing # and \["$/m);
   const sample = Project.open(root, "sample");
   const { paths } = JSON.parse(tp("context", "sample", "--json"));

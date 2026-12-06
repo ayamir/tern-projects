@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { defaultRoot, namedProfile, readProfiles, validateProfileName } from "./config.mjs";
-import { TP_LAUNCHER, git, humanize, now, parseToml, quote, readJson, readText, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
+import { TP_LAUNCHER, git, humanize, now, parseToml, quote, readJson, readText, scanToml, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
 
 const DEFAULTS = {
@@ -24,6 +24,23 @@ export function rootOf(value = defaultRoot()) {
   catch (error) { if (error.code === "ENOENT") return root; throw error; }
 }
 
+export const PROJECT_OWNER = "tern-projects";
+export const SCHEMA_VERSION = 2;
+
+// "registered" for a current owner record or a recognizable legacy TP record (backend "tern"),
+// "foreign" when the directory has no TP record, "unreadable" when it has one TP cannot read.
+export function registrationStatus(dir) {
+  const file = join(dir, ".state", "project.json");
+  let state;
+  try {
+    if (!lstatSync(file, { throwIfNoEntry: false })) return "foreign";
+    state = JSON.parse(readText(file));
+  } catch { return "unreadable"; }
+  if (!state || typeof state !== "object" || Array.isArray(state)) return "unreadable";
+  if (state.owner === PROJECT_OWNER) return Number.isSafeInteger(state.schemaVersion) && state.schemaVersion >= SCHEMA_VERSION ? "registered" : "unreadable";
+  return state.owner === undefined && state.schemaVersion === undefined && state.backend === "tern" ? "registered" : "foreign";
+}
+
 export const prefix = (root) => `${quote(TP_LAUNCHER)} --root ${quote(root)}`;
 
 export class Project {
@@ -37,7 +54,7 @@ export class Project {
   static open(root, slug) {
     const project = new Project(root, slug);
     if (!lstatSync(project.path("PROJECT.md"), { throwIfNoEntry: false })?.isFile()) throw new Error(`no project ${slug}`);
-    if (project.state().backend !== "tern") throw new Error(`${slug} belongs to another project backend`);
+    if (registrationStatus(project.dir) !== "registered") throw new Error(`${slug} is not a registered TP project (missing or unrecognized .state/project.json)`);
     return project;
   }
 
@@ -47,7 +64,14 @@ export class Project {
     const directory = this.agentPath("records");
     return lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() ? join(directory, ...parts) : this.path(...parts);
   }
-  lock(fn) { return withLifecycleLock(this, fn); }
+  // Every project writer takes this lock, so a newer format is refused before any write.
+  lock(fn) { return withLifecycleLock(this, () => { this.assertWritable(); return fn(); }); }
+  assertWritable() {
+    const version = this.state().schemaVersion;
+    if (Number.isSafeInteger(version) && version > SCHEMA_VERSION) {
+      throw new Error(`${this.slug} uses project schemaVersion ${version}; this TP writes schemaVersion ${SCHEMA_VERSION}. Files were left unchanged; upgrade TP to modify this project.`);
+    }
+  }
   state() { return readJson(this.path(".state", "project.json"), {}); }
   get status() { return this.state().status; }
   setState(change) { this.lock(() => writeJson(this.path(".state", "project.json"), { ...this.state(), ...change }, true)); }
@@ -77,14 +101,18 @@ export class Project {
   displayName(settings = this.read().settings) { return settings.name || humanize(this.slug); }
 }
 
-export function listSlugs(root) {
+// Directories with a PROJECT.md and their registration status; listSlugs keeps registered ones.
+export function projectDirectories(root) {
   try {
     return readdirSync(root, { withFileTypes: true }).filter((entry) =>
       entry.isDirectory() && /^[a-z0-9][a-z0-9-]{0,39}$/.test(entry.name)
       && lstatSync(join(root, entry.name, "PROJECT.md"), { throwIfNoEntry: false })?.isFile())
-      .map((entry) => entry.name).sort();
+      .map((entry) => ({ slug: entry.name, status: registrationStatus(join(root, entry.name)) }))
+      .sort((first, second) => first.slug.localeCompare(second.slug));
   } catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
+
+export const listSlugs = (root) => projectDirectories(root).filter(({ status }) => status === "registered").map(({ slug }) => slug);
 
 function resolveRepoPath(path) {
   return path.startsWith("~/") ? join(homedir(), path.slice(2)) : resolve(path);
@@ -98,10 +126,48 @@ export function repoPath(path) {
   return resolved;
 }
 
-export function writeSettings(project, settings, instructions) {
+export function writeSettings(project, settings, body) {
   const fields = Object.keys(DEFAULTS).map((key) => tomlLine(key, settings[key] ?? DEFAULTS[key]));
   for (const repo of settings.repos) fields.push("", "[[repos]]", tomlLine("path", repo.path));
-  writeAtomic(project.path("PROJECT.md"), `+++\n${fields.join("\n")}\n+++\n\n${instructions.trim()}\n`, true);
+  writeAtomic(project.path("PROJECT.md"), `+++\n${fields.join("\n")}\n+++\n${body}`, true);
+}
+
+// Rewrites only the settings that changed and keeps every other line of PROJECT.md as written,
+// including comments, blank lines, unknown keys and tables.
+function updateSettings(project, before, after) {
+  const file = project.path("PROJECT.md");
+  const split = splitFront(readText(file));
+  const { lines, items, comment } = scanToml(split.front, file);
+  const edits = [];
+  const replace = (item, text) => edits.push({ start: item.start, end: item.end, lines: [`${text}${comment(item.end - 1) && ` ${comment(item.end - 1).trimStart()}`}`] });
+  const top = items.filter((item) => item.type === "pair" && !item.table);
+  for (const key of Object.keys(after)) {
+    if (key === "repos" || JSON.stringify(after[key]) === JSON.stringify(before[key])) continue;
+    const found = top.findLast((item) => item.key === key);
+    const at = top.at(-1)?.end ?? 0;
+    if (found) replace(found, tomlLine(key, after[key]));
+    else edits.push({ start: at, end: at, lines: [tomlLine(key, after[key])] });
+  }
+  const blocks = items.filter((item) => item.type === "table" && item.name === "repos");
+  const kept = after.repos.map((repo) => before.repos.indexOf(repo));
+  before.repos.forEach((repo, index) => {
+    const block = blocks[index], position = after.repos.indexOf(repo);
+    if (position === -1) edits.push({ start: block.start - (lines[block.start - 1] === "" ? 1 : 0), end: block.end, lines: [] });
+    else if (repo.path !== before.paths[index]) {
+      const path = items.find((item) => item.table === block && item.key === "path");
+      if (path) replace(path, tomlLine("path", repo.path));
+      else edits.push({ start: block.end, end: block.end, lines: [tomlLine("path", repo.path)] });
+    }
+  });
+  const added = after.repos.filter((_, index) => kept[index] === -1);
+  if (added.length) {
+    const at = blocks.at(-1)?.end ?? (lines.at(-1) === "" ? lines.length - 1 : lines.length);
+    edits.push({ start: at, end: at, lines: added.flatMap((repo) => ["", "[[repos]]", tomlLine("path", repo.path)]) });
+  }
+  for (const { start, end, lines: text } of edits.sort((first, second) => second.start - first.start)) lines.splice(start, end - start, ...text);
+  const front = lines.join("\n");
+  parseToml(front, file);
+  writeAtomic(file, `+++\n${front}+++\n${split.body}`, true);
 }
 
 export function create(root, slug, {
@@ -121,18 +187,15 @@ export function create(root, slug, {
   writeAtomic(project.recordPath("MEMORY.md"), "# Memory\n\nIndex project facts and preferences here.\n");
   writeAtomic(project.path("routines", "pr-followup.md"), PR_FOLLOWUP);
   writeAtomic(project.path("AGENTS.md"), `# ${project.displayName(settings)}\n\nYou are the coordinator. Run \`${prefix(root)} skill\` and follow the instructions. Start each turn with \`${prefix(root)} context ${slug}\`.\n`);
-  writeJson(project.path(".state", "project.json"), {
-    backend: "tern", status: "active", created: now(),
-    socket: process.env.TERN_DAEMON_SOCKET ? resolve(process.env.TERN_DAEMON_SOCKET) : "",
-    tern_config: process.env.TERN_CONFIG_DIR ? resolve(process.env.TERN_CONFIG_DIR) : "",
-  }, true);
-  writeSettings(project, settings, INSTRUCTIONS);
+  writeJson(project.path(".state", "project.json"), { owner: PROJECT_OWNER, schemaVersion: SCHEMA_VERSION, status: "active", created: now() }, true);
+  writeSettings(project, settings, `\n${INSTRUCTIONS}`);
   return project;
 }
 
 export function set(project, key, value) {
   return project.lock(() => {
-    const { settings, instructions, profiles } = project.read();
+    const { settings, profiles } = project.read();
+    const before = { ...settings, repos: [...settings.repos], paths: settings.repos.map((repo) => repo.path) };
     if (["name", "goal"].includes(key)) settings[key] = value;
     else if (["coordinator_profile", "thread_profile"].includes(key)) settings[key] = namedProfile(profiles, value).name;
     else if (profileLists.includes(key)) {
@@ -153,10 +216,10 @@ export function set(project, key, value) {
       if (path !== previous && settings.repos.some((repo) => repo.path === path)) {
         throw new Error(`repository is already registered: ${path}`);
       }
-      settings.repos[index] = { path };
+      settings.repos[index].path = path;
     } else if (key === "repos.remove") settings.repos = settings.repos.filter((repo) => repo.path !== resolveRepoPath(value));
     else throw new Error(`invalid project setting ${key}=${value}`);
-    writeSettings(project, settings, instructions);
+    updateSettings(project, before, settings);
     return settings;
   });
 }

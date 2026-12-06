@@ -2,13 +2,10 @@ import { lstatSync, realpathSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
 import { prefix } from "./project.mjs";
-import { readText } from "./lib.mjs";
 import * as tern from "./tern.mjs";
+import * as frontends from "./frontends.mjs";
+import * as snapshot from "./snapshot.mjs";
 import * as threads from "./threads.mjs";
-import * as inbox from "./inbox.mjs";
-import * as tasks from "./tasks.mjs";
-import * as routines from "./routines.mjs";
-import * as activity from "./activity.mjs";
 
 const active = ["starting", "working", "blocked", "idle"];
 
@@ -109,33 +106,12 @@ export function prompt(project, text) {
   });
 }
 
+// Legacy board/dashboard JSON: the frontend-independent snapshot plus Tern live states and
+// ternError when an enabled frontend uses the Tern adapter.
 export function board(project, { seen = false } = {}) {
-  const { settings, instructions, profiles } = project.read();
-  let view, ternError;
-  try { view = tern.inspect(project); }
-  catch (error) { ternError = error.message; }
-  const messages = inbox.unhandled(project);
-  if (seen) {
-    const readIds = messages.filter(({ kind }) => kind !== "thread-completion").map(({ id }) => id);
-    inbox.markSeen(project, readIds);
-  }
-  const record = project.coordinator();
-  const records = threads.list(project);
-  const assignable = [...profiles.values()].filter(({ name }) => !settings.thread_profiles.length || settings.thread_profiles.includes(name));
-  const paths = {
-    coordinatorScratch: project.agentPath("scratch", "coordinator"),
-    tasks: project.recordPath("TASKS.md"),
-    memory: project.recordPath("MEMORY.md"),
-    memoryDirectory: project.recordPath("memory"),
-  };
-  return {
-    slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
-    coordinator: { ...tern.live(project, record?.launch, view), profile: record ? record.profile ?? "codex" : settings.coordinator_profile }, ternError,
-    threads: records.map((thread) => threads.row(project, thread, view)),
-    activity: activity.list(project, records),
-    paths, tasks: tasks.compact(readText(paths.tasks)).trim(),
-    memory: readText(paths.memory).trim(), inbox: messages, routines: routines.loadAll(project),
-  };
+  if (!frontends.active(project.root, "tern")) return snapshot.board(project, { seen });
+  const { live, error } = tern.observer(project);
+  return { ...snapshot.board(project, { seen, observe: live }), ternError: error };
 }
 
 export function renderBoard(data, details = false) {
