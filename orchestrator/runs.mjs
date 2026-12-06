@@ -100,7 +100,7 @@ export function ready(project, launch, fresh, timeout = 15_000) {
   for (const deadline = Date.now() + timeout; (status = live(project, launch)).state === "starting" && Date.now() < deadline;) pause(100);
   if (!status.ended) return status;
   const { resume } = readJson(runPath(project, launch.id, "launch.json"), {});
-  const reason = status.error || status.reason || `the runner ${status.state}`;
+  const reason = status.error || status.reason || `the runner ${status.state}; see ${runPath(project, launch.id, "runner.log")}`;
   throw new Error(resume
     ? `launch ${launch.id} could not resume session ${resume}: ${reason}. No other session was opened; check it, or run ${fresh} to open a new session.`
     : `launch ${launch.id} ended before its session opened: ${reason}`);

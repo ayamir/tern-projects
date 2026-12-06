@@ -550,7 +550,7 @@ async function relay(launch, claudeEnv) {
   child.stderr.pipe(process.stderr, { end: false });
   clientInput.on("close", () => stop());
   child.stdin.on("error", (failure) => {
-    pipeFailed = failure.code === "EPIPE";
+    pipeFailed = !ending && failure.code === "EPIPE";
     stop(failure.message);
   });
   process.stdout.on("error", () => stop());

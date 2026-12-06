@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
 import { dirIdentity } from "../orchestrator/working-copy.mjs";
+import { released } from "../orchestrator/lifecycle-lock.mjs";
 import { promptReceipt, queuePrompt } from "../orchestrator/prompt-queue.mjs";
 import * as runs from "../orchestrator/runs.mjs";
 import { base, eventually, fixture, startArgs } from "./fixtures/runs.mjs";
@@ -178,7 +179,7 @@ test("#8 S-2: recover observes each restarted session; an expired session or a c
   const killAll = async () => {
     for (const id of [readJson(join(root, "alpha", ".state", "coordinator.json")).launch.id, t.show().launch.id]) {
       const pid = runtime(id)?.pid;
-      if (pid && !runtime(id).ended) try { process.kill(-pid, "SIGKILL"); } catch {}
+      if (pid && !released(join(root, "alpha", ".state", "runs", id))) try { process.kill(-pid, "SIGKILL"); } catch {}
     }
     await eventually(() => !["idle", "working", "starting"].includes(t.show().live.state));
   };
