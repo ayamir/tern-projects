@@ -81,7 +81,7 @@ export function sandboxWorker(config, projectDir, env, services, runtime) {
   }
   const readonly = [...runtimePaths, projectDir, dirname(process.execPath), config.adapter.command, config.program].filter(Boolean);
   if (config.ideTest) {
-    const inputs = ideRuntimeInputs(config, home, runtime.instanceId);
+    const inputs = ideRuntimeInputs(config, home, runtime.instanceId, env);
     readonly.push(...inputs.readonly);
     Object.assign(launcherEnv, inputs.env);
     pass.push(...Object.keys(inputs.env));

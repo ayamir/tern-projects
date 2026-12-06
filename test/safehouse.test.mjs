@@ -23,7 +23,7 @@ test("local and IDE runtime grants migrate the launch for worker and reviewer pr
   }
   const ide = workerGrants({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" });
   assert.equal(ide.testRuntime, true);
-  assert.equal(ide.ideRuntimeVersion, 4);
+  assert.equal(ide.ideRuntimeVersion, 5);
   assert.equal(workerGrants({ ide_test_runtime: true }, { repo: "/projects/chipos-gateway" }).testRuntime, false);
 });
 
@@ -338,4 +338,50 @@ test("IDE acceptance runtime survives dev-private PATH ordering and launches a r
   const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 90000 });
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.match(result.stdout, /TP renderer result 42/);
+});
+
+test("IDE runtime permits Apple C++ compilation while denying toolchain writes", {
+  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
+}, t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-cxx-test-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, ".nvmrc"), "24.18.0\n");
+  const git = (...args) => {
+    const result = spawnSync("/usr/bin/git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-q");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
+  const runtime = prepareTestRuntime(cwd);
+  t.after(() => rmSync(runtime.dir, { recursive: true, force: true }));
+  const probe = `
+    import assert from "node:assert/strict";
+    import { execFileSync } from "node:child_process";
+    import { writeFileSync, statSync, unlinkSync } from "node:fs";
+    import { join } from "node:path";
+    const run = (cmd, args) => execFileSync(cmd, args, { encoding: "utf8" });
+    assert.equal(run("/usr/bin/xcode-select", ["-p"]).trim(), process.env.DEVELOPER_DIR);
+    assert.match(run("/usr/bin/clang++", ["--version"]), /clang/);
+    assert.match(run("/usr/bin/xcrun", ["--find", "clang++"]), /clang[+][+]/);
+    const source = join(process.env.TMPDIR, "probe.cc");
+    const object = join(process.env.TMPDIR, "probe.o");
+    writeFileSync(source, "#include <cstddef>\\nint value() { return sizeof(std::size_t); }\\n");
+    run("/usr/bin/clang++", ["-c", source, "-o", object]);
+    assert.ok(statSync(object).size > 0);
+    // /usr/bin/clang is ordinarily writable by its owner; test the sandbox
+    // denial without changing an installed file, even if run as an admin.
+    const marker = join(process.env.DEVELOPER_DIR, "tp-write-" + process.pid);
+    try {
+      assert.throws(() => writeFileSync(marker, "forbidden", {flag:"wx"}), {code:"EPERM"});
+    } finally {
+      try { unlinkSync(marker); } catch (error) { if (error.code !== "ENOENT" && error.code !== "EPERM") throw error; }
+    }
+    console.log("C++ object compiled; toolchain write rejected EPERM");
+  `;
+  const launch = sandboxWorker({ cwd, profile: "claude", ideTest: true, testRuntime: true,
+    gatewayRepo: cwd, adapter: { command: process.execPath, args: ["--input-type=module", "-e", probe] } },
+  cwd, process.env, undefined, runtime);
+  const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 30000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /toolchain write rejected EPERM/);
 });

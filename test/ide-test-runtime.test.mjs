@@ -47,6 +47,7 @@ test("tp-ide-test pairs private Gateway config with the IDE ports and reuses the
   const env = {
     ...gitEnv, TMPDIR: join(launch, "unwanted-override"), TP_TEST_RUNTIME_DIR: launch,
     TP_IDE_ROOT: ide, TP_IDE_NODE: node, TP_IDE_HOST_HOME: host,
+    DEVELOPER_DIR: "/Library/Developer/CommandLineTools",
     TP_GATEWAY_OBJECTS: join(gateway, ".git/objects"), TP_GATEWAY_COMMIT: commit, TP_TEST_CODEX_BIN: codex,
     CHIPOS_GATEWAY_RUNTIME: "/shared/runtime",
     GW_DEV_DATA_PORT: "", GW_DEV_MGMT_PORT: "", CODEX_HOME: join(host, ".codex"),
@@ -56,6 +57,7 @@ test("tp-ide-test pairs private Gateway config with the IDE ports and reuses the
   const run = (extra = {}) => spawnSync(wrapper, ["/bin/sh", "-ec", `
     export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
     export PATH="$HOME/.local/share/mise/installs/node/$(cat "$TP_IDE_ROOT/.nvmrc")/bin:$PATH"
+    test "$DEVELOPER_DIR" = "/Library/Developer/CommandLineTools"
     test "$TMPDIR" = "$TP_TEST_RUNTIME_DIR"
     test "$HOME" = "$TMPDIR/ide-test/home"
     test "$CODEX_HOME" = "$HOME/.codex"
@@ -102,4 +104,42 @@ test("tp-ide-test pairs private Gateway config with the IDE ports and reuses the
   const changed = run({ GW_DEV_MGMT_PORT: data });
   assert.equal(changed.status, 1);
   assert.match(changed.stderr, /GW_DEV_MGMT_PORT is already assigned/);
+});
+
+test("Apple developer grants accept only canonical toolchain installations", async () => {
+  const { developerRuntimeInputs } = await import("../orchestrator/test-runtime.mjs");
+  for (const selected of ["/Library/Developer/CommandLineTools",
+    "/Applications/Xcode.app/Contents/Developer", "/Applications/Xcode-beta.app/Contents/Developer"]) {
+    const inputs = developerRuntimeInputs(selected, path => path);
+    assert.equal(inputs.env.DEVELOPER_DIR, selected);
+    assert.deepEqual(inputs.readonly, [selected.includes(".app/") ? selected.split("/Contents/")[0] : selected]);
+    assert.throws(() => developerRuntimeInputs(selected, () => "/private/sensitive"), /redirect/);
+  }
+  for (const selected of [undefined, "", "/", "/Users/test", "/Library/Developer",
+    "/Library/Developer/CommandLineTools: /Users/test", "/Library/Developer/CommandLineTools/..",
+    "/Applications/Other.app/Contents/Developer", "/Library/Developer/CommandLineTools/"]) {
+    assert.throws(() => developerRuntimeInputs(selected, () => { throw new Error("must not resolve invalid input"); }), /unsupported/);
+  }
+  assert.throws(() => developerRuntimeInputs("/Library/Developer/CommandLineTools", () => {
+    throw Object.assign(new Error("missing installation"), { code: "ENOENT" });
+  }), { code: "ENOENT" });
+});
+
+test("IDE runtime includes the selected toolchain as read-only and exports DEVELOPER_DIR", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const { ideRuntimeInputs } = await import("../orchestrator/test-runtime.mjs");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-toolchain-inputs-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, ".nvmrc"), "24.18.0\n");
+  const git = (...args) => execFileSync("/usr/bin/git", args, { cwd: root });
+  git("init", "-q");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
+  const selected = execFileSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf8" }).trim();
+  const inputs = ideRuntimeInputs({ cwd: root, gatewayRepo: root }, root, "instance", { DEVELOPER_DIR: selected });
+  assert.equal(inputs.env.DEVELOPER_DIR, selected);
+  assert.ok(inputs.readonly.includes(selected.includes(".app/") ? selected.split("/Contents/")[0] : selected));
+  assert.equal(inputs.env.TP_IDE_NODE, join(root, ".local/share/mise/installs/node/24.18.0"));
+  assert.equal(inputs.env.TP_IDE_INSTANCE, "instance");
+  assert.throws(() => ideRuntimeInputs({ cwd: root, gatewayRepo: root }, root, "instance", { DEVELOPER_DIR: root }), /unsupported/);
 });

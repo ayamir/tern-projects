@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
@@ -88,7 +89,23 @@ export function prepareTestRuntime(location, ideRoot) {
   return { dir, policy, instanceId, tools, codexBin: codex?.binary, codexHome, close };
 }
 
-export function ideRuntimeInputs(config, home, instanceId) {
+// Accept only conventional Apple installations; never turn an ambient variable
+// into a general host read grant. Resolve on the host before entering Safehouse.
+export function developerRuntimeInputs(selected, canonicalize = realpathSync) {
+  const clt = "/Library/Developer/CommandLineTools";
+  if (typeof selected !== "string" || !(
+    selected === clt || /^\/Applications\/Xcode(?:-beta)?[.]app\/Contents\/Developer$/.test(selected)
+  )) throw new Error("unsupported Apple developer directory");
+  const root = selected === clt ? selected : dirname(dirname(selected));
+  if (canonicalize(selected) !== selected || canonicalize(root) !== root) {
+    throw new Error("Apple developer directory must not redirect outside its toolchain");
+  }
+  return { readonly: [root], env: { DEVELOPER_DIR: selected } };
+}
+
+export function ideRuntimeInputs(config, home, instanceId, env = process.env) {
+  const selected = env.DEVELOPER_DIR ?? execFileSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf8", timeout: 5000 }).trim();
+  const developer = developerRuntimeInputs(selected);
   const version = readFileSync(join(config.cwd, ".nvmrc"), "utf8").trim();
   if (!/^v?\d+\.\d+\.\d+$/.test(version)) throw new Error("expected an exact Node version in .nvmrc");
   const nodeDir = join(home, ".local/share/mise/installs/node", version.replace(/^v/, ""));
@@ -97,8 +114,8 @@ export function ideRuntimeInputs(config, home, instanceId) {
   const commit = git(config.gatewayRepo, "rev-parse", "--verify", "HEAD^{commit}");
   const inputs = [nodeDir, ...["Library/Caches/node-gyp", "Library/Caches/electron", ".cache/node/corepack/v1/pnpm"].map(path => join(home, path))];
   return {
-    readonly: [objectDir, ...inputs.filter(path => existsSync(path) && realpathSync(path) === path)],
-    env: { TP_IDE_ROOT: config.cwd, TP_IDE_NODE: nodeDir, TP_IDE_HOST_HOME: home,
+    readonly: [...developer.readonly, objectDir, ...inputs.filter(path => existsSync(path) && realpathSync(path) === path)],
+    env: { ...developer.env, TP_IDE_ROOT: config.cwd, TP_IDE_NODE: nodeDir, TP_IDE_HOST_HOME: home,
       TP_GATEWAY_OBJECTS: objectDir, TP_GATEWAY_COMMIT: commit, TP_IDE_INSTANCE: instanceId },
   };
 }
