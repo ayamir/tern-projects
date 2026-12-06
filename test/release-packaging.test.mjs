@@ -53,7 +53,7 @@ test("release packaging is scoped to global_script and requires each registered 
     assert.equal(grants.releasePackaging, false);
     assert.equal(grants.testRuntime, false);
     assert.equal(grants.releasePackagingVersion, undefined);
-    assert.equal(grants.releaseRepos, undefined);
+    assert.equal(grants.releaseInputs, undefined);
   }
   assert.equal(workerGrants({}, thread).releasePackaging, false);
   for (const { path } of repos) execFileSync("git", ["init", "--quiet", path]);
@@ -63,7 +63,9 @@ test("release packaging is scoped to global_script and requires each registered 
   }
   assert.deepEqual(workerLaunchGrants(settings, thread), {
     lark: false, browser: false, internalSsh: false, ideTest: false,
-    testRuntime: true, testRuntimeVersion: 1, releasePackaging: true, releasePackagingVersion: 1, releaseRepos,
+    testRuntime: true, testRuntimeVersion: 1, releasePackaging: true, releasePackagingVersion: 1,
+    releaseInputs: { ide: releaseRepos.ide, "cli-tui": releaseRepos.cliTui, harness: releaseRepos.harness },
+    releaseNode: releaseRepos.ide, releaseInstance: "chipos-release-x64", releaseWorkspace: join(root, ".tp-release-work"),
   });
   rmSync(join(releaseRepos.ide, ".git"), { recursive: true });
   assert.throws(() => workerLaunchGrants(settings, thread), /invalid registered ide-dsh repository/);
@@ -105,14 +107,14 @@ test("release Docker host requires both the persisted and live checks", t => {
   symlinkSync(root, alias);
   const yaml = join(config, "colima.yaml");
   writeFileSync(yaml, `mounts:\n  - location: ${alias}\n`);
-  assert.equal(releaseDockerHost(home, root, args => {
+  assert.equal(releaseDockerHost(home, "chipos-release-x64", root, args => {
     assert.deepEqual(args, ["ssh", "-p", "chipos-release-x64", "--", "findmnt", "-rn", "-t", "virtiofs,9p,sshfs,fuse.sshfs", "-o", "TARGET,FSTYPE,SOURCE"]);
     return { ok: true, stdout: `${root} virtiofs mount0\n` };
   }), "unix://" + join(config, "docker.sock"));
-  assert.throws(() => releaseDockerHost(home, root, () => ({ ok: false, stdout: `${root} virtiofs mount0\n` })), /live mount check failed/);
-  assert.throws(() => releaseDockerHost(home, root, () => ({ ok: true, stdout: "" })), /must be running with only/);
+  assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => ({ ok: false, stdout: `${root} virtiofs mount0\n` })), /live mount check failed/);
+  assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => ({ ok: true, stdout: "" })), /chipos-release-x64 must be running with only/);
   writeFileSync(yaml, "mounts: null\n");
-  assert.throws(() => releaseDockerHost(home, root, () => assert.fail("must check YAML first")), /colima.yaml must mount only/);
+  assert.throws(() => releaseDockerHost(home, "chipos-release-x64", root, () => assert.fail("must check YAML first")), /chipos-release-x64 colima.yaml must mount only/);
 });
 
 test("release sandbox orders its tools and grants only its own writable packaging directory", { skip: !mac }, t => {
@@ -133,13 +135,16 @@ test("release sandbox orders its tools and grants only its own writable packagin
   symlinkSync(electron, join(home, "Library/Caches/node-gyp"));
   const config = {
     title: "t-0180", profile: "claude", cwd, brief: join(thread, "brief.md"), docker: true,
-    additionalDirectories: [thread], releasePackaging: true, releaseRepos,
+    additionalDirectories: [thread], releasePackaging: true, releaseNode: releaseRepos.ide,
+    releaseInputs: { ide: releaseRepos.ide, "cli-tui": releaseRepos.cliTui, harness: releaseRepos.harness },
+    releaseInstance: "chipos-release-x64", releaseWorkspace: workspaceRoot,
     adapter: { command: "/bin/true", args: [], env: { DOCKER_CONTEXT: "inherited" } },
   };
   const env = { ...process.env, PATH: process.env.PATH, DOCKER_CONTEXT: "inherited" };
   const socket = "unix://" + join(home, ".colima/chipos-release-x64/docker.sock");
-  const release = prepareReleasePackaging(config, home, env, (actualHome, actualRoot) => {
+  const release = prepareReleasePackaging(config, home, env, (actualHome, instance, actualRoot) => {
     assert.equal(actualHome, home);
+    assert.equal(instance, "chipos-release-x64");
     assert.equal(actualRoot, workspaceRoot);
     return socket;
   });
@@ -151,10 +156,14 @@ test("release sandbox orders its tools and grants only its own writable packagin
   assert.ok(policy.includes(`(deny file-write* (subpath "${release.readonly[0]}")`));
   assert.ok(policy.includes(`(require-all (subpath "${workspaceRoot}") (require-not (subpath "${workDir}")))`));
   const services = { env: { TP_SERVICE_PORT: "4567", TP_SERVICE_TOKEN: "fixture" } };
-  const launch = sandboxWorker(config, root, env, services, runtime, release);
+  const project = join(root, "project");
+  const docker = { host: socket, policy: join(thread, "docker.sb") };
+  assert.throws(() => sandboxWorker(config, project, env, services, runtime, release), /missing release packaging runtime/);
+  assert.throws(() => sandboxWorker(config, root, env, services, runtime, release, docker), /workspace overlaps a read-only directory/);
+  const launch = sandboxWorker(config, project, env, services, runtime, release, docker);
   assert.deepEqual(launch.env.PATH.split(delimiter).slice(0, 2), [packagingTools, nodeBin]);
   assert.deepEqual(launch.args.filter(arg => arg.startsWith("--add-dirs=")), [`--add-dirs=${thread}:${workDir}`]);
-  assert.ok(launch.args.some(arg => arg.endsWith("/sandbox/chipos-release-docker.sb")));
+  assert.ok(launch.args.includes(`--append-profile=${docker.policy}`));
   assert.ok(!launch.args.some(arg => arg.endsWith("/sandbox/chipos-docker.sb")));
   const readonly = launch.args.find(arg => arg.startsWith("--add-dirs-ro=")).slice("--add-dirs-ro=".length).split(":");
   for (const path of [nodeDir, electron, ...Object.values(releaseRepos)]) assert.ok(readonly.includes(path));
@@ -180,9 +189,9 @@ test("release sandbox orders its tools and grants only its own writable packagin
   assert.ok(isAbsolute(launch.env.DEVELOPER_DIR));
   assert.ok(passed.includes("DEVELOPER_DIR"));
   assert.throws(() => sandboxWorker({ ...config, additionalDirectories: [releaseRepos.ide] },
-    root, env, services, runtime, release), /read-only inputs overlap/);
+    project, env, services, runtime, release, docker), /read-only inputs overlap/);
   assert.throws(() => sandboxWorker({ ...config, additionalDirectories: [workspaceRoot] },
-    root, env, services, runtime, release), /workspace overlaps/);
+    project, env, services, runtime, release, docker), /workspace overlaps/);
   const wrongThread = join(workspaceRoot, "t-0181");
   symlinkSync(cwd, wrongThread);
   assert.throws(() => prepareReleasePackaging({ ...config, title: "t-0181" }, home, env, () => socket), /private release workspace/);

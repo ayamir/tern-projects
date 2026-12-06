@@ -272,7 +272,9 @@ test("Safehouse release packaging creates and verifies DMGs within the thread's 
     console.log("created and verified DMG; attach, outside paths and read-only writes denied");
   `);
   const config = {
-    cwd, title: "t-0180", profile: "claude", releasePackaging: true, releaseRepos,
+    cwd, title: "t-0180", profile: "claude", releasePackaging: true, releaseNode: releaseRepos.ide,
+    releaseInputs: { ide: releaseRepos.ide, "cli-tui": releaseRepos.cliTui, harness: releaseRepos.harness },
+    releaseInstance: "chipos-release-x64", releaseWorkspace: workspaceRoot,
     adapter: { command: "/usr/bin/env", args: ["tp-release-pack", "node", probe] },
   };
   await withWorkerSandbox(config, location, process.env, async launch => {
