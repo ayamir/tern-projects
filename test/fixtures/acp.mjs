@@ -64,7 +64,8 @@ function report(allowed) {
 createInterface({ input: process.stdin }).on("line", (line) => {
   const { method, params, id, result } = JSON.parse(line);
   if (method === "initialize") {
-    const _meta = antigravity ? { antigravity: { tier: true } } : { steering: { supported: true } };
+    const _meta = antigravity ? { antigravity: { tier: true } }
+      : process.env.TP_FIXTURE_NO_STEERING ? {} : { steering: { supported: true } };
     reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta });
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     assert.equal(params.cwd, process.cwd());

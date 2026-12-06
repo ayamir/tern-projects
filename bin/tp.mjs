@@ -28,7 +28,7 @@ const options = {
   github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
-  frontend: text,
+  frontend: text, cursor: text,
 };
 const help = `TP (Tern Project)
 
@@ -53,12 +53,14 @@ tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--frontend ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
-tp thread attach <slug> <id> [--frontend ID] [--json]
+tp thread attach <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
+tp thread events <slug> <id> [--cursor CURSOR] [--json]
+tp thread delivery <slug> <id> [--request-id ID] [--json]
 tp thread restart <slug> <id> [--lark] [--browser] [--revoke]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
 tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run]
-tp thread prompt <slug> <id> --text TEXT
+tp thread prompt <slug> <id> --text TEXT [--request-id ID] [--json]
 tp thread next <slug> <id> [--add TEXT | --line N]
 tp library organize <slug>
 tp report --thread <slug>/<id> --percent N --activity TEXT
@@ -96,6 +98,18 @@ const projectProbes = (project) => ({ tern: () => {
 // The CLI frontend dispatches independent launches; Tern opens its own panes.
 const executor = ({ adapter }) => adapter === "tern" ? "tern" : "run";
 const nice = (value) => console.log(JSON.stringify(value, null, 2));
+// Acceptance by the client and completion of its turn are shown separately.
+const deliveryLine = ({ key, state, completed, error }) => [key, state,
+  completed && `turn ${completed.error ? `failed: ${completed.error}` : completed.stopReason ?? "ended"}`, error].filter(Boolean).join(" · ");
+
+function showEvents({ reset, launchId, cursor, events }) {
+  if (reset) console.log(reset.reason === "launch" ? `New launch ${launchId}; the earlier report and thread state are kept.` : `Cursor is older than the retained events; replaying from the snapshot.`);
+  for (const { message } of events) {
+    const text = message.method === "session/update" && message.params?.update?.content?.text;
+    if (text) process.stdout.write(text);
+  }
+  console.log(`\ncursor ${cursor}`);
+}
 const requireOne = (value, name) => {
   if (!value) throw new Error(`${name} is required`);
   return value;
@@ -134,11 +148,26 @@ function threadCommand(project, action, id, args) {
       const selected = frontends.select(project.root, args.frontend, projectProbes(project));
       const row = threads.observedRow(project, thread);
       const report = threads.reportText(project, thread);
-      if (args.json) nice({ project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), thread: row, report });
+      // With --cursor, attaching also replays the events this view missed.
+      const events = args.cursor === undefined ? undefined : threads.events(project, thread, args.cursor);
+      if (args.json) nice({ project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), thread: row, report, ...(events && { events }) });
       else {
         showThread(row, false);
         console.log(`${selected.id} · launch ${row.launch?.id ?? "none"} · ${row.live.state}\n${report.trim()}`);
+        if (events) showEvents(events);
       }
+      break;
+    }
+    case "events": {
+      const events = threads.events(project, thread, args.cursor);
+      if (args.json) nice(events);
+      else showEvents(events);
+      break;
+    }
+    case "delivery": {
+      const records = threads.deliveries(project, thread, args["request-id"]);
+      if (args.json) nice(records);
+      else for (const record of [records].flat().filter(Boolean)) console.log(deliveryLine(record));
       break;
     }
     case "show": {
@@ -159,10 +188,12 @@ function threadCommand(project, action, id, args) {
       }
       break;
     }
-    case "prompt":
-      threads.prompt(project, id, message(args), args["request-id"], { steer: true });
-      console.log(`${id} follow-up submitted`);
+    case "prompt": {
+      const record = threads.prompt(project, id, message(args), args["request-id"], { steer: true });
+      if (args.json) nice(record);
+      else console.log(`${id} follow-up submitted: ${deliveryLine(record)}`);
       break;
+    }
     case "focus":
       frontends.requireActive(project.root, "tern");
       console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;

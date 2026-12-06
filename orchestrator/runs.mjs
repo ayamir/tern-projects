@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { agentAdapter, agentProfile } from "./config.mjs";
+import { readEvents } from "./acp-client.mjs";
 import { REPO, now, readJson, readText, writeJson } from "./lib.mjs";
 import { released } from "./lifecycle-lock.mjs";
 import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
@@ -106,6 +107,13 @@ export function live(project, launch) {
   if (!pid) return { state: "starting", pending: true };
   if (!launch.confirmed) return { ...state, pid, state: "uncertain", reason: "the runner exited before its launch was confirmed" };
   return { ...state, pid, ended: true, state: "gone" };
+}
+
+// The launch's retained event stream in sequence order; `first` is the oldest retained sequence.
+// Only independent launches keep a transcript.
+export function events(project, launch) {
+  const list = owns(launch) ? readEvents(runPath(project, launch.id, "events.jsonl")) : [];
+  return { first: list[0]?.seq ?? 1, events: list };
 }
 
 export function interrupt(project, launch) {

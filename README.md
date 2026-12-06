@@ -201,6 +201,10 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 同一 `--request-id` 的重复或并发派工返回同一线程和启动；内容不同则报错。`tp thread show|attach <slug> <id> --json` 与 `tp board` 读出启动 ID、真实运行状态和报告，`tp recover <slug> --json` 对每个目标给出 `launchId`、状态与处理结果：`running`、`started`/`confirmed`（补起或确认未确认的启动）、`restarted`，或证据不足时的 `needs_reconcile`（保留并发名额，不会再派第二个 Worker）。
 
+`tp thread prompt <slug> <id> --request-id ID --text TEXT --json` 返回该请求 ID 的投递记录；投递键属于线程，正常 `restart` 后沿用，重试相同内容返回原记录，同一 ID 配不同内容报错。`tp thread delivery <slug> <id> [--request-id ID] --json` 查询记录，状态为 `queued`（排队）、`delivering`（执行进程已领取并先落盘，正交给 ACP）、`accepted`（客户端已接收）、`uncertain`（执行进程在交付后、记账前退出且记录中找不到回复，待核对）或 `failed`（确定未送达）；整轮结束另记在 `completed`（`stopReason` 或 `error`）。执行进程退出后按 `events.jsonl` 中同一请求的回复对账：有回复即恢复为已接收及其结果，否则保持待核对，**不会自动重发**。客户端声明支持插话时，轮次进行中的追问以 `_session/steering` 投递，代理确认注入才算接收；未被接收的插话在本轮结束后作为普通消息发送；不支持插话时 `tp thread prompt` 直接报错。
+
+`tp thread events <slug> <id> [--cursor CURSOR] --json` 与 `tp thread attach … --cursor CURSOR` 按游标补读执行事件：游标为 `<launchId>:<seq>`，返回其后按序的事件和新游标。游标来自较早的启动（`reset.reason: "launch"`，先给出新的 `launchId`）或早于保留范围（`reset.reason: "stale"`；`events.jsonl` 超过 8 MiB 时只保留较新的一半）时，返回完整快照（线程状态与报告）、当前启动保留的全部事件和新游标；旧启动的迟到事件不会混入新启动。
+
 恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
 
 ### Agent 写入目录

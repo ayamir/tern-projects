@@ -10,6 +10,8 @@ import * as tasks from "./tasks.mjs";
 import * as tern from "./tern.mjs";
 import * as launches from "./launches.mjs";
 import * as runs from "./runs.mjs";
+import * as queue from "./prompt-queue.mjs";
+import * as snapshot from "./snapshot.mjs";
 import * as worktree from "./working-copy.mjs";
 import * as records from "./thread-records.mjs";
 import { assertDirectory, file, homeReportPath, isDeferred, isOpen, list, load, metadata, nextLines, pathExists } from "./thread-records.mjs";
@@ -414,6 +416,10 @@ export function prompt(project, id, text, key = randomUUID(), { view, steer = fa
     const thread = load(project, id);
     if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
     if (!isOpen(thread)) throw new Error("thread is resolved");
+    // A retried request returns its original delivery record, whatever the launch's state now.
+    const location = thread.launch && launches.location(project, thread.launch);
+    const prior = location && queue.delivery(location, key, text);
+    if (prior) return prior;
     const observer = launches.observer(project, view);
     const { state, turn, steering } = observer.live(thread.launch);
     if (!liveStates.includes(state)) throw new Error(`pane is ${state}; restart the thread`);
@@ -427,8 +433,19 @@ export function prompt(project, id, text, key = randomUUID(), { view, steer = fa
       writeAtomic(taskFile, `${task.trimEnd()}${task.includes("\n## Follow-ups\n") ? "" : "\n\n## Follow-ups"}\n\n${marker}\n\n${text.trim()}\n`, true);
     }
     launches.queue(project, thread.launch, text, key, observer.view, { steer });
+    return queue.delivery(location, key);
   });
 }
+
+// Delivery records of the thread's current launch (carried across normal restarts), or one by request ID.
+export function deliveries(project, thread, key) {
+  const location = thread.launch && launches.location(project, thread.launch);
+  if (key === undefined) return location ? queue.deliveries(location) : [];
+  return (location && queue.delivery(location, key)) ?? null;
+}
+
+export const events = (project, thread, cursor) => snapshot.events(project, thread.launch, cursor,
+  () => ({ thread: observedRow(project, thread), report: reportText(project, thread) }));
 
 export function progress(project, id, percent, activity) {
   if (!/^\d{1,3}$/.test(percent ?? "") || Number(percent) > 100 || !activity?.trim() || activity.length > 160) {
