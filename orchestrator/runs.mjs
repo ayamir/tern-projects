@@ -96,7 +96,7 @@ export function live(project, launch) {
   const pid = Number(readText(join(location, "started"))) || undefined;
   let running;
   try { running = !released(location); }
-  catch (error) { return { ...state, state: "uncertain", reason: `runner liveness could not be checked: ${error.message}` }; }
+  catch (error) { return { ...state, state: "uncertain", ended: false, reason: `runner liveness could not be checked: ${error.message}` }; }
   if (running) {
     const queued = promptFiles(join(location, "queue")).length;
     const current = state.ended ? (state.state === "error" ? "error" : "exited")

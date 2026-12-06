@@ -20,6 +20,9 @@ function* holding() {
   for (let held = scope.getStore(); held; held = held.parent) if (held.fd !== undefined) yield held;
 }
 
+// Whether this async context already holds the lock file `file` under `root`.
+export const holds = (root, file) => [...holding()].some(({ path }) => path === join(realpathSync(root), file));
+
 // The kernel releases these locks only after TP and any in-flight backend child close them.
 export function lifecycleStdio() {
   const fds = [...holding()].map(({ fd }) => fd);

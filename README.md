@@ -154,7 +154,8 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 - **查看和交付**　在项目目录运行 `tp context`，可查看任务、记忆、线程、Next 和 Inbox。从其他目录运行 `tp context <slug>`。`tp board --json` 提供同一份只读数据。报告同步到 `threads/<id>.md`。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
 - **后台和 PR**　`tp open` 启动一份常驻 ticker。即使 Tern 窗口关闭，ticker 仍会同步报告、轮询 PR、处理 Inbox 和例行任务。自有 PR 根据 head 分支及仓库校验。被审 PR 通过 `--reviews URL` 或报告首段的 `Reviewed-PR:` 独立跟踪。`tp ticker tick <slug>` 可强制执行一轮。
 - **结案与回收**　Agent 退出、报告和 `library/` 归档后，TP 会尝试移除已核实的托管 Git worktree。分支及其提交保留。未提交改动、未跟踪和忽略文件随目录丢弃，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前按简报给出的路径写入 `cleanup.json`，内容为 `{"keep":[{"path":".","why":"保留原因"}]}`。`thread show` 查看清理结果，`thread cleanup --dry-run` 预览，`thread cleanup` 重试。
-- **回收条件与锁**　预览和回收都会重读数据根下所有已注册项目（含已归档项目）的仓库、线程目录和来源引用，并经执行层确认启动已结束；存在引用、项目记录不可读、`cleanup.json` 保留、归档未完成或进程状态为 `uncertain`/`unknown` 时保留目录并给出原因。普通项目记录只取该项目的 `.state/.project.lock`，无关项目可并行写入；登记仓库、新建线程和最终回收先取数据根的 `.working-copy.lock` 再取项目锁。仍有只认根锁的旧版 TP 写同一数据根时，在根目录创建 `.legacy-writers`，所有写入改回串行根锁；旧版本全部升级后删除该文件。
+- **回收条件与锁**　预览和回收都会重读数据根下所有已登记项目（含已归档项目，以及 `PROJECT.md` 缺失但 `.state/project.json` 仍在的项目）的仓库、线程目录和来源引用，并需要执行层给出启动已结束的肯定证明。存在引用、项目记录不可读或缺 `PROJECT.md`、`cleanup.json` 保留、归档未完成、进程状态为 `uncertain`/`unknown`，或旧版写入兼容模式开启时，保留目录并给出原因。普通项目记录只取该项目的 `.state/.project.lock`，无关项目可并行写入；新建项目、登记仓库、新建线程和最终回收先取数据根的 `.working-copy.lock` 再取项目锁。
+- **与旧版 TP 混用**　旧版只认根锁，且旧版 `tp new --repo` 完全不取锁。让旧版写同一数据根之前，先用新版运行 `tp legacy-writers on`：它在根锁内写入 `.legacy-writers`，再逐个排空在途的项目锁，返回后所有新版写入都先取根锁，与旧版串行。开启期间不物理删除任何托管工作树（预览和回收都报告该原因）。旧版 CLI、ticker 和可写前端全部升级或停止后，运行 `tp legacy-writers off` 恢复项目间并行和回收。
 - **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。复审线程（`reviewer`、`reviewer-*` 或关联了被审 PR）归入 `Review`，`research` 和 `research-*` 档位归入 `Research`，其余归入 `Work`。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
 
 ### 研究线程待复查

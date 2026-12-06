@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile } from "../orchestrator/config.mjs";
 import { REPO, readText, sh } from "../orchestrator/lib.mjs";
-import { Project, create, listSlugs, rootOf, set } from "../orchestrator/project.mjs";
+import { Project, create, listSlugs, rootOf, set, setLegacyWriters } from "../orchestrator/project.mjs";
 import * as coordinator from "../orchestrator/coordinator.mjs";
 import * as threads from "../orchestrator/threads.mjs";
 import * as tern from "../orchestrator/tern.mjs";
@@ -48,6 +48,7 @@ tp set <slug> KEY VALUE [--json]
 tp set <slug> release_packaging true|false
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
+tp legacy-writers on|off
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile NAME] [--role worker|reviewer|researcher] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
     [--frontend ID]
@@ -269,6 +270,12 @@ async function main() {
     });
     tern.rememberConnection(created);
     console.log(realpathSync(created.dir));
+    return;
+  }
+  if (command === "legacy-writers") {
+    if (!["on", "off"].includes(rest[0]) || rest.length !== 1) throw new Error("use tp legacy-writers on or off");
+    setLegacyWriters(root, rest[0] === "on");
+    console.log(rest[0] === "on" ? "legacy writers protocol on; worktree removal waits until it is off" : "legacy writers protocol off");
     return;
   }
   if (command === "frontend") {

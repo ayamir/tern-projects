@@ -4,7 +4,7 @@ import { dirname, join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
-import { prefix, Project, projectDirectories, repoPath } from "./project.mjs";
+import { legacyWriters, prefix, Project, registrations, repoPath } from "./project.mjs";
 import { reviewedPrLine, validPrUrl } from "./pr.mjs";
 import * as tasks from "./tasks.mjs";
 import * as tern from "./tern.mjs";
@@ -187,6 +187,8 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
 }
 
 export function settle(project, thread) {
+  // A replayed request for a resolved thread returns it as recorded.
+  if (!isOpen(thread)) return thread;
   runs.settle(project, thread.launch, () => load(project, thread.id), (current, change) => save(project, current, {
     ...change, ...(change.launch && current.status === "starting" && { status: "open" }),
   }), thread.id);
@@ -543,9 +545,9 @@ export function captureReport(project, thread) {
 // records cannot be read keeps everything, with a reason that names it.
 function cleanupDependencies(project, thread) {
   const dependencies = new Set([project.root]);
-  for (const { slug, status } of projectDirectories(project.root)) {
+  for (const { slug, status, settings } of registrations(project.root)) {
     if (status === "unreadable") throw new Error(`project ${slug} has an unreadable .state/project.json; its worktree references cannot be verified`);
-    if (status !== "registered") continue;
+    if (!settings) throw new Error(`project ${slug} is registered but its PROJECT.md is missing; its worktree references cannot be verified`);
     const candidate = slug === project.slug ? project : new Project(project.root, slug);
     try {
       for (const repo of candidate.read().settings.repos) dependencies.add(repo.path);
@@ -579,7 +581,10 @@ export function cleanup(project, id, preview = false, view) {
         const observer = launches.observer(project, view);
         const live = observer.live(thread.launch);
         const why = live.reason ?? live.error ?? observer.error;
-        if (!live.ended) throw new Error(`the Agent may still be running (${live.state}${why ? `: ${why}` : ""})`);
+        // Only a positive proof of exit counts; an unverifiable state keeps the worktree.
+        if (live.ended !== true || ["uncertain", "unknown"].includes(live.state)) {
+          throw new Error(`the Agent may still be running (${live.state}${why ? `: ${why}` : ""})`);
+        }
       }
       if (copy.phase !== "ready") throw new Error("Git worktree registration is unconfirmed");
       const stdio = lifecycleStdio();
@@ -590,6 +595,10 @@ export function cleanup(project, id, preview = false, view) {
         const hold = join(metadata(thread), "cleanup.json");
         if (pathExists(hold) && !pathExists(hold)?.isFile()) throw new Error("cleanup.json is not a regular file");
         if (readJson(hold)?.keep?.length) throw new Error("thread requested retention in cleanup.json");
+        // Older TP registers `tp new --repo` without the root lock, so no lock orders it before removal.
+        if (legacyWriters(project.root)) {
+          throw new Error("legacy writers protocol is on: an older TP may register this worktree without the root lock; run tp legacy-writers off after upgrading every TP that writes this root");
+        }
         outcome = worktreeDisposal({ action: preview ? "preview-resolved" : "remove-resolved", w: copy,
           dependencies: cleanupDependencies(project, thread) }, { stdio });
       }
