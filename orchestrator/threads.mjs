@@ -13,6 +13,7 @@ import * as inbox from "./inbox.mjs";
 import * as activity from "./activity.mjs";
 import { worktreeDisposal } from "./git-disposal.cjs";
 import { lifecycleStdio } from "./lifecycle-lock.mjs";
+import { grantInstructions, workerGrants, workerLaunchGrants } from "./worker-permissions.mjs";
 import { safehouseExecutable } from "./safehouse.mjs";
 import { threadRole } from "./thread-role.mjs";
 
@@ -101,7 +102,7 @@ function excludeMetadata(cwd) {
   } finally { closeSync(fd); }
 }
 
-export function writeBrief(project, thread, restart = false) {
+export function writeBrief(project, thread, restart = false, grants = workerGrants(project.read().settings, thread)) {
   verify(thread);
   const metadataRoot = dirname(thread.thread_dir);
   if (thread.kind !== "tab" && metadataRoot === join(thread.cwd, ".paseo-project")) excludeMetadata(thread.cwd);
@@ -132,7 +133,7 @@ export function writeBrief(project, thread, restart = false) {
       `- Report \`${report}\``,
       `- Library \`${library}\``,
       `- Scratch \`${scratch}\``,
-      ...(thread.docker ? ["- Docker uses chipos-linux-x64. Send files via the build context or docker cp. Host directories are not mounted."] : []),
+      ...grantInstructions(thread, grants),
       ...(thread.working_copy ? [`- Worktree retention \`${join(thread.thread_dir, "cleanup.json")}\``] : []),
       `- Project uploads (read-only input) \`${project.path("uploads")}\``,
       `- Progress \`${prefix(project.root)} report --thread ${project.slug}/${thread.id} --percent N --activity '…'\`. After writing the final report, run this command with \`--percent 100\`.`,
@@ -144,7 +145,8 @@ export function writeBrief(project, thread, restart = false) {
 }
 
 function startPane(project, thread, { program, agentSettings, resume, previous, restart = false }) {
-  const brief = writeBrief(project, thread, restart);
+  const grants = workerLaunchGrants(project.read().settings, thread);
+  const brief = writeBrief(project, thread, restart, grants);
   const { agent, ...options } = agentSettings;
   tern.dispatch(project, restart ? null : thread.launch, (launch) => {
     thread = save(project, thread, { launch, agent_settings: agentSettings });
@@ -152,6 +154,7 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
     ...options,
     title: thread.id, sandbox: "safehouse",
     docker: thread.docker === true,
+    ...grants,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
     cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: agent, program,
     recheckCommit: thread.recheck?.commit,
@@ -190,6 +193,7 @@ export function start(project, options) {
     const inputs = [title, task, kind, repo, options.base, options.reviews, options.fromTask];
     if (profile !== "codex") inputs.push(profile);
     if (options.docker) inputs.push({ docker: true });
+    if (options.lark || options.browser) inputs.push({ lark: !!options.lark, browser: !!options.browser });
     const fingerprint = sha256(JSON.stringify(inputs));
     if (!options.requestId) thread = threads.find((item) => isOpen(item) && item.fingerprint === fingerprint);
     if (thread && ((thread.profile ?? "codex") !== profile || (thread.fingerprint && thread.fingerprint !== fingerprint))) {
@@ -219,6 +223,7 @@ export function start(project, options) {
         id, title, repo, origin, branch: workingCopy ? branch : "", base, status: "starting", kind,
         profile, agent_settings: agentSettings, cwd, thread_dir: project.agentPath("threads", id),
         docker: options.docker === true,
+        lark: !!options.lark, browser: !!options.browser,
         directory: kind === "checkout" ? tern.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
         created: now(), fingerprint, request_id: options.requestId ?? "", reviews: options.reviews ?? "",
       };
@@ -233,20 +238,29 @@ export function start(project, options) {
   });
 }
 
-export function restart(project, id, fresh) {
+export function restart(project, id, fresh, grants = {}) {
   return project.lock(() => {
     const thread = load(project, id);
     if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
     if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
     const view = tern.inspect(project);
     const status = tern.live(project, thread.launch, view);
+    const updated = { ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser) };
+    const expected = workerGrants(project.read().settings, updated);
+    const launch = thread.launch && readJson(tern.panePath(project, thread.launch.id, "launch.json"));
+    const grantChange = Object.entries(expected).some(([key, value]) => (launch?.[key] ?? false) !== value);
+    if (grantChange && ["starting", "working", "blocked"].includes(status.state)) {
+      throw new Error("wait for the current turn to finish before changing thread permissions");
+    }
     const mode = thread.agent_settings?.mode;
-    const migrate = status.state === "idle" && (thread.launch?.ui !== "acp" || status.steering === undefined
+    const migrate = status.state === "idle" && (grantChange || thread.launch?.ui !== "acp" || status.steering === undefined
       || (mode !== undefined && status.startup_mode !== mode));
-    if (liveStates.includes(status.state) && !migrate) return thread;
+    if (liveStates.includes(status.state) && !migrate) {
+      return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) ? save(project, updated) : thread;
+    }
     if (status.state === "uncertain") throw new Error("original launch is unconfirmed; verify its pane before retrying");
     if (thread.launch && !status.ended && !migrate) throw new Error("could not confirm the previous agent stopped");
-    return reopenPane(project, thread, status, fresh);
+    return reopenPane(project, updated, status, fresh);
   });
 }
 

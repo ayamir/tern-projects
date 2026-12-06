@@ -1,0 +1,72 @@
+#!/usr/bin/python3
+"""Run IDE acceptance commands with a launch-local Gateway and build caches."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+if not os.environ.get("TP_GATEWAY_COMMIT") or len(sys.argv) < 2:
+    sys.exit("usage: enable ide_test_runtime, then run tp-ide-test COMMAND [ARG ...]")
+
+env = os.environ.copy()
+if not (Path(env["TP_IDE_NODE"]) / "bin/corepack").is_file():
+    sys.exit("install the IDE's pinned Node and Corepack before starting native IDE tests")
+tmp = Path(env["TMPDIR"])
+fixture = tmp / "ide-test"
+src_home = Path(env["TP_IDE_HOST_HOME"])
+pin = json.loads((Path(env["TP_IDE_ROOT"]) / "package.json").read_text())["packageManager"]
+if not re.fullmatch(r"pnpm@\d+\.\d+\.\d+", pin):
+    sys.exit("expected an exact pnpm version in the IDE packageManager field")
+pnpm_cache = Path("corepack/v1/pnpm") / pin.split("@")[1]
+
+# Multiple commands (including dev-private-down) must see the same checkout.
+with (tmp / "ide-test.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if not fixture.exists():
+        with tempfile.TemporaryDirectory(dir=tmp) as staging:
+            root = Path(staging) / "fixture"
+            root.mkdir()
+            gateway = root / "chipos-gateway"
+            subprocess.run(["git", "init", "-q", gateway], check=True)
+            (gateway / ".git/objects/info/alternates").write_text(env["TP_GATEWAY_OBJECTS"] + "\n")
+            subprocess.run(["git", "-C", gateway, "-c", "core.hooksPath=/dev/null", "checkout",
+                            "--detach", "-q", env["TP_GATEWAY_COMMIT"]], check=True)
+            for source, dest in [(src_home / ".cache/node" / pnpm_cache, root / pnpm_cache),
+                                 (src_home / "Library/Caches/node-gyp", root / "node-gyp"),
+                                 (src_home / "Library/Caches/electron", root / "electron")]:
+                if source.is_dir():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(["/bin/cp", "-cR", source, dest], check=True)
+            root.rename(fixture)
+
+    # dev-private.sh prepends system directories, then selects Node from HOME.
+    # Keep its process tools alongside that pinned Node even after PATH is rebuilt.
+    home = fixture / "home"
+    node = Path(env["TP_IDE_NODE"])
+    version = (Path(env["TP_IDE_ROOT"]) / ".nvmrc").read_text().strip()
+    tools = home / ".local/share/mise/installs/node" / version / "bin"
+    tools.mkdir(parents=True, exist_ok=True)
+    for name, target in {
+        **{name: node / "bin" / name for name in ("node", "npm", "npx", "corepack")},
+        "pnpm": node / "lib/node_modules/corepack/dist/pnpm.js",
+        "ps": Path(__file__).resolve().with_name("ps"),
+        "lsof": Path("/usr/sbin/lsof"),
+    }.items():
+        link = tools / name
+        if not link.is_symlink():
+            link.symlink_to(target)
+
+env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), ELECTRON_DISABLE_SANDBOX="1",
+           CHIPOS_GATEWAY_REPO=str(fixture / "chipos-gateway"), COREPACK_HOME=str(fixture / "corepack"),
+           npm_config_devdir=str(fixture / "node-gyp"), electron_config_cache=str(fixture / "electron"),
+           TMUX_TMPDIR=str(tmp), PATH=str(tools) + ":" + env["PATH"])
+if env.get("TP_IDE_INSTANCE"):
+    env.setdefault("CHIPOS_PRIVATE_INSTANCE", env["TP_IDE_INSTANCE"])
+env.pop("CHIPOS_GATEWAY_RUNTIME", None)
+env.pop("TMUX", None)
+env.pop("TMUX_PANE", None)
+os.execvpe(sys.argv[1], sys.argv[1:], env)

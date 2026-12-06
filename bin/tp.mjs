@@ -22,7 +22,7 @@ const text = { type: "string" }, flag = { type: "boolean" };
 const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
-  github: text, ref: text, docker: flag,
+  github: text, ref: text, docker: flag, lark: flag, browser: flag,
   reviews: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
 };
@@ -44,9 +44,10 @@ tp set <slug> KEY VALUE [--json]
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
-    [--kind worktree|tab|checkout] [--profile NAME] [--docker] [--from-task TITLE] [--reviews URL] [--request-id ID]
+    [--kind worktree|tab|checkout] [--profile NAME] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
+tp thread restart <slug> <id> [--lark] [--browser]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
 tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run]
@@ -90,6 +91,7 @@ function threadCommand(project, action, id, args) {
       title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
       requestId: args["request-id"], reviews: args.reviews, fromTask: args["from-task"], docker: args.docker,
+      lark: args.lark, browser: args.browser,
     }), args.json);
   }
   if (action === "list") {
@@ -125,7 +127,7 @@ function threadCommand(project, action, id, args) {
       project.lock(() => tern.interrupt(project, threads.load(project, id).launch));
       console.log(`${id} interrupt requested`);
       break;
-    case "restart": showThread(threads.restart(project, id, args.fresh), args.json); break;
+    case "restart": showThread(threads.restart(project, id, args.fresh, args), args.json); break;
     case "defer":
       showThread(threads.defer(project, id, {
         github: args.github, base: args.base,

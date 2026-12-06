@@ -1,0 +1,55 @@
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import { workerBrowser } from "./worker-browser.mjs";
+import { internalSsh } from "./internal-ssh.mjs";
+
+export async function startWorkerServices(config) {
+  const token = randomBytes(32).toString("hex");
+  const browser = config.browser ? workerBrowser() : undefined;
+  const ssh = config.internalSsh === true ? internalSsh() : undefined;
+  let busy = false;
+  const server = createServer(async (request, response) => {
+    if (request.method !== "POST" || request.url !== "/" || request.headers.origin ||
+        request.headers.authorization !== "Bearer " + token || request.headers["content-type"] !== "application/json") {
+      response.writeHead(403).end();
+      return;
+    }
+    let browserRequest = false;
+    try {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of request) {
+        size += chunk.length;
+        if (size > 32768) throw new Error("browser command too long");
+        chunks.push(chunk);
+      }
+      const { action, args } = JSON.parse(Buffer.concat(chunks).toString());
+      if (action === "ssh-connect" && ssh) {
+        await ssh.connect();
+        response.end();
+        return;
+      }
+      if (!browser) { response.writeHead(403).end(); return; }
+      if (busy) { response.writeHead(409).end("browser is busy"); return; }
+      browserRequest = busy = true;
+      response.end(await browser(action, args));
+    } catch (error) {
+      response.writeHead(400).end(error.message);
+    } finally { if (browserRequest) busy = false; }
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+  } catch (error) {
+    await ssh?.close();
+    throw error;
+  }
+  server.unref();
+  return {
+    env: { TP_SERVICE_PORT: String(server.address().port), TP_SERVICE_TOKEN: token, ...(ssh && { TP_SSH_CONFIG: ssh.config }) },
+    sshPolicy: ssh?.policy,
+    async close() { server.close(); server.closeAllConnections(); await ssh?.close(); },
+  };
+}

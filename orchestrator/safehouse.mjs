@@ -1,8 +1,12 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { executable } from "./config.mjs";
 import { REPO, sh } from "./lib.mjs";
+import { prepareTestRuntime, ideRuntimeInputs } from "./test-runtime.mjs";
+import { startWorkerServices } from "./worker-services.mjs";
+
+export { prepareTestRuntime };
 
 function dockerHost(home) {
   const dir = join(home, ".colima", "chipos-linux-x64");
@@ -22,7 +26,7 @@ export function safehouseExecutable() {
   return executable("safehouse");
 }
 
-export function sandboxWorker(config, projectDir, env) {
+export function sandboxWorker(config, projectDir, env, services, runtime) {
   const command = safehouseExecutable();
   const home = realpathSync(homedir());
   const writable = [config.cwd, ...(config.additionalDirectories ?? [])];
@@ -47,18 +51,51 @@ export function sandboxWorker(config, projectDir, env) {
     launcherEnv.DOCKER_CONFIG = join(config.brief ? dirname(config.brief) : config.cwd, ".docker");
     pass.push("DOCKER_HOST", "DOCKER_CONFIG");
   }
+  if (config.browser || config.internalSsh) {
+    if (!services) throw new Error("Worker tool service is unavailable");
+    launcherEnv.PATH = [config.browser && join(REPO, "bin/worker-tools"), config.internalSsh && join(REPO, "bin/ssh-tools"), launcherEnv.PATH].filter(Boolean).join(":");
+    Object.assign(launcherEnv, services.env);
+    pass.push(...Object.keys(services.env));
+  }
   const runtimePaths = ["bin", "orchestrator", "skill", "node_modules", "mise.toml", "package.json"].map(part => join(REPO, part));
+  if (config.testRuntime) {
+    if (!runtime) throw new Error("missing test runtime");
+    launcherEnv.PATH = join(REPO, "bin/runtime-tools") + ":" + launcherEnv.PATH;
+  }
   const readonly = [...runtimePaths, projectDir, dirname(process.execPath), config.adapter.command, config.program].filter(Boolean);
+  if (config.ideTest) {
+    const inputs = ideRuntimeInputs(config, home, runtime.instanceId);
+    readonly.push(...inputs.readonly);
+    Object.assign(launcherEnv, inputs.env);
+    pass.push(...Object.keys(inputs.env));
+  }
   if (readonly.some(path => path.includes(":"))) throw new Error("Safehouse path grants cannot contain a colon");
   const args = [
-    `--workdir=${config.cwd}`, "--trust-workdir-config=false", "--enable=keychain",
+    `--workdir=${config.cwd}`, "--trust-workdir-config=false", config.ideTest ? "--enable=keychain,electron" : "--enable=keychain",
     `--add-dirs-ro=${readonly.join(":")}`,
     ...(writable.length > 1 ? [`--add-dirs=${writable.slice(1).join(":")}`] : []),
     `--append-profile=${join(REPO, "sandbox", config.profile + ".sb")}`,
     `--append-profile=${join(REPO, "sandbox", "worker.sb")}`,
+    ...(config.lark === true ? [`--append-profile=${join(REPO, "sandbox", "lark.sb")}`] : []),
+    ...(config.testRuntime ? [`--append-profile=${runtime.policy}`] : []),
+    ...(config.browser === true ? [`--append-profile=${join(REPO, "sandbox", "ego-skill.sb")}`] : []),
+    ...(config.internalSsh === true ? [`--append-profile=${services.sshPolicy}`] : []),
     ...(config.docker === true ? [`--append-profile=${join(REPO, "sandbox", "chipos-docker.sb")}`] : []),
     ...(pass.length ? [`--env-pass=${pass.join(",")}`] : []),
-    "--", config.adapter.command, ...config.adapter.args,
+    "--", ...(config.testRuntime ? ["/usr/bin/env", `TMPDIR=${runtime.dir}`] : []), config.adapter.command, ...config.adapter.args,
   ];
   return { command, args, env: launcherEnv };
+}
+
+// Keep per-launch host resources alive until the adapter exits.
+export async function withWorkerSandbox(config, location, env, run) {
+  let services, runtime;
+  try {
+    if (config.browser || config.internalSsh) services = await startWorkerServices(config);
+    if (config.testRuntime) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined);
+    const launch = sandboxWorker(config, resolve(location, "../../.."), env, services, runtime);
+    return await run(launch);
+  } finally {
+    try { runtime?.close(); } finally { await services?.close(); }
+  }
 }

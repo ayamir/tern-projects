@@ -1,0 +1,72 @@
+#!/usr/bin/python3
+"""Unprivileged Darwin process queries used by IDE and Gateway development."""
+import ctypes as c
+import errno
+import os
+import sys
+import time
+
+argv = sys.argv[1:]
+formats = ("pid=,args=", "pid=,ppid=,command=", "pid=,ppid=,pgid=,uid=,stat=,lstart=,args=")
+listing = len(argv) == 2 and argv[0] == "-axo" and argv[1] in formats
+single = len(argv) == 4 and argv[0] == "-p" and argv[1].isdecimal() and argv[2:] == ["-o", "lstart="]
+if not listing and not single:
+    os.execv("/bin/ps", ["ps", *argv])
+
+lib = c.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+
+
+class BsdInfo(c.Structure):
+    """struct proc_bsdinfo from <sys/proc_info.h>."""
+    _fields_ = ([(n, c.c_uint32) for n in (
+        "flags", "status", "xstatus", "pid", "ppid", "uid", "gid", "ruid",
+        "rgid", "svuid", "svgid", "reserved")]
+        + [("comm", c.c_char * 16), ("name", c.c_char * 32)]
+        + [(n, c.c_uint32) for n in ("nfiles", "pgid", "pjobc", "tdev", "tpgid", "nice")]
+        + [("start_sec", c.c_uint64), ("start_usec", c.c_uint64)])
+
+
+def all_pids():
+    count = lib.proc_listallpids(None, 0)
+    while count > 0:
+        buf = (c.c_int * (count + 32))()
+        count = lib.proc_listallpids(buf, c.sizeof(buf))
+        if 0 < count < len(buf):
+            return buf[:count]
+    raise OSError(c.get_errno(), "cannot enumerate processes")
+
+
+buf = c.create_string_buffer(os.sysconf("SC_ARG_MAX"))
+for pid in ([int(argv[1])] if single else all_pids()):
+    if pid <= 0:
+        continue
+    info = BsdInfo()
+    if lib.proc_pidinfo(pid, 3, 0, c.byref(info), c.sizeof(info)) != c.sizeof(info):
+        continue
+    started = time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(info.start_sec))
+    if single:
+        print(started)
+        sys.exit(0)
+    # KERN_PROCARGS2 returns argc, executable path, padding, argv, then env.
+    mib = (c.c_int * 3)(1, 49, pid)
+    size = c.c_size_t(len(buf))
+    if lib.sysctl(mib, len(mib), buf, c.byref(size), None, 0) != 0:
+        if c.get_errno() in (errno.EPERM, errno.EACCES, errno.EINVAL, errno.ESRCH):
+            continue
+        raise OSError(c.get_errno(), "cannot inspect process")
+    argc = c.c_int.from_buffer(buf).value
+    data = buf[:size.value]
+    path_end = data.find(b"\0", c.sizeof(c.c_int))
+    if argc <= 0 or path_end < 0:
+        continue
+    args = data[path_end + 1:].lstrip(b"\0").split(b"\0", argc)[:argc]
+    command = b" ".join(args).replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+    fields = [str(pid)]
+    if argv[1] != formats[0]:
+        fields.append(str(info.ppid))
+    if argv[1] == formats[2]:
+        state = {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}.get(info.status, "?")
+        fields.extend([str(info.pgid), str(info.uid), state, started])
+    sys.stdout.buffer.write(" ".join(fields).encode() + b" " + command + b"\n")
+if single:
+    sys.exit(1)

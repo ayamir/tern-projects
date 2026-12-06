@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/sftp -F "$TP_SSH_CONFIG" "$@"

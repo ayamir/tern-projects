@@ -25,6 +25,14 @@ macOS 上新派工、重启和恢复的任务线程都通过 Agent Safehouse 启
 
 需要 Docker 的任务在 `tp thread start` 加 `--docker`。线程只获得 Colima 实例 `chipos-linux-x64` 的 Docker socket，重启线程时保留授权。该实例需用 `colima start chipos-linux-x64 --mount none` 启动。工作目录里的文件可通过构建上下文或 `docker cp` 传入容器，数据可放在命名卷中。同一实例里的容器、镜像和卷由获准线程共享。
 
+用 `tp set <slug> lark true` 和 `tp set <slug> browser true` 分别为项目持久启用飞书 CLI 和 Ego Lite。新启动的 Worker 自动继承；已有 Worker 可在空闲时用 `tp thread restart <slug> <id>` 加载。也可在 `tp thread start` 或 `restart` 时用 `--lark`、`--browser` 为单个线程授权。飞书 CLI 使用本机已登录身份，能访问该身份授权的资源。浏览器线程运行 `ego-browser skill` 查看操作，`ego-browser screenshot FILE.png` 将 Ego Lite 的页面截图写到线程工作区。
+
+项目持续需要访问 `internal-server` 时，运行 `tp set <slug> internal_server_ssh true`。新启动的 Worker 通过 `ssh internal-server`、`scp` 或 `sftp` 复用宿主 OpenSSH 建立的目标连接。首次使用时认证，连接空闲十分钟后可按需重建。项目设置保存在 `PROJECT.md`。关闭时将设置改为 `false`。已运行线程通过 `tp thread restart <slug> <id>` 在空闲时加载新权限，重启会按原任务书继续任务。
+
+隔离测试需要 Unix socket 或 Gateway 写入进程检查时，用 `tp set <slug> local_test_runtime true`。每次启动 Worker 都会分配短路径 `$TMPDIR`，可在其中监听和连接 Unix socket。Gateway 测试使用该目录下的独立 root；从 PATH 调用的 `ps -axo pid=,args=` 枚举沙盒可见进程。飞书授权开启后，CLI 可在其凭据目录内完成用户令牌续期。
+
+项目同时托管 ide-dsh 与 chipos-gateway 时，可用 `tp set <slug> ide_test_runtime true` 授权 IDE 实机验收。IDE Worker 用 `tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE` 启动测试，并通过同一入口运行收尾命令。Worker 可读 Gateway 的 Git 对象库和宿主构建缓存；测试 checkout、Gateway Runtime 和构建缓存位于本次启动的临时目录。`tp-ide-test` 为测试进程设置私有 HOME，内置扩展可写入其中的 `~/.vscode-oss-dev`。IDE 与 Gateway 可用 `ps` 和 `lsof` 核对进程、工作目录及监听端口。ChipOS 使用 Safehouse 的 Electron 权限启动，渲染进程继承外层沙箱。macOS 下，每次 Worker 启动会分配一个私有 ChipOS 实例。`tp-ide-test` 默认选择该实例，其主进程可在 `/tmp/chipos-dev-<UUID>/user/` 监听 IPC。
+
 也可以从 CLI 派工。
 
 ```sh

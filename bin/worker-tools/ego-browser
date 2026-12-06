@@ -1,0 +1,37 @@
+#!/usr/bin/env node
+import { writeFile } from "node:fs/promises";
+
+const [action, ...args] = process.argv.slice(2);
+if (!action || ["skill", "help", "--help"].includes(action)) {
+  console.log(`Ego Lite commands for this TP thread (one TaskSpace and page):
+  ego-browser open URL
+  ego-browser viewport WIDTH HEIGHT
+  ego-browser snapshot
+  ego-browser click SELECTOR
+  ego-browser fill SELECTOR TEXT
+  ego-browser press SELECTOR KEY
+  ego-browser wait SELECTOR
+  ego-browser screenshot FILE.png
+  ego-browser finish
+Use an HTTP(S) URL. Use selectors from the snapshot. Finish the space after successful browser work.
+[ego-browser:skill] end of guide (TP sandbox)`);
+} else {
+  try {
+    const file = action === "screenshot" ? args.shift() : undefined;
+    if (action === "screenshot" && !file) throw new Error("screenshot requires an output file");
+    const response = await fetch("http://127.0.0.1:" + process.env.TP_SERVICE_PORT, {
+      method: "POST", redirect: "error",
+      headers: { authorization: "Bearer " + process.env.TP_SERVICE_TOKEN, "content-type": "application/json" },
+      body: JSON.stringify({ action, args }),
+    });
+    if (!response.ok) throw new Error((await response.text()) || "browser access denied");
+    if (file) await writeFile(file, Buffer.from(await response.arrayBuffer()));
+    else {
+      const text = await response.text();
+      if (text) console.log(text);
+    }
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

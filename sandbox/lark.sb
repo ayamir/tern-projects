@@ -1,0 +1,12 @@
+(allow file-read* (home-subpath "/.lark-cli") (home-subpath "/Library/Application Support/lark-cli"))
+(allow file-read*
+  (home-literal "/.agents/skills/lark-doc")
+  (home-literal "/.agents/skills/lark-shared")
+  (home-subpath "/.config/magpie/library/skills/lark-doc")
+  (home-subpath "/.config/magpie/library/skills/lark-shared"))
+(allow file-write* (home-subpath "/.lark-cli/locks") (home-subpath "/.lark-cli/logs"))
+(allow file-write* (home-subpath "/Library/Application Support/lark-cli/keysigner"))
+(deny file-write* (home-literal "/Library/Application Support/lark-cli/keysigner/keychain.pass"))
+;; lark-cli atomically replaces the encrypted user token after OAuth refresh.
+(allow file-write*
+  (regex (string-append "^" HOME_DIR "/Library/Application Support/lark-cli/((cli_[A-Za-z0-9]+_)?cli_[A-Za-z0-9]+_ou_[A-Za-z0-9]+(_refresh-storage-probe)?|dpop_(probe|key)_v1_[a-fA-F0-9-]+)\\.enc(\\.[a-fA-F0-9-]+\\.tmp)?$")))

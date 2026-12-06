@@ -15,3 +15,7 @@
   (home-literal "/.profile")
   (home-literal "/.bashrc")
   (home-literal "/.bash_profile"))
+
+;; A worker can only reach the control socket granted to its own relay.
+(deny network-outbound
+  (remote unix-socket (path-regex (string-append "^" HOME_DIR "/\\.ssh/tp-worker-[^/]+/ctl$"))))

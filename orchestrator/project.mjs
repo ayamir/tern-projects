@@ -9,6 +9,7 @@ const DEFAULTS = {
   name: "", goal: "", coordinator_profile: "codex", thread_profile: "codex",
   coordinator_profiles: [], thread_profiles: [], start_threads: "propose",
   max_parallel_threads: 10, auto_resolve_days: 7, nudge: true, mute: false, pr_checks: true,
+  internal_server_ssh: false, lark: false, browser: false, local_test_runtime: false, ide_test_runtime: false,
 };
 const dispatchModes = ["propose", "auto"];
 const profileLists = ["coordinator_profiles", "thread_profiles"];
@@ -136,7 +137,7 @@ export function set(project, key, value) {
     else if (profileLists.includes(key)) {
       settings[key] = [...new Set(value.split(/[\s,]+/).filter(Boolean))].map((name) => namedProfile(profiles, name).name);
     } else if (key === "start_threads" && dispatchModes.includes(value)) settings[key] = value;
-    else if (["nudge", "mute", "pr_checks"].includes(key) && ["true", "false"].includes(value)) settings[key] = value === "true";
+    else if (Object.hasOwn(DEFAULTS, key) && typeof DEFAULTS[key] === "boolean" && ["true", "false"].includes(value)) settings[key] = value === "true";
     else if (["max_parallel_threads", "auto_resolve_days"].includes(key) && /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) {
       settings[key] = key === "max_parallel_threads" ? Math.max(1, Number(value)) : Number(value);
     } else if (key === "repos.add") {

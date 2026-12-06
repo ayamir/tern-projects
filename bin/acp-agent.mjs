@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.mjs";
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.mjs";
 import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
-import { sandboxWorker } from "../orchestrator/safehouse.mjs";
+import { withWorkerSandbox } from "../orchestrator/safehouse.mjs";
 import { claimPrompt, nextPrompt, verifyLaunch } from "../orchestrator/tern.mjs";
 
 const config = readJson(process.argv[2]);
@@ -54,11 +54,9 @@ function send(...input) {
   if (!result.ok) throw new Error(`Tern ACP input: ${result.out}`);
 }
 
-async function relay() {
+async function startAgent() {
   const { env } = config.adapter;
-  const antigravity = config.profile === "antigravity";
   const claude = config.profile === "claude";
-  const fullAccess = antigravity && config.mode === antigravityFullAccess;
   const inheritedEnv = { ...process.env, ...env };
   const localBin = join(homedir(), ".local", "bin");
   const searchPath = (inheritedEnv.PATH ?? "/usr/bin:/bin").split(delimiter);
@@ -71,14 +69,20 @@ async function relay() {
     if (claudeEnv) Object.assign(agentEnv, claudeEnv);
     else if (config.model?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = config.model;
   }
+  const run = launch => relay(launch, claudeEnv);
+  if (sandboxed) return withWorkerSandbox(config, location, agentEnv, run);
+  return run({ ...config.adapter, env: agentEnv });
+}
+
+async function relay(launch, claudeEnv) {
+  const claude = config.profile === "claude";
+  const antigravity = config.profile === "antigravity";
+  const fullAccess = antigravity && config.mode === antigravityFullAccess;
   const thinkingOption = antigravity ? "thought_level" : claude ? "effort" : "reasoning_effort";
   const initialOptions = [
     ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId, value }));
   const resumedOptions = config.native ? initialOptions : initialOptions.filter(({ configId }) => configId === "mode");
-  const launch = sandboxed
-    ? sandboxWorker(config, resolve(location, "../../.."), agentEnv)
-    : { ...config.adapter, env: agentEnv };
   const child = spawn(launch.command, launch.args, { cwd: config.cwd, env: launch.env, stdio: lifecycleStdio() });
   const optionRequests = new Map();
   const setups = new Map();
@@ -408,7 +412,7 @@ try {
       verifyLaunch(config);
       if (!/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
       if (readJson(shutdown)) writeState({ state: "exited", session: config.resume, ended: true });
-      else await relay();
+      else await startAgent();
     } catch (failure) {
       if (!readJson(runtime)?.ended) {
         writeState({ state: "error", session: config.resume, ended: true, error: failure.message });

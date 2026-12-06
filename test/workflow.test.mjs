@@ -1104,7 +1104,16 @@ exec ${quote(ternBinary)} "$@"
     ["coordinator", recovered.launch.block, undefined], [interrupted.id, recoveredThread.launch.block, undefined],
   ]);
 
+  tp(["set", "demo", "lark", "true"]);
+  tp(["set", "demo", "browser", "true"]);
   const standalone = JSON.parse(tp(["thread", "start", "demo", "--title", "Standalone", "--task-file", "-", "--json"], "Standalone fixture."));
+  const standaloneLaunch = readJson(paneState(standalone, "launch.json"));
+  assert.equal(standaloneLaunch.lark, true);
+  assert.equal(standaloneLaunch.browser, true);
+  assert.equal(standalone.lark, false);
+  assert.equal(standalone.browser, false);
+  tp(["set", "demo", "lark", "false"]);
+  tp(["set", "demo", "browser", "false"]);
   assert.equal(standalone.cwd, project.path("agent", "scratch", "threads", standalone.id));
   assert.equal(standalone.thread_dir, project.path("agent", "threads", standalone.id));
   await eventually(() => runtime(standalone)?.state === "idle" && existsSync(join(standalone.thread_dir, "report.md")));
