@@ -17,9 +17,9 @@ import * as inbox from "./inbox.mjs";
 import * as activity from "./activity.mjs";
 import { worktreeDisposal } from "./git-disposal.cjs";
 import { lifecycleStdio } from "./lifecycle-lock.mjs";
-import { grantInstructions, workerGrants, workerLaunchGrants } from "./worker-permissions.mjs";
+import { effectiveGrant, grantDrift, grantInstructions, launchGrants, resolveWorkerGrant } from "./worker-permissions.mjs";
 import { safehouseExecutable } from "./safehouse.mjs";
-import { threadRole } from "./thread-role.mjs";
+import { ROLES, threadRole } from "./thread-role.mjs";
 
 export { GROUPS, homeReportPath, isDeferred, isOpen, list, load, nextLines } from "./thread-records.mjs";
 const scratchPath = (project, id) => project.agentPath("scratch", "threads", id);
@@ -90,7 +90,25 @@ function excludeMetadata(cwd) {
   } finally { closeSync(fd); }
 }
 
-export function writeBrief(project, thread, restart = false, grants = workerGrants(project.read().settings, thread)) {
+// The one grant record per launch: the brief, the Safehouse launch and the restart comparison use it.
+export function resolveGrant(project, thread, client = thread.agent_settings?.agent) {
+  return resolveWorkerGrant(project.read().settings, thread, { legacy: project.legacy, client });
+}
+
+const launchGrant = (project, launch) => launch && effectiveGrant(readJson(join(launches.location(project, launch), "launch.json")));
+
+// Desired grant from the current registration next to the grant the current launch runs with.
+export function grantStatus(project, thread) {
+  const effective = launchGrant(project, thread.launch);
+  try {
+    const desired = resolveGrant(project, thread);
+    return { desired, effective, changes: thread.launch ? grantDrift(desired, effective) : [] };
+  } catch (error) {
+    return { desired: null, error: error.message, effective, changes: [] };
+  }
+}
+
+export function writeBrief(project, thread, restart = false, grant = resolveGrant(project, thread)) {
   verify(thread);
   const metadataRoot = dirname(thread.thread_dir);
   if (thread.kind !== "tab" && metadataRoot === join(thread.cwd, ".paseo-project")) excludeMetadata(thread.cwd);
@@ -121,7 +139,7 @@ export function writeBrief(project, thread, restart = false, grants = workerGran
       `- Report \`${report}\``,
       `- Library \`${library}\``,
       `- Scratch \`${scratch}\``,
-      ...grantInstructions(thread, grants),
+      ...grantInstructions(grant),
       ...(thread.working_copy ? [`- Worktree retention \`${join(thread.thread_dir, "cleanup.json")}\``] : []),
       `- Project uploads (read-only input) \`${project.path("uploads")}\``,
       `- Progress \`${prefix(project.root)} report --thread ${project.slug}/${thread.id} --percent N --activity '…'\`. After writing the final report, run this command with \`--percent 100\`.`,
@@ -135,8 +153,8 @@ export function writeBrief(project, thread, restart = false, grants = workerGran
 // `executor` "run" records an independent launch intent that settle() starts outside the
 // lock; "tern" dispatches a Tern pane as before.
 function startPane(project, thread, { program, agentSettings, resume, previous, restart = false, executor = "tern" }) {
-  const grants = workerLaunchGrants(project.read().settings, thread);
-  const brief = writeBrief(project, thread, restart, grants);
+  const grant = resolveGrant(project, thread, agentSettings.agent);
+  const brief = writeBrief(project, thread, restart, grant);
   const { agent, ...options } = agentSettings;
   const record = (launch) => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
   const dispatch = executor === "run"
@@ -148,14 +166,14 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
     ...options,
     title: thread.id, sandbox: "safehouse",
     docker: thread.docker === true,
-    ...grants,
+    ...launchGrants(grant), grant,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
     cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: agent, program,
     previousLocation: previous && launches.location(project, previous),
     recheckCommit: thread.recheck?.commit,
     additionalDirectories: [thread.thread_dir, scratchPath(project, thread.id)].filter((directory) => directory !== thread.cwd),
   });
-  return save(project, thread, executor === "run" ? { error: "" } : { status: "open", error: "" });
+  return save(project, thread, { ...(executor !== "run" && { status: "open" }), error: "", grant, pending_grant: undefined });
 }
 
 export function settle(project, thread) {
@@ -173,6 +191,7 @@ export function start(project, options) {
     let task = options.task?.trim();
     if (!title || !task) throw new Error("--title and a nonempty --task-file are required");
     if (options.reviews && !validPrUrl(options.reviews)) throw new Error("--reviews requires a GitHub pull request URL");
+    if (options.role !== undefined && !ROLES.includes(options.role)) throw new Error(`--role takes ${ROLES.join(", ")}`);
     let requested = options.profile;
     if (options.fromTask) {
       const taskList = readText(project.recordPath("TASKS.md"));
@@ -196,6 +215,7 @@ export function start(project, options) {
     if (profile !== "codex") inputs.push(profile);
     if (options.docker) inputs.push({ docker: true });
     if (options.lark || options.browser) inputs.push({ lark: !!options.lark, browser: !!options.browser });
+    if (options.role) inputs.push({ role: options.role });
     const fingerprint = sha256(JSON.stringify(inputs));
     if (!options.requestId) thread = threads.find((item) => isOpen(item) && item.fingerprint === fingerprint);
     if (thread && ((thread.profile ?? "codex") !== profile || (thread.fingerprint && thread.fingerprint !== fingerprint))) {
@@ -225,7 +245,7 @@ export function start(project, options) {
       const cwd = workingCopy?.path ?? (kind === "checkout" ? repo : scratchPath(project, id));
       thread = {
         id, title, repo, origin, branch: workingCopy ? branch : "", base, status: "starting", kind,
-        profile, agent_settings: agentSettings, cwd, thread_dir: project.agentPath("threads", id),
+        role: options.role ?? threadRole({ profile, reviews: options.reviews }), profile, agent_settings: agentSettings, cwd, thread_dir: project.agentPath("threads", id),
         docker: options.docker === true,
         lark: !!options.lark, browser: !!options.browser,
         directory: kind === "checkout" ? worktree.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
@@ -251,17 +271,20 @@ export function restartIntent(project, id, fresh, grants = {}) {
   if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
   const status = launches.observer(project).live(thread.launch);
   const updated = { ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser) };
-  const expected = workerGrants(project.read().settings, updated);
-  const launch = thread.launch && readJson(join(launches.location(project, thread.launch), "launch.json"));
-  const grantChange = Object.entries(expected).some(([key, value]) => (launch?.[key] ?? false) !== value);
+  const desired = resolveGrant(project, updated);
+  const changes = thread.launch ? grantDrift(desired, launchGrant(project, thread.launch)) : [];
+  const grantChange = changes.length > 0;
   if (grantChange && ["starting", "working", "blocked"].includes(status.state)) {
-    throw new Error("wait for the current turn to finish before changing thread permissions");
+    // The running launch keeps its grant; the difference waits for the next idle restart.
+    save(project, updated, { pending_grant: { fingerprint: desired.fingerprint, changes, at: now() } });
+    throw new Error(`wait for the current turn to finish before changing thread permissions; pending: ${changes.join("; ")}`);
   }
   const mode = thread.agent_settings?.mode;
   const migrate = status.state === "idle" && (grantChange || !["acp", "run"].includes(thread.launch?.ui) || status.steering === undefined
     || (mode !== undefined && status.startup_mode !== mode));
   if (liveStates.includes(status.state) && !migrate) {
-    return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) ? save(project, updated) : thread;
+    return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant
+      ? save(project, updated, { pending_grant: undefined }) : thread;
   }
   if (status.state === "uncertain") throw new Error("original launch is unconfirmed; verify its pane before retrying");
   if (thread.launch && !status.ended && !migrate) throw new Error("could not confirm the previous agent stopped");

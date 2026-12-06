@@ -1,61 +1,239 @@
 import { realpathSync } from "node:fs";
 import { basename } from "node:path";
-import { repoPath } from "./project.mjs";
+import { sha256 } from "./lib.mjs";
+import { repoIds, repoPath } from "./project.mjs";
 
-export function workerGrants(settings, thread) {
-  const ideTest = settings.ide_test_runtime === true && basename(thread.repo || "") === "ide-dsh";
-  const releasePackaging = settings.release_packaging === true && basename(thread.repo || "") === "global_script";
-  const testRuntime = settings.local_test_runtime === true || ideTest || releasePackaging;
-  const browser = settings.browser === true || thread.browser === true;
+// Host policy. Projects select from these capability, resource and workflow types only; they
+// cannot add host commands or raw Safehouse rules. Bump a revision when its launch changes.
+export const GRANT_POLICY = 1;
+const CAPABILITIES = ["lark", "browser", "internalSsh", "testRuntime", "docker", "ideTest", "releasePackaging"];
+const REVISIONS = { browser: 4, testRuntime: 1, ideTest: 5, releasePackaging: 1 };
+const VERSION_FLAGS = { browser: "browserRuntimeVersion", testRuntime: "testRuntimeVersion", ideTest: "ideRuntimeVersion", releasePackaging: "releasePackagingVersion" };
+const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read"];
+const FIELDS = { resources: ["id", "kind", "repo", "slot", "description"], workflows: ["id", "repo", "capability", "inputs", "description"] };
+const WORKFLOWS = {
+  "ide-test": { flag: "ideTest", setting: "ide_test_runtime", slots: { gateway: "git-objects-read" } },
+  "release-packaging": {
+    flag: "releasePackaging", setting: "release_packaging",
+    slots: { ide: "git-checkout-read", "cli-tui": "git-checkout-read", harness: "git-checkout-read" },
+  },
+};
+
+function declarations(settings) {
+  const table = (name) => {
+    const list = settings[name] ?? [];
+    if (!Array.isArray(list)) throw new Error(`[[${name}]] must be a list of tables`);
+    const seen = new Set();
+    for (const item of list) {
+      const where = `[[${name}]] ${typeof item?.id === "string" ? item.id : ""}`.trimEnd();
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${where} must be a table`);
+      const extra = Object.keys(item).find((key) => !FIELDS[name].includes(key));
+      if (extra) throw new Error(`${where}: unsupported field ${extra}; project files can only reference host-implemented resources and workflows`);
+      if (typeof item.id !== "string" || !item.id) throw new Error(`${where}: id is required`);
+      if (seen.has(item.id)) throw new Error(`${where}: duplicate id`);
+      seen.add(item.id);
+      if (typeof item.repo !== "string" || !item.repo) throw new Error(`${where}: repo must name a registered repository ID`);
+    }
+    return list;
+  };
+  const resources = table("resources");
+  for (const resource of resources) {
+    if (!RESOURCE_KINDS.includes(resource.kind)) {
+      throw new Error(`[[resources]] ${resource.id}: unsupported kind ${resource.kind}; the host implements ${RESOURCE_KINDS.join(", ")}`);
+    }
+  }
+  const workflows = table("workflows");
+  for (const workflow of workflows) {
+    if (workflow.capability !== undefined && !Object.hasOwn(WORKFLOWS, workflow.capability)) {
+      throw new Error(`[[workflows]] ${workflow.id}: unsupported capability ${workflow.capability}; the host implements ${Object.keys(WORKFLOWS).join(", ")}`);
+    }
+    if (workflow.inputs !== undefined && (!Array.isArray(workflow.inputs) || workflow.inputs.some((input) => typeof input !== "string"))) {
+      throw new Error(`[[workflows]] ${workflow.id}: inputs must list resource IDs`);
+    }
+  }
+  return { resources, workflows };
+}
+
+// Declared bindings: the workflow's inputs fill its capability's slots with registered repositories.
+function bindWorkflow(capability, workflow, resources, repos) {
+  const { setting, slots } = WORKFLOWS[capability];
+  const where = `${setting}: workflow ${workflow.id}`;
+  const bound = {};
+  for (const input of workflow.inputs ?? []) {
+    const resource = resources.find((item) => item.id === input);
+    if (!resource) throw new Error(`${where}: input ${input} is not a registered resource`);
+    const fitting = Object.keys(slots).filter((slot) => slots[slot] === resource.kind);
+    const slot = resource.slot ?? (fitting.length === 1 ? fitting[0] : undefined);
+    if (!slot || slots[slot] !== resource.kind) throw new Error(`${where}: input ${input} (${resource.kind}) needs a slot among ${fitting.join(", ") || "none"}`);
+    if (bound[slot]) throw new Error(`${where}: inputs ${bound[slot].id} and ${input} both fill ${slot}`);
+    const repo = repos.get(resource.repo);
+    if (!repo) throw new Error(`${where}: input ${input} references unregistered repository ID ${resource.repo}`);
+    let path;
+    try { path = realpathSync.native(repoPath(repo.path)); }
+    catch (error) { throw new Error(`${where}: input ${input}: ${error.message}`, { cause: error }); }
+    bound[slot] = { workflow: workflow.id, slot, id: resource.id, kind: resource.kind, repo: resource.repo, path, access: "read" };
+  }
+  const missing = Object.keys(slots).filter((slot) => !bound[slot]);
+  if (missing.length) throw new Error(`${where}: no input fills ${missing.join(", ")}`);
+  return Object.values(bound);
+}
+
+// Compatibility layer for projects registered before schemaVersion 2 that declare no workflow for a
+// capability: the original repository-name rules. Newly registered projects never reach this.
+const LEGACY = { "ide-test": "ide-dsh", "release-packaging": "global_script" };
+const legacyResource = (capability, slot, kind, name, path) => ({ workflow: capability, slot, id: name, kind, repo: name, path, access: "read" });
+
+function legacyResources({ gatewayRepo, releaseRepos }) {
+  return [
+    ...(gatewayRepo ? [legacyResource("ide-test", "gateway", "git-objects-read", "chipos-gateway", gatewayRepo)] : []),
+    ...(releaseRepos ? [
+      legacyResource("release-packaging", "ide", "git-checkout-read", "ide-dsh", releaseRepos.ide),
+      legacyResource("release-packaging", "cli-tui", "git-checkout-read", "ide-dsh-cli-tui", releaseRepos.cliTui),
+      legacyResource("release-packaging", "harness", "git-checkout-read", "harness-cordis-based", releaseRepos.harness),
+    ] : []),
+  ];
+}
+
+function bindLegacy(capability, settings) {
+  if (capability === "ide-test") {
+    const gatewayRepo = settings.repos.find((repo) => basename(repo.path) === "chipos-gateway")?.path;
+    if (!gatewayRepo) throw new Error("ide_test_runtime requires a registered chipos-gateway repository");
+    return legacyResources({ gatewayRepo });
+  }
+  const releaseRepo = (name) => {
+    const path = settings.repos?.find((repo) => typeof repo?.path === "string" && basename(repo.path) === name)?.path;
+    if (!path) throw new Error(`release_packaging requires a registered ${name} repository`);
+    try {
+      const canonical = realpathSync.native(repoPath(path));
+      if (basename(canonical) !== name) throw new Error("repository resolves to a different name");
+      return canonical;
+    } catch (error) {
+      throw new Error(`release_packaging: invalid registered ${name} repository: ${error.message}`, { cause: error });
+    }
+  };
+  return legacyResources({ releaseRepos: { ide: releaseRepo("ide-dsh"), cliTui: releaseRepo("ide-dsh-cli-tui"), harness: releaseRepo("harness-cordis-based") } });
+}
+
+function canonical({ client, capabilities = {}, resources = [] }) {
   return {
-    lark: settings.lark === true || thread.lark === true,
-    browser,
-    internalSsh: settings.internal_server_ssh === true,
-    testRuntime,
-    ideTest,
-    releasePackaging,
-    ...(browser ? { browserRuntimeVersion: 4 } : {}),
-    ...(testRuntime ? { testRuntimeVersion: 1 } : {}),
-    ...(ideTest ? { ideRuntimeVersion: 5 } : {}),
-    ...(releasePackaging ? { releasePackagingVersion: 1 } : {}),
+    policy: GRANT_POLICY, client: client ?? "codex",
+    capabilities: Object.fromEntries(CAPABILITIES.filter((name) => Object.hasOwn(capabilities, name)).map((name) => [name, capabilities[name]])),
+    resources: resources.map(({ workflow, slot, id, kind, repo, path, access }) => ({ workflow, slot, id, kind, repo, path, access }))
+      .sort((first, second) => `${first.workflow}/${first.slot}`.localeCompare(`${second.workflow}/${second.slot}`)),
   };
 }
 
-export function workerLaunchGrants(settings, thread) {
-  const grants = workerGrants(settings, thread);
-  if (grants.ideTest) {
-    const gatewayRepo = settings.repos.find(repo => basename(repo.path) === "chipos-gateway")?.path;
-    if (!gatewayRepo) throw new Error("ide_test_runtime requires a registered chipos-gateway repository");
-    grants.gatewayRepo = gatewayRepo;
+function sealed(record) {
+  const body = canonical(record);
+  return { ...body, fingerprint: sha256(JSON.stringify(body)) };
+}
+
+/**
+ * The single grant resolver. From the project registration (settings), the thread's request and
+ * the host policy it returns the normalized grant record that the brief, the Safehouse launch
+ * and the idle restart comparison all consume. The record holds only comparable facts:
+ * capabilities with their revisions, the client, and each bound resource's stable identity
+ * (repository ID, canonical path, kind and access). Service tokens, loopback ports and private
+ * directories are created per launch and never enter it.
+ */
+export function resolveWorkerGrant(settings, thread, { legacy = false, client = thread.agent_settings?.agent, bind = true } = {}) {
+  const { resources, workflows } = declarations(settings);
+  const ids = repoIds(settings.repos ?? []);
+  const repos = new Map((settings.repos ?? []).map((repo, index) => [ids[index], repo]).filter(([id]) => id !== undefined));
+  const capabilities = {};
+  const bound = [];
+  for (const [capability, { flag, setting }] of Object.entries(WORKFLOWS)) {
+    if (settings[setting] !== true) continue;
+    const declared = workflows.filter((workflow) => workflow.capability === capability);
+    if (declared.length) {
+      const matches = declared.filter((workflow) => thread.repo && repos.get(workflow.repo)?.path === thread.repo);
+      if (matches.length > 1) throw new Error(`${setting}: workflows ${matches.map(({ id }) => id).join(", ")} all apply to ${thread.repo}`);
+      if (!matches.length) continue;
+      capabilities[flag] = REVISIONS[flag];
+      if (bind) bound.push(...bindWorkflow(capability, matches[0], resources, repos));
+    } else if (legacy && basename(thread.repo || "") === LEGACY[capability]) {
+      capabilities[flag] = REVISIONS[flag];
+      if (bind) bound.push(...bindLegacy(capability, settings));
+    }
   }
-  if (grants.releasePackaging) {
-    const releaseRepo = name => {
-      const path = settings.repos?.find(repo => typeof repo?.path === "string" && basename(repo.path) === name)?.path;
-      if (!path) throw new Error(`release_packaging requires a registered ${name} repository`);
-      try {
-        const canonical = realpathSync.native(repoPath(path));
-        if (basename(canonical) !== name) throw new Error("repository resolves to a different name");
-        return canonical;
-      } catch (error) {
-        throw new Error(`release_packaging: invalid registered ${name} repository: ${error.message}`, { cause: error });
-      }
-    };
-    grants.releaseRepos = {
-      ide: releaseRepo("ide-dsh"),
-      cliTui: releaseRepo("ide-dsh-cli-tui"),
-      harness: releaseRepo("harness-cordis-based"),
-    };
-  }
+  if (settings.lark === true || thread.lark === true) capabilities.lark = 1;
+  if (settings.browser === true || thread.browser === true) capabilities.browser = REVISIONS.browser;
+  if (settings.internal_server_ssh === true) capabilities.internalSsh = 1;
+  if (settings.local_test_runtime === true || capabilities.ideTest || capabilities.releasePackaging) capabilities.testRuntime = REVISIONS.testRuntime;
+  // Release packaging replaces the shared Docker daemon with its own profile.
+  if (thread.docker === true && !capabilities.releasePackaging) capabilities.docker = 1;
+  return sealed({ client, capabilities, resources: bound });
+}
+
+// Launch fields of a grant record, in the shape Safehouse and launch.json have always used.
+export function launchGrants(record) {
+  const has = (name) => Object.hasOwn(record.capabilities, name);
+  const slot = (name) => record.resources.find((resource) => resource.slot === name)?.path;
+  const grants = Object.fromEntries(CAPABILITIES.filter((name) => name !== "docker").map((name) => [name, has(name)]));
+  for (const [name, key] of Object.entries(VERSION_FLAGS)) if (has(name)) grants[key] = record.capabilities[name];
+  if (has("ideTest") && slot("gateway")) grants.gatewayRepo = slot("gateway");
+  if (has("releasePackaging") && slot("ide")) grants.releaseRepos = { ide: slot("ide"), cliTui: slot("cli-tui"), harness: slot("harness") };
   return grants;
 }
 
-export function grantInstructions(thread, grants) {
+// Grant record of a launch: recorded by this resolver, or rebuilt from the flat fields of a launch
+// started before grant records so that an unchanged legacy launch is not rebuilt.
+export function effectiveGrant(launch) {
+  if (!launch) return null;
+  if (launch.grant) return launch.grant;
+  const capabilities = {};
+  for (const name of CAPABILITIES) {
+    if (name === "docker" ? launch.docker === true && launch.releasePackaging !== true : launch[name] === true) {
+      capabilities[name] = VERSION_FLAGS[name] ? launch[VERSION_FLAGS[name]] ?? 0 : 1;
+    }
+  }
+  return sealed({ client: launch.profile, capabilities, resources: legacyResources(launch) });
+}
+
+// Differences that require a new launch; empty when only per-launch values changed.
+export function grantDrift(desired, effective) {
+  if (!effective) return ["no recorded launch grant"];
+  const next = canonical(desired), prior = canonical(effective);
+  const changes = [];
+  if (next.client !== prior.client) changes.push(`client ${prior.client} -> ${next.client}`);
+  for (const name of CAPABILITIES) {
+    if (next.capabilities[name] !== prior.capabilities[name]) changes.push(`${name} ${prior.capabilities[name] ?? "off"} -> ${next.capabilities[name] ?? "off"}`);
+  }
+  const key = (resource) => `${resource.workflow}/${resource.slot}`;
+  const describe = (resource) => (resource ? `${resource.repo}:${resource.path}` : "none");
+  for (const name of new Set([...prior.resources, ...next.resources].map(key))) {
+    const before = prior.resources.find((resource) => key(resource) === name), after = next.resources.find((resource) => key(resource) === name);
+    if (JSON.stringify(before) !== JSON.stringify(after)) changes.push(`resource ${name} ${describe(before)} -> ${describe(after)}`);
+  }
+  return changes;
+}
+
+// Launch configuration taken from its recorded grant. A record that does not match its own
+// fingerprint, policy or client blocks the launch rather than falling back to the flat fields.
+export function grantedLaunch(config) {
+  if (!config.grant) return config;
+  const { grant } = config;
+  const unknown = Object.keys(grant.capabilities ?? {}).find((name) => !CAPABILITIES.includes(name));
+  if (unknown) throw new Error(`launch grant names an unknown capability ${unknown}`);
+  if (grant.policy !== GRANT_POLICY) throw new Error(`launch grant uses policy ${grant.policy}; this TP enforces policy ${GRANT_POLICY}`);
+  if (sealed(grant).fingerprint !== grant.fingerprint) throw new Error("launch grant does not match its fingerprint");
+  if (grant.client !== (config.profile ?? "codex")) throw new Error(`launch grant is for ${grant.client}, not ${config.profile}`);
+  return { ...config, ...launchGrants(grant), docker: Object.hasOwn(grant.capabilities, "docker") };
+}
+
+// Compatibility entry points with the original repository-name rules, for callers without a
+// project registration. workerGrants decides capabilities only; workerLaunchGrants also binds.
+export const workerGrants = (settings, thread) => launchGrants(resolveWorkerGrant(settings, thread, { legacy: true, bind: false }));
+export const workerLaunchGrants = (settings, thread) => launchGrants(resolveWorkerGrant(settings, thread, { legacy: true }));
+
+export function grantInstructions(grant) {
+  const has = (name) => Object.hasOwn(grant.capabilities, name);
   return [
-    ...(thread.docker && !grants.releasePackaging ? ["- Docker uses chipos-linux-x64. Send files via the build context or docker cp. Host directories are not mounted."] : []),
-    ...(grants.lark ? ["- Lark CLI has access to the configured identity. Use lark-cli docs with --as user for the assigned documents."] : []),
-    ...(grants.browser ? ["- Run ego-browser skill for browser commands. Use ego-browser viewport WIDTH HEIGHT [DPR], ego-browser select CSS_SELECTOR VALUE and ego-browser screenshot FILE. To attach files, use ego-browser setFiles SELECTOR FILE [FILE ...] with absolute paths inside your worktree, library, scratch or private test runtime; it works for a file input or a button that opens a file chooser. Use ego-browser chooseFiles SELECTOR FILE [FILE ...] to click a button and attach to the chooser it opens. Wait for an app selector before capturing a local service."] : []),
-    ...(grants.testRuntime ? ["- Keep the launch-specific short $TMPDIR for tsx and other Unix sockets. Create Gateway test roots under it and use ps from PATH for the writer check. If the host standalone Codex CLI is installed, codex --version is available through PATH with a read-only release and private Codex state."] : []),
-    ...(grants.ideTest ? ["- Run IDE build, startup and teardown through tp-ide-test in the same launch, e.g. tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE. It supplies a private HOME and Codex state, pinned Node/Corepack, a read-only Apple C/C++ toolchain with validated DEVELOPER_DIR, build caches and a Gateway checkout with two private loopback ports. To choose ports, set GW_DEV_DATA_PORT and GW_DEV_MGMT_PORT on the first tp-ide-test invocation."] : []),
-    ...(grants.releasePackaging ? ["- With release_packaging, run tp-release-pack ./build-offline.sh all from global_script. Use $TP_RELEASE_WORKSPACE for Docker bind mounts and writable packaging copies. The TP_RELEASE_*_REPO paths are read-only inputs. The wrapper supplies a private HOME and caches, the pinned Node and Apple toolchain, the release Docker profile, and hdiutil create/verify."] : []),
+    ...(has("docker") ? ["- Docker uses chipos-linux-x64. Send files via the build context or docker cp. Host directories are not mounted."] : []),
+    ...(has("lark") ? ["- Lark CLI has access to the configured identity. Use lark-cli docs with --as user for the assigned documents."] : []),
+    ...(has("browser") ? ["- Run ego-browser skill for browser commands. Use ego-browser viewport WIDTH HEIGHT [DPR], ego-browser select CSS_SELECTOR VALUE and ego-browser screenshot FILE. To attach files, use ego-browser setFiles SELECTOR FILE [FILE ...] with absolute paths inside your worktree, library, scratch or private test runtime; it works for a file input or a button that opens a file chooser. Use ego-browser chooseFiles SELECTOR FILE [FILE ...] to click a button and attach to the chooser it opens. Wait for an app selector before capturing a local service."] : []),
+    ...(has("testRuntime") ? ["- Keep the launch-specific short $TMPDIR for tsx and other Unix sockets. Create Gateway test roots under it and use ps from PATH for the writer check. If the host standalone Codex CLI is installed, codex --version is available through PATH with a read-only release and private Codex state."] : []),
+    ...(has("ideTest") ? ["- Run IDE build, startup and teardown through tp-ide-test in the same launch, e.g. tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE. It supplies a private HOME and Codex state, pinned Node/Corepack, a read-only Apple C/C++ toolchain with validated DEVELOPER_DIR, build caches and a Gateway checkout with two private loopback ports. To choose ports, set GW_DEV_DATA_PORT and GW_DEV_MGMT_PORT on the first tp-ide-test invocation."] : []),
+    ...(has("releasePackaging") ? ["- With release_packaging, run tp-release-pack ./build-offline.sh all from global_script. Use $TP_RELEASE_WORKSPACE for Docker bind mounts and writable packaging copies. The TP_RELEASE_*_REPO paths are read-only inputs. The wrapper supplies a private HOME and caches, the pinned Node and Apple toolchain, the release Docker profile, and hdiutil create/verify."] : []),
   ];
 }

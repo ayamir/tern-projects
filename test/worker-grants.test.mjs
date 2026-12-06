@@ -1,0 +1,357 @@
+// #9: project registrations and thread requests decide Worker grants through one resolver.
+// Namespace imports keep each case reporting its own gap on a baseline without these exports.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.mjs";
+import { Project, create, set } from "../orchestrator/project.mjs";
+import * as permissions from "../orchestrator/worker-permissions.mjs";
+import * as safehouse from "../orchestrator/safehouse.mjs";
+import * as threads from "../orchestrator/threads.mjs";
+import { threadRole } from "../orchestrator/thread-role.mjs";
+
+const darwinSafehouse = process.platform === "darwin" && (() => {
+  try { return Boolean(execFileSync("which", ["safehouse"], { encoding: "utf8" }).trim()); } catch { return false; }
+})();
+
+function temp(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-grants-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function gitRepo(path) {
+  mkdirSync(path, { recursive: true });
+  execFileSync("git", ["init", "--quiet", path]);
+  return realpathSync(path);
+}
+
+const front = (project) => parseToml(splitFront(readFileSync(project.path("PROJECT.md"), "utf8")).front);
+
+// Replaces the front matter of a project registered by `create`, keeping its registration.
+function declare(project, text) {
+  const body = splitFront(readFileSync(project.path("PROJECT.md"), "utf8")).body;
+  writeFileSync(project.path("PROJECT.md"), `+++\n${text.trim()}\n+++\n${body}`);
+}
+
+function resolve(project, thread) {
+  assert.equal(typeof threads.resolveGrant, "function", "threads.resolveGrant: no single grant resolver for brief, launch and restart");
+  return threads.resolveGrant(project, thread);
+}
+
+const capabilities = (grant) => Object.keys(grant.capabilities).sort();
+
+// Two v2 projects: alpha declares an IDE workflow on differently named directories; beta uses
+// ChipOS directory names without declaring anything.
+function twoProjects(t) {
+  const root = temp(t);
+  const repos = {
+    editor: gitRepo(join(root, "src", "editor")), service: gitRepo(join(root, "src", "service")),
+    ideDsh: gitRepo(join(root, "other", "ide-dsh")), gateway: gitRepo(join(root, "other", "chipos-gateway")),
+  };
+  const data = join(root, "data");
+  const alpha = create(data, "alpha", { repos: [repos.editor, repos.service] });
+  declare(alpha, `
+name = "Alpha"
+ide_test_runtime = true
+
+[[repos]]
+id = "ide"
+path = "${repos.editor}"
+
+[[repos]]
+id = "gateway"
+path = "${repos.service}"
+
+[[resources]]
+id = "gateway-objects"
+kind = "git-objects-read"
+repo = "gateway"
+
+[[workflows]]
+id = "ide-check"
+capability = "ide-test"
+repo = "ide"
+inputs = ["gateway-objects"]
+`);
+  const beta = create(data, "beta", { repos: [repos.ideDsh, repos.gateway] });
+  set(beta, "ide_test_runtime", "true");
+  return { root, data, repos, alpha, beta };
+}
+
+test("#9-1 project declarations, not directory names or frontends, decide workflows and resources", (t) => {
+  const { root, data, repos, alpha, beta } = twoProjects(t);
+
+  const declared = resolve(alpha, { repo: repos.editor });
+  assert.deepEqual(capabilities(declared), ["ideTest", "testRuntime"]);
+  assert.deepEqual(declared.resources, [{
+    workflow: "ide-check", slot: "gateway", id: "gateway-objects", kind: "git-objects-read", repo: "gateway", path: repos.service, access: "read",
+  }]);
+  assert.equal(permissions.launchGrants(declared).gatewayRepo, repos.service);
+  assert.deepEqual(capabilities(resolve(alpha, { repo: repos.service })), [], "the workflow applies only in its own repository");
+
+  // Same directory names as ChipOS in a newly registered project grant nothing by themselves.
+  assert.deepEqual(capabilities(resolve(beta, { repo: repos.ideDsh })), []);
+  assert.deepEqual(resolve(beta, { repo: repos.ideDsh }).resources, []);
+
+  // A project registered before schemaVersion 2 keeps the old name rule through the compatibility layer.
+  const legacyDir = join(data, "legacy");
+  mkdirSync(join(legacyDir, ".state"), { recursive: true });
+  writeFileSync(join(legacyDir, "PROJECT.md"), `+++\nide_test_runtime = true\n\n[[repos]]\npath = "${repos.ideDsh}"\n\n[[repos]]\npath = "${repos.gateway}"\n+++\n`);
+  writeJson(join(legacyDir, ".state", "project.json"), { backend: "tern", status: "active" });
+  const legacy = Project.open(data, "legacy");
+  assert.equal(legacy.legacy, true);
+  assert.equal(alpha.legacy, false);
+  const compat = resolve(legacy, { repo: repos.ideDsh });
+  assert.deepEqual(capabilities(compat), ["ideTest", "testRuntime"]);
+  assert.equal(compat.resources[0].path, repos.gateway);
+
+  // Frontend fields on a request do not reach the grant.
+  assert.equal(resolve(alpha, { repo: repos.editor, frontend: "tern" }).fingerprint, resolve(alpha, { repo: repos.editor, frontend: "cli" }).fingerprint);
+
+  // Ordinary writes and repos.replace keep IDs, resources and workflows.
+  const original = front(alpha);
+  set(alpha, "goal", "Ship");
+  const moved = gitRepo(join(root, "src", "service-moved"));
+  set(alpha, "repos.replace", [repos.service, moved]);
+  const saved = front(alpha);
+  assert.equal(saved.goal, "Ship");
+  assert.deepEqual(saved.repos.map(({ id, path }) => [id, path]), [["ide", repos.editor], ["gateway", moved]]);
+  assert.deepEqual(saved.resources, original.resources);
+  assert.deepEqual(saved.workflows, original.workflows);
+  assert.equal(resolve(alpha, { repo: repos.editor }).resources[0].path, moved);
+
+  // A repository without an explicit ID keeps its automatic ID when it moves.
+  const renamed = gitRepo(join(root, "other", "gateway-next"));
+  set(beta, "repos.replace", [repos.gateway, renamed]);
+  assert.deepEqual(front(beta).repos.map(({ id, path }) => [id, path]), [[undefined, repos.ideDsh], ["chipos-gateway", renamed]]);
+
+  // Duplicate IDs are refused and the file stays as written.
+  const text = readFileSync(alpha.path("PROJECT.md"), "utf8").replace('id = "gateway"', 'id = "ide"');
+  writeFileSync(alpha.path("PROJECT.md"), text);
+  assert.throws(() => alpha.read(), /alpha: duplicate repos.id ide/);
+  assert.throws(() => set(alpha, "goal", "Other"), /duplicate repos.id ide/);
+  assert.equal(readFileSync(alpha.path("PROJECT.md"), "utf8"), text);
+});
+
+test("#9-1 a declared release workflow binds its inputs by slot instead of by directory name", (t) => {
+  const root = temp(t);
+  const paths = Object.fromEntries(["scripts", "editor", "terminal", "runtime"].map((name) => [name, gitRepo(join(root, "src", name))]));
+  const project = create(join(root, "data"), "release", { repos: Object.values(paths) });
+  const resources = [["ide", "editor"], ["cli-tui", "terminal"], ["harness", "runtime"]]
+    .map(([slot, repo]) => `[[resources]]\nid = "${repo}-src"\nkind = "git-checkout-read"\nrepo = "${repo}"\nslot = "${slot}"`).join("\n\n");
+  const repos = Object.entries(paths).map(([id, path]) => `[[repos]]\nid = "${id}"\npath = "${path}"`).join("\n\n");
+  const workflow = '[[workflows]]\nid = "pack"\ncapability = "release-packaging"\nrepo = "scripts"\ninputs = ["editor-src", "terminal-src", "runtime-src"]';
+  declare(project, `release_packaging = true\n\n${repos}\n\n${resources}\n\n${workflow}`);
+  const grant = resolve(project, { repo: paths.scripts });
+  assert.deepEqual(capabilities(grant), ["releasePackaging", "testRuntime"]);
+  assert.deepEqual(permissions.launchGrants(grant).releaseRepos, { ide: paths.editor, cliTui: paths.terminal, harness: paths.runtime });
+  declare(project, `release_packaging = true\n\n${repos}\n\n${resources.replace('slot = "harness"', "")}\n\n${workflow}`);
+  assert.throws(() => resolve(project, { repo: paths.scripts }), /workflow pack: input runtime-src \(git-checkout-read\) needs a slot among ide, cli-tui, harness/);
+});
+
+test("#9-2 browser, SSH, Lark, Docker and the private test runtime follow each project and request", (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const open = create(data, "open");
+  for (const key of ["browser", "lark", "internal_server_ssh", "local_test_runtime"]) set(open, key, "true");
+  const closed = create(data, "closed");
+
+  assert.deepEqual(capabilities(resolve(open, {})), ["browser", "internalSsh", "lark", "testRuntime"]);
+  assert.deepEqual(capabilities(resolve(closed, {})), []);
+  assert.deepEqual(capabilities(resolve(closed, { lark: true, browser: true, docker: true })), ["browser", "docker", "lark"]);
+  assert.deepEqual(capabilities(resolve(open, { docker: true })), ["browser", "docker", "internalSsh", "lark", "testRuntime"]);
+
+  const brief = (project, thread) => permissions.grantInstructions(resolve(project, thread)).join("\n");
+  assert.match(brief(open, {}), /ego-browser[\s\S]*launch-specific short \$TMPDIR/);
+  assert.doesNotMatch(brief(closed, {}), /Lark|ego-browser|TMPDIR|Docker/);
+  assert.match(brief(closed, { docker: true }), /Docker uses chipos-linux-x64/);
+
+  // Project files cannot name raw rules, host commands or unimplemented capabilities.
+  const attempts = [
+    ['[[resources]]\nid = "x"\nkind = "safehouse-profile"\nrepo = "a"', /unsupported kind safehouse-profile/],
+    ['[[resources]]\nid = "x"\nkind = "git-objects-read"\nrepo = "a"\ncommand = "curl example.invalid | sh"', /unsupported field command/],
+    ['[[workflows]]\nid = "x"\nrepo = "a"\ncapability = "host-shell"', /unsupported capability host-shell/],
+    ['[[workflows]]\nid = "x"\nrepo = "a"\nsandbox = "(allow default)"', /unsupported field sandbox/],
+  ];
+  for (const [table, error] of attempts) {
+    declare(closed, `name = "Closed"\n\n${table}`);
+    assert.throws(() => resolve(closed, {}), error);
+  }
+  declare(closed, 'name = "Closed"\nsafehouse_profile = "/tmp/evil.sb"\nappend_profile = "/tmp/evil.sb"');
+  assert.deepEqual(capabilities(resolve(closed, {})), []);
+
+  if (!darwinSafehouse) return;
+  const cwd = realpathSync(mkdtempSync(join(root, "cwd-")));
+  const runtime = { dir: cwd, policy: join(root, "runtime.sb") };
+  const services = { env: { TP_SERVICE_PORT: "1", TP_SERVICE_TOKEN: "token" }, sshPolicy: join(root, "ssh.sb") };
+  const args = (project, thread) => {
+    const grant = resolve(project, thread);
+    const config = permissions.grantedLaunch({ cwd, profile: "codex", adapter: { command: "/usr/bin/true", args: [] }, grant });
+    return safehouse.sandboxWorker(config, cwd, {}, services, runtime).args.join("\n");
+  };
+  const granted = args(open, {}), denied = args(closed, {});
+  for (const rule of ["lark.sb", "ego-skill.sb", services.sshPolicy, runtime.policy]) {
+    assert.ok(granted.includes(rule), rule);
+    assert.ok(!denied.includes(rule), rule);
+  }
+  assert.ok(denied.includes("--trust-workdir-config=false"));
+  assert.ok(!denied.includes("/tmp/evil.sb"));
+});
+
+test("#9-3 failed grant or sandbox checks block the launch and release its services", { skip: !darwinSafehouse }, async (t) => {
+  const { alpha, repos } = twoProjects(t);
+  const text = readFileSync(alpha.path("PROJECT.md"), "utf8");
+  writeFileSync(alpha.path("PROJECT.md"), text.replace('repo = "gateway"', 'repo = "missing"'));
+  assert.throws(() => resolve(alpha, { repo: repos.editor }),
+    /ide_test_runtime: workflow ide-check: input gateway-objects references unregistered repository ID missing/);
+  writeFileSync(alpha.path("PROJECT.md"), text.replace('inputs = ["gateway-objects"]', "inputs = []"));
+  assert.throws(() => resolve(alpha, { repo: repos.editor }), /workflow ide-check: no input fills gateway/);
+
+  const root = temp(t);
+  const cwd = realpathSync(mkdtempSync(join(root, "cwd-")));
+  const project = create(join(root, "data"), "tools");
+  for (const key of ["browser", "local_test_runtime"]) set(project, key, "true");
+  const grant = resolve(project, { agent_settings: { agent: "claude" } });
+  const config = { cwd, profile: "claude", adapter: { command: "/usr/bin/true", args: [] }, grant };
+  // Each launch writes its policy into its own pane directory.
+  const location = () => mkdtempSync(join(root, "launch-"));
+  let ran = false;
+  const run = async () => { ran = true; };
+  await assert.rejects(safehouse.withWorkerSandbox({ ...config, grant: { ...grant, capabilities: { ...grant.capabilities, docker: 1 } } }, cwd, process.env, run),
+    /launch grant does not match its fingerprint/);
+  await assert.rejects(safehouse.withWorkerSandbox({ ...config, profile: "codex" }, cwd, process.env, run), /launch grant is for claude, not codex/);
+  assert.equal(ran, false);
+
+  const runtimes = () => readdirSync("/private/tmp").filter((name) => name.startsWith("tp-run-"));
+  const servers = () => process.getActiveResourcesInfo().filter((name) => name === "TCPServerWrap").length;
+  const before = { runtimes: runtimes(), servers: servers() };
+  // Services and the private runtime are up when the sandbox check rejects the agent.
+  const unsupported = resolveWorkerGrantFor(project, "unsupported-agent");
+  await assert.rejects(safehouse.withWorkerSandbox({ ...config, profile: "unsupported-agent", grant: unsupported }, location(), process.env, run),
+    /unsupported sandbox agent/);
+  assert.equal(ran, false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(runtimes(), before.runtimes);
+  assert.equal(servers(), before.servers);
+
+  let seen;
+  await safehouse.withWorkerSandbox(config, location(), process.env, async (launch) => {
+    seen = { dir: launch.env.TMPDIR, url: `http://127.0.0.1:${launch.env.TP_SERVICE_PORT}` };
+    assert.ok(launch.args.some((arg) => arg.endsWith("ego-skill.sb")));
+    assert.equal((await fetch(seen.url)).status, 403);
+  });
+  assert.equal(existsSync(seen.dir), false);
+  await assert.rejects(fetch(seen.url));
+});
+
+function resolveWorkerGrantFor(project, client) {
+  return permissions.resolveWorkerGrant(project.read().settings, {}, { client });
+}
+
+test("#9-4 per-launch values never count as grant drift; bindings and capabilities do", (t) => {
+  assert.equal(typeof permissions.grantDrift, "function", "worker-permissions: no grant drift comparison");
+  const { alpha, repos } = twoProjects(t);
+  const thread = { repo: repos.editor, agent_settings: { agent: "claude" } };
+  const desired = resolve(alpha, thread);
+  assert.equal(resolve(alpha, thread).fingerprint, desired.fingerprint);
+  const launch = {
+    ...permissions.launchGrants(desired), grant: desired, profile: "claude", docker: false,
+    env: { TP_SERVICE_PORT: "50123", TP_SERVICE_TOKEN: "per-launch" }, runtimeDir: "/private/tmp/tp-run-x",
+  };
+  assert.deepEqual(permissions.grantDrift(desired, permissions.effectiveGrant(launch)), []);
+  assert.deepEqual(permissions.grantDrift(desired, permissions.effectiveGrant({ ...launch, env: { TP_SERVICE_PORT: "50999", TP_SERVICE_TOKEN: "next" } })), []);
+
+  // Launches started before grant records compare by their flat fields without a spurious rebuild.
+  const legacySettings = { browser: true, release_packaging: false, repos: [] };
+  const old = { ...permissions.workerLaunchGrants(legacySettings, {}), profile: "codex", docker: true };
+  assert.deepEqual(permissions.grantDrift(permissions.resolveWorkerGrant(legacySettings, { docker: true }, { legacy: true, client: "codex" }), permissions.effectiveGrant(old)), []);
+
+  // Moving the bound repository or turning a capability on is drift.
+  const moved = gitRepo(join(alpha.root, "..", "src", "service-b"));
+  set(alpha, "repos.replace", [repos.service, moved]);
+  assert.deepEqual(permissions.grantDrift(resolve(alpha, thread), desired), [`resource ide-check/gateway gateway:${repos.service} -> gateway:${moved}`]);
+  assert.deepEqual(permissions.grantDrift(resolve(alpha, { ...thread, repo: repos.editor, browser: true }), resolve(alpha, thread)), ["browser off -> 4"]);
+});
+
+test("#9-4 roles are recorded apart from the client profile and old threads keep their inference", () => {
+  assert.equal(threadRole({ profile: "reviewer-claude" }), "reviewer");
+  assert.equal(threadRole({ profile: "research-gpt" }), "researcher");
+  assert.equal(threadRole({ profile: "codex", reviews: "https://github.com/o/r/pull/1" }), "reviewer");
+  assert.equal(threadRole({ role: "worker", profile: "reviewer-claude" }), "worker", "a recorded role survives a client profile change");
+  assert.equal(threadRole({ role: "researcher", profile: "codex" }), "researcher");
+});
+
+// A Tern stand-in that records panes in a JSON file, enough for start, restart and close.
+function fakeTern(root) {
+  const state = join(root, "tern-state.json");
+  writeJson(state, { panes: [], sessions: [] });
+  const program = join(root, "tern");
+  writeFileSync(program, `#!${process.execPath}
+const fs = require("node:fs");
+const file = ${JSON.stringify(state)};
+const view = JSON.parse(fs.readFileSync(file, "utf8"));
+const [command, ...args] = process.argv.slice(2);
+if (command === "inspect") process.stdout.write(JSON.stringify(view));
+else if (command === "new") {
+  const block = view.panes.length + 1;
+  view.panes.push({ pane: block, args });
+  view.sessions = [{ name: args[1], tabs: [{ id: 1, blocks: view.panes.map(({ pane }) => ({ id: pane })) }] }];
+  fs.writeFileSync(file, JSON.stringify(view));
+  process.stdout.write(JSON.stringify({ block, tab: 1 }));
+} else if (command === "close") {
+  view.panes.find(({ pane }) => pane === Number(args[0])).exited = 0;
+  fs.writeFileSync(file, JSON.stringify(view));
+}
+`, { mode: 0o755 });
+  return program;
+}
+
+test("#9-4 restart applies binding changes only when idle and shows the pending grant while busy", { skip: !darwinSafehouse }, (t) => {
+  const { alpha, repos } = twoProjects(t);
+  const saved = { TP_TERN: process.env.TP_TERN, TP_CLAUDE: process.env.TP_CLAUDE };
+  t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
+  process.env.TP_TERN = fakeTern(alpha.root);
+  process.env.TP_CLAUDE = "true";
+
+  let thread = threads.start(alpha, { title: "IDE check", task: "Check the IDE.", repo: repos.editor, kind: "checkout", profile: "claude", role: "reviewer" });
+  assert.equal(thread.role, "reviewer");
+  assert.equal(threadRole(thread), "reviewer");
+  const launchFile = (launch) => alpha.path(".state", "panes", launch.id, "launch.json");
+  // The agent took its queued prompt and reports this state.
+  const runtime = (launch, state) => {
+    const queue = alpha.path(".state", "panes", launch.id, "queue");
+    for (const name of readdirSync(queue)) rmSync(join(queue, name));
+    writeJson(alpha.path(".state", "panes", launch.id, "runtime.json"), state);
+  };
+  const first = thread.launch;
+  assert.deepEqual(readJson(launchFile(first)).grant, thread.grant);
+  assert.equal(readJson(launchFile(first)).gatewayRepo, repos.service);
+  assert.match(readFileSync(join(thread.thread_dir, "brief.md"), "utf8"), /tp-ide-test/);
+
+  // Same-named Gateway B replaces A while the turn is running.
+  const moved = gitRepo(join(alpha.root, "..", "src", "gateway-b", "service"));
+  set(alpha, "repos.replace", [repos.service, moved]);
+  runtime(first, { state: "working", steering: false });
+  assert.throws(() => threads.restart(alpha, thread.id), /wait for the current turn to finish.*resource ide-check\/gateway/);
+  thread = threads.load(alpha, thread.id);
+  assert.equal(thread.launch.id, first.id);
+  assert.deepEqual(thread.pending_grant.changes, [`resource ide-check/gateway gateway:${repos.service} -> gateway:${moved}`]);
+  const status = threads.grantStatus(alpha, thread);
+  assert.equal(status.effective.resources[0].path, repos.service);
+  assert.equal(status.desired.resources[0].path, moved);
+
+  // Idle: one new launch bound to B, and a repeat reuses it.
+  runtime(first, { state: "idle", steering: false });
+  thread = threads.restart(alpha, thread.id);
+  assert.notEqual(thread.launch.id, first.id);
+  assert.equal(thread.pending_grant, undefined);
+  assert.equal(readJson(launchFile(thread.launch)).grant.resources[0].path, moved);
+  assert.equal(readJson(launchFile(thread.launch)).gatewayRepo, moved);
+  runtime(thread.launch, { state: "idle", steering: false, service_port: 50123 });
+  assert.equal(threads.restart(alpha, thread.id).launch.id, thread.launch.id);
+  assert.equal(threadRole(threads.load(alpha, thread.id)), "reviewer");
+});

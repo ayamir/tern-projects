@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { defaultRoot, namedProfile, readProfiles, validateProfileName } from "./config.mjs";
 import { TP_LAUNCHER, git, humanize, now, parseToml, quote, readJson, readText, scanToml, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
@@ -74,6 +74,8 @@ export class Project {
     }
   }
   state() { return readJson(this.path(".state", "project.json"), {}); }
+  // Registered before schemaVersion 2; only these keep the repository-name grant rules.
+  get legacy() { return this.state().owner !== PROJECT_OWNER; }
   get status() { return this.state().status; }
   setState(change) { this.lock(() => writeJson(this.path(".state", "project.json"), { ...this.state(), ...change }, true)); }
   coordinator() { return readJson(this.path(".state", "coordinator.json")); }
@@ -90,6 +92,7 @@ export class Project {
       thread_profile: thread_profile ?? DEFAULTS.thread_profile, ...front, repos: front.repos ?? [],
     };
     if (!dispatchModes.includes(settings.start_threads)) throw new Error(`${this.slug}: start_threads takes propose or auto`);
+    try { repoIds(settings.repos); } catch (error) { throw new Error(`${this.slug}: ${error.message}`, { cause: error }); }
     for (const key of profileLists) {
       if (!Array.isArray(settings[key]) || settings[key].some((name) => typeof name !== "string")) {
         throw new Error(`${this.slug}: ${key} must be an array of profile names`);
@@ -127,6 +130,27 @@ export function repoPath(path) {
   return resolved;
 }
 
+// Stable repository IDs, aligned with repos. An explicit id must be unique in the project. A
+// repository without one keeps its directory name as ID unless another repository claims that name;
+// repos.replace writes the ID down so it survives the move.
+export function repoIds(repos) {
+  const explicit = new Set(), automatic = new Map();
+  for (const repo of repos) {
+    if (repo.id === undefined) {
+      const id = basename(repo.path ?? "");
+      automatic.set(id, (automatic.get(id) ?? 0) + 1);
+    } else if (typeof repo.id !== "string" || !repo.id || /[\x00-\x1f\x7f]/.test(repo.id)) {
+      throw new Error(`invalid repos.id ${JSON.stringify(repo.id)}`);
+    } else if (explicit.has(repo.id)) throw new Error(`duplicate repos.id ${repo.id}; each repository needs its own ID`);
+    else explicit.add(repo.id);
+  }
+  return repos.map((repo) => {
+    if (repo.id !== undefined) return repo.id;
+    const id = basename(repo.path ?? "");
+    return id && !explicit.has(id) && automatic.get(id) === 1 ? id : undefined;
+  });
+}
+
 export function writeSettings(project, settings, body) {
   const fields = Object.keys(DEFAULTS).map((key) => tomlLine(key, settings[key] ?? DEFAULTS[key]));
   for (const repo of settings.repos) fields.push("", "[[repos]]", tomlLine("path", repo.path));
@@ -158,6 +182,8 @@ function updateSettings(project, before, after) {
       const path = items.find((item) => item.table === block && item.key === "path");
       if (path) replace(path, tomlLine("path", repo.path));
       else edits.push({ start: block.end, end: block.end, lines: [tomlLine("path", repo.path)] });
+      // Pushed after the path edit so an insertion at the same line stays above it.
+      if (repo.id !== before.ids[index]) edits.push({ start: block.start + 1, end: block.start + 1, lines: [tomlLine("id", repo.id)] });
     }
   });
   const added = after.repos.filter((_, index) => kept[index] === -1);
@@ -196,7 +222,7 @@ export function create(root, slug, {
 export function set(project, key, value) {
   return project.lock(() => {
     const { settings, profiles } = project.read();
-    const before = { ...settings, repos: [...settings.repos], paths: settings.repos.map((repo) => repo.path) };
+    const before = { ...settings, repos: [...settings.repos], paths: settings.repos.map((repo) => repo.path), ids: settings.repos.map((repo) => repo.id) };
     if (["name", "goal"].includes(key)) settings[key] = value;
     else if (["coordinator_profile", "thread_profile"].includes(key)) settings[key] = namedProfile(profiles, value).name;
     else if (profileLists.includes(key)) {
@@ -217,6 +243,7 @@ export function set(project, key, value) {
       if (path !== previous && settings.repos.some((repo) => repo.path === path)) {
         throw new Error(`repository is already registered: ${path}`);
       }
+      settings.repos[index].id ??= repoIds(settings.repos)[index];
       settings.repos[index].path = path;
     } else if (key === "repos.remove") settings.repos = settings.repos.filter((repo) => repo.path !== resolveRepoPath(value));
     else throw new Error(`invalid project setting ${key}=${value}`);

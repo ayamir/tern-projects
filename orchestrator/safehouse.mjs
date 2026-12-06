@@ -6,6 +6,7 @@ import { REPO, sh } from "./lib.mjs";
 import { pathsOverlap, prepareReleasePackaging, protectedReleasePath } from "./release-runtime.mjs";
 import { prepareTestRuntime, ideRuntimeInputs } from "./test-runtime.mjs";
 import { startWorkerServices } from "./worker-services.mjs";
+import { grantedLaunch } from "./worker-permissions.mjs";
 
 export { prepareTestRuntime };
 
@@ -127,10 +128,12 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
   return { command, args, env: launcherEnv };
 }
 
-// Keep per-launch host resources alive until the adapter exits.
+// Keep per-launch host resources alive until the adapter exits. The capabilities come from the
+// launch's grant record; a failed check rejects the launch, which never runs outside Safehouse.
 export async function withWorkerSandbox(config, location, env, run, prepareRelease = prepareReleasePackaging) {
   let services, runtime;
   try {
+    config = grantedLaunch(config);
     const home = realpathSync.native(homedir());
     const release = config.releasePackaging === true ? prepareRelease(config, home, env) : undefined;
     if (config.testRuntime || release) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined, release?.policy);

@@ -26,7 +26,7 @@ const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
   github: text, ref: text, docker: flag, lark: flag, browser: flag,
-  reviews: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
+  reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
   frontend: text,
 };
@@ -49,7 +49,7 @@ tp set <slug> release_packaging true|false
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
-    [--kind worktree|tab|checkout] [--profile NAME] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
+    [--kind worktree|tab|checkout] [--profile NAME] [--role worker|reviewer|researcher] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
     [--frontend ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
@@ -117,7 +117,7 @@ function threadCommand(project, action, id, args) {
       executor: executor(selected),
       title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
-      requestId: args["request-id"], reviews: args.reviews, fromTask: args["from-task"], docker: args.docker,
+      requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], docker: args.docker,
       lark: args.lark, browser: args.browser,
     }), args.json);
   }
@@ -142,7 +142,7 @@ function threadCommand(project, action, id, args) {
       break;
     }
     case "show": {
-      const row = threads.observedRow(project, thread);
+      const row = { ...threads.observedRow(project, thread), grant_status: threads.grantStatus(project, thread) };
       const report = threads.reportText(project, thread);
       if (args.json) nice({ ...row, report });
       else {
@@ -150,6 +150,9 @@ function threadCommand(project, action, id, args) {
         console.log(`${threads.GROUPS[row.group]} · ${row.live.state}`);
         if (row.research) console.log(`GitHub: ${row.research.github}\nLast checked: ${row.research.last_checked ?? row.research.baseline}`);
         if (row.live.error || row.error) console.log(row.live.error || row.error);
+        const { effective, changes, error } = row.grant_status;
+        if (effective) console.log(`Grant ${effective.fingerprint.slice(0, 12)}${changes.length ? ` · pending: ${changes.join("; ")}` : ""}`);
+        if (error) console.log(`Grant: ${error}`);
         if (row.pr) console.log(`${row.pr_state}: ${row.pr}`);
         if (row.cleanup) nice(row.cleanup);
         console.log(report.trim());
