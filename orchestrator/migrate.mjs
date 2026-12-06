@@ -9,7 +9,7 @@ import { join } from "node:path";
 import * as frontends from "./frontends.mjs";
 import { now, parseToml, readJson, readText, scanToml, sha256, splitFront, tomlLine, writeAtomic, writeJson } from "./lib.mjs";
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
-import { PROJECT_OWNER, Project, SCHEMA_VERSION, registrationStatus } from "./project.mjs";
+import { LEGACY_WRITERS, PROJECT_OWNER, Project, SCHEMA_VERSION, legacyWriters, registrationStatus } from "./project.mjs";
 import { bootstrapFile, stateOf } from "./prompt-queue.mjs";
 import { fault } from "./runs.mjs";
 import * as records from "./thread-records.mjs";
@@ -161,7 +161,7 @@ export function preview(root, slugs = []) {
   const preferred = readJson(join(root, "config.json"), {}).defaults?.frontend ?? null;
   const legacy = projects.some(({ status }) => status === "legacy");
   return {
-    root, schemaVersion: SCHEMA_VERSION, ticker: tickerRecord(root),
+    root, schemaVersion: SCHEMA_VERSION, ticker: tickerRecord(root), legacyWriters: legacyWriters(root),
     frontend: { default: preferred, planned: !preferred && legacy ? "tern" : null },
     foreign: foreign.sort((first, second) => first.slug.localeCompare(second.slug)),
     projects: projects.sort((first, second) => first.slug.localeCompare(second.slug)),
@@ -219,6 +219,9 @@ function migrateProject(project) {
 
 // Migrates the named projects, or every registered one, under the root lock.
 export function apply(root, slugs = []) {
+  if (legacyWriters(root)) {
+    throw new Error(`older TP versions still write this root (${LEGACY_WRITERS}); upgrade them, run tp legacy-writers off, then migrate`);
+  }
   const running = ticker.status(root);
   if (running && running.schemaVersion !== SCHEMA_VERSION) {
     throw new Error(`the running ticker (pid ${running.pid}) writes an older project format; run tp ticker stop, then start the ticker with this TP before migrating`);
@@ -234,7 +237,8 @@ export function apply(root, slugs = []) {
     }
     return { projects: projects.map(({ slug }) => {
       const project = new Project(root, slug);
-      try { return { slug, ...project.lock(() => migrateProject(project)) }; }
+      // Repositories change, so other projects' worktree cleanup must not read them midway.
+      try { return { slug, ...project.lock(() => migrateProject(project), { root: true }) }; }
       catch (error) { return { slug, outcome: "error", error: error.message }; }
     }) };
   }, undefined, { wait: 15_000 });
@@ -264,5 +268,5 @@ export function rollback(project) {
     if (wrong) throw new Error(`${project.slug}: ${wrong} does not match the snapshot after restoring; the migration record is kept`);
     renameSync(ledger(project), project.path(".state", `migration.rolled-back-${Date.now()}`));
     return { slug: project.slug, outcome: "restored", files: Object.keys(FILES).filter((name) => record.snapshot[name]) };
-  });
+  }, { root: true });
 }

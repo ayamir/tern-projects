@@ -293,8 +293,9 @@ async function approve(project, name) {
   console.log(`approved ${name}`);
 }
 
-function migrationPreview({ ticker, frontend, foreign, projects }) {
+function migrationPreview({ ticker, legacyWriters, frontend, foreign, projects }) {
   console.log(`ticker · ${ticker.upgraded ? "ready" : `pid ${ticker.pid} writes an older format; restart it with this TP before apply`}`);
+  if (legacyWriters) console.log("legacy writers · on; upgrade older TP versions and run tp legacy-writers off before apply");
   if (frontend.planned) console.log(`frontend · default becomes ${frontend.planned}`);
   for (const { slug, reason } of foreign) console.log(`foreign · ${slug} · ${reason}`);
   for (const project of projects) {

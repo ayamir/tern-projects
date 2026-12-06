@@ -265,7 +265,7 @@ test("#14-3 an interrupted migration reruns without duplicating records and can 
   assert.equal(json("migrate", "preview", "chipos").projects[0].status, "legacy");
 });
 
-test("#14-3 rollback refuses once new-version data exists", (t) => {
+test("#14-3 rollback refuses once new-version data exists, and apply waits for older writers to be upgraded", (t) => {
   const { root, chipos, exec, json, tp } = fixture(t);
   json("migrate", "apply", "chipos");
   tp(["set", "chipos", "goal", "written by schemaVersion 2"]);
@@ -280,6 +280,15 @@ test("#14-3 rollback refuses once new-version data exists", (t) => {
   const runs = exec(["migrate", "rollback", "plain"]);
   assert.notEqual(runs.status, 0);
   assert.match(runs.stderr, /new-launch/);
+
+  // Older TP versions still writing the root must be upgraded before anything moves.
+  writeFileSync(join(root, ".legacy-writers"), "on\n");
+  const before = files(root);
+  const gated = exec(["migrate", "apply", "twin"]);
+  assert.notEqual(gated.status, 0);
+  assert.match(gated.stderr, /legacy-writers off/);
+  assert.deepEqual(files(root), before);
+  assert.equal(json("migrate", "preview").legacyWriters, true);
 });
 
 test("#14-3 apply waits until the running ticker writes the current format", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, (t) => {
