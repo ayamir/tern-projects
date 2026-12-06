@@ -4,12 +4,13 @@ import { closeSync, mkdirSync, openSync, realpathSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { executable } from "./config.mjs";
-import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, writeJson } from "./lib.mjs";
-import { withLifecycleLock } from "./lifecycle-lock.mjs";
+import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, validateSlug, writeJson } from "./lib.mjs";
+import { lifecycleStdio, released, withLifecycleLock } from "./lifecycle-lock.mjs";
 import { Project, SCHEMA_VERSION, listSlugs, prefix } from "./project.mjs";
-import * as tern from "./tern.mjs";
+import { promptReceipt } from "./prompt-queue.mjs";
+import { fault, owns } from "./runs.mjs";
+import { row as threadRow } from "./thread-records.mjs";
 import * as launches from "./launches.mjs";
-import { owns } from "./runs.mjs";
 import * as threads from "./threads.mjs";
 import * as inbox from "./inbox.mjs";
 import * as pr from "./pr.mjs";
@@ -19,6 +20,10 @@ import * as activity from "./activity.mjs";
 const tickerPath = (root, suffix) => join(root, `.ticker.${suffix}`);
 const states = new Set(["starting", "working", "blocked", "unknown", "uncertain"]);
 const routineState = (project) => project.path(".state", "routines-approved.json");
+const tickerState = (project) => project.path(".state", "ticker.json");
+// Held from a claim until its result is recorded, by the ticker and the command it runs (and
+// that command's children). A free lock with the claim still recorded means the result is lost.
+const claimLock = (name, id) => `routine-${name}-${id}.lock`;
 
 function contextCommand(project) {
   try {
@@ -100,29 +105,112 @@ export function approveRoutine(project, name, command) {
   });
 }
 
+// Settles a recorded claim once nothing holds its lock: the command may or may not have run, so
+// it is reported once (Inbox and routine list) and that claim is never run again. Returns false
+// while the claim's command or one of its children still runs.
+function settleClaim(project, name, prior) {
+  const lock = claimLock(name, prior.claim.id);
+  if (!released(project.path(".state"), lock)) return false;
+  const item = inbox.write(project, "routine", name, "uncertain",
+    `${name}: the command claimed at ${prior.claim.at} may have run, but its result was not recorded. Check its effects before running it by hand.`,
+    "", `uncertain:${prior.claim.id}`);
+  prior.uncertain = { ...prior.claim, item };
+  delete prior.claim;
+  rmSync(project.path(".state", lock), { force: true });
+  return true;
+}
+
+// Prompt routines are written here. Due commands are returned to run outside the project lock.
 function runRoutines(project, state, at) {
+  // Recorded claims are settled whatever the routine's current configuration: one that was
+  // disabled or removed after its command ran still gets its reconciliation item.
+  for (const [name, prior] of Object.entries(state.routines)) {
+    try { validateSlug(name); } catch { continue; }
+    if (prior?.claim) settleClaim(project, name, prior);
+  }
   const { routines: scheduled, broken } = routines.loadAll(project);
   for (const item of broken) inbox.write(project, "routine", item.file, "config error", item.error, "", item.hash);
+  const commands = [];
   for (const routine of scheduled) {
     if (!routine.enabled || !routine.trigger.schedule) continue;
     const prior = state.routines[routine.name] ??= { last_run: new Date(at).toISOString() };
+    if (prior.claim) continue;
     if (!routines.isDue(routine.trigger.schedule, new Date(prior.last_run), new Date(at))) continue;
+    if (routine.command) {
+      commands.push(routine.name);
+      continue;
+    }
     const due = prior.last_run;
     prior.last_run = new Date(at).toISOString();
-    if (routine.command) {
-      if (readJson(routineState(project), {})[routine.name] !== sha256(routine.command)) {
-        inbox.write(project, "routine-approval", routine.name, "needs approval",
-          `Approve the command with ${prefix(project.root)} routine approve ${project.slug} ${routine.name}`,
-          "", `command:${sha256(routine.command)}`);
-        continue;
-      }
-      writeJson(project.path(".state", "ticker.json"), state, true);
-      const output = routines.runCommand(project, routine);
-      inbox.write(project, "routine", routine.name, "output", `${routine.name}: ${output.exit}`, `${routine.prompt}\n\n${output.block}`, output.outputHash);
-    } else if (!prior.item || !inbox.unhandled(project).some((item) => item.id === prior.item)) {
+    if (!prior.item || !inbox.unhandled(project).some((item) => item.id === prior.item)) {
       prior.item = inbox.write(project, "routine", routine.name, "due", `${routine.name} is due`, routine.prompt, `due:${due}`);
     }
   }
+  return commands;
+}
+
+// Claims a due command in a short commit, runs it with no project lock held (it may call this
+// project's CLI), then records its output if the claim is still the current one. The claim's lock
+// is taken before the claim is written, so another ticker sees a live claim and skips it.
+function runCommand(project, name, at) {
+  // A newer format gets no lock file; the commit below checks again under the project lock.
+  if (!project.writable) return;
+  const id = randomUUID(), lock = claimLock(name, id);
+  let recorded = false;
+  try {
+    withLifecycleLock({ root: project.path(".state") }, () => {
+      const claim = project.lock(() => {
+        const routine = routines.loadAll(project).routines.find((entry) => entry.name === name);
+        if (project.status !== "active" || !routine?.enabled || !routine.command || !routine.trigger.schedule) return;
+        const state = readJson(tickerState(project), { routines: {} });
+        const prior = state.routines[name] ??= { last_run: new Date(at).toISOString() };
+        if (prior.claim && !settleClaim(project, name, prior)) return;
+        let claimed;
+        if (routines.isDue(routine.trigger.schedule, new Date(prior.last_run), new Date(at))) {
+          prior.last_run = new Date(at).toISOString();
+          if (readJson(routineState(project), {})[name] !== sha256(routine.command)) {
+            inbox.write(project, "routine-approval", name, "needs approval",
+              `Approve the command with ${prefix(project.root)} routine approve ${project.slug} ${name}`,
+              "", `command:${sha256(routine.command)}`);
+          } else {
+            prior.claim = { id, at: now(), command: sha256(routine.command) };
+            claimed = routine;
+          }
+        }
+        writeJson(tickerState(project), state, true);
+        recorded = Boolean(claimed);
+        return claimed;
+      });
+      if (!claim) return;
+      // The command inherits only this claim's lock: a child it leaves running keeps this claim
+      // live until the result is recorded, but never holds back a later claim.
+      const output = routines.runCommand(project, claim, lifecycleStdio({ innermost: true }));
+      fault("routine-before-record");
+      project.lock(() => {
+        const state = readJson(tickerState(project), { routines: {} });
+        if (state.routines[name]?.claim?.id !== id) return;
+        inbox.write(project, "routine", name, "output", `${name}: ${output.exit}`, `${claim.prompt}\n\n${output.block}`, output.outputHash);
+        delete state.routines[name].claim;
+        writeJson(tickerState(project), state, true);
+        recorded = false;
+      });
+    }, lock);
+  } finally {
+    // Kept only while a recorded claim may need it as evidence.
+    if (!recorded) rmSync(project.path(".state", lock), { force: true });
+  }
+}
+
+// Routine runs that still need attention: a recorded claim, or a lost result whose Inbox item
+// is unhandled. Includes routines since disabled or removed.
+export function pendingRoutines(project) {
+  const { routines: state = {} } = readJson(tickerState(project), { routines: {} });
+  const open = new Set(inbox.unhandled(project).map(({ id }) => id));
+  return Object.entries(state).flatMap(([name, prior]) => {
+    if (prior?.claim) return [{ name, state: "claimed", claimed_at: prior.claim.at }];
+    if (prior?.uncertain && open.has(prior.uncertain.item)) return [{ name, state: "uncertain", claimed_at: prior.uncertain.at, item: prior.uncertain.item }];
+    return [];
+  });
 }
 
 function otherPrs(project, thread, ...excluded) {
@@ -181,18 +269,18 @@ function followReviewedPr(project, thread) {
   return threads.save(project, thread, { reviewed_pr: { url, state, merged_at: state === "MERGED" ? now() : "" } });
 }
 
-function followups(project, thread, view) {
-  if (!thread.pr_followups?.length || launches.live(project, thread.launch, view).state !== "idle") return thread;
+function followups(project, thread, observer) {
+  if (!thread.pr_followups?.length || observer.live(thread.launch).state !== "idle") return thread;
   for (const entry of thread.pr_followups) {
-    threads.prompt(project, thread.id, entry.text, entry.key, { view });
+    threads.prompt(project, thread.id, entry.text, entry.key, { view: observer.viewFor(thread.launch) });
     inbox.write(project, "routine", entry.name, "sent to thread", `${entry.name} queued a follow-up for ${thread.id}`, "", entry.key);
   }
   return threads.save(project, threads.load(project, thread.id), { pr_followups: [] });
 }
 
-function updateThread(project, thread, view, { pollPrs, settings, at, started, active }) {
+function updateThread(project, thread, observer, { pollPrs, settings, at, started, active }) {
   if (thread.status !== "open" && thread.launch) {
-    const state = launches.live(project, thread.launch, view);
+    const state = observer.live(thread.launch);
     if (state.block && ["starting", "working", "blocked", "idle"].includes(state.state)) {
       thread = threads.save(project, thread, { status: "open", error: "", launch: { ...thread.launch, confirmed: true, block: state.block } });
     }
@@ -209,11 +297,12 @@ function updateThread(project, thread, view, { pollPrs, settings, at, started, a
     }
   }
   thread = threads.captureReport(project, thread);
-  const row = threads.row(project, thread, view);
+  const row = threadRow(project, thread, observer.live);
   const state = row.live.state;
   if (thread.last_state !== state || thread.last_group !== row.group) {
     const change = (thread.state_sequence ?? 0) + 1;
-    if ((view && row.group === "waiting-on-you") || row.group === "landing") {
+    // A launch that cannot be observed is not reported as waiting on the user.
+    if ((state !== "unknown" && row.group === "waiting-on-you") || row.group === "landing") {
       const locator = row.live.block ? ` · Tern block ${row.live.block}` : "";
       inbox.write(project, "thread-state", thread.id, row.group === "landing" ? "landing" : "waiting on you",
         `${thread.id} ${thread.title}: ${state}${locator}`, "", `state:${change}`);
@@ -241,8 +330,9 @@ function updateThread(project, thread, view, { pollPrs, settings, at, started, a
     if (Boolean(thread.pr_unknown) !== prUnknown) thread = threads.save(project, thread, { pr_unknown: prUnknown });
   }
   const requested = thread.pr_followups?.length;
-  if (view && active) thread = followups(project, thread, view);
-  if (!view || thread.pr_unknown || states.has(state) || row.group === "waiting-on-you" || requested || thread.status !== "open" || thread.research) return;
+  if (active) thread = followups(project, thread, observer);
+  // An unobservable launch is "unknown", so nothing below acts on a state it cannot see.
+  if (thread.pr_unknown || states.has(state) || row.group === "waiting-on-you" || requested || thread.status !== "open" || thread.research) return;
   const ownMerged = thread.pr_state === "MERGED";
   const reviewedMerged = thread.reviewed_pr?.state === "MERGED" && (!thread.pr || ownMerged);
   const mergedAt = ownMerged ? thread.merged_at : reviewedMerged ? thread.reviewed_pr.merged_at : "";
@@ -257,75 +347,83 @@ function updateThread(project, thread, view, { pollPrs, settings, at, started, a
 
 function completionNudgePending(project, batch, activeLaunch) {
   for (const launch of new Set([batch.launch, activeLaunch].filter(Boolean))) {
-    if (tern.promptReceipt(launches.locationOf(project, launch), batch.key, { sentOnly: true })) {
+    if (promptReceipt(launches.locationOf(project, launch), batch.key, { sentOnly: true })) {
       inbox.markSeen(project, batch.ids);
       return false;
     }
   }
-  return Boolean(activeLaunch && tern.promptReceipt(launches.locationOf(project, activeLaunch), batch.key));
+  return Boolean(activeLaunch && promptReceipt(launches.locationOf(project, activeLaunch), batch.key));
 }
 
-export function tick(project, options) {
-  const ticked = tickRecords(project, options);
+// One pass over a project from its run records and receipts. Tern is asked only about Tern
+// launches, so a project of independent launches advances with no frontend running.
+export function tick(project, options = {}) {
+  const at = options.at ?? Date.now();
+  const ticked = tickRecords(project, { ...options, at });
   if (!ticked) return;
+  const { observer, commands } = ticked;
   // Final cleanup takes the root lock before the project lock, so it runs after tickRecords.
   for (const thread of threads.list(project)) {
     if (threads.isDeferred(thread) || threads.isOpen(thread) || !thread.working_copy || thread.cleanup?.gone) continue;
     // A Tern launch's exit cannot be confirmed while Tern is unreachable; the next tick retries.
-    if (!ticked.view && thread.launch && !owns(thread.launch)) continue;
-    try { threads.cleanup(project, thread.id, false, ticked.view); }
+    if (thread.launch && !owns(thread.launch) && !observer.view) continue;
+    try { threads.cleanup(project, thread.id, false, observer.viewFor(thread.launch)); }
     catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${error.message}`); }
+  }
+  for (const name of commands) {
+    try { runCommand(project, name, at); }
+    catch (error) { console.error(`${now()} ${project.slug}/routine ${name}: ${error.message}`); }
   }
 }
 
 function tickRecords(project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() } = {}) {
   return project.lock(() => {
     if (project.status === "archived") return;
-    const path = project.path(".state", "ticker.json");
+    const path = tickerState(project);
     const state = readJson(path, { routines: {} });
     const { settings } = project.read();
     const active = project.status === "active";
     const pollPrs = forcePr || !state.last_pr_poll || secondsSince(state.last_pr_poll, at) >= 120;
-    let view;
-    try {
-      view = tern.inspect(project);
-      if (state.outage) inbox.write(project, "outage", "local", "working again", "Tern daemon responds again", "", `up:${state.outage}`);
-      delete state.outage;
-    } catch (error) {
-      state.outage ??= now();
-      inbox.write(project, "outage", "local", "unreachable", error.message, "", `down:${state.outage}`);
-    }
+    const observer = launches.observer(project);
     for (const thread of threads.list(project)) {
       try {
         if (threads.isDeferred(thread)) continue;
-        if (threads.isOpen(thread)) updateThread(project, thread, view, { pollPrs, settings, at, started, active });
+        if (threads.isOpen(thread)) updateThread(project, thread, observer, { pollPrs, settings, at, started, active });
         else threads.captureReport(project, thread);
       } catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${error.message}`); }
     }
     const filedReports = activity.fileReports(project, inbox.unhandled(project));
     if (filedReports.length) inbox.done(project, filedReports);
-    if (active) runRoutines(project, state, at);
+    const due = active ? runRoutines(project, state, at) : [];
     const coordinator = project.coordinator();
+    const coordinatorState = observer.live(coordinator?.launch).state;
     if (state.completion_nudge && !completionNudgePending(project, state.completion_nudge, coordinator?.launch?.id)) {
       delete state.completion_nudge;
     }
-    const messages = settings.nudge && active && view && !state.completion_nudge ? inbox.pendingNudges(project) : [];
-    if (messages.length && launches.live(project, coordinator?.launch, view).state === "idle") {
+    const messages = settings.nudge && active && !state.completion_nudge ? inbox.pendingNudges(project) : [];
+    if (messages.length && coordinatorState === "idle") {
       const key = `inbox:${inbox.hashIds(messages.map((item) => item.id))}`;
       const completionIds = messages.filter(({ kind }) => kind === "thread-completion").map(({ id }) => id);
       if (completionIds.length) {
         state.completion_nudge = { launch: coordinator.launch.id, key, ids: completionIds };
         writeJson(path, state, true);
       }
-      if (!tern.promptReceipt(launches.location(project, coordinator.launch), key)) {
-        launches.queue(project, coordinator.launch, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key, view);
+      if (!promptReceipt(launches.location(project, coordinator.launch), key)) {
+        launches.queue(project, coordinator.launch, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key, observer.viewFor(coordinator.launch));
       }
+    }
+    if (observer.probed) {
+      if (!observer.error && state.outage) inbox.write(project, "outage", "local", "working again", "Tern daemon responds again", "", `up:${state.outage}`);
+      if (observer.error) {
+        state.outage ??= now();
+        inbox.write(project, "outage", "local", "unreachable", observer.error, "", `down:${state.outage}`);
+      } else delete state.outage;
     }
     if (pollPrs) {
       state.last_pr_poll = new Date(at).toISOString();
       inbox.pruneDone(project, 30);
     }
     writeJson(path, state, true);
-    return { view };
+    return { observer, commands: due };
   });
 }

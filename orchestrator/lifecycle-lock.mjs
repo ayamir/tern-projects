@@ -24,8 +24,9 @@ function* holding() {
 export const holds = (root, file) => [...holding()].some(({ path }) => path === join(realpathSync(root), file));
 
 // The kernel releases these locks only after TP and any in-flight backend child close them.
-export function lifecycleStdio() {
-  const fds = [...holding()].map(({ fd }) => fd);
+// `innermost` passes on only the most recently taken lock.
+export function lifecycleStdio({ innermost = false } = {}) {
+  const fds = [...holding()].map(({ fd }) => fd).slice(0, innermost ? 1 : undefined);
   return fds.length ? ["pipe", "pipe", "pipe", ...fds] : undefined;
 }
 

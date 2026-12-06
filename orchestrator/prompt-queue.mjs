@@ -42,23 +42,29 @@ export function promptReceipt(location, key, { sentOnly = false } = {}) {
   return null;
 }
 
-// The queryable delivery record for a request ID, or null. A different text under the same ID is an error.
-export function delivery(location, key, text) {
-  reconcile(location);
-  for (const folder of ["sent", "claimed", "queue"]) {
-    const record = readJson(join(location, folder, fileOf(key)));
-    if (!record) continue;
-    if (text !== undefined && record.text !== text.trim()) throw new Error("prompt request ID already has different text");
-    return { ...record, key: record.key ?? key, state: stateOf(folder, record) };
+// Each stored record by file at its latest stage, with the claims of exited runners settled.
+// `write` false settles them in memory only, for readers that must not change the files.
+function stored(location, write) {
+  const settled = write ? (reconcile(location), new Map()) : settlement(location);
+  const found = new Map();
+  for (const folder of ["queue", "claimed", "sent"]) {
+    for (const file of promptFiles(join(location, folder))) found.set(file, { folder, record: readJson(join(location, folder, file)) });
   }
-  return null;
+  for (const [file, entry] of settled) found.set(file, entry);
+  return found;
+}
+const present = ({ folder, record }, key) => ({ ...record, key: record.key ?? key, state: stateOf(folder, record) });
+
+// The queryable delivery record for a request ID, or null. A different text under the same ID is an error.
+export function delivery(location, key, text, { write = true } = {}) {
+  const found = stored(location, write).get(fileOf(key));
+  if (!found?.record) return null;
+  if (text !== undefined && found.record.text !== text.trim()) throw new Error("prompt request ID already has different text");
+  return present(found, key);
 }
 
-export function deliveries(location) {
-  reconcile(location);
-  return ["queue", "claimed", "sent"].flatMap((folder) => promptFiles(join(location, folder))
-    .map((file) => ({ ...readJson(join(location, folder, file)), folder })))
-    .map(({ folder, ...record }) => ({ ...record, state: stateOf(folder, record) }))
+export function deliveries(location, { write = true } = {}) {
+  return [...stored(location, write).values()].filter(({ record }) => record).map((entry) => present(entry))
     .sort((first, second) => first.at - second.at);
 }
 
@@ -106,27 +112,44 @@ export function completeDelivery(location, file, outcome) {
   if (record && !record.completed) writeJson(path, { ...record, completed: { at: now(), ...outcome } }, true);
 }
 
-// Settles claims whose runner has exited from its ACP transcript: a reply to the request (or an
-// accepted steer) proves receipt; an unanswered request stays uncertain; a claim never handed to
-// ACP has failed. Without a complete transcript (e.g. a Tern pane) the claim stays uncertain.
-export function reconcile(location) {
+// How claims whose runner has exited settle, from its ACP transcript: a reply to the request (or
+// an accepted steer) proves receipt; an unanswered request stays uncertain; a claim never handed
+// to ACP has failed. Without a complete transcript (e.g. a Tern pane) the claim stays uncertain.
+// Returns file → { folder, record } as reconcile() stores it; nothing is written.
+function settlement(location) {
+  const settled = new Map();
   const claims = promptFiles(join(location, "claimed"))
-    .filter((file) => stateOf("claimed", readJson(join(location, "claimed", file)) ?? {}) === "delivering");
-  if (!claims.length || !released(location)) return;
+    .map((file) => ({ file, record: readJson(join(location, "claimed", file)) }))
+    .filter(({ record }) => record && stateOf("claimed", record) === "delivering");
+  if (!claims.length || !released(location)) return settled;
   const transcript = existsSync(join(location, "events.jsonl")) ? readEvents(join(location, "events.jsonl")) : undefined;
-  for (const file of claims) {
+  for (const { file, record } of claims) {
+    // A runner that stopped between writing sent/ and removing claimed/: the acceptance stands.
+    const accepted = readJson(join(location, "sent", file));
+    if (accepted) {
+      settled.set(file, { folder: "sent", record: accepted, kept: true });
+      continue;
+    }
     const ids = [deliveryRpc(file, "prompt"), deliveryRpc(file, "steer")];
     const frames = (transcript ?? []).filter(({ message }) => ids.includes(message.id));
     const replies = frames.filter(({ direction, message }) => direction === "in" && !message.method);
     const received = replies.find(({ message }) => message.id === ids[0] || ["injected", "startedNewTurn"].includes(message.result?.outcome));
     if (received) {
-      acceptDelivery(location, file);
-      if (received.message.id === ids[0]) {
-        completeDelivery(location, file, { stopReason: received.message.result?.stopReason, error: received.message.error?.message });
-      }
+      const at = now();
+      settled.set(file, { folder: "sent", record: { ...record, state: "accepted", accepted_at: at,
+        ...(received.message.id === ids[0] && { completed: { at, stopReason: received.message.result?.stopReason, error: received.message.error?.message } }) } });
     } else if (transcript?.[0]?.seq === 1 && frames.length === 2 * replies.length) {
-      endDelivery(location, file, "failed", "the runner exited before the agent received it");
-    } else endDelivery(location, file, "uncertain", "the runner exited after handing it to ACP; no reply was recorded");
+      settled.set(file, { folder: "claimed", record: { ...record, state: "failed", error: "the runner exited before the agent received it" } });
+    } else settled.set(file, { folder: "claimed", record: { ...record, state: "uncertain", error: "the runner exited after handing it to ACP; no reply was recorded" } });
+  }
+  return settled;
+}
+
+// Records the settlement of claims whose runner has exited; each is settled once and never resent.
+export function reconcile(location) {
+  for (const [file, { folder, record, kept }] of settlement(location)) {
+    if (!kept) writeJson(join(location, folder, file), record, true);
+    if (folder === "sent") rmSync(join(location, "claimed", file), { force: true });
   }
 }
 

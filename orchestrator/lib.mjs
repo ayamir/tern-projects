@@ -19,9 +19,9 @@ export const host = {
   },
 };
 
-export function sh(tokens, cwd, input, { timeout = 60_000, env, maxBuffer = 4 * 1024 * 1024 } = {}) {
+export function sh(tokens, cwd, input, { timeout = 60_000, env, maxBuffer = 4 * 1024 * 1024, stdio = lifecycleStdio() } = {}) {
   const result = spawnSync(tokens[0], tokens.slice(1), {
-    encoding: "utf8", cwd, input, timeout, maxBuffer, stdio: lifecycleStdio(), env: env ? { ...process.env, ...env } : undefined,
+    encoding: "utf8", cwd, input, timeout, maxBuffer, stdio, env: env ? { ...process.env, ...env } : undefined,
   });
   const stdout = result.stdout ?? "", stderr = result.stderr ?? "";
   const out = [stdout, stderr, result.error?.message].filter(Boolean).join("\n").trim();

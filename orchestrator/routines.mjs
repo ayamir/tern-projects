@@ -78,9 +78,9 @@ export function fenceFor(text) {
   return "`".repeat(Math.max(3, longest + 1));
 }
 
-/** Runs an approved command with `sh -c` in the project folder, 60 s timeout. */
-export function runCommand(project, routine) {
-  const r = sh(["sh", "-c", routine.command], project.dir, undefined, { timeout: 60_000 });
+/** Runs an approved command with `sh -c` in the project folder, 60 s timeout. `stdio` is passed to sh(). */
+export function runCommand(project, routine, stdio) {
+  const r = sh(["sh", "-c", routine.command], project.dir, undefined, { timeout: 60_000, stdio });
   const text = r.stdout + (r.stderr.trim() ? r.stderr : "");
   const exit = r.timedOut ? "timed out after 60 seconds" : r.code !== null ? `exit code ${r.code}` : "killed";
   const capped = [...text].slice(0, OUTPUT_CAP).join("");

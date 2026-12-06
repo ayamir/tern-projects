@@ -16,20 +16,27 @@ export const locationOf = (project, id) => existsSync(runs.runPath(project, id))
 export const live = (project, launch, view) => runs.owns(launch) ? runs.live(project, launch) : tern.live(project, launch, view);
 
 // For callers that have not inspected Tern: the first Tern launch observed triggers one inspection.
+// `probed` tells whether Tern itself was asked, so its outage can be told from its absence.
 export function observer(project, view) {
-  let inspected = view !== undefined, error;
+  let inspected = view !== undefined, probed = false, error;
   const ternView = () => {
     if (!inspected) {
       inspected = true;
       if (!frontends.active(project.root, "tern")) error = "no Tern frontend is enabled";
-      else try { view = tern.inspect(project); } catch (failure) { error = failure.message; }
+      else {
+        probed = true;
+        try { view = tern.inspect(project); } catch (failure) { error = failure.message; }
+      }
     }
     return view;
   };
   return {
     live: (launch) => live(project, launch, launch && !runs.owns(launch) ? ternView() : undefined),
+    // The view a queue or prompt call for this launch needs; independent launches need none.
+    viewFor: (launch) => (runs.owns(launch) ? undefined : ternView()),
     get view() { return ternView(); },
     get error() { return error; },
+    get probed() { return probed; },
   };
 }
 
