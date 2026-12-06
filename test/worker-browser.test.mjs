@@ -175,6 +175,58 @@ test("setFiles passes a single file or a batch from the workspace, library and r
   assert.ok(calls.flatMap(call => call.files).every(file => !existsSync(file)));
 });
 
+test("chooseFiles arms the file chooser before clicking and attaches staged copies", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const { root, roots, files } = uploadFixture(t);
+  const events = [];
+  let attached;
+  const runBrowserCommand = egoRunner({
+    waitForFileChooser(options) {
+      events.push(["arm", options.timeout]);
+      return Promise.resolve({ async setFiles(paths) { attached = Array.from(paths); events.push(["setFiles"]); } });
+    },
+    async click(selector) { events.push(["click", selector]); },
+    async setInputFiles() { events.push(["setInputFiles"]); },
+  });
+  const service = await startWorkerServices({ browser: true }, { uploadRoots: roots, uploadParent: root, runBrowserCommand });
+  t.after(() => service.close());
+  const selector = "button.attach";
+  assert.equal((await browserRequest(service, "chooseFiles", [selector, ...files])).status, 200);
+  assert.deepEqual(events, [["arm", 10000], ["click", selector], ["setFiles"]]);
+  assert.deepEqual(attached.map(file => basename(file)), files.map(file => basename(file)));
+  for (const file of attached) assert.ok(file.startsWith(root + sep));
+});
+
+test("setFiles falls back to a button's file chooser only for the non-input error", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const { root, roots, files } = uploadFixture(t);
+  const events = [];
+  let failure = "requires a file input";
+  const runBrowserCommand = egoRunner({
+    async setInputFiles(selector) {
+      events.push(["setInputFiles", selector]);
+      throw new Error(failure);
+    },
+    waitForFileChooser() {
+      return Promise.resolve({ async setFiles(paths) { events.push(["setFiles", paths.length]); } });
+    },
+    async click(selector) { events.push(["click", selector]); },
+  });
+  const service = await startWorkerServices({ browser: true }, { uploadRoots: roots, uploadParent: root, runBrowserCommand });
+  t.after(() => service.close());
+  const button = "button.attach";
+  assert.equal((await browserRequest(service, "setFiles", [button, ...files])).status, 200);
+  assert.deepEqual(events, [["setInputFiles", button], ["click", button], ["setFiles", 3]]);
+  events.length = 0;
+  failure = "no element matches selector";
+  const failed = await browserRequest(service, "setFiles", [".missing", files[0]]);
+  assert.equal(failed.status, 400);
+  assert.match(failed.body, /no element matches/);
+  assert.deepEqual(events, [["setInputFiles", ".missing"]]);
+});
+
 test("setFiles rejects the entire request for disallowed attachments before calling Ego Lite", async t => {
   const { root, roots, files, outside, outsideFile } = uploadFixture(t);
   const [workspace] = roots;
@@ -208,13 +260,15 @@ test("setFiles rejects the entire request for disallowed attachments before call
     outsideFile,
     join(workspace, "missing.png"),
   ];
-  for (const path of excluded) {
-    const result = await browserRequest(service, "setFiles", [selector, files[0], path]);
-    assert.ok([400, 403].includes(result.status), path);
-    assert.ok(!result.body.includes(path), "validation errors should omit host paths");
-  }
-  for (const args of [[], [selector], [selector, {}]]) {
-    assert.equal((await browserRequest(service, "setFiles", args)).status, 400);
+  for (const action of ["setFiles", "chooseFiles"]) {
+    for (const path of excluded) {
+      const result = await browserRequest(service, action, [selector, files[0], path]);
+      assert.ok([400, 403].includes(result.status), path);
+      assert.ok(!result.body.includes(path), "validation errors should omit host paths");
+    }
+    for (const args of [[], [selector], [selector, {}]]) {
+      assert.equal((await browserRequest(service, action, args)).status, 400);
+    }
   }
   assert.equal(calls, 0);
   assert.ok(readdirSync(root).every(name => !name.startsWith(".tp-ego-upload-")));
@@ -281,6 +335,54 @@ test("installed Ego Lite sets and uploads multiple files from a native file inpu
   assert.match(body, /fixture-1/);
   assert.match(body, /fixture-2/);
 });
+
+// Mirrors GitHub's comment box: the file input exists only after the button is clicked.
+for (const action of ["setFiles", "chooseFiles"]) {
+  test(`installed Ego Lite ${action} uploads through a button-created file input`, {
+    skip: process.platform !== "darwin" || process.env.TP_TEST_EGO !== "1",
+    timeout: 90000,
+  }, async t => {
+    const { roots, files } = uploadFixture(t);
+    const uploaded = Promise.withResolvers();
+    const port = await listen(t, createServer(async (req, res) => {
+      if (req.method === "POST" && req.url === "/upload") {
+        uploaded.resolve((await buffer(req)).toString());
+        res.end("ok");
+        return;
+      }
+      res.setHeader("Content-Type", "text/html");
+      res.end(`<title>TP dynamic upload fixture</title>
+        <form id="form" method="post" action="/upload" enctype="multipart/form-data"></form>
+        <button type="button" id="attach">Paste, drop, or click to add files</button>
+        <button type="submit" form="form" id="submit">Upload</button>
+        <script>
+          document.getElementById("attach").onclick = () => {
+            const input = document.createElement("input");
+            input.type = "file";
+            input.name = "attachments";
+            input.multiple = true;
+            document.getElementById("form").append(input);
+            input.click();
+          };
+        </script>`);
+    }));
+    const service = await startWorkerServices({ browser: true }, { uploadRoots: roots });
+    const env = { ...process.env, ...service.env };
+    const invoke = (...args) => run(process.execPath, [wrapper, ...args], { env, timeout: 65000 });
+    let opened = false;
+    t.after(async () => {
+      try { if (opened) await invoke("finish"); } finally { await service.close(); }
+    });
+    await invoke("open", "http://127.0.0.1:" + port);
+    opened = true;
+    await invoke(action, "#attach", ...files.slice(1));
+    await invoke("click", "#submit");
+    const body = await uploaded.promise;
+    assert.equal((body.match(/filename="same name\.png"/g) ?? []).length, 2);
+    assert.match(body, /fixture-1/);
+    assert.match(body, /fixture-2/);
+  });
+}
 
 test("installed Ego Lite opens a loopback page, changes its select and captures at 2x", {
   skip: process.platform !== "darwin" || process.env.TP_TEST_EGO !== "1",

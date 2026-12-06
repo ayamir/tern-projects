@@ -19,7 +19,7 @@ test("local and IDE runtime grants migrate the launch for worker and reviewer pr
     assert.equal(runtime.testRuntime, true);
     assert.equal(runtime.testRuntimeVersion, 1);
     assert.equal(runtime.ideTest, false);
-    assert.equal(runtime.browserRuntimeVersion, 3);
+    assert.equal(runtime.browserRuntimeVersion, 4);
   }
   const ide = workerGrants({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" });
   assert.equal(ide.testRuntime, true);

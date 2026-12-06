@@ -13,6 +13,7 @@ if (!action || ["skill", "help", "--help"].includes(action)) {
   ego-browser fill SELECTOR TEXT
   ego-browser select CSS_SELECTOR VALUE
   ego-browser setFiles SELECTOR FILE [FILE ...]
+  ego-browser chooseFiles SELECTOR FILE [FILE ...]
   ego-browser press SELECTOR KEY
   ego-browser wait SELECTOR
   ego-browser screenshot FILE.png
@@ -20,13 +21,14 @@ if (!action || ["skill", "help", "--help"].includes(action)) {
 Use an HTTP(S) URL. For localhost apps, wait for an app selector before taking screenshots.
 DPR defaults to 1 and accepts decimals from 0.5 to 4. Select uses a CSS selector for a native <select> and the option's value.
 Set files on an input using absolute paths to regular files in this thread's worktree, library, scratch, or private test runtime.
+setFiles also works when SELECTOR is a button that opens a dynamic file chooser. chooseFiles clicks SELECTOR and attaches the files to the chooser it opens.
 Finish the space after successful browser work.
 [ego-browser:skill] end of guide (TP sandbox)`);
 } else {
   try {
     const file = action === "screenshot" ? args.shift() : undefined;
     if (action === "screenshot" && !file) throw new Error("screenshot requires an output file");
-    if (action === "setFiles" && args.length < 2) throw new Error("setFiles requires a selector and at least one absolute file path");
+    if ((action === "setFiles" || action === "chooseFiles") && args.length < 2) throw new Error(`${action} requires a selector and at least one absolute file path`);
     const port = process.env.TP_SERVICE_PORT;
     const token = process.env.TP_SERVICE_TOKEN;
     if (!port || !token) throw new Error("TP browser service is unavailable");

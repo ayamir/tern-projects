@@ -19,6 +19,13 @@ function selectOption(selector, value) {
   return "";
 }
 
+// Dynamic choosers open only after a click, so the chooser must be armed before it.
+const chooseFilesScript = `
+    const chooserPromise = page.waitForFileChooser({timeout: 10000});
+    await page.click(args[0]);
+    const chooser = await chooserPromise;
+    await chooser.setFiles(args.slice(1));`;
+
 // Only these fixed scripts run in Ego Lite's host-side Node helper.
 // Worker arguments are serialized as data. Screenshot bytes return to the worker.
 const operations = new Map([
@@ -32,7 +39,14 @@ const operations = new Map([
     if (selection.exceptionDetails) throw new Error("could not select an option using this CSS selector");
     if (selection.result.value) throw new Error(selection.result.value);
   `]],
-  ["setFiles", [2, "await page.setInputFiles(args[0], args.slice(1))"]],
+  ["chooseFiles", [2, chooseFilesScript]],
+  // shortcut: fallback keys on Ego Lite's "requires a file input" error text; unverified on this host, check with TP_TEST_EGO=1.
+  ["setFiles", [2, `
+    try { await page.setInputFiles(args[0], args.slice(1)); }
+    catch (error) {
+      if (!String(error).includes("requires a file input")) throw error;
+      ${chooseFilesScript}
+    }`]],
   ["press", [2, "await page.press(args[0], args[1])"]],
   ["wait", [1, "await page.waitForSelector(args[0])"]],
   ["viewport", [2, ""]],
@@ -52,14 +66,15 @@ function viewportMetrics([width, height, dpr = "1"]) {
 
 async function scriptFor(space, action, args, viewport, uploads) {
   const operation = operations.get(action);
+  const upload = action === "setFiles" || action === "chooseFiles";
   if (!operation || !Array.isArray(args) || !args.every(arg => typeof arg === "string") ||
       (args.length !== operation[0] && !(action === "viewport" && args.length === 3) &&
-        !(action === "setFiles" && args.length > 2))) {
+        !(upload && args.length > 2))) {
     throw new Error("invalid browser command");
   }
   if (action === "open" && !["http:", "https:"].includes(new URL(args[0]).protocol)) throw new Error("HTTP(S) URL required");
-  if (action === "setFiles") {
-    if (!uploads) throw new Error("setFiles is unavailable");
+  if (upload) {
+    if (!uploads) throw new Error("file uploads are unavailable");
     const [selector, ...files] = args;
     args = [selector, ...(await uploads.stage(files))];
   }
