@@ -25,7 +25,7 @@ const text = { type: "string" }, flag = { type: "boolean" };
 const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
-  github: text, ref: text, docker: flag, lark: flag, browser: flag,
+  github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
   frontend: text,
@@ -54,7 +54,7 @@ tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
 tp thread attach <slug> <id> [--frontend ID] [--json]
-tp thread restart <slug> <id> [--lark] [--browser]
+tp thread restart <slug> <id> [--lark] [--browser] [--revoke]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
 tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run]

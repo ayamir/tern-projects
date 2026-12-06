@@ -1,7 +1,8 @@
 // #9: project registrations and thread requests decide Worker grants through one resolver.
 // Namespace imports keep each case reporting its own gap on a baseline without these exports.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import { Project, create, set } from "../orchestrator/project.mjs";
 import * as permissions from "../orchestrator/worker-permissions.mjs";
 import * as safehouse from "../orchestrator/safehouse.mjs";
 import * as threads from "../orchestrator/threads.mjs";
+import { ideRuntimeInputs } from "../orchestrator/test-runtime.mjs";
 import { threadRole } from "../orchestrator/thread-role.mjs";
 
 const darwinSafehouse = process.platform === "darwin" && (() => {
@@ -473,4 +475,70 @@ test("#9-4 S1 confirming an unconfirmed launch keeps the grant and brief it star
   assert.deepEqual(thread.grant, launch.grant);
   assert.equal(readFileSync(brief, "utf8"), text);
   assert.deepEqual(thread.pending_grant.changes, ["browser off -> 4"]);
+});
+
+test("#10-3 --revoke rebuilds a busy IDE launch on Gateway B only after the old launch has exited", { skip: !darwinSafehouse }, async (t) => {
+  const { alpha, repos } = twoProjects(t);
+  const saved = { TP_TERN: process.env.TP_TERN, TP_CLAUDE: process.env.TP_CLAUDE };
+  t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
+  process.env.TP_TERN = fakeTern(alpha.root);
+  process.env.TP_CLAUDE = "true";
+  writeFileSync(join(repos.editor, ".nvmrc"), "24.18.0\n");
+  const pane = (launch, ...parts) => alpha.path(".state", "panes", launch.id, ...parts);
+  const panes = () => readJson(join(alpha.root, "tern-state.json")).panes;
+
+  let thread = threads.start(alpha, { title: "IDE check", task: "Check the IDE.", repo: repos.editor, kind: "checkout", profile: "claude" });
+  const first = thread.launch;
+  // Gateway B has the same directory name as A; the IDE switch is untouched.
+  const moved = gitRepo(join(alpha.root, "..", "b", "service"));
+  execFileSync("git", ["-C", moved, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "gateway b"]);
+  set(alpha, "repos.replace", [repos.service, moved]);
+  assert.equal(front(alpha).ide_test_runtime, true);
+  for (const name of readdirSync(pane(first, "queue"))) rmSync(pane(first, "queue", name));
+  writeJson(pane(first, "runtime.json"), { state: "working", turn: "turn-1", steering: false });
+  const change = `resource ide-check/gateway gateway:${repos.service} -> gateway:${moved}`;
+
+  // Stand-in agent: holds the launch's .agent.lock for its life, like bin/acp-agent.mjs, and on
+  // shutdown records its end and exits only when told to obey.
+  const agent = async (obey) => {
+    const child = spawn("/usr/bin/perl", ["-e", `
+      use Fcntl qw(:flock); $| = 1;
+      open(my $lock, ">>", $ARGV[0]) or die; flock($lock, LOCK_EX) or die; print "locked\\n";
+      until ($ARGV[3] && -e $ARGV[1]) { select(undef, undef, undef, 0.02) }
+      open(my $state, ">", $ARGV[2]) or die; print $state '{"state":"exited","ended":true}'; close($state);
+    `, pane(first, ".agent.lock"), pane(first, "shutdown.json"), pane(first, "runtime.json"), obey ? "1" : ""], { stdio: ["ignore", "pipe", "inherit"] });
+    t.after(() => child.kill());
+    await once(child.stdout, "data");
+    return child;
+  };
+
+  // The agent does not stop: nothing is released or rebuilt and A stays the effective grant.
+  const stuck = await agent(false);
+  assert.throws(() => threads.restart(alpha, thread.id, false, { revoke: true }), /stop could not be confirmed/);
+  thread = threads.load(alpha, thread.id);
+  assert.equal(thread.launch.id, first.id);
+  assert.deepEqual(thread.pending_grant.changes, [change]);
+  assert.equal(threads.grantStatus(alpha, thread).effective.resources[0].path, repos.service);
+  assert.equal(panes().length, 1);
+  assert.equal(panes()[0].exited, undefined);
+  stuck.kill();
+  await once(stuck, "exit");
+
+  // The agent exits on shutdown: one new launch bound to B replaces it.
+  rmSync(pane(first, "shutdown.json"));
+  writeJson(pane(first, "runtime.json"), { state: "working", turn: "turn-1", steering: false });
+  const exited = once(await agent(true), "exit");
+  thread = threads.restart(alpha, thread.id, false, { revoke: true });
+  await exited;
+  assert.notEqual(thread.launch.id, first.id);
+  assert.equal(thread.pending_grant, undefined);
+  assert.deepEqual(panes().map(({ exited }) => exited), [0, undefined]);
+  const launch = readJson(pane(thread.launch, "launch.json"));
+  assert.equal(launch.grant.resources[0].path, moved);
+  const selected = execFileSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf8" }).trim();
+  const inputs = ideRuntimeInputs(permissions.grantedLaunch(launch), alpha.root, "instance", { DEVELOPER_DIR: selected });
+  assert.equal(inputs.env.TP_GATEWAY_OBJECTS, join(moved, ".git/objects"));
+  assert.equal(inputs.env.TP_GATEWAY_COMMIT, execFileSync("git", ["-C", moved, "rev-parse", "HEAD"], { encoding: "utf8" }).trim());
+  assert.ok(inputs.readonly.includes(join(moved, ".git/objects")));
+  assert.ok(!inputs.readonly.includes(join(repos.service, ".git/objects")));
 });

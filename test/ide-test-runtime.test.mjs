@@ -143,3 +143,49 @@ test("IDE runtime includes the selected toolchain as read-only and exports DEVEL
   assert.equal(inputs.env.TP_IDE_INSTANCE, "instance");
   assert.throws(() => ideRuntimeInputs({ cwd: root, gatewayRepo: root }, root, "instance", { DEVELOPER_DIR: root }), /unsupported/);
 });
+
+// #10: the IDE workflow selects its Gateway by registered repository ID, never by directory name.
+test("#10-1 IDE tests bind the Gateway by repos.id; same-named and renamed checkouts stay distinct", async t => {
+  const { launchGrants, resolveWorkerGrant } = await import("../orchestrator/worker-permissions.mjs");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-ide-gateway-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = (...parts) => {
+    const path = join(root, ...parts);
+    mkdirSync(path, { recursive: true });
+    execFileSync("git", ["init", "-q", path]);
+    return path;
+  };
+  const gatewayA = repo("a", "chipos-gateway"), gatewayB = repo("b", "chipos-gateway");
+  const editor = repo("custom-editor"), service = repo("custom-svc"), ideDsh = repo("ide-dsh");
+  const workflow = (gateway) => ({
+    ide_test_runtime: true,
+    repos: [{ id: "ide", path: editor }, { id: "gw-a", path: gatewayA }, { id: "gw-b", path: gatewayB }, { id: "svc", path: service }],
+    resources: [{ id: "gateway-objects", kind: "git-objects-read", repo: gateway }],
+    workflows: [{ id: "ide-check", capability: "ide-test", repo: "ide", inputs: ["gateway-objects"] }],
+  });
+  const ide = (settings, repoPath, legacy = false) => resolveWorkerGrant(settings, { repo: repoPath }, { legacy });
+
+  for (const [id, path] of [["gw-a", gatewayA], ["gw-b", gatewayB], ["svc", service]]) {
+    const grant = ide(workflow(id), editor);
+    assert.deepEqual(Object.keys(grant.capabilities).sort(), ["ideTest", "testRuntime"]);
+    assert.deepEqual(grant.resources.map(({ repo, path }) => [repo, path]), [[id, path]]);
+    assert.equal(launchGrants(grant).gatewayRepo, path);
+  }
+  assert.notEqual(ide(workflow("gw-a"), editor).fingerprint, ide(workflow("gw-b"), editor).fingerprint);
+  // The workflow applies only in its own repository, even one named like the IDE.
+  assert.deepEqual(ide({ ...workflow("gw-a"), repos: [...workflow("gw-a").repos, { id: "dsh", path: ideDsh }] }, ideDsh).capabilities, {});
+
+  // Ordinary projects get no IDE toolchain or Gateway objects, whatever their directories are called.
+  const plain = { ide_test_runtime: true, repos: [{ path: ideDsh }, { path: gatewayA }] };
+  for (const settings of [plain, { ...workflow("gw-a"), ide_test_runtime: false }, { repos: plain.repos }]) {
+    const grant = ide(settings, settings === plain ? ideDsh : editor);
+    assert.equal(grant.capabilities.ideTest, undefined);
+    assert.equal(launchGrants(grant).gatewayRepo, undefined);
+    assert.deepEqual(grant.resources, []);
+  }
+
+  // The pre-registry name rule stays for one chipos-gateway but refuses to guess between two.
+  assert.equal(launchGrants(ide(plain, ideDsh, true)).gatewayRepo, gatewayA);
+  assert.throws(() => ide({ ...plain, repos: [...plain.repos, { path: gatewayB }] }, ideDsh, true),
+    /are all named chipos-gateway; give the Gateway a repos.id and declare an ide-test \[\[workflows\]\]/);
+});

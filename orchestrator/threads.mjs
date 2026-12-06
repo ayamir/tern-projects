@@ -285,9 +285,11 @@ export function restartIntent(project, id, fresh, grants = {}) {
   const changes = thread.launch ? grantDrift(desired, launchGrant(project, thread.launch)) : [];
   const grantChange = changes.length > 0;
   if (grantChange && ["starting", "working", "blocked"].includes(status.state)) {
-    // The running launch keeps its grant; the difference waits for the next idle restart.
-    save(project, updated, { pending_grant: pendingGrant(desired, changes) });
-    throw new Error(`wait for the current turn to finish before changing thread permissions; pending: ${changes.join("; ")}`);
+    // The running launch keeps its grant until it exits; the difference stays visible meanwhile.
+    const waiting = save(project, updated, { pending_grant: pendingGrant(desired, changes) });
+    // --revoke ends the launch now: reopenPane rebuilds only after close() confirms it exited.
+    if (grants.revoke === true) return reopenPane(project, waiting, status, fresh);
+    throw new Error(`wait for the current turn to finish before changing thread permissions, or use --revoke to stop it now; pending: ${changes.join("; ")}`);
   }
   const mode = thread.agent_settings?.mode;
   const migrate = status.state === "idle" && (grantChange || !["acp", "run"].includes(thread.launch?.ui) || status.steering === undefined
