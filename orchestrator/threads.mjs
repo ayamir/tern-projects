@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync } from "node:fs";
+import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
@@ -9,6 +9,8 @@ import { reviewedPrLine, validPrUrl } from "./pr.mjs";
 import * as tasks from "./tasks.mjs";
 import * as tern from "./tern.mjs";
 import * as worktree from "./working-copy.mjs";
+import * as records from "./thread-records.mjs";
+import { assertDirectory, file, homeReportPath, isDeferred, isOpen, list, load, metadata, nextLines, pathExists } from "./thread-records.mjs";
 import * as inbox from "./inbox.mjs";
 import * as activity from "./activity.mjs";
 import { worktreeDisposal } from "./git-disposal.cjs";
@@ -17,35 +19,15 @@ import { grantInstructions, workerGrants, workerLaunchGrants } from "./worker-pe
 import { safehouseExecutable } from "./safehouse.mjs";
 import { threadRole } from "./thread-role.mjs";
 
-const idPattern = /^t-\d{4,}$/;
-const pathExists = (path) => lstatSync(path, { throwIfNoEntry: false });
-const file = (project, id, extension) => project.path("threads", `${id}.${extension}`);
+export { GROUPS, homeReportPath, isDeferred, isOpen, list, load, nextLines } from "./thread-records.mjs";
 const scratchPath = (project, id) => project.agentPath("scratch", "threads", id);
-export const homeReportPath = (project, id) => file(project, id, "md");
-export const isOpen = (thread) => thread.status !== "resolved";
-export const isDeferred = (thread) => thread.status === "deferred";
+export const row = (project, thread, view) => records.row(project, thread, (launch) => tern.live(project, launch, view));
 const liveStates = ["starting", "working", "blocked", "idle"];
-
-export function list(project) {
-  return readdirSync(project.path("threads")).filter((name) => idPattern.test(name.replace(/\.json$/, "")) && name.endsWith(".json"))
-    .map((name) => readJson(project.path("threads", name))).sort((first, second) => first.id.localeCompare(second.id, "en", { numeric: true }));
-}
-
-export function load(project, id) {
-  if (!idPattern.test(id ?? "")) throw new Error("expected a thread ID such as t-0001");
-  const thread = readJson(file(project, id, "json"));
-  if (!thread) throw new Error(`no thread ${id}`);
-  return thread;
-}
 
 export function save(project, thread, changes = {}) {
   const next = { ...thread, ...changes, updated: now() };
   writeJson(file(project, thread.id, "json"), next, true);
   return next;
-}
-
-function assertDirectory(path) {
-  if (!pathExists(path)?.isDirectory() || realpathSync(path) !== path) throw new Error(`directory is missing or replaced: ${path}`);
 }
 
 function verify(thread) {
@@ -54,7 +36,7 @@ function verify(thread) {
     worktree.verify(host, thread.working_copy);
   }
   assertDirectory(thread.cwd);
-  if (thread.directory !== tern.dirIdentity(thread.cwd)) throw new Error(`thread directory changed: ${thread.cwd}`);
+  if (thread.directory !== worktree.dirIdentity(thread.cwd)) throw new Error(`thread directory changed: ${thread.cwd}`);
   return thread.cwd;
 }
 
@@ -67,21 +49,16 @@ function prepare(project, thread) {
     }
     const identity = worktree.recover(host, copy);
     copy = { ...copy, phase: "ready", identity };
-    thread = save(project, thread, { working_copy: copy, directory: tern.dirIdentity(copy.path) });
+    thread = save(project, thread, { working_copy: copy, directory: worktree.dirIdentity(copy.path) });
   }
   if (thread.kind === "tab" && !thread.directory) {
     mkdirSync(thread.cwd, { recursive: true });
     assertDirectory(thread.cwd);
-    thread = save(project, thread, { directory: tern.dirIdentity(thread.cwd) });
+    thread = save(project, thread, { directory: worktree.dirIdentity(thread.cwd) });
   }
   verify(thread);
   if (copy) worktree.unlockCreation(host, copy);
   return thread;
-}
-
-function metadata(thread) {
-  assertDirectory(thread.thread_dir);
-  return thread.thread_dir;
 }
 
 function excludeMetadata(cwd) {
@@ -224,7 +201,7 @@ export function start(project, options) {
         profile, agent_settings: agentSettings, cwd, thread_dir: project.agentPath("threads", id),
         docker: options.docker === true,
         lark: !!options.lark, browser: !!options.browser,
-        directory: kind === "checkout" ? tern.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
+        directory: kind === "checkout" ? worktree.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
         created: now(), fingerprint, request_id: options.requestId ?? "", reviews: options.reviews ?? "",
       };
       writeAtomic(file(project, id, "task.md"), `${task}\n`, true);
@@ -398,38 +375,6 @@ export function progress(project, id, percent, activity) {
   writeJson(join(metadata(thread), "progress.json"), { percent: Number(percent), activity: activity.trim(), at: now() });
 }
 
-export const GROUPS = {
-  "waiting-on-you": "Waiting on you", "ready-for-review": "Ready for review", landing: "Landing", working: "Working", idle: "Idle",
-  deferred: "Deferred", resolved: "Resolved",
-};
-
-export function row(project, thread, view) {
-  if (isDeferred(thread)) return { ...thread, live: { state: "deferred" }, group: "deferred", next: [] };
-  const live = thread.status === "resolved" ? { state: "resolved" } : tern.live(project, thread.launch, view);
-  let progress;
-  try { if (thread.directory && isOpen(thread)) progress = readJson(join(metadata(thread), "progress.json")); } catch {}
-  const current = live.state;
-  let group = "idle";
-  if (!isOpen(thread)) group = "resolved";
-  else if (thread.status === "failed" || thread.sync_error || ["unknown", "uncertain", "error", "blocked"].includes(current)
-      || (!["starting", "working", "idle"].includes(current) && !thread.report_hash && thread.status !== "starting")
-      || (progress?.activity === "Waiting for you" && current !== "working")) group = "waiting-on-you";
-  else if (thread.pr_state === "OPEN" && thread.pr_review === "APPROVED") group = "landing";
-  else if (["working", "starting"].includes(current) || thread.status === "starting") group = "working";
-  else if (thread.report_hash && (thread.report_hash !== thread.acked_report_hash || thread.pr_state === "OPEN")) group = "ready-for-review";
-  return { ...thread, live, progress, group, next: nextLines(project, thread.id) };
-}
-
-export function nextLines(project, id) {
-  let inside = false;
-  const lines = [];
-  for (const line of readText(homeReportPath(project, id)).split("\n")) {
-    if (line.startsWith("#")) inside = line.trim() === "## Next";
-    else if (inside && line.trim()) lines.push(line.trim().replace(/^(?:[-*] |\d+\. )/, ""));
-  }
-  return lines.concat(readText(file(project, id, "next.md")).split("\n").map((line) => line.trim()).filter(Boolean));
-}
-
 export function addNext(project, id, line) {
   project.lock(() => {
     load(project, id);
@@ -530,7 +475,6 @@ function cleanupDependencies(project, thread) {
   const dependencies = new Set([project.root]);
   for (const slug of listSlugs(project.root)) {
     const candidate = slug === project.slug ? project : new Project(project.root, slug);
-    if (candidate.state().backend !== "tern") continue;
     for (const repo of candidate.read().settings.repos) dependencies.add(repo.path);
     for (const other of list(candidate)) {
       if ((candidate === project && other.id === thread.id) || other.cleanup?.gone) continue;
