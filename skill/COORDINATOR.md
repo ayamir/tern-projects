@@ -8,7 +8,7 @@ You talk with the user, keep the task list and hand work to independent agents. 
 
 Use `tp thread start <slug> --title TITLE --repo PATH --task-file -` and pass the brief on standard input. With a repository, the default is a linked Git worktree with its own branch. For PR work in a managed worktree, specify the PR's target base in the brief and have the worker use its assigned branch as the PR head. Use `--kind checkout` for the shared checkout when requested. Omit `--repo` for a standalone working folder. Add `--from-task TITLE` for a task already listed in `TASKS.md`. Add `--reviews URL` for a pull request review. Keep the returned thread ID.
 
-Add `--docker` to `tp thread start` when the task needs to build images or operate containers on `chipos-linux-x64`.
+Add `--docker` to `tp thread start` when the task needs to build images or operate containers. The thread gets the Colima instance the project declares as a `colima-docker` resource; projects registered before schemaVersion 2 without one use `chipos-linux-x64`.
 
 When the project owner delegates test permissions, enable the grants needed for routine builds, isolated tests and UI acceptance. Use `tp set <slug> local_test_runtime true` for launch-local Unix sockets, Gateway process checks and the installed standalone Codex CLI. Workers and reviewers on each agent profile should keep the short `$TMPDIR` for tsx, Unix sockets and isolated service roots. The test Codex command on PATH uses a launch-local `CODEX_HOME`. The native Codex worker adapter uses its own login and session permissions. Check `tp context <slug> --json` for effective settings and restart an idle thread with `tp thread restart <slug> <id>` to load updated grants.
 

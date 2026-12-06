@@ -9,8 +9,14 @@ export const GRANT_POLICY = 1;
 const CAPABILITIES = ["lark", "browser", "internalSsh", "testRuntime", "docker", "ideTest", "releasePackaging"];
 const REVISIONS = { browser: 4, testRuntime: 1, ideTest: 5, releasePackaging: 1 };
 const VERSION_FLAGS = { browser: "browserRuntimeVersion", testRuntime: "testRuntimeVersion", ideTest: "ideRuntimeVersion", releasePackaging: "releasePackagingVersion" };
-const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read"];
-const FIELDS = { resources: ["id", "kind", "repo", "slot", "description"], workflows: ["id", "repo", "capability", "inputs", "description"] };
+const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read", "colima-docker"];
+const FIELDS = {
+  resources: ["id", "kind", "repo", "slot", "description"], workflows: ["id", "repo", "capability", "inputs", "description"],
+  "colima-docker": ["id", "kind", "instance", "description"],
+};
+// A Colima profile name that stays one path component inside ~/.colima and one Seatbelt string.
+export const dockerInstanceName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
+const LEGACY_DOCKER = "chipos-linux-x64";
 const WORKFLOWS = {
   "ide-test": { flag: "ideTest", setting: "ide_test_runtime", slots: { gateway: "git-objects-read" } },
   "release-packaging": {
@@ -27,12 +33,17 @@ function declarations(settings) {
     for (const item of list) {
       const where = `[[${name}]] ${typeof item?.id === "string" ? item.id : ""}`.trimEnd();
       if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${where} must be a table`);
-      const extra = Object.keys(item).find((key) => !FIELDS[name].includes(key));
+      const docker = name === "resources" && item.kind === "colima-docker";
+      const extra = Object.keys(item).find((key) => !FIELDS[docker ? "colima-docker" : name].includes(key));
       if (extra) throw new Error(`${where}: unsupported field ${extra}; project files can only reference host-implemented resources and workflows`);
       if (typeof item.id !== "string" || !item.id) throw new Error(`${where}: id is required`);
       if (seen.has(item.id)) throw new Error(`${where}: duplicate id`);
       seen.add(item.id);
-      if (typeof item.repo !== "string" || !item.repo) throw new Error(`${where}: repo must name a registered repository ID`);
+      if (docker) {
+        if (typeof item.instance !== "string" || !dockerInstanceName.test(item.instance)) {
+          throw new Error(`${where}: instance must be a Colima profile name of letters, digits, - and _`);
+        }
+      } else if (typeof item.repo !== "string" || !item.repo) throw new Error(`${where}: repo must name a registered repository ID`);
     }
     return list;
   };
@@ -83,8 +94,11 @@ function bindWorkflow(capability, workflow, resources, repos) {
 const LEGACY = { "ide-test": "ide-dsh", "release-packaging": "global_script" };
 const legacyResource = (capability, slot, kind, name, path) => ({ workflow: capability, slot, id: name, kind, repo: name, path, access: "read" });
 
-function legacyResources({ gatewayRepo, releaseRepos }) {
+const dockerResource = (id, instance) => ({ workflow: "docker", slot: "instance", id, kind: "colima-docker", instance, access: "use" });
+
+function legacyResources({ gatewayRepo, releaseRepos, dockerInstance }) {
   return [
+    ...(dockerInstance ? [dockerResource(LEGACY_DOCKER, dockerInstance)] : []),
     ...(gatewayRepo ? [legacyResource("ide-test", "gateway", "git-objects-read", "chipos-gateway", gatewayRepo)] : []),
     ...(releaseRepos ? [
       legacyResource("release-packaging", "ide", "git-checkout-read", "ide-dsh", releaseRepos.ide),
@@ -118,7 +132,8 @@ function canonical({ client, capabilities = {}, resources = [] }) {
   return {
     policy: GRANT_POLICY, client: client ?? "codex",
     capabilities: Object.fromEntries(CAPABILITIES.filter((name) => Object.hasOwn(capabilities, name)).map((name) => [name, capabilities[name]])),
-    resources: resources.map(({ workflow, slot, id, kind, repo, path, access }) => ({ workflow, slot, id, kind, repo, path, access }))
+    resources: resources.map(({ workflow, slot, id, kind, repo, path, instance, access }) => Object.fromEntries(
+      Object.entries({ workflow, slot, id, kind, repo, path, instance, access }).filter(([, value]) => value !== undefined)))
       .sort((first, second) => `${first.workflow}/${first.slot}`.localeCompare(`${second.workflow}/${second.slot}`)),
   };
 }
@@ -146,6 +161,8 @@ export function resolveWorkerGrant(settings, thread, { legacy = false, client = 
     if (settings[setting] !== true) continue;
     const declared = workflows.filter((workflow) => workflow.capability === capability);
     if (declared.length) {
+      const unknown = declared.find((workflow) => !repos.has(workflow.repo));
+      if (unknown) throw new Error(`${setting}: workflow ${unknown.id} names unregistered repository ID ${unknown.repo}`);
       const matches = declared.filter((workflow) => thread.repo && repos.get(workflow.repo)?.path === thread.repo);
       if (matches.length > 1) throw new Error(`${setting}: workflows ${matches.map(({ id }) => id).join(", ")} all apply to ${thread.repo}`);
       if (!matches.length) continue;
@@ -161,7 +178,14 @@ export function resolveWorkerGrant(settings, thread, { legacy = false, client = 
   if (settings.internal_server_ssh === true) capabilities.internalSsh = 1;
   if (settings.local_test_runtime === true || capabilities.ideTest || capabilities.releasePackaging) capabilities.testRuntime = REVISIONS.testRuntime;
   // Release packaging replaces the shared Docker daemon with its own profile.
-  if (thread.docker === true && !capabilities.releasePackaging) capabilities.docker = 1;
+  if (thread.docker === true && !capabilities.releasePackaging) {
+    capabilities.docker = 1;
+    const instances = resources.filter((resource) => resource.kind === "colima-docker");
+    if (instances.length > 1) throw new Error(`--docker: resources ${instances.map(({ id }) => id).join(", ")} all declare a Colima instance; keep one`);
+    if (instances.length) bound.push(dockerResource(instances[0].id, instances[0].instance));
+    else if (legacy) bound.push(...legacyResources({ dockerInstance: LEGACY_DOCKER }));
+    else throw new Error('--docker requires a [[resources]] entry with kind = "colima-docker" and its instance in the project');
+  }
   return sealed({ client, capabilities, resources: bound });
 }
 
@@ -173,6 +197,8 @@ export function launchGrants(record) {
   for (const [name, key] of Object.entries(VERSION_FLAGS)) if (has(name)) grants[key] = record.capabilities[name];
   if (has("ideTest") && slot("gateway")) grants.gatewayRepo = slot("gateway");
   if (has("releasePackaging") && slot("ide")) grants.releaseRepos = { ide: slot("ide"), cliTui: slot("cli-tui"), harness: slot("harness") };
+  const docker = record.resources.find((resource) => resource.kind === "colima-docker");
+  if (has("docker") && docker) grants.dockerInstance = docker.instance;
   return grants;
 }
 
@@ -187,7 +213,8 @@ export function effectiveGrant(launch) {
       capabilities[name] = VERSION_FLAGS[name] ? launch[VERSION_FLAGS[name]] ?? 0 : 1;
     }
   }
-  return sealed({ client: launch.profile, capabilities, resources: legacyResources(launch) });
+  const dockerInstance = capabilities.docker ? launch.dockerInstance ?? LEGACY_DOCKER : undefined;
+  return sealed({ client: launch.profile, capabilities, resources: legacyResources({ ...launch, dockerInstance }) });
 }
 
 // Differences that require a new launch; empty when only per-launch values changed.
@@ -200,7 +227,7 @@ export function grantDrift(desired, effective) {
     if (next.capabilities[name] !== prior.capabilities[name]) changes.push(`${name} ${prior.capabilities[name] ?? "off"} -> ${next.capabilities[name] ?? "off"}`);
   }
   const key = (resource) => `${resource.workflow}/${resource.slot}`;
-  const describe = (resource) => (resource ? `${resource.repo}:${resource.path}` : "none");
+  const describe = (resource) => (!resource ? "none" : resource.instance ? `colima:${resource.instance}` : `${resource.repo}:${resource.path}`);
   for (const name of new Set([...prior.resources, ...next.resources].map(key))) {
     const before = prior.resources.find((resource) => key(resource) === name), after = next.resources.find((resource) => key(resource) === name);
     if (JSON.stringify(before) !== JSON.stringify(after)) changes.push(`resource ${name} ${describe(before)} -> ${describe(after)}`);
@@ -210,15 +237,29 @@ export function grantDrift(desired, effective) {
 
 // Launch configuration taken from its recorded grant. A record that does not match its own
 // fingerprint, policy or client blocks the launch rather than falling back to the flat fields.
+const REQUIRED = { ideTest: ["gateway"], releasePackaging: ["ide", "cli-tui", "harness"], docker: ["instance"] };
+
 export function grantedLaunch(config) {
-  if (!config.grant) return config;
+  if (config.grant === undefined) return config;
   const { grant } = config;
+  if (!grant || typeof grant !== "object" || Array.isArray(grant) || !grant.capabilities || typeof grant.capabilities !== "object"
+      || Array.isArray(grant.capabilities) || !Array.isArray(grant.resources)) {
+    throw new Error("launch grant is malformed");
+  }
+  for (const [name, slots] of Object.entries(REQUIRED)) {
+    const missing = Object.hasOwn(grant.capabilities, name) && slots.find((slot) => !grant.resources.some((resource) => resource?.slot === slot));
+    if (missing) throw new Error(`launch grant enables ${name} without its ${missing} resource`);
+  }
   const unknown = Object.keys(grant.capabilities ?? {}).find((name) => !CAPABILITIES.includes(name));
   if (unknown) throw new Error(`launch grant names an unknown capability ${unknown}`);
   if (grant.policy !== GRANT_POLICY) throw new Error(`launch grant uses policy ${grant.policy}; this TP enforces policy ${GRANT_POLICY}`);
   if (sealed(grant).fingerprint !== grant.fingerprint) throw new Error("launch grant does not match its fingerprint");
   if (grant.client !== (config.profile ?? "codex")) throw new Error(`launch grant is for ${grant.client}, not ${config.profile}`);
-  return { ...config, ...launchGrants(grant), docker: Object.hasOwn(grant.capabilities, "docker") };
+  // Only the record binds resources; flat fields beside it never reach the sandbox.
+  return {
+    ...config, gatewayRepo: undefined, releaseRepos: undefined, dockerInstance: undefined,
+    ...launchGrants(grant), docker: Object.hasOwn(grant.capabilities, "docker"),
+  };
 }
 
 // Compatibility entry points with the original repository-name rules, for callers without a
@@ -229,7 +270,7 @@ export const workerLaunchGrants = (settings, thread) => launchGrants(resolveWork
 export function grantInstructions(grant) {
   const has = (name) => Object.hasOwn(grant.capabilities, name);
   return [
-    ...(has("docker") ? ["- Docker uses chipos-linux-x64. Send files via the build context or docker cp. Host directories are not mounted."] : []),
+    ...(has("docker") ? [`- Docker uses the Colima instance ${grant.resources.find((resource) => resource.kind === "colima-docker")?.instance}. Send files via the build context or docker cp. Host directories are not mounted.`] : []),
     ...(has("lark") ? ["- Lark CLI has access to the configured identity. Use lark-cli docs with --as user for the assigned documents."] : []),
     ...(has("browser") ? ["- Run ego-browser skill for browser commands. Use ego-browser viewport WIDTH HEIGHT [DPR], ego-browser select CSS_SELECTOR VALUE and ego-browser screenshot FILE. To attach files, use ego-browser setFiles SELECTOR FILE [FILE ...] with absolute paths inside your worktree, library, scratch or private test runtime; it works for a file input or a button that opens a file chooser. Use ego-browser chooseFiles SELECTOR FILE [FILE ...] to click a button and attach to the chooser it opens. Wait for an app selector before capturing a local service."] : []),
     ...(has("testRuntime") ? ["- Keep the launch-specific short $TMPDIR for tsx and other Unix sockets. Create Gateway test roots under it and use ps from PATH for the writer check. If the host standalone Codex CLI is installed, codex --version is available through PATH with a read-only release and private Codex state."] : []),

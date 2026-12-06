@@ -43,6 +43,7 @@ function resolve(project, thread) {
 }
 
 const capabilities = (grant) => Object.keys(grant.capabilities).sort();
+const colima = (id, instance) => `[[resources]]\nid = "${id}"\nkind = "colima-docker"\ninstance = ${JSON.stringify(instance)}`;
 
 // Two v2 projects: alpha declares an IDE workflow on differently named directories; beta uses
 // ChipOS directory names without declaring anything.
@@ -157,18 +158,19 @@ test("#9-2 browser, SSH, Lark, Docker and the private test runtime follow each p
   const root = temp(t);
   const data = join(root, "data");
   const open = create(data, "open");
-  for (const key of ["browser", "lark", "internal_server_ssh", "local_test_runtime"]) set(open, key, "true");
+  declare(open, `browser = true\nlark = true\ninternal_server_ssh = true\nlocal_test_runtime = true\n\n${colima("builder", "open-builder")}`);
   const closed = create(data, "closed");
 
   assert.deepEqual(capabilities(resolve(open, {})), ["browser", "internalSsh", "lark", "testRuntime"]);
   assert.deepEqual(capabilities(resolve(closed, {})), []);
-  assert.deepEqual(capabilities(resolve(closed, { lark: true, browser: true, docker: true })), ["browser", "docker", "lark"]);
+  assert.deepEqual(capabilities(resolve(closed, { lark: true, browser: true })), ["browser", "lark"]);
   assert.deepEqual(capabilities(resolve(open, { docker: true })), ["browser", "docker", "internalSsh", "lark", "testRuntime"]);
+  assert.throws(() => resolve(closed, { docker: true }), /--docker requires a \[\[resources\]\] entry with kind = "colima-docker"/);
 
   const brief = (project, thread) => permissions.grantInstructions(resolve(project, thread)).join("\n");
   assert.match(brief(open, {}), /ego-browser[\s\S]*launch-specific short \$TMPDIR/);
   assert.doesNotMatch(brief(closed, {}), /Lark|ego-browser|TMPDIR|Docker/);
-  assert.match(brief(closed, { docker: true }), /Docker uses chipos-linux-x64/);
+  assert.match(brief(open, { docker: true }), /Docker uses the Colima instance open-builder\./);
 
   // Project files cannot name raw rules, host commands or unimplemented capabilities.
   const attempts = [
@@ -202,6 +204,97 @@ test("#9-2 browser, SSH, Lark, Docker and the private test runtime follow each p
   assert.ok(!denied.includes("/tmp/evil.sb"));
 });
 
+test("#9-2 M1 --docker uses only the Colima instance the project declares", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const project = create(data, "builds");
+  declare(project, `name = "Builds"\n\n${colima("builder", "team-a")}`);
+  const grant = resolve(project, { docker: true });
+  assert.deepEqual(grant.resources, [{ workflow: "docker", slot: "instance", id: "builder", kind: "colima-docker", instance: "team-a", access: "use" }]);
+  assert.equal(permissions.launchGrants(grant).dockerInstance, "team-a");
+  assert.deepEqual(resolve(project, {}).resources, [], "no Docker without the thread's request");
+  assert.match(permissions.grantInstructions(grant).join("\n"), /Colima instance team-a\./);
+
+  declare(project, `name = "Builds"\n\n${colima("builder", "team-b")}`);
+  assert.deepEqual(permissions.grantDrift(resolve(project, { docker: true }), grant), ["resource docker/instance colima:team-a -> colima:team-b"]);
+  declare(project, `name = "Builds"\n\n${colima("builder", "team-a")}\n\n${colima("spare", "team-b")}`);
+  assert.throws(() => resolve(project, { docker: true }), /resources builder, spare all declare a Colima instance/);
+  for (const name of ["", ".", "..", "a/b", "a\\b", "a:b", "a b", "x\u0001", "-lead"]) {
+    declare(project, `name = "Builds"\n\n${colima("builder", name)}`);
+    assert.throws(() => resolve(project, { docker: true }), /instance must be a Colima profile name/, JSON.stringify(name));
+  }
+  declare(project, `name = "Builds"\n\n${colima("builder", "team-a")}\nrepo = "x"`);
+  assert.throws(() => resolve(project, { docker: true }), /unsupported field repo/);
+
+  // Projects registered before schemaVersion 2 keep chipos-linux-x64, also for launches without a grant record.
+  const legacyDir = join(data, "legacy");
+  mkdirSync(join(legacyDir, ".state"), { recursive: true });
+  writeFileSync(join(legacyDir, "PROJECT.md"), "+++\nname = \"Legacy\"\n+++\n");
+  writeJson(join(legacyDir, ".state", "project.json"), { backend: "tern", status: "active" });
+  const legacy = resolve(Project.open(data, "legacy"), { docker: true });
+  assert.equal(permissions.launchGrants(legacy).dockerInstance, "chipos-linux-x64");
+  assert.deepEqual(permissions.grantDrift(legacy, permissions.effectiveGrant({ docker: true, profile: "codex" })), []);
+
+  // Safehouse checks the declared instance and allows only its socket.
+  const home = join(root, "home");
+  const instanceDir = join(home, ".colima", "team-a");
+  mkdirSync(instanceDir, { recursive: true });
+  writeFileSync(join(instanceDir, "colima.yaml"), "vmType: vz\nmounts: null\n");
+  const mounts = (stdout) => (instance) => { assert.equal(instance, "team-a"); return { ok: true, stdout }; };
+  assert.equal(safehouse.dockerHost(home, "team-a", mounts("ext4\n")), `unix://${instanceDir}/docker.sock`);
+  assert.throws(() => safehouse.dockerHost(home, "team-a", mounts("virtiofs\n")), /team-a must be running without host directory mounts/);
+  assert.throws(() => safehouse.dockerHost(home, "../team-a", mounts("ext4\n")), /invalid Colima instance name/);
+  writeFileSync(join(instanceDir, "colima.yaml"), "vmType: vz\nmounts: []\n");
+  assert.throws(() => safehouse.dockerHost(home, "team-a", mounts("ext4\n")), /colima start team-a --mount none/);
+  writeFileSync(join(instanceDir, "colima.yaml"), "vmType: vz\nmounts: null\n");
+  const policy = safehouse.dockerPolicy("team-a");
+  assert.ok(policy.includes('"/.colima/team-a/docker.sock"'));
+  assert.ok(!policy.includes("chipos-linux-x64"));
+  assert.equal(existsSync(join(permissionsRoot(), "sandbox", "chipos-docker.sb")), false);
+
+  if (!darwinSafehouse) return;
+  const cwd = realpathSync(mkdtempSync(join(root, "cwd-")));
+  const location = realpathSync(mkdtempSync(join(root, "launch-")));
+  const config = permissions.grantedLaunch({ cwd, profile: "codex", adapter: { command: "/usr/bin/true", args: [] }, grant });
+  assert.throws(() => safehouse.sandboxWorker(config, cwd, {}), /missing checked Docker instance/);
+  const access = safehouse.workerDocker(config, home, location, mounts("ext4\n"));
+  const launch = safehouse.sandboxWorker(config, cwd, {}, undefined, undefined, undefined, access);
+  assert.equal(launch.env.DOCKER_HOST, `unix://${instanceDir}/docker.sock`);
+  assert.ok(launch.args.includes(`--append-profile=${join(location, "docker.sb")}`));
+  assert.equal(readFileSync(join(location, "docker.sb"), "utf8"), policy);
+});
+
+test("#9-3 S2 a launch grant is the only source of sandbox resources", (t) => {
+  const { alpha, repos } = twoProjects(t);
+  const base = { cwd: "/tmp", profile: "codex", adapter: { command: "/usr/bin/true", args: [] } };
+  for (const grant of [null, "grant", [], { capabilities: {} }, { capabilities: [], resources: [] }]) {
+    assert.throws(() => permissions.grantedLaunch({ ...base, grant }), /launch grant is malformed/, JSON.stringify(grant));
+  }
+  const ide = resolve(alpha, { repo: repos.editor });
+  assert.throws(() => permissions.grantedLaunch({ ...base, grant: { ...ide, resources: [] } }), /launch grant enables ideTest without its gateway resource/);
+  declare(alpha, `name = "Alpha"\n\n${colima("builder", "team-a")}`);
+  const docker = resolve(alpha, { docker: true });
+  assert.throws(() => permissions.grantedLaunch({ ...base, grant: { ...docker, resources: [] } }), /launch grant enables docker without its instance resource/);
+  const plain = resolve(alpha, {});
+  const launched = permissions.grantedLaunch({
+    ...base, grant: plain, docker: true, ideTest: true, gatewayRepo: "/x", dockerInstance: "chipos-linux-x64",
+    releasePackaging: true, releaseRepos: { ide: "/a", cliTui: "/b", harness: "/c" },
+  });
+  for (const key of ["gatewayRepo", "releaseRepos", "dockerInstance"]) assert.equal(launched[key], undefined, key);
+  assert.equal(launched.docker, false);
+  assert.equal(launched.ideTest, false);
+  assert.equal(launched.releasePackaging, false);
+});
+
+test("#9-3 S3 an enabled workflow naming an unregistered repository is a configuration error", (t) => {
+  const { alpha, repos } = twoProjects(t);
+  const text = readFileSync(alpha.path("PROJECT.md"), "utf8");
+  writeFileSync(alpha.path("PROJECT.md"), text.replace('[[workflows]]\nid = "ide-check"\ncapability = "ide-test"\nrepo = "ide"', '[[workflows]]\nid = "ide-check"\ncapability = "ide-test"\nrepo = "idee"'));
+  assert.throws(() => resolve(alpha, { repo: repos.editor }), /ide_test_runtime: workflow ide-check names unregistered repository ID idee/);
+  set(alpha, "ide_test_runtime", "false");
+  assert.deepEqual(capabilities(resolve(alpha, { repo: repos.editor })), []);
+});
+
 test("#9-3 failed grant or sandbox checks block the launch and release its services", { skip: !darwinSafehouse }, async (t) => {
   const { alpha, repos } = twoProjects(t);
   const text = readFileSync(alpha.path("PROJECT.md"), "utf8");
@@ -221,7 +314,7 @@ test("#9-3 failed grant or sandbox checks block the launch and release its servi
   const location = () => mkdtempSync(join(root, "launch-"));
   let ran = false;
   const run = async () => { ran = true; };
-  await assert.rejects(safehouse.withWorkerSandbox({ ...config, grant: { ...grant, capabilities: { ...grant.capabilities, docker: 1 } } }, cwd, process.env, run),
+  await assert.rejects(safehouse.withWorkerSandbox({ ...config, grant: { ...grant, capabilities: { ...grant.capabilities, lark: 1 } } }, cwd, process.env, run),
     /launch grant does not match its fingerprint/);
   await assert.rejects(safehouse.withWorkerSandbox({ ...config, profile: "codex" }, cwd, process.env, run), /launch grant is for claude, not codex/);
   assert.equal(ran, false);
@@ -247,6 +340,10 @@ test("#9-3 failed grant or sandbox checks block the launch and release its servi
   assert.equal(existsSync(seen.dir), false);
   await assert.rejects(fetch(seen.url));
 });
+
+function permissionsRoot() {
+  return join(import.meta.dirname, "..");
+}
 
 function resolveWorkerGrantFor(project, client) {
   return permissions.resolveWorkerGrant(project.read().settings, {}, { client });
@@ -354,4 +451,26 @@ test("#9-4 restart applies binding changes only when idle and shows the pending 
   runtime(thread.launch, { state: "idle", steering: false, service_port: 50123 });
   assert.equal(threads.restart(alpha, thread.id).launch.id, thread.launch.id);
   assert.equal(threadRole(threads.load(alpha, thread.id)), "reviewer");
+});
+
+test("#9-4 S1 confirming an unconfirmed launch keeps the grant and brief it started with", { skip: !darwinSafehouse }, (t) => {
+  const { alpha, repos } = twoProjects(t);
+  const saved = { TP_TERN: process.env.TP_TERN, TP_CLAUDE: process.env.TP_CLAUDE };
+  t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
+  process.env.TP_TERN = fakeTern(alpha.root);
+  process.env.TP_CLAUDE = "true";
+  const request = { title: "IDE check", task: "Check the IDE.", repo: repos.editor, kind: "checkout", profile: "claude" };
+  let thread = threads.start(alpha, request);
+  const launch = readJson(alpha.path(".state", "panes", thread.launch.id, "launch.json"));
+  const brief = join(thread.thread_dir, "brief.md");
+  const text = readFileSync(brief, "utf8");
+  threads.save(alpha, thread, { launch: { ...thread.launch, confirmed: false } });
+  set(alpha, "browser", "true");
+
+  thread = threads.start(alpha, request);
+  assert.equal(thread.launch.id, launch.id);
+  assert.equal(thread.launch.confirmed, true);
+  assert.deepEqual(thread.grant, launch.grant);
+  assert.equal(readFileSync(brief, "utf8"), text);
+  assert.deepEqual(thread.pending_grant.changes, ["browser off -> 4"]);
 });

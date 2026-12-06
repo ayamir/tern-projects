@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { executable } from "./config.mjs";
@@ -6,21 +6,47 @@ import { REPO, sh } from "./lib.mjs";
 import { pathsOverlap, prepareReleasePackaging, protectedReleasePath } from "./release-runtime.mjs";
 import { prepareTestRuntime, ideRuntimeInputs } from "./test-runtime.mjs";
 import { startWorkerServices } from "./worker-services.mjs";
-import { grantedLaunch } from "./worker-permissions.mjs";
+import { dockerInstanceName, grantedLaunch } from "./worker-permissions.mjs";
 
 export { prepareTestRuntime };
 
-function dockerHost(home) {
-  const dir = join(home, ".colima", "chipos-linux-x64");
+function checkedInstance(instance) {
+  if (typeof instance !== "string" || !dockerInstanceName.test(instance)) throw new Error(`invalid Colima instance name: ${JSON.stringify(instance)}`);
+  return instance;
+}
+
+export function dockerHost(home, instance, findMounts = (name) =>
+  sh([executable("colima"), "ssh", "-p", name, "--", "findmnt", "-rn", "-o", "FSTYPE"], home, undefined, { timeout: 10000 })) {
+  const dir = join(home, ".colima", checkedInstance(instance));
   // Colima persists --mount none as null. An empty array enables its default writable HOME.
   if (!/^mounts: null\s*$/m.test(readFileSync(join(dir, "colima.yaml"), "utf8"))) {
-    throw new Error("chipos-linux-x64 requires colima start chipos-linux-x64 --mount none");
+    throw new Error(`${instance} requires colima start ${instance} --mount none`);
   }
-  const mounts = sh([executable("colima"), "ssh", "-p", "chipos-linux-x64", "--", "findmnt", "-rn", "-o", "FSTYPE"], home, undefined, { timeout: 10000 });
+  const mounts = findMounts(instance);
   if (!mounts.ok || !mounts.stdout.trim() || /^(?:9p|virtiofs|(?:fuse\.)?sshfs)$/m.test(mounts.stdout)) {
-    throw new Error("cannot grant Docker access: chipos-linux-x64 must be running without host directory mounts");
+    throw new Error(`cannot grant Docker access: ${instance} must be running without host directory mounts`);
   }
   return "unix://" + join(dir, "docker.sock");
+}
+
+// Seatbelt rules for the one forwarded Docker API socket of the granted instance.
+export function dockerPolicy(instance) {
+  const socket = `/.colima/${checkedInstance(instance)}/docker.sock`;
+  return [
+    ";; Grant access to the single forwarded Docker API socket.",
+    `(allow file-read* (home-literal "${socket}"))`,
+    `(allow network-outbound (remote unix-socket (path-literal (string-append HOME_DIR "${socket}"))))`, "",
+  ].join("\n");
+}
+
+// Checks the granted instance and writes its policy into the host-owned launch directory.
+// Launches recorded before grant records used chipos-linux-x64.
+export function workerDocker(config, home, location, findMounts) {
+  const instance = config.dockerInstance ?? "chipos-linux-x64";
+  const host = dockerHost(home, instance, findMounts);
+  const policy = join(location, "docker.sb");
+  writeFileSync(policy, dockerPolicy(instance), { mode: 0o600 });
+  return { host, policy };
 }
 
 export function safehouseExecutable() {
@@ -41,7 +67,7 @@ function workerWritableDirectories(config, home, releaseWorkDir) {
   return writable;
 }
 
-export function sandboxWorker(config, projectDir, env, services, runtime, release) {
+export function sandboxWorker(config, projectDir, env, services, runtime, release, dockerAccess) {
   const command = safehouseExecutable();
   const home = realpathSync.native(homedir());
   const releasePackaging = config.releasePackaging === true;
@@ -61,7 +87,8 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
     || (config.profile === "codex" && /^(?:CODEX_|MODEL_PROVIDER$)/.test(key)));
   for (const key of pass) launcherEnv[key] = env[key];
   if (docker) {
-    launcherEnv.DOCKER_HOST = dockerHost(home);
+    if (!dockerAccess) throw new Error("missing checked Docker instance");
+    launcherEnv.DOCKER_HOST = dockerAccess.host;
     launcherEnv.DOCKER_CONFIG = join(config.brief ? dirname(config.brief) : config.cwd, ".docker");
     pass.push("DOCKER_HOST", "DOCKER_CONFIG");
   }
@@ -120,7 +147,7 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
     ...(testRuntime ? [`--append-profile=${runtime.policy}`] : []),
     ...(config.browser === true ? [`--append-profile=${join(REPO, "sandbox", "ego-skill.sb")}`] : []),
     ...(config.internalSsh === true ? [`--append-profile=${services.sshPolicy}`] : []),
-    ...(docker ? [`--append-profile=${join(REPO, "sandbox", "chipos-docker.sb")}`] : []),
+    ...(docker ? [`--append-profile=${dockerAccess.policy}`] : []),
     ...(releasePackaging ? [`--append-profile=${join(REPO, "sandbox", "chipos-release-docker.sb")}`] : []),
     ...(pass.length ? [`--env-pass=${pass.join(",")}`] : []),
     "--", ...(testRuntime ? ["/usr/bin/env", `TMPDIR=${runtime.dir}`] : []), config.adapter.command, ...config.adapter.args,
@@ -136,6 +163,7 @@ export async function withWorkerSandbox(config, location, env, run, prepareRelea
     config = grantedLaunch(config);
     const home = realpathSync.native(homedir());
     const release = config.releasePackaging === true ? prepareRelease(config, home, env) : undefined;
+    const docker = config.docker === true && !release ? workerDocker(config, home, location) : undefined;
     if (config.testRuntime || release) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined, release?.policy);
     if (config.browser || config.internalSsh || release) {
       const roots = config.browser || release ? workerWritableDirectories(config, home, release?.workDir) : [];
@@ -144,7 +172,7 @@ export async function withWorkerSandbox(config, location, env, run, prepareRelea
         uploadRoots: roots, hdiutilRoots: roots, hdiutilOptions: { developerDir: release?.env.DEVELOPER_DIR },
       });
     }
-    const launch = sandboxWorker(config, resolve(location, "../../.."), env, services, runtime, release);
+    const launch = sandboxWorker(config, resolve(location, "../../.."), env, services, runtime, release, docker);
     return await run(launch);
   } finally {
     try { await services?.close(); } finally { runtime?.close(); }

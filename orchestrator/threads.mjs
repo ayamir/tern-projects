@@ -150,18 +150,28 @@ export function writeBrief(project, thread, restart = false, grant = resolveGran
   return brief;
 }
 
+const pendingGrant = (desired, changes) => (changes.length ? { fingerprint: desired.fingerprint, changes, at: now() } : undefined);
+
 // `executor` "run" records an independent launch intent that settle() starts outside the
 // lock; "tern" dispatches a Tern pane as before.
 function startPane(project, thread, { program, agentSettings, resume, previous, restart = false, executor = "tern" }) {
-  const grant = resolveGrant(project, thread, agentSettings.agent);
+  const desired = resolveGrant(project, thread, agentSettings.agent);
+  const record = (launch) => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
+  if (executor !== "run" && !restart && thread.launch) {
+    // Confirming an earlier Tern launch keeps the brief and grant it started with; changes wait for a
+    // restart. An unconfirmed independent launch keeps its recorded intent through settle().
+    const grant = launchGrant(project, thread.launch);
+    tern.dispatch(project, thread.launch, record);
+    return save(project, thread, { status: "open", error: "", grant, pending_grant: pendingGrant(desired, grantDrift(desired, grant)) });
+  }
+  const grant = desired;
   const brief = writeBrief(project, thread, restart, grant);
   const { agent, ...options } = agentSettings;
-  const record = (launch) => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
   const dispatch = executor === "run"
     ? (launchOptions) => runs.dispatch(project, record, {
       ...launchOptions, binding: { thread: thread.id, request_id: thread.request_id ?? "", fingerprint: thread.fingerprint ?? "" },
     })
-    : (launchOptions) => tern.dispatch(project, restart ? null : thread.launch, record, launchOptions);
+    : (launchOptions) => tern.dispatch(project, null, record, launchOptions);
   dispatch({
     ...options,
     title: thread.id, sandbox: "safehouse",
@@ -276,7 +286,7 @@ export function restartIntent(project, id, fresh, grants = {}) {
   const grantChange = changes.length > 0;
   if (grantChange && ["starting", "working", "blocked"].includes(status.state)) {
     // The running launch keeps its grant; the difference waits for the next idle restart.
-    save(project, updated, { pending_grant: { fingerprint: desired.fingerprint, changes, at: now() } });
+    save(project, updated, { pending_grant: pendingGrant(desired, changes) });
     throw new Error(`wait for the current turn to finish before changing thread permissions; pending: ${changes.join("; ")}`);
   }
   const mode = thread.agent_settings?.mode;
