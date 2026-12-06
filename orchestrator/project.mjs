@@ -41,6 +41,10 @@ export function registrationStatus(dir) {
   return state.owner === undefined && state.schemaVersion === undefined && state.backend === "tern" ? "registered" : "foreign";
 }
 
+// Present while TP versions that only know the root lock still write this root (#13 migration).
+export const LEGACY_WRITERS = ".legacy-writers";
+export const legacyWriters = (root) => Boolean(lstatSync(join(root, LEGACY_WRITERS), { throwIfNoEntry: false }));
+
 export const prefix = (root) => `${quote(TP_LAUNCHER)} --root ${quote(root)}`;
 
 export class Project {
@@ -66,7 +70,15 @@ export class Project {
   }
   // Every project writer takes this lock, so a newer format is refused before any write.
   // Commits are short, so a writer waits briefly for a concurrent one instead of failing.
-  lock(fn) { return withLifecycleLock(this, () => { this.assertWritable(); return fn(); }, undefined, { wait: 15_000 }); }
+  // Ordinary records take only this project's lock, so unrelated projects write in parallel.
+  // `root` also takes the data-root lock first, for changes to references other projects'
+  // worktree cleanup reads (repositories, thread directories) and for the final removal.
+  // A root with legacy writers keeps their protocol: every write takes the root lock.
+  lock(fn, { root = false } = {}) {
+    const wait = { wait: 15_000 };
+    const records = () => withLifecycleLock({ root: this.path(".state") }, () => { this.assertWritable(); return fn(); }, ".project.lock", wait);
+    return root || legacyWriters(this.root) ? withLifecycleLock(this, records, undefined, wait) : records();
+  }
   assertWritable() {
     const version = this.state().schemaVersion;
     if (Number.isSafeInteger(version) && version > SCHEMA_VERSION) {
@@ -197,9 +209,15 @@ function updateSettings(project, before, after) {
   writeAtomic(file, `+++\n${front}+++\n${split.body}`, true);
 }
 
-export function create(root, slug, {
+// A new project's repositories are references the cleanup of other projects must see.
+export function create(root, slug, options = {}) {
+  mkdirSync(root, { recursive: true });
+  return withLifecycleLock({ root }, () => createLocked(root, slug, options), undefined, { wait: 15_000 });
+}
+
+function createLocked(root, slug, {
   name = "", goal = "", repos = [], coordinatorProfile, threadProfile,
-} = {}) {
+}) {
   const project = new Project(root, slug);
   const { profiles, defaults } = readProfiles(root);
   const settings = {
@@ -207,7 +225,6 @@ export function create(root, slug, {
     coordinator_profile: namedProfile(profiles, coordinatorProfile ?? defaults.coordinator_profile ?? DEFAULTS.coordinator_profile).name,
     thread_profile: namedProfile(profiles, threadProfile ?? defaults.thread_profile ?? DEFAULTS.thread_profile).name,
   };
-  mkdirSync(root, { recursive: true });
   mkdirSync(project.dir);
   for (const dir of SUBDIRS) mkdirSync(project.path(dir), { recursive: true });
   writeAtomic(project.recordPath("TASKS.md"), "# Tasks\n\n## Backlog\n");
@@ -249,5 +266,5 @@ export function set(project, key, value) {
     else throw new Error(`invalid project setting ${key}=${value}`);
     updateSettings(project, before, settings);
     return settings;
-  });
+  }, { root: key.startsWith("repos.") });
 }

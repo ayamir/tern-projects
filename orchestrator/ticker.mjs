@@ -9,6 +9,7 @@ import { withLifecycleLock } from "./lifecycle-lock.mjs";
 import { Project, listSlugs, prefix } from "./project.mjs";
 import * as tern from "./tern.mjs";
 import * as launches from "./launches.mjs";
+import { owns } from "./runs.mjs";
 import * as threads from "./threads.mjs";
 import * as inbox from "./inbox.mjs";
 import * as pr from "./pr.mjs";
@@ -246,10 +247,10 @@ function updateThread(project, thread, view, { pollPrs, settings, at, started, a
   const mergedAt = ownMerged ? thread.merged_at : reviewedMerged ? thread.reviewed_pr.merged_at : "";
   if (mergedAt && thread.report_hash && (row.progress?.percent === 100 || secondsSince(mergedAt, at) >= 600)
       && !otherPrs(project, thread, thread.pr, thread.reviewed_pr?.url)) {
-    threads.resolveThread(project, thread.id, ownMerged ? "merged" : "reviewed PR merged");
+    threads.markResolved(project, thread.id, ownMerged ? "merged" : "reviewed PR merged");
   } else if (settings.auto_resolve_days && row.group === "idle" && thread.report_hash
       && Math.min(threads.idleFor(thread, at), secondsSince(started, at)) >= settings.auto_resolve_days * 86400) {
-    threads.resolveThread(project, thread.id, "auto");
+    threads.markResolved(project, thread.id, "auto");
   }
 }
 
@@ -263,7 +264,20 @@ function completionNudgePending(project, batch, activeLaunch) {
   return Boolean(activeLaunch && tern.promptReceipt(launches.locationOf(project, activeLaunch), batch.key));
 }
 
-export function tick(project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() } = {}) {
+export function tick(project, options) {
+  const ticked = tickRecords(project, options);
+  if (!ticked) return;
+  // Final cleanup takes the root lock before the project lock, so it runs after tickRecords.
+  for (const thread of threads.list(project)) {
+    if (threads.isDeferred(thread) || threads.isOpen(thread) || !thread.working_copy || thread.cleanup?.gone) continue;
+    // A Tern launch's exit cannot be confirmed while Tern is unreachable; the next tick retries.
+    if (!ticked.view && thread.launch && !owns(thread.launch)) continue;
+    try { threads.cleanup(project, thread.id, false, ticked.view); }
+    catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${error.message}`); }
+  }
+}
+
+function tickRecords(project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() } = {}) {
   return project.lock(() => {
     if (project.status === "archived") return;
     const path = project.path(".state", "ticker.json");
@@ -284,10 +298,7 @@ export function tick(project, { forcePr = false, at = Date.now(), started = new 
       try {
         if (threads.isDeferred(thread)) continue;
         if (threads.isOpen(thread)) updateThread(project, thread, view, { pollPrs, settings, at, started, active });
-        else {
-          threads.captureReport(project, thread);
-          if (view && thread.working_copy && !thread.cleanup?.gone) threads.cleanup(project, thread.id);
-        }
+        else threads.captureReport(project, thread);
       } catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${error.message}`); }
     }
     const filedReports = activity.fileReports(project, inbox.unhandled(project));
@@ -314,5 +325,6 @@ export function tick(project, { forcePr = false, at = Date.now(), started = new 
       inbox.pruneDone(project, 30);
     }
     writeJson(path, state, true);
+    return { view };
   });
 }

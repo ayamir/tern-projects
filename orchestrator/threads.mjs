@@ -193,6 +193,7 @@ export function settle(project, thread) {
   return runs.owns(thread.launch) ? load(project, thread.id) : thread;
 }
 
+// A new thread's repository and directory are references other projects' cleanup reads.
 export function start(project, options) {
   return settle(project, project.lock(() => {
     if (project.status !== "active") throw new Error(`project is ${project.status}`);
@@ -269,7 +270,7 @@ export function start(project, options) {
       save(project, load(project, thread.id), { status: "failed", error: error.message });
       throw new Error(`${thread.id}: ${error.message}`, { cause: error });
     }
-  }));
+  }, { root: true }));
 }
 
 export const restart = (project, id, fresh, grants) => settle(project, project.lock(() => restartIntent(project, id, fresh, grants)));
@@ -538,25 +539,33 @@ export function captureReport(project, thread) {
   });
 }
 
+// Every path a registered project, active or archived, may still use. A project whose
+// records cannot be read keeps everything, with a reason that names it.
 function cleanupDependencies(project, thread) {
   const dependencies = new Set([project.root]);
   for (const { slug, status } of projectDirectories(project.root)) {
     if (status === "unreadable") throw new Error(`project ${slug} has an unreadable .state/project.json; its worktree references cannot be verified`);
     if (status !== "registered") continue;
     const candidate = slug === project.slug ? project : new Project(project.root, slug);
-    for (const repo of candidate.read().settings.repos) dependencies.add(repo.path);
-    for (const other of list(candidate)) {
-      if ((candidate === project && other.id === thread.id) || other.cleanup?.gone) continue;
-      if (!other.working_copy && !isOpen(other)) continue;
-      dependencies.add(other.cwd);
-      const source = other.working_copy?.source ?? other.repo;
-      if (source) dependencies.add(source);
+    try {
+      for (const repo of candidate.read().settings.repos) dependencies.add(repo.path);
+      for (const other of list(candidate)) {
+        if ((candidate === project && other.id === thread.id) || other.cleanup?.gone) continue;
+        if (!other.working_copy && !isOpen(other)) continue;
+        dependencies.add(other.cwd);
+        const source = other.working_copy?.source ?? other.repo;
+        if (source) dependencies.add(source);
+      }
+    } catch (error) {
+      throw new Error(`project ${slug} has records that cannot be read (${error.message}); its worktree references cannot be verified`, { cause: error });
     }
   }
   return [...dependencies];
 }
 
-export function cleanup(project, id, preview = false) {
+// The preview and the removal make the same checks and report the first reason to keep the
+// worktree. Both hold the root lock, so no project can register a reference in between.
+export function cleanup(project, id, preview = false, view) {
   return project.lock(() => {
     const thread = load(project, id);
     const copy = thread.working_copy;
@@ -564,10 +573,13 @@ export function cleanup(project, id, preview = false) {
     if (isOpen(thread) && !preview) throw new Error("resolve the thread before cleanup");
     let outcome;
     try {
-      if (!thread.archived_at && !isOpen(thread)) throw new Error("report and library archival is unconfirmed");
+      if (isOpen(thread)) throw new Error("the thread is open; resolve the thread before cleanup");
+      if (!thread.archived_at) throw new Error("report and library archival is unconfirmed");
       if (thread.launch) {
-        const live = launches.observer(project).live(thread.launch);
-        if (!live.ended) throw new Error("the Agent may still be running");
+        const observer = launches.observer(project, view);
+        const live = observer.live(thread.launch);
+        const why = live.reason ?? live.error ?? observer.error;
+        if (!live.ended) throw new Error(`the Agent may still be running (${live.state}${why ? `: ${why}` : ""})`);
       }
       if (copy.phase !== "ready") throw new Error("Git worktree registration is unconfirmed");
       const stdio = lifecycleStdio();
@@ -588,10 +600,11 @@ export function cleanup(project, id, preview = false) {
         `${id}: ${outcome.blocked ?? outcome.error}`, "", `cleanup:${outcome.blocked ?? outcome.error}`);
     }
     return outcome;
-  });
+  }, { root: true });
 }
 
-export function resolveThread(project, id, reason = "manual") {
+// The locked part of resolve. Callers that hold the project lock clean up after releasing it.
+export function markResolved(project, id, reason = "manual") {
   return project.lock(() => {
     let thread = load(project, id);
     if (isOpen(thread)) {
@@ -603,9 +616,13 @@ export function resolveThread(project, id, reason = "manual") {
     }
     inbox.write(project, "thread-state", id, "resolved", `${id} ${thread.title} was resolved (${thread.resolved_reason})`,
       "", `resolved:${id}`, { silent: thread.resolved_reason === "manual" });
-    if (thread.working_copy) cleanup(project, id);
-    return load(project, id);
+    return thread;
   });
+}
+
+export function resolveThread(project, id, reason = "manual") {
+  if (markResolved(project, id, reason).working_copy) cleanup(project, id);
+  return load(project, id);
 }
 
 export function idleFor(thread, at) {
