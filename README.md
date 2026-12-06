@@ -207,6 +207,14 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
 
+### 迁移旧项目
+
+旧版项目的 `.state/project.json` 只有 `backend: "tern"`，IDE、发布和 Docker 授权靠仓库目录名推断。迁移按数据根进行，建议先用复制出的隔离数据根演练：
+
+- `tp migrate preview [<slug> ...] [--json]` 只读文件，不改数据、不启动进程。它列出外来目录、旧项目准备写入的 `repos.id`、`[[resources]]` 和 `[[workflows]]`、同名仓库等阻塞项、Tern 端点差异、线程 ID 与工作树/PR/报告/Library 路径、每个启动按 `queued`/`delivering`/`uncertain`/`failed`/`accepted` 统计的回执和不明文件，以及仍需原 Tern 桥承载的活跃启动与待决审批（留给活跃交接）。
+- `tp migrate apply [<slug> ...] [--json]` 在运行中的 ticker 已是当前版本时才执行。每个项目先核对旧规则与新声明给出的授权指纹完全一致，再在 `.state/migration/` 留存原文件快照和步骤记录，追加声明、把端点写入 `.state/tern.json`，最后写入 `owner`/`schemaVersion: 2` 并去掉 `backend`。旧版 TP 不再打开迁移后的项目。中断后重跑会接着完成，不会重复追加。历史启动目录 `.state/panes/` 原样保留，不会重新投递引导消息。有阻塞项的项目保持原样。
+- `tp migrate rollback <slug>` 校验快照后恢复原文件。若迁移后登记文件已被改写，或已产生新的 `.state/runs/` 启动，则拒绝恢复。
+
 ### Agent 写入目录
 
 新项目把 Agent 写入的项目文件集中在 `projects/<slug>/agent/`。

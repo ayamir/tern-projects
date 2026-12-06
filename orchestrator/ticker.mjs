@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { executable } from "./config.mjs";
 import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, writeJson } from "./lib.mjs";
 import { withLifecycleLock } from "./lifecycle-lock.mjs";
-import { Project, listSlugs, prefix } from "./project.mjs";
+import { Project, SCHEMA_VERSION, listSlugs, prefix } from "./project.mjs";
 import * as tern from "./tern.mjs";
 import * as launches from "./launches.mjs";
 import * as threads from "./threads.mjs";
@@ -72,7 +72,8 @@ export async function run(root, token) {
     const onSignal = () => { stopping = true; };
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
-    writeJson(pidFile, { pid: process.pid, token, started }, true);
+    // The project format this ticker writes, so a migration can refuse an older running ticker.
+    writeJson(pidFile, { pid: process.pid, token, started, schemaVersion: SCHEMA_VERSION }, true);
     try {
       while (!stopping && readJson(tickerPath(root, "stop")) !== token) {
         for (const slug of listSlugs(root)) {

@@ -16,7 +16,7 @@ export const bootstrapFile = `${sha256("launch")}.json`;
 // JSON-RPC IDs a headless runner uses for a delivery, so its transcript links replies to the record.
 export const deliveryRpc = (file, kind) => `tp-${kind}-${file.slice(0, 16)}`;
 const fileOf = (key) => `${sha256(key)}.json`;
-const stateOf = (folder, record) => folder === "queue" ? "queued" : folder === "sent" ? "accepted" : record.state ?? "delivering";
+export const stateOf = (folder, record) => folder === "queue" ? "queued" : folder === "sent" ? "accepted" : record.state ?? "delivering";
 
 // Carries undelivered and delivered prompts (except the launch prompt) into a new launch.
 export function carryPrompts(from, to) {

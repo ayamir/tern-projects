@@ -1,0 +1,307 @@
+// #14: preview and migrate legacy TP projects and their delivery history in an isolated data root.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.mjs";
+import { Project, create, registrationStatus } from "../orchestrator/project.mjs";
+import * as threads from "../orchestrator/threads.mjs";
+import { resolveWorkerGrant } from "../orchestrator/worker-permissions.mjs";
+
+const command = fileURLToPath(new URL("../bin/tp.mjs", import.meta.url));
+// Run as on a host without Tern: no tern on PATH and no Tern environment.
+const PATH = process.env.PATH.split(delimiter).filter((dir) => dir && !existsSync(join(dir, "tern"))).join(delimiter);
+const env = { ...process.env, PATH };
+for (const key of ["TP_TERN", "TERN_DAEMON_SOCKET", "TERN_CONFIG_DIR", "TERN_PANE", "TP_FAULT_POINT"]) delete env[key];
+
+// ticker status checks the recorded pid with ps -p PID -o command=; some sandboxes refuse it.
+const psWorks = spawnSync("ps", ["-p", String(process.pid), "-o", "command="]).status === 0;
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+const receipt = (key) => `${sha(key)}.json`;
+const front = (file) => JSON.parse(JSON.stringify(parseToml(splitFront(readFileSync(file, "utf8")).front)));
+
+// Every file with its content and modification time, so a read-only command can be checked.
+function tree(dir) {
+  return Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name)).sort()
+    .map((file) => [file, `${lstatSync(file).mtimeMs} ${sha(readFileSync(file))}`]));
+}
+const files = (dir) => Object.fromEntries(Object.entries(tree(dir)).map(([file, value]) => [file, value.split(" ")[1]]));
+
+function gitRepo(path) {
+  mkdirSync(path, { recursive: true });
+  assert.equal(spawnSync("git", ["init", "-q", path]).status, 0);
+  return realpathSync(path);
+}
+
+// A legacy (pre-schemaVersion 2) project written the way older TP releases left it.
+function legacyProject(root, slug, frontMatter, state = {}) {
+  const dir = join(root, slug);
+  for (const sub of [".state", "threads", "inbox/done", "library", "agent/threads"]) mkdirSync(join(dir, sub), { recursive: true });
+  writeFileSync(join(dir, "PROJECT.md"), `+++\n${frontMatter.trim()}\n+++\n\n# Instructions\n\n  Keep   this  body.\n`);
+  writeJson(join(dir, ".state", "project.json"), { backend: "tern", status: "active", created: "2026-01-01T00:00:00.000Z", socket: "", tern_config: "", ...state });
+  return dir;
+}
+
+function pane(dir, id, { runtime, queue = [], claimed = [], sent = [], extra = {} }) {
+  const location = join(dir, ".state", "panes", id);
+  for (const folder of ["queue", "claimed", "sent"]) mkdirSync(join(location, folder), { recursive: true });
+  writeJson(join(location, "launch.json"), { id, title: "legacy", cwd: dir, profile: "codex" });
+  writeJson(join(location, "runtime.json"), runtime);
+  const put = (folder, list) => list.forEach(([key, record]) => writeJson(join(location, folder, receipt(key)), record));
+  put("queue", queue);
+  put("claimed", claimed);
+  put("sent", sent);
+  for (const [name, text] of Object.entries(extra)) writeFileSync(join(location, name), text);
+}
+
+function thread(dir, id, fields) {
+  const threadDir = join(dir, "agent", "threads", id);
+  mkdirSync(join(threadDir, "library"), { recursive: true });
+  writeJson(join(dir, "threads", `${id}.json`), {
+    id, title: `${id} task`, status: "open", kind: "worktree", profile: "codex", thread_dir: threadDir, docker: false, ...fields,
+  });
+  writeFileSync(join(dir, "threads", `${id}.md`), `## Report\n\n${id} report.\n`);
+}
+
+// One isolated data root shaped like the real one: a ChipOS-style legacy project with IDE,
+// release and Docker use, a legacy project with two Gateways of the same name, a plain legacy
+// project, a current project, a foreign directory and a stray directory.
+function fixture(t) {
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), "tp-migrate-")));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const root = join(temp, "projects");
+  const src = join(temp, "src");
+  const repos = Object.fromEntries(["chipos-gateway", "global_script", "ide-dsh", "harness-cordis-based", "ide-dsh-cli-tui", "target_mcp"]
+    .map((name) => [name, gitRepo(join(src, name))]));
+  mkdirSync(join(src, ".tp-release-work"));
+  const chipos = legacyProject(root, "chipos", `
+name = "Chipos"
+# keep this comment
+ide_test_runtime = true
+release_packaging = true
+browser = true
+${Object.values(repos).map((path) => `\n[[repos]]\npath = "${path}"`).join("\n")}`, { socket: "/tmp/legacy-tern.sock" });
+  thread(chipos, "t-0001", { repo: repos["ide-dsh"], cwd: join(temp, "wt-1"), branch: "tp-chipos-t-0001", launch: { id: "pane-1", confirmed: true, ui: "acp", block: 11 } });
+  thread(chipos, "t-0002", {
+    repo: repos.global_script, cwd: join(temp, "wt-2"), status: "resolved", pr: "https://github.com/example/repo/pull/7",
+    launch: { id: "pane-2", confirmed: true, ui: "acp", block: 12 },
+  });
+  thread(chipos, "t-0003", { repo: repos.target_mcp, cwd: join(temp, "wt-3"), docker: true, launch: { id: "pane-3", confirmed: true, ui: "acp", block: 13 } });
+  writeJson(join(chipos, ".state", "coordinator.json"), { launch: { id: "pane-c", confirmed: true, ui: "acp", block: 10 }, profile: "codex" });
+  // An active pane waiting on an approval, with every delivery stage.
+  pane(chipos, "pane-1", {
+    runtime: { state: "blocked", ended: false, session: "s-1" },
+    queue: [["q1", { text: "queued follow-up", at: 3, steer: true }]],
+    claimed: [["c1", { text: "being delivered", at: 2, state: "delivering" }]],
+    sent: [["launch", { text: "brief", at: 1 }], ["s1", { text: "done", at: 1, completed: { at: "x" } }]],
+  });
+  // An ended launch with an unknown file among its receipts.
+  pane(chipos, "pane-2", { runtime: { state: "exited", ended: true }, sent: [["launch", { text: "brief", at: 1 }]] });
+  writeFileSync(join(chipos, ".state", "panes", "pane-2", "sent", "notes.txt"), "not a receipt");
+  pane(chipos, "pane-3", { runtime: { state: "idle", ended: false }, claimed: [["u1", { text: "maybe", at: 2, state: "uncertain", error: "runner gone" }]] });
+  pane(chipos, "pane-c", { runtime: { state: "idle", ended: false }, sent: [["launch", { text: "coordinator brief", at: 1 }]] });
+
+  const twinA = gitRepo(join(temp, "a", "chipos-gateway")), twinB = gitRepo(join(temp, "b", "chipos-gateway"));
+  legacyProject(root, "twin", `ide_test_runtime = true\n\n[[repos]]\npath = "${repos["ide-dsh"]}"\n\n[[repos]]\npath = "${twinA}"\n\n[[repos]]\npath = "${twinB}"`);
+  legacyProject(root, "plain", `name = "Plain"\n\n[[repos]]\npath = "${repos.target_mcp}"`);
+  create(root, "modern");
+  mkdirSync(join(root, "foreign"));
+  writeFileSync(join(root, "foreign", "PROJECT.md"), '+++\nname = "Lookalike"\n+++\n');
+  mkdirSync(join(root, "stray"));
+  writeFileSync(join(root, "config.json"), `${JSON.stringify({ native: true, defaults: { thread_profile: "codex" } }, null, 2)}\n`);
+
+  const exec = (args, extra = {}) => spawnSync(process.execPath, [command, "--root", root, ...args], { env: { ...env, ...extra }, encoding: "utf8", timeout: 60_000 });
+  const tp = (args, extra) => {
+    const result = exec(args, extra);
+    assert.equal(result.status, 0, `tp ${args.join(" ")}\n${result.stdout}${result.stderr}`);
+    return result.stdout;
+  };
+  return { temp, root, repos, chipos, exec, tp, json: (...args) => JSON.parse(tp([...args, "--json"])) };
+}
+
+const probes = (repos) => [
+  { repo: repos["ide-dsh"] }, { repo: repos.global_script }, { repo: repos.target_mcp, docker: true }, { repo: repos.target_mcp },
+  { repo: repos["chipos-gateway"], docker: true },
+];
+
+test("#14-1 preview reports projects, bindings, history and active work without writing or starting anything", (t) => {
+  const { temp, root, repos, tp } = fixture(t);
+  // A Tern stand-in that records any call; the preview must not inspect Tern.
+  const calls = join(temp, "tern-calls.log"), stub = join(temp, "tern-stub");
+  writeFileSync(stub, `#!/bin/sh\necho "$*" >> ${JSON.stringify(calls)}\nexit 1\n`, { mode: 0o700 });
+  const before = tree(root);
+  const report = JSON.parse(tp(["migrate", "preview", "--json"], { TP_TERN: stub }));
+  assert.deepEqual(tree(root), before, "preview changed the data root");
+  assert.equal(existsSync(calls), false, "preview called Tern");
+
+  assert.deepEqual(report.foreign.map(({ slug }) => slug).sort(), ["foreign", "stray"]);
+  const bySlug = Object.fromEntries(report.projects.map((project) => [project.slug, project]));
+  assert.equal(bySlug.modern.status, "current");
+  assert.equal(bySlug.modern.action, "none");
+  assert.equal(bySlug.plain.action, "migrate");
+  // Two checkouts named chipos-gateway: reported, not guessed.
+  assert.equal(bySlug.twin.action, "blocked");
+  assert.match(bySlug.twin.blockers.join("\n"), /chipos-gateway/);
+
+  const chipos = bySlug.chipos;
+  assert.equal(chipos.status, "legacy");
+  assert.equal(chipos.action, "migrate", chipos.blockers?.join("\n"));
+  assert.deepEqual(chipos.plan.workflows.map(({ id, capability, repo }) => [id, capability, repo]).sort(), [
+    ["ide-test", "ide-test", "ide-dsh"], ["release-packaging", "release-packaging", "global_script"],
+  ]);
+  assert.deepEqual(Object.fromEntries(chipos.plan.resources.map(({ id, kind }) => [id, kind])), {
+    "chipos-gateway": "git-objects-read", "ide-dsh": "git-checkout-read", "ide-dsh-cli-tui": "git-checkout-read",
+    "harness-cordis-based": "git-checkout-read", "chipos-release-x64": "colima-release", "chipos-linux-x64": "colima-docker",
+  });
+  assert.equal(chipos.plan.resources.find(({ id }) => id === "chipos-release-x64").workspace, join(realpathSync(join(temp, "src")), ".tp-release-work"));
+  assert.ok(chipos.plan.repos.some(({ path, id }) => path === repos["ide-dsh"] && id === "ide-dsh"));
+  assert.equal(chipos.endpoints.legacy.socket, "/tmp/legacy-tern.sock");
+  assert.equal(chipos.plan.endpoint.socket, "/tmp/legacy-tern.sock");
+
+  const t2 = chipos.threads.find(({ id }) => id === "t-0002");
+  assert.equal(t2.pr, "https://github.com/example/repo/pull/7");
+  assert.equal(t2.worktree, join(temp, "wt-2"));
+  assert.equal(t2.report, join(root, "chipos", "threads", "t-0002.md"));
+  assert.equal(t2.threadDir, join(root, "chipos", "agent", "threads", "t-0002"));
+  assert.equal(t2.launch, "pane-2");
+
+  const launch = (id) => chipos.launches.find((item) => item.id === id);
+  assert.deepEqual(launch("pane-1").receipts, { queued: 1, delivering: 1, uncertain: 0, failed: 0, accepted: 2, completed: 1 });
+  assert.equal(launch("pane-1").bootstrap, "accepted");
+  assert.equal(launch("pane-1").owner, "t-0001");
+  assert.deepEqual(launch("pane-2").unknown, ["sent/notes.txt"]);
+  assert.equal(launch("pane-2").ended, true);
+  assert.equal(launch("pane-3").receipts.uncertain, 1);
+  assert.equal(launch("pane-c").owner, "coordinator");
+
+  // Active legacy launches stay on the original bridge until the active handoff (#15).
+  assert.deepEqual(chipos.handoff.map(({ target, launchId, approval }) => [target, launchId, approval]), [
+    ["coordinator", "pane-c", false], ["t-0001", "pane-1", true], ["t-0003", "pane-3", false],
+  ]);
+});
+
+test("#14-2 apply moves safe projects to schemaVersion 2 with the same grants and keeps history in place", (t) => {
+  const { root, repos, chipos, json, tp } = fixture(t);
+  const legacySettings = new Project(root, "chipos").read().settings;
+  const legacyGrants = probes(repos).map((thread) => resolveWorkerGrant(legacySettings, thread, { legacy: true }).fingerprint);
+  const history = files(join(chipos, ".state", "panes"));
+  const records = files(join(chipos, "threads"));
+  const original = readFileSync(join(chipos, "PROJECT.md"), "utf8");
+
+  const result = json("migrate", "apply");
+  const outcome = Object.fromEntries(result.projects.map(({ slug, outcome }) => [slug, outcome]));
+  assert.deepEqual(outcome, { chipos: "migrated", modern: "current", plain: "migrated", twin: "blocked" });
+
+  const state = readJson(join(chipos, ".state", "project.json"));
+  assert.equal(state.owner, "tern-projects");
+  assert.equal(state.schemaVersion, 2);
+  assert.equal(state.backend, undefined, "older TP binaries must stop opening the migrated project");
+  assert.equal(state.status, "active");
+  assert.equal(state.created, "2026-01-01T00:00:00.000Z");
+  assert.equal(readJson(join(chipos, ".state", "tern.json")).socket, "/tmp/legacy-tern.sock");
+  const project = Project.open(root, "chipos");
+  assert.equal(project.legacy, false);
+  // The original text stays; declarations are added.
+  const text = readFileSync(join(chipos, "PROJECT.md"), "utf8");
+  assert.match(text, /# keep this comment/);
+  assert.equal(splitFront(text).body, splitFront(original).body);
+  const declared = front(join(chipos, "PROJECT.md"));
+  assert.deepEqual(declared.workflows.map(({ id }) => id).sort(), ["ide-test", "release-packaging"]);
+  // Same capabilities and bound resources as before, so no idle launch is rebuilt and nothing widens.
+  const migrated = project.read().settings;
+  assert.deepEqual(probes(repos).map((thread) => resolveWorkerGrant(migrated, thread).fingerprint), legacyGrants);
+  assert.equal(Object.hasOwn(threads.resolveGrant(project, { repo: repos.target_mcp }).capabilities, "ideTest"), false);
+  assert.ok(Object.hasOwn(threads.resolveGrant(project, { repo: repos["ide-dsh"] }).capabilities, "ideTest"));
+  assert.deepEqual(threads.resolveGrant(project, { repo: repos.target_mcp, docker: true }).resources.map(({ instance }) => instance), ["chipos-linux-x64"]);
+  // History and thread records are untouched; no launch prompt is queued again.
+  assert.deepEqual(files(join(chipos, ".state", "panes")), history);
+  assert.deepEqual(files(join(chipos, "threads")), records);
+  assert.equal(existsSync(join(chipos, ".state", "runs")), false);
+  // The root keeps Tern as its preferred frontend once no project says backend "tern".
+  assert.equal(readJson(join(root, "config.json")).defaults.frontend, "tern");
+  assert.equal(readJson(join(root, "config.json")).defaults.thread_profile, "codex");
+  // The blocked project is left exactly as it was.
+  assert.equal(registrationStatus(join(root, "twin")), "registered");
+  assert.equal(readJson(join(root, "twin", ".state", "project.json")).backend, "tern");
+
+  // Rerunning changes nothing.
+  const after = files(root);
+  const again = json("migrate", "apply");
+  assert.equal(again.projects.find(({ slug }) => slug === "chipos").outcome, "already-migrated");
+  assert.deepEqual(files(root), after);
+  // Ordinary settings writes round-trip the new declarations.
+  tp(["set", "chipos", "goal", "next"]);
+  assert.deepEqual(front(join(chipos, "PROJECT.md")).resources, declared.resources);
+  assert.deepEqual(front(join(chipos, "PROJECT.md")).workflows, declared.workflows);
+});
+
+test("#14-3 an interrupted migration reruns without duplicating records and can be restored", (t) => {
+  const { root, chipos, exec, json } = fixture(t);
+  const original = files(chipos);
+  for (const point of ["migrate-after-snapshot", "migrate-after-declarations", "migrate-after-registration"]) {
+    const result = exec(["migrate", "apply", "chipos", "--json"], { TP_FAULT_POINT: point });
+    assert.equal(result.status, 86, `${point}: ${result.stdout}${result.stderr}`);
+  }
+  // Each interruption left a project that current TP still opens.
+  assert.equal(registrationStatus(chipos), "registered");
+  assert.equal(json("migrate", "apply", "chipos").projects[0].outcome, "migrated");
+  const declared = front(join(chipos, "PROJECT.md"));
+  assert.deepEqual(declared.workflows.map(({ id }) => id).sort(), ["ide-test", "release-packaging"]);
+  assert.equal(declared.resources.length, new Set(declared.resources.map(({ id }) => id)).size);
+  assert.equal(readFileSync(join(chipos, "PROJECT.md"), "utf8").match(/^id = "ide-dsh"$/gm).length, 2, "repo id and resource id once each");
+
+  // No newer writes yet: restore the snapshot after verifying it.
+  const restored = json("migrate", "rollback", "chipos");
+  assert.equal(restored.outcome, "restored");
+  const now = files(chipos);
+  for (const [file, hash] of Object.entries(original)) assert.equal(now[file], hash, file);
+  assert.equal(readJson(join(chipos, ".state", "project.json")).backend, "tern");
+  assert.equal(Project.open(root, "chipos").legacy, true);
+  assert.equal(json("migrate", "preview", "chipos").projects[0].status, "legacy");
+});
+
+test("#14-3 rollback refuses once new-version data exists", (t) => {
+  const { root, chipos, exec, json, tp } = fixture(t);
+  json("migrate", "apply", "chipos");
+  tp(["set", "chipos", "goal", "written by schemaVersion 2"]);
+  const kept = files(chipos);
+  const refused = exec(["migrate", "rollback", "chipos"]);
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /PROJECT\.md changed after the migration/);
+  assert.deepEqual(files(chipos), kept);
+
+  json("migrate", "apply", "plain");
+  mkdirSync(join(root, "plain", ".state", "runs", "new-launch"), { recursive: true });
+  const runs = exec(["migrate", "rollback", "plain"]);
+  assert.notEqual(runs.status, 0);
+  assert.match(runs.stderr, /new-launch/);
+});
+
+test("#14-3 apply waits until the running ticker writes the current format", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, (t) => {
+  const { root, exec, json } = fixture(t);
+  // A running ticker from an older TP would keep writing in the old format.
+  const token = "old-ticker-token";
+  const old = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "--", "--ticker-token", token], { stdio: "ignore" });
+  t.after(() => old.kill());
+  writeJson(join(root, ".ticker.json"), { pid: old.pid, token, started: "2026-01-01T00:00:00.000Z" });
+  const before = files(root);
+  const gated = exec(["migrate", "apply"]);
+  assert.notEqual(gated.status, 0);
+  assert.match(gated.stderr, /ticker/);
+  assert.deepEqual(files(root), before);
+  assert.equal(json("migrate", "preview").ticker.upgraded, false);
+  writeJson(join(root, ".ticker.json"), { pid: old.pid, token, started: "2026-01-01T00:00:00.000Z", schemaVersion: 2 });
+  assert.equal(exec(["migrate", "apply"]).status, 0);
+});
+
+test("#14-3 the ticker records the project format it writes", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, (t) => {
+  const { root, tp } = fixture(t);
+  tp(["ticker", "start"]);
+  t.after(() => spawnSync(process.execPath, [command, "--root", root, "ticker", "stop"], { env }));
+  assert.equal(JSON.parse(tp(["ticker", "status"])).schemaVersion, 2);
+});
