@@ -13,8 +13,10 @@ import { released } from "./lifecycle-lock.mjs";
 import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { dirIdentity } from "./working-copy.mjs";
+import { isOpen, load } from "./thread-records.mjs";
 
-const runner = join(REPO, "bin", "acp-agent.mjs");
+// TP_RUNNER: test hook for a stand-in that holds the launch's agent lock and start marker like the runner.
+const runner = () => process.env.TP_RUNNER || join(REPO, "bin", "acp-agent.mjs");
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export const runPath = (project, id, ...parts) => project.path(".state", "runs", id, ...parts);
 export const owns = (launch) => launch?.ui === "run";
@@ -60,7 +62,7 @@ export function ensure(project, launch, timeout = 10_000) {
       for (const key of ["TP_FAULT_POINT", "TERN_PANE", "TERN_WINDOW_KEY"]) delete env[key];
       // The runner verifies it starts in the recorded working directory.
       const { cwd } = readJson(config);
-      spawn(process.execPath, [runner, config, `tp-launch-${launch.id}`], { cwd, env, detached: true, stdio: ["ignore", log, log] }).unref();
+      spawn(process.execPath, [runner(), config, `tp-launch-${launch.id}`], { cwd, env, detached: true, stdio: ["ignore", log, log] }).unref();
     } finally { closeSync(log); }
   }
   for (const deadline = Date.now() + timeout; existsSync(config) && !readText(started) && !closed() && Date.now() < deadline;) pause(50);
@@ -128,6 +130,20 @@ export function interrupt(project, launch, turn) {
   // Accepting the stop decides the turn's open requests, so a later answer cannot approve them.
   cancelTurn(runPath(project, launch.id), state.turn);
   interruptTurn(runPath(project, launch.id), state.turn);
+}
+
+// A view acts on a launch only while it is still its owner's current, running launch: callers
+// hold the project lock, so a restart, resolve or newer-format upgrade in between is seen here.
+export function assertCurrent(project, id) {
+  project.assertWritable();
+  const { thread, coordinator } = readJson(runPath(project, id, "launch.json"))?.binding ?? {};
+  const owner = thread ? load(project, thread) : coordinator ? project.coordinator() : undefined;
+  const name = thread ?? "the coordinator";
+  if (owner?.launch?.id !== id) throw new Error(`launch ${id} is no longer the current launch of ${name}`);
+  if (thread && !isOpen(owner)) throw new Error(`${thread} is resolved`);
+  const { state } = live(project, owner.launch);
+  if (!["starting", "idle", "working", "blocked"].includes(state)) throw new Error(`launch ${id} is ${state}; restart ${name} with tp`);
+  return owner.launch;
 }
 
 // Ends the runner and waits until its agent lock is free. An intent that never started is

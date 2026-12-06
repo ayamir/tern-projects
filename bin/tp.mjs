@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile } from "../orchestrator/config.mjs";
 import { REPO, readText, sh } from "../orchestrator/lib.mjs";
-import { Project, create, listSlugs, rootOf, set, setLegacyWriters } from "../orchestrator/project.mjs";
+import { Project, create, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.mjs";
 import * as coordinator from "../orchestrator/coordinator.mjs";
 import * as threads from "../orchestrator/threads.mjs";
 import * as tern from "../orchestrator/tern.mjs";
@@ -56,11 +56,12 @@ tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--frontend ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
+tp thread focus <slug> <id> [--frontend ID]
 tp thread stop <slug> <id> [--turn TURN]
 tp thread attach <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
 tp thread events <slug> <id> [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
-tp thread restart <slug> <id> [--lark] [--browser] [--revoke]
+tp thread restart <slug> <id> [--lark] [--browser] [--revoke] [--frontend ID]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
 tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run]
@@ -95,21 +96,35 @@ active turns and start a turn in idle panes. Approvals appear in the Tern block;
 any connection lists pending approvals and questions with thread attach and
 answers them with interaction answer. thread stop interrupts only the active
 turn (or only --turn); the launch keeps its session for the next prompt.
-With the cli frontend each Worker and coordinator runs in its own local process
-that keeps running after the command exits; open and thread start --frontend
-default to the root's defaults.frontend (cli for new roots).`;
+Each Worker and coordinator runs in its own local process that keeps running
+after the command exits. With the tern frontend, open, thread start and thread
+attach also show the launch in a native Tern chat; closing it or quitting Tern
+only detaches that view. open and thread start --frontend default to the
+root's defaults.frontend (cli for new roots).`;
 
 const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }) =>
   `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
 // Each adapter's availability probe; the CLI adapter is always available.
 const probes = { tern: tern.unavailable };
-// For one project, probe the Tern endpoint that project actually uses.
-const projectProbes = (project) => ({ tern: () => {
-  const { socket, configDir } = tern.connection(project);
+// For one project, probe the Tern endpoint that project would use with each frontend.
+const projectProbes = (project) => ({ tern: (settings) => {
+  const { socket, configDir } = tern.connection(project, settings);
   return tern.unavailable({ socket, config_dir: configDir });
 } });
-// The CLI frontend dispatches independent launches; Tern opens its own panes.
-const executor = ({ adapter }) => adapter === "tern" ? "tern" : "run";
+// Every launch runs on its own; a Tern frontend shows a running one in a native view it attaches
+// (the CLI needs none). Closing that view or quitting Tern never ends the launch.
+const viewIn = (selected, project, launch) => selected.adapter === "tern" && runs.owns(launch)
+  ? tern.attach(project, launch, runs.runPath(project, launch.id), selected) : undefined;
+// After a launch is confirmed, a view that cannot be opened is reported with the command that
+// retries it (`retry`: the tp arguments after the root); the launch keeps running.
+function attachView(selected, project, launch, retry) {
+  try { return { view: viewIn(selected, project, launch) }; }
+  catch (error) {
+    process.exitCode = 1;
+    return { viewError: `${error.message}; the launch keeps running, retry with: ${prefix(project.root)} ${retry} --frontend ${selected.id}` };
+  }
+}
+const threadRetry = (project, id) => `thread attach ${project.slug} ${id}`;
 const nice = (value) => console.log(JSON.stringify(value, null, 2));
 // Acceptance by the client and completion of its turn are shown separately.
 const deliveryLine = ({ key, state, completed, error }) => [key, state,
@@ -131,8 +146,10 @@ const contents = (file) => file === "-" ? readFileSync(0, "utf8") : readFileSync
 const message = (args) => args["text-file"] ? contents(args["text-file"]) : requireOne(args.text, "--text or --text-file");
 
 function showThread(thread, json) {
+  const block = thread.view?.block ?? thread.live?.block ?? thread.launch?.block;
   if (json) nice(thread);
-  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && thread.launch?.block ? ` · Tern block ${thread.launch.block}` : ""}\n${thread.cwd}`);
+  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : ""}\n${thread.cwd}`);
+  if (!json && thread.viewError) console.error(thread.viewError);
 }
 
 function threadCommand(project, action, id, args) {
@@ -140,13 +157,13 @@ function threadCommand(project, action, id, args) {
     if (args.repo?.length > 1) throw new Error("a thread takes one --repo");
     // Dispatch keeps an unavailable preferred frontend an error rather than silently changing executor.
     const selected = frontends.select(project.root, args.frontend, projectProbes(project), { fallback: false });
-    return showThread(threads.start(project, {
-      executor: executor(selected),
+    const started = threads.start(project, {
       title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
       requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], docker: args.docker,
       lark: args.lark, browser: args.browser,
-    }), args.json);
+    });
+    return showThread(threads.isOpen(started) && !threads.isDeferred(started) ? { ...started, ...attachView(selected, project, started.launch, threadRetry(project, started.id)) } : started, args.json);
   }
   if (action === "list") {
     const data = coordinator.board(project);
@@ -159,13 +176,16 @@ function threadCommand(project, action, id, args) {
     case "attach": {
       // Attaching reads the thread's current state; it never dispatches or restarts.
       const selected = frontends.select(project.root, args.frontend, projectProbes(project));
+      // A Tern view of a launch that still runs; an ended launch only has its record to show.
+      const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(threads.observedRow(project, thread).live.state)
+        ? attachView(selected, project, thread.launch, threadRetry(project, id)) : {};
       const row = threads.observedRow(project, thread);
       const report = threads.reportText(project, thread);
       // With --cursor, attaching also replays the events this view missed.
       const events = args.cursor === undefined ? undefined : threads.events(project, thread, args.cursor);
-      if (args.json) nice({ project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), thread: row, report, ...(events && { events }) });
+      if (args.json) nice({ project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), thread: row, report, ...(events && { events }), ...(view && { view }), ...(viewError && { viewError }) });
       else {
-        showThread(row, false);
+        showThread({ ...row, view, viewError }, false);
         console.log(`${selected.id} · launch ${row.launch?.id ?? "none"} · ${row.live.state}`);
         for (const request of row.live.interactions ?? []) console.log(interactions.line(request));
         console.log(report.trim());
@@ -210,14 +230,26 @@ function threadCommand(project, action, id, args) {
       else console.log(`${id} follow-up submitted: ${deliveryLine(record)}`);
       break;
     }
-    case "focus":
-      frontends.requireActive(project.root, "tern");
-      console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;
+    case "focus": {
+      // Focus is a display operation of the frontend that shows the thread; others refuse it.
+      const selected = args.frontend === undefined ? frontends.requireActive(project.root, "tern")
+        : frontends.select(project.root, args.frontend, projectProbes(project));
+      frontends.requireOperation(selected, "focus");
+      console.log(`Tern block ${tern.focus(project, thread.launch, selected)}`);
+      break;
+    }
     case "stop":
       project.lock(() => launches.interrupt(project, threads.load(project, id).launch, args.turn));
       console.log(`${id} interrupt requested`);
       break;
-    case "restart": showThread(threads.restart(project, id, args.fresh, args), args.json); break;
+    case "restart": {
+      const restarted = threads.restart(project, id, args.fresh, args);
+      // The new launch is shown in the requested frontend, else where the root prefers; an
+      // unavailable preference needs no view.
+      const selected = frontends.select(project.root, args.frontend, projectProbes(project));
+      showThread({ ...restarted, ...attachView(selected, project, restarted.launch, threadRetry(project, id)) }, args.json);
+      break;
+    }
     case "defer":
       showThread(threads.defer(project, id, {
         github: args.github, base: args.base,
@@ -505,21 +537,24 @@ async function main() {
     case "open": {
       // An explicit frontend that cannot be used fails here, before any launch exists.
       const selected = frontends.select(root, args.frontend, projectProbes(project));
-      const opened = coordinator.open(project, args.fresh, args.profile, executor(selected));
-      if (!args["no-ticker"]) await ticker.start(root);
+      const opened = coordinator.open(project, args.fresh, args.profile);
       const { launch, profile } = opened.record;
-      const block = opened.status.block || launch.block;
+      const { view, viewError } = attachView(selected, project, launch, `open ${project.slug}`);
+      if (!args["no-ticker"]) await ticker.start(root);
+      const block = view?.block || opened.status.block || launch.block;
       if (args.json) {
         nice({
           project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }),
           coordinator: { launchId: launch.id, profile, state: opened.status.state, confirmed: launch.confirmed, ...(block && { block }) },
+          ...(view && { view }), ...(viewError && { viewError }),
         });
         break;
       }
       if (selected.fallback) console.error(`frontend ${selected.fallback.from} is unavailable (${selected.fallback.reason}); using ${selected.id}`);
-      console.log(runs.owns(launch)
-        ? `${project.slug} coordinator · ${selected.id} · launch ${launch.id} · ${opened.status.state}`
-        : `${project.slug} coordinator · Tern block ${block}`);
+      if (viewError) console.error(viewError);
+      console.log(block
+        ? `${project.slug} coordinator · Tern block ${block} · launch ${launch.id}`
+        : `${project.slug} coordinator · ${selected.id} · launch ${launch.id} · ${opened.status.state}`);
       break;
     }
     case "recover": {

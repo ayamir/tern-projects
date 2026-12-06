@@ -12,10 +12,10 @@ import * as threads from "./threads.mjs";
 
 const active = ["starting", "working", "blocked", "idle"];
 
-// Opens or reuses the project's coordinator. `executor` "run" records an independent launch,
-// started outside the root lock; "tern" opens a Tern pane as before.
-export function open(project, fresh = false, requested, executor = "tern") {
-  const opened = project.lock(() => openIntent(project, fresh, requested, executor));
+// Opens or reuses the project's coordinator as an independent launch, started outside the root
+// lock. A frontend attaches its own view afterwards.
+export function open(project, fresh = false, requested) {
+  const opened = project.lock(() => openIntent(project, fresh, requested));
   settle(project, opened.record.launch);
   const record = project.coordinator();
   return { record, status: launches.observer(project).live(record.launch) };
@@ -26,7 +26,7 @@ function settle(project, launch) {
 }
 
 // The locked part of open(). An independent launch it records still needs settle().
-function openIntent(project, fresh, requested, executor) {
+function openIntent(project, fresh, requested) {
   if (project.status === "archived") throw new Error("project is archived");
   const record = project.coordinator();
   const previousProfile = record?.profile ?? "codex";
@@ -61,9 +61,7 @@ function openIntent(project, fresh, requested, executor) {
     previousLocation: resume && record?.launch ? launches.location(project, record.launch) : undefined,
     prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} and follow those instructions.`,
   };
-  const launch = executor === "run"
-    ? runs.dispatch(project, save, { ...launchOptions, binding: { coordinator: project.slug } })
-    : tern.dispatch(project, null, save, launchOptions);
+  const launch = runs.dispatch(project, save, { ...launchOptions, binding: { coordinator: project.slug } });
   return { record: { launch, profile } };
 }
 
@@ -78,7 +76,7 @@ export async function recover(project) {
     const targets = [
       {
         id: "coordinator", launch: record?.launch,
-        reopen: () => openIntent(project, false, record.profile ?? "codex", runs.owns(record.launch) ? "run" : "tern").record.launch,
+        reopen: () => openIntent(project, false, record.profile ?? "codex").record.launch,
       },
       ...threads.list(project).filter((thread) => threads.isOpen(thread) && !threads.isDeferred(thread) && thread.launch).map((thread) => ({
         id: thread.id, launch: thread.launch, reopen: () => threads.restartIntent(project, thread.id).launch,
@@ -139,11 +137,11 @@ export async function recover(project) {
   return results.map(({ launch, ...result }) => result);
 }
 
-export function prompt(project, text) {
+export function prompt(project, text, key, options) {
   return project.lock(() => {
     const record = project.coordinator();
     if (!record) throw new Error("open the coordinator first");
-    launches.queue(project, record.launch, text);
+    launches.queue(project, record.launch, text, key, undefined, options);
   });
 }
 

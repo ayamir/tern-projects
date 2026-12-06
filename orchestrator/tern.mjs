@@ -1,15 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { agentAdapter, agentNames, agentProfile, executable } from "./config.mjs";
+import { agentNames, executable } from "./config.mjs";
 import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
-import { released } from "./lifecycle-lock.mjs";
-import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
+import { released, withLifecycleLock } from "./lifecycle-lock.mjs";
+import { interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
-import { dirIdentity } from "./working-copy.mjs";
+import { assertCurrent, runPath } from "./runs.mjs";
 import * as frontends from "./frontends.mjs";
 
-const runner = join(REPO, "bin", "acp-agent.mjs");
+const bridge = join(REPO, "bin", "acp-attach.mjs");
 
 export const panePath = (project, id, ...parts) => project.path(".state", "panes", id, ...parts);
 // Directory identity and launch checks belong to the working-copy module; re-exported for older importers.
@@ -20,11 +20,11 @@ export { claimPrompt, interruptTurn, nextPrompt, promptReceipt, queuePrompt } fr
 const connectionFile = (project) => project.path(".state", "tern.json");
 
 // Tern endpoint, per field in this fixed order: the project's own Tern record (.state/tern.json),
-// legacy project.json fields, then the active Tern frontend's registered connection. Without
-// any of them Tern uses its default endpoint.
-export function connection(project) {
+// legacy project.json fields, then the connection of the selected Tern frontend (by default the
+// active one). Without any of them Tern uses its default endpoint.
+export function connection(project, settings = frontends.active(project.root, "tern")?.settings) {
   const own = readJson(connectionFile(project)) ?? {}, legacy = project.state();
-  const frontend = frontends.active(project.root, "tern")?.settings ?? {};
+  const frontend = settings ?? {};
   return {
     socket: own.socket || legacy.socket || frontend.socket || "",
     configDir: own.tern_config || legacy.tern_config || frontend.config_dir || "",
@@ -58,8 +58,8 @@ export function observer(project) {
   }
 }
 
-function tern(project, args) {
-  const { socket, configDir: config } = connection(project);
+function tern(project, args, endpoint = connection(project)) {
+  const { socket, configDir: config } = endpoint;
   const result = sh([process.env.TP_TERN || "tern", ...args], undefined, undefined, {
     timeout: 8000,
     env: { TERN_DAEMON_SOCKET: socket || undefined, TERN_CONFIG_DIR: config || undefined, TERN_PANE: undefined, TERN_WINDOW_KEY: undefined },
@@ -68,8 +68,8 @@ function tern(project, args) {
   return result.stdout;
 }
 
-export function inspect(project) {
-  const view = JSON.parse(tern(project, ["inspect", "--json"]));
+export function inspect(project, endpoint) {
+  const view = JSON.parse(tern(project, ["inspect", "--json"], endpoint));
   if (!Array.isArray(view.panes) || !Array.isArray(view.sessions)) throw new Error("Tern did not return pane inventory");
   return view;
 }
@@ -117,65 +117,109 @@ export function sessionNames(project) {
   return [`tp-${suffix}`, `pp-${suffix}`];
 }
 
-export function dispatch(project, existing, record, options) {
-  let view = inspect(project);
-  if (existing) {
-    const pane = matching(view, existing.id);
-    if (pane) {
-      const tab = existing.tab ?? (existing.confirmed ? undefined : tabFor(view, pane.pane)?.id);
-      const found = { ...existing, confirmed: true, block: pane.pane, tab };
-      record(found);
-      return found;
+// Confirms a legacy Tern launch whose pane already runs it. New launches are independent runs
+// (runs.mjs) that Tern only shows through attach().
+export function dispatch(project, existing, record) {
+  const view = inspect(project);
+  const pane = matching(view, existing.id);
+  if (!pane) throw new Error(`no pane for launch ${existing.id}; use restart after checking its status. The original launch was retained.`);
+  const tab = existing.tab ?? (existing.confirmed ? undefined : tabFor(view, pane.pane)?.id);
+  const found = { ...existing, confirmed: true, block: pane.pane, tab };
+  record(found);
+  return found;
+}
+
+// A Tern view of an independent launch: its pane runs bin/acp-attach.mjs, which shows the launch
+// and forwards native input and answers, so closing it never ends the launch. Each Tern endpoint
+// keeps its own record of where the pane is, in Tern's namespace; attaching again rebuilds it.
+export const viewPath = (project, id, ...parts) => project.path(".state", "views", "tern", id, ...parts);
+const endpointKey = ({ socket, configDir }) => sha256(`${socket}\0${configDir}`).slice(0, 16);
+const viewDir = (project, id, endpoint) => viewPath(project, id, endpointKey(endpoint));
+export const viewRecord = (project, launch, endpoint = connection(project)) => launch && readJson(join(viewDir(project, launch.id, endpoint), "view.json"));
+// Every endpoint's view of this launch.
+export const viewRecords = (project, launch) => (existsSync(viewPath(project, launch.id)) ? readdirSync(viewPath(project, launch.id)) : [])
+  .map((key) => readJson(viewPath(project, launch.id, key, "view.json"))).filter((record) => record?.endpoint);
+
+// The pane showing this launch in `view` (inspected at `endpoint`), if Tern still has one.
+export function viewBlock(project, launch, view, endpoint) {
+  if (!viewRecord(project, launch, endpoint)) return;
+  try { return matching(view, launch.id)?.pane; } catch { return undefined; }
+}
+
+// Opens a view of a running independent launch in the selected Tern frontend (by default the
+// active one), or returns the one already open there. It never starts, restarts or messages the
+// launch. Attaches to one endpoint are serialized, so concurrent callers converge on one pane;
+// every write is a project write that first rechecks that the launch is still current.
+export function attach(project, launch, location, frontend = frontends.active(project.root, "tern")) {
+  const endpoint = connection(project, frontend?.settings);
+  const dir = viewDir(project, launch.id, endpoint), native = join(dir, "tern");
+  const config = project.lock(() => {
+    assertCurrent(project, launch.id);
+    mkdirSync(native, { recursive: true, mode: 0o700 });
+    return readJson(join(location, "launch.json"));
+  });
+  return withLifecycleLock({ root: dir }, () => {
+    let view = inspect(project, endpoint);
+    let pane = matching(view, launch.id);
+    // A pane whose view process exited shows nothing; it is replaced.
+    if (pane && pane.exited != null) {
+      view = closeBlock(project, pane.pane, endpoint);
+      pane = undefined;
     }
-    throw new Error(`no pane for launch ${existing.id}; use restart after checking its status. The original launch was retained.`);
-  }
-  const [session, legacySession] = sessionNames(project);
-  const existingSession = view.sessions.find((item) => item.name === session)
-    ?? view.sessions.find((item) => item.name === legacySession);
-  const profile = agentProfile(options.profile ?? "codex");
-  const adapter = agentAdapter(profile, options.program, options.mode);
-  const command = executable(process.env.TP_TERN || "tern");
-  const { socket, configDir } = connection(project);
-  const id = randomUUID();
-  const location = panePath(project, id);
-  const nativeConfig = join(location, "tern");
-  const agent = launchMarker(id);
-  mkdirSync(join(location, "queue"), { recursive: true, mode: 0o700 });
-  mkdirSync(join(location, "sent"), { mode: 0o700 });
-  mkdirSync(nativeConfig, { mode: 0o700 });
-  const { previous, previousLocation, ...launchConfig } = options;
-  if (previous) carryPrompts(previousLocation ?? panePath(project, previous.id), location);
-  const file = join(location, "launch.json");
-  writeJson(file, { ...launchConfig, identity: dirIdentity(options.cwd), id, adapter, tern: { command, socket, configDir } }, true);
-  writeJson(join(nativeConfig, "settings.json"), {
-    agents: {
-      custom: [{ id: agent, name: agentNames[profile], command: TP_LAUNCHER, args: ["--node", runner, file, launchMarker(id)] }],
-      own_tools: [agent],
-    },
-  }, true);
-  if (options.prompt) queuePrompt(location, options.prompt, "launch");
-  const launch = { id, at: now(), confirmed: false, ui: "acp" };
-  record(launch);
-  const confirm = (block, tab) => {
-    const confirmed = { ...launch, confirmed: true, block, ...(Number.isSafeInteger(tab) && tab > 0 && { tab }) };
-    record(confirmed);
-    const label = options.title.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100);
-    try { tern(project, ["rename", String(block), label]); } catch {}
-    return confirmed;
-  };
-  try {
-    const result = JSON.parse(tern(project, [
-      "new", existingSession ? "tab" : "session", existingSession?.name ?? session, "--json", "--keep-open", "--cwd", options.cwd,
-      "--", "/usr/bin/env", `TERN_CONFIG_DIR=${nativeConfig}`,
-      command, "acp", agent, ...(options.resume ? ["--resume", options.resume] : []),
-    ]));
-    if (!Number.isSafeInteger(result.block) || result.block <= 0) throw new Error("Tern did not return a block ID");
-    return confirm(result.block, result.tab);
-  } catch (error) {
-    view = inspect(project);
-    const pane = matching(view, id);
-    if (!pane) throw new Error(`launch ${id} could not be confirmed: ${error.message}`, { cause: error });
-    return confirm(pane.pane, tabFor(view, pane.pane)?.id);
+    let block = pane?.pane, tab = pane && tabFor(view, pane.pane)?.id;
+    if (!pane) {
+      const marker = launchMarker(launch.id);
+      const session = project.lock(() => {
+        assertCurrent(project, launch.id);
+        writeJson(join(native, "settings.json"), {
+          agents: { custom: [{ id: marker, name: agentNames[config.profile] ?? "Agent", command: TP_LAUNCHER, args: ["--node", bridge, join(location, "launch.json"), marker] }], own_tools: [marker] },
+        }, true);
+        return readJson(join(location, "runtime.json"))?.session;
+      });
+      const [name, legacyName] = sessionNames(project);
+      const existing = view.sessions.find((item) => item.name === name) ?? view.sessions.find((item) => item.name === legacyName);
+      try {
+        const result = JSON.parse(tern(project, [
+          "new", existing ? "tab" : "session", existing?.name ?? name, "--json", "--keep-open", "--cwd", config.cwd,
+          "--", "/usr/bin/env", `TERN_CONFIG_DIR=${native}`, ...(process.env.TP_ATTACH_TRACE ? [`TP_ATTACH_TRACE=${process.env.TP_ATTACH_TRACE}`] : []), executable(process.env.TP_TERN || "tern"), "acp", marker, ...(session ? ["--resume", session] : []),
+        ], endpoint));
+        if (!Number.isSafeInteger(result.block) || result.block <= 0) throw new Error("Tern did not return a block ID");
+        ({ block, tab } = result);
+      } catch (error) {
+        // The reply may be lost after Tern created the pane.
+        view = inspect(project, endpoint);
+        const found = matching(view, launch.id);
+        if (!found) throw new Error(`Tern view of launch ${launch.id} could not be opened: ${error.message}`, { cause: error });
+        block = found.pane;
+        tab = tabFor(view, block)?.id;
+      }
+      try { tern(project, ["rename", String(block), config.title.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100)], endpoint); } catch {}
+    }
+    const record = { launchId: launch.id, block, ...(Number.isSafeInteger(tab) && tab > 0 && { tab }), frontend: frontend?.id ?? "tern", endpoint, at: now() };
+    return project.lock(() => {
+      try { assertCurrent(project, launch.id); }
+      catch (error) {
+        // The launch was replaced or ended meanwhile: the new pane would show a stale launch.
+        if (!pane) try { closeBlock(project, block, endpoint); } catch {}
+        throw error;
+      }
+      writeJson(join(dir, "view.json"), record, true);
+      return { ...record, reused: Boolean(pane) };
+    });
+  }, ".view.lock", { wait: 15_000 });
+}
+
+// Closes the launch's view pane at every endpoint that recorded one (and, with attachments, the
+// splits and PiPs of its tab). Only views go; the launch was ended or keeps running on its own.
+export function detach(project, launch, { withAttachments = false } = {}) {
+  for (const { endpoint, tab } of viewRecords(project, launch)) {
+    let view;
+    // Tern not running shows nothing; a view pane left behind only shows the ended launch.
+    try { view = inspect(project, endpoint); } catch { continue; }
+    const owner = matching(view, launch.id)?.pane;
+    if (withAttachments) view = closeAttachments(project, { ...launch, tab }, owner, view, view, endpoint);
+    const primary = matching(view, launch.id);
+    if (primary) closeBlock(project, primary.pane, endpoint);
   }
 }
 
@@ -185,11 +229,13 @@ export function queue(project, launch, text, key = randomUUID(), view = inspect(
   queuePrompt(panePath(project, launch.id), text, key, { steer });
 }
 
-export function focus(project, launch) {
-  const state = live(project, launch, inspect(project));
-  if (!state.block) throw new Error(`pane is ${state.state}`);
-  tern(project, ["focus", String(state.block)]);
-  return state.block;
+export function focus(project, launch, frontend) {
+  const endpoint = connection(project, frontend?.settings);
+  const view = inspect(project, endpoint);
+  const block = launch?.ui === "run" ? viewBlock(project, launch, view, endpoint) : live(project, launch, view).block;
+  if (!block) throw new Error(launch?.ui === "run" ? "no Tern view shows this launch; run tp thread attach --frontend tern first" : `pane is ${live(project, launch, view).state}`);
+  tern(project, ["focus", String(block)], endpoint);
+  return block;
 }
 
 export function interrupt(project, launch, turn) {
@@ -200,19 +246,19 @@ export function interrupt(project, launch, turn) {
   interruptTurn(panePath(project, launch.id), state.turn);
 }
 
-function closeBlock(project, block) {
+function closeBlock(project, block, endpoint) {
   let failure;
-  try { tern(project, ["close", String(block)]); }
+  try { tern(project, ["close", String(block)], endpoint); }
   catch (error) { failure = error; }
-  const view = inspect(project);
+  const view = inspect(project, endpoint);
   if (tabFor(view, block) || view.panes.some((pane) => pane.pane === block)) {
     throw failure ?? new Error(`Tern block ${block} is still open`);
   }
   return view;
 }
 
-function closeAttachments(project, launch, owner, layout, view) {
-  const title = readJson(panePath(project, launch.id, "launch.json"))?.title;
+function closeAttachments(project, launch, owner, layout, view, endpoint) {
+  const title = readJson(join(launch.ui === "run" ? runPath(project, launch.id) : panePath(project, launch.id), "launch.json"))?.title;
   let tab = tabFor(layout, owner);
   if (!owner && launch.tab && title) {
     const names = sessionNames(project);
@@ -228,7 +274,7 @@ function closeAttachments(project, launch, owner, layout, view) {
     .sort((first, second) => Number(Boolean(second.pip)) - Number(Boolean(first.pip)));
   for (const { id } of targets) {
     if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Tern returned an invalid attachment block ID");
-    if (tabFor(view, id)?.id === tab.id) view = closeBlock(project, id);
+    if (tabFor(view, id)?.id === tab.id) view = closeBlock(project, id, endpoint);
   }
   if (tabsIn(view).find(({ id }) => id === tab.id)?.blocks.some(attached)) {
     throw new Error(`Tern tab ${tab.id} still has attached blocks. Retry thread resolve.`);
