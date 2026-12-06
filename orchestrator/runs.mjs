@@ -1,0 +1,126 @@
+// Independent execution layer. Each launch is owned by one detached local runner
+// (bin/acp-agent.mjs without a frontend) recorded under .state/runs/<launchId>/, so the
+// Worker outlives whichever CLI or frontend started it. Callers persist the intent under
+// the project lock, start the runner outside it, then record the runner's reply.
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { join } from "node:path";
+import { agentAdapter, agentProfile } from "./config.mjs";
+import { REPO, now, readJson, readText, writeJson } from "./lib.mjs";
+import { released } from "./lifecycle-lock.mjs";
+import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
+import { dirIdentity } from "./working-copy.mjs";
+
+const runner = join(REPO, "bin", "acp-agent.mjs");
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+export const runPath = (project, id, ...parts) => project.path(".state", "runs", id, ...parts);
+export const owns = (launch) => launch?.ui === "run";
+
+// Test hook: the caller exits at one of its crash points around a launch
+// (before-intent, after-intent, before-ack, after-ack).
+export function fault(point) {
+  if (process.env.TP_FAULT_POINT === point) process.exit(86);
+}
+
+// Persists the launch intent (configuration, directory identity, launch prompt) and records
+// the unconfirmed launch. Nothing runs until ensure().
+export function dispatch(project, record, options) {
+  fault("before-intent");
+  const adapter = agentAdapter(agentProfile(options.profile ?? "codex"), options.program, options.mode);
+  const id = randomUUID();
+  const location = runPath(project, id);
+  mkdirSync(join(location, "queue"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(location, "sent"), { mode: 0o700 });
+  const { previous, previousLocation, ...config } = options;
+  if (previousLocation) carryPrompts(previousLocation, location);
+  writeJson(join(location, "launch.json"), { ...config, identity: dirIdentity(options.cwd), id, adapter, executor: "run" }, true);
+  if (options.prompt) queuePrompt(location, options.prompt, "launch");
+  const launch = { id, at: now(), confirmed: false, ui: "run" };
+  record(launch);
+  return launch;
+}
+
+// Starts the runner for a recorded intent unless one already started, then waits for its
+// start marker. This is safe to repeat: the runner takes the launch's agent lock and creates
+// `started` exclusively, so a second runner for the same launch exits without running.
+export function ensure(project, launch, timeout = 10_000) {
+  const location = runPath(project, launch.id);
+  const config = join(location, "launch.json");
+  const started = join(location, "started");
+  if (existsSync(config) && !existsSync(started) && released(location)) {
+    const log = openSync(join(location, "runner.log"), "a", 0o600);
+    try {
+      // The runner belongs to no caller: drop the caller's fault hook and Tern pane identity.
+      const env = { ...process.env };
+      for (const key of ["TP_FAULT_POINT", "TERN_PANE", "TERN_WINDOW_KEY"]) delete env[key];
+      // The runner verifies it starts in the recorded working directory.
+      const { cwd } = readJson(config);
+      spawn(process.execPath, [runner, config, `tp-launch-${launch.id}`], { cwd, env, detached: true, stdio: ["ignore", log, log] }).unref();
+    } finally { closeSync(log); }
+  }
+  for (const deadline = Date.now() + timeout; existsSync(config) && !readText(started) && Date.now() < deadline;) pause(50);
+  return live(project, launch);
+}
+
+// Starts a recorded intent outside the root lock, then records the runner's reply in a short
+// commit if the owner (`read`) still points at that launch. Safe to repeat at every step: a
+// started runner is confirmed, an unstarted intent is started, an unverifiable one is refused.
+export function settle(project, launch, read, write, label) {
+  if (!owns(launch) || launch.confirmed) return;
+  fault("after-intent");
+  let status;
+  try { status = ensure(project, launch); }
+  catch (error) { status = { state: "uncertain", reason: error.message }; }
+  fault("before-ack");
+  project.lock(() => {
+    const record = read();
+    if (record?.launch?.id !== launch.id || record.launch.confirmed) return;
+    if (!status.pid || status.state === "uncertain") {
+      const reason = status.reason ?? `the runner did not start (${status.state}); see ${runPath(project, launch.id, "runner.log")}`;
+      write(record, { error: reason });
+      throw new Error(`${label}: launch ${launch.id} is unconfirmed: ${reason}. Check it, then run tp recover ${project.slug}.`);
+    }
+    write(record, { launch: { ...record.launch, confirmed: true, pid: status.pid }, error: "" });
+  });
+  fault("after-ack");
+}
+
+export function live(project, launch) {
+  if (!launch) return { state: "unstarted" };
+  const location = runPath(project, launch.id);
+  if (!existsSync(join(location, "launch.json"))) return { state: "uncertain", reason: "the launch record is missing" };
+  const state = readJson(join(location, "runtime.json"), {});
+  const pid = Number(readText(join(location, "started"))) || undefined;
+  let running;
+  try { running = !released(location); }
+  catch (error) { return { ...state, state: "uncertain", reason: `runner liveness could not be checked: ${error.message}` }; }
+  if (running) {
+    const queued = promptFiles(join(location, "queue")).length;
+    const current = state.ended ? (state.state === "error" ? "error" : "exited")
+      : state.state === "idle" && queued ? "working" : state.state ?? "starting";
+    return { ...state, pid, queued, state: current };
+  }
+  if (state.ended) return { ...state, pid, ended: true, state: state.state === "error" ? "error" : "exited" };
+  // Intent recorded but no runner has started: ensure() may still start this same launch.
+  if (!pid) return { state: "starting", pending: true };
+  if (!launch.confirmed) return { ...state, pid, state: "uncertain", reason: "the runner exited before its launch was confirmed" };
+  return { ...state, pid, ended: true, state: "gone" };
+}
+
+export function interrupt(project, launch) {
+  const state = live(project, launch);
+  if (!state.turn || !["working", "blocked"].includes(state.state)) throw new Error(`there is no active turn (${state.state})`);
+  interruptTurn(runPath(project, launch.id), state.turn);
+}
+
+// Ends the runner and waits until its agent lock is free. An intent that never started is
+// marked so a later ensure() cannot bring it up.
+export function close(project, launch) {
+  if (!launch) return;
+  if (live(project, launch).state === "uncertain") throw new Error("cannot close an unconfirmed launch");
+  const location = runPath(project, launch.id);
+  writeJson(join(location, "shutdown.json"), { at: now() }, true);
+  for (let attempt = 0; attempt < 100 && !released(location); attempt++) pause(50);
+  if (!released(location)) throw new Error("Agent stop could not be confirmed; retry after it exits");
+}

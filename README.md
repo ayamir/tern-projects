@@ -170,6 +170,12 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 关闭 Tern 窗口时会话继续运行。Tern 意外退出后，重新打开 Tern 并运行 `tp recover <slug>`，例如 `bin/tp recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。
 
+### 无 Tern 时用 CLI 派工
+
+`tp open <slug> --frontend cli` 与 `tp thread start … --frontend cli` 不经 Tern：每个协调员或线程的启动由独立的本地执行进程持有，运行记录位于 `projects/<slug>/.state/runs/<launchId>/`（启动意图、`runtime.json`、消息队列、`events.jsonl` 会话记录和 `runner.log`）。发起命令的 CLI 退出后执行进程继续运行；macOS Worker 仍经 Safehouse 启动。省略 `--frontend` 时取数据根 `config.json` 的 `defaults.frontend`（新数据根为 `cli`，含旧 Tern 项目的根为 `tern`）；`tp open` 在偏好不可用时回退到 CLI 并报告原因，显式指定不可用的前端则在任何启动前报错。
+
+同一 `--request-id` 的重复或并发派工返回同一线程和启动；内容不同则报错。`tp thread show|attach <slug> <id> --json` 与 `tp board` 读出启动 ID、真实运行状态和报告，`tp recover <slug> --json` 对每个目标给出 `launchId`、状态与处理结果：`running`、`started`/`confirmed`（补起或确认未确认的启动）、`restarted`，或证据不足时的 `needs_reconcile`（保留并发名额，不会再派第二个 Worker）。
+
 恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
 
 ### Agent 写入目录

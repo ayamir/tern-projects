@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, fstatSync, openSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 const scope = new AsyncLocalStorage();
@@ -21,7 +21,8 @@ export function lifecycleStdio() {
   return fd === undefined ? undefined : ["pipe", "pipe", "pipe", fd];
 }
 
-export function withLifecycleLock(project, fn, file = ".working-copy.lock") {
+// `wait` (ms) retries a busy lock, for short commits that a concurrent caller releases soon.
+export function withLifecycleLock(project, fn, file = ".working-copy.lock", { wait = 0 } = {}) {
   const path = join(realpathSync(project.root), file);
   if (scope.getStore()?.path === path && scope.getStore().fd !== undefined) return fn();
   const { O_CREAT, O_RDWR, O_NOFOLLOW, O_NONBLOCK } = constants;
@@ -31,7 +32,10 @@ export function withLifecycleLock(project, fn, file = ".working-copy.lock") {
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.nlink !== 1) throw new Error("working-copy lifecycle lock is not a regular, single-link file");
-    const r = spawnSync("/usr/bin/perl", ["-e", flock], { stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000 });
+    const deadline = Date.now() + wait;
+    let r;
+    while ((r = spawnSync("/usr/bin/perl", ["-e", flock], { stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000 })).status === 42
+      && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 + Math.random() * 50);
     if (r.status === 42) throw new LifecycleBusy();
     if (r.status !== 0) throw new Error(`could not lock working-copy lifecycle: ${r.error?.message ?? r.stderr}`);
     const result = scope.run(held, fn);
@@ -42,4 +46,12 @@ export function withLifecycleLock(project, fn, file = ".working-copy.lock") {
     if (held.fd !== undefined) close();
     throw e;
   }
+}
+
+// Liveness evidence: a launch's runner and agent hold `.agent.lock` for their whole lives,
+// so a free lock proves they exited. No lock file means no agent ever held it; do not create one.
+export function released(location, file = ".agent.lock") {
+  if (!lstatSync(join(location, file), { throwIfNoEntry: false })) return true;
+  try { return withLifecycleLock({ root: location }, () => true, file); }
+  catch (error) { if (error instanceof LifecycleBusy) return false; throw error; }
 }

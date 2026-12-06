@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync, realpathSync, rmSync } from "node:fs";
+import { closeSync, openSync, realpathSync, rmSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -8,12 +8,17 @@ import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.mj
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.mjs";
 import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
 import { withWorkerSandbox } from "../orchestrator/safehouse.mjs";
-import { claimPrompt, nextPrompt, verifyLaunch } from "../orchestrator/tern.mjs";
+import { headlessClient } from "../orchestrator/acp-client.mjs";
+import { claimPrompt, nextPrompt } from "../orchestrator/prompt-queue.mjs";
+import { verifyLaunch } from "../orchestrator/working-copy.mjs";
 
 const config = readJson(process.argv[2]);
 // Older thread launch records carry the brief but predate the sandbox field.
 const sandboxed = config.sandbox === "safehouse" || Boolean(config.brief);
 const location = dirname(process.argv[2]);
+// An independent launch has no frontend on stdin/stdout; its runner is the ACP client.
+const client = config.executor === "run"
+  ? headlessClient({ cwd: config.cwd, resume: config.resume, transcript: join(location, "events.jsonl") }) : undefined;
 const runtime = join(location, "runtime.json");
 const shutdown = join(location, "shutdown.json");
 const interrupt = join(location, "interrupt.json");
@@ -22,6 +27,7 @@ const interactions = new Set(["session/request_permission", "elicitation/create"
 const steeringMethod = "_session/steering";
 const inputTimeout = 15_000;
 const writeFrame = (stream, frame) => stream.write(`${JSON.stringify(frame)}\n`);
+const toClient = client?.output ?? process.stdout;
 
 const nativeClaudeEnv = {
   ANTHROPIC_BASE_URL: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "",
@@ -42,7 +48,7 @@ function useNativeClaude(params, env) {
 }
 
 function writeState(state) {
-  writeJson(runtime, { ...state, ui: "acp", at: now() }, true);
+  writeJson(runtime, { ...state, ui: "acp", pid: process.pid, at: now() }, true);
 }
 
 function send(...input) {
@@ -183,10 +189,10 @@ async function relay(launch, claudeEnv) {
         if (ending || !setups.has(message.id)) return;
         message.result.configOptions = result.configOptions;
       }
-      writeFrame(process.stdout, finishSetup(message, opened, setup.expected));
+      writeFrame(toClient, finishSetup(message, opened, setup.expected));
     } catch (failure) {
       if (ending || !setups.has(message.id)) return;
-      writeFrame(process.stdout, refuseSetup(message.id, `Antigravity ACP setup: ${failure.message}`));
+      writeFrame(toClient, refuseSetup(message.id, `Antigravity ACP setup: ${failure.message}`));
     }
   }
 
@@ -215,7 +221,7 @@ async function relay(launch, claudeEnv) {
       if (!ready && config.resume && message.method === "session/new") {
         if (config.recheckCommit) {
           resumeFailed = true;
-          writeFrame(process.stdout, refuseSetup(message.id, "Tern ACP could not resume the original session"));
+          writeFrame(toClient, refuseSetup(message.id, "Tern ACP could not resume the original session"));
           return false;
         }
         throw new Error("Tern ACP could not resume the original session");
@@ -258,7 +264,7 @@ async function relay(launch, claudeEnv) {
         ? { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Antigravity is applying another steer" } }
         : { jsonrpc: "2.0", id: message.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } };
       recordSteeringDelivery(response);
-      writeFrame(process.stdout, response);
+      writeFrame(toClient, response);
       return false;
     }
     if (message.method === "session/prompt") {
@@ -357,25 +363,32 @@ async function relay(launch, claudeEnv) {
     const request = readJson(interrupt);
     if (request) {
       rmSync(interrupt);
-      if (request.turn === prompts.values().next().value?.turn) send("keys", "Escape");
+      if (request.turn === prompts.values().next().value?.turn) {
+        if (client) client.cancel(session);
+        else send("keys", "Escape");
+      }
     }
     if (delivery) {
       if (prompts.size) delivery.deadline = Date.now() + inputTimeout;
       else if (Date.now() >= delivery.deadline) throw new Error("Tern ACP did not accept the queued prompt");
       return;
     }
-    if (!ready || setups.size || (prompts.size ? !steering : dialogs.size)) return;
+    if (!ready || setups.size || (prompts.size ? !steering || client : dialogs.size)) return;
     const queued = nextPrompt(location, { steerOnly: prompts.size > 0 });
     if (!queued) return;
     delivery = { ...queued, deadline: Date.now() + inputTimeout };
     status();
+    if (client) {
+      client.prompt(session, queued.text);
+      return;
+    }
     const event = { ev: "send", sf: "acp", id: "dock.composer.line.input", text: queued.text };
     send("text", `\x1b_tsp;e;${JSON.stringify(event)}\x1b\\`);
   }
 
   status();
-  const clientInput = connect(process.stdin, child.stdin, fromTern);
-  const agentInput = connect(child.stdout, process.stdout, fromAgent);
+  const clientInput = connect(client?.input ?? process.stdin, child.stdin, fromTern);
+  const agentInput = connect(child.stdout, toClient, fromAgent);
   child.stderr.pipe(process.stderr, { end: false });
   clientInput.on("close", () => stop());
   child.stdin.on("error", (failure) => stop(failure.message));
@@ -396,10 +409,11 @@ async function relay(launch, claudeEnv) {
   interval = setInterval(() => {
     try { poll(); } catch (failure) { stop(failure.message); }
   }, 250);
+  client?.open().catch((failure) => stop(`ACP session: ${failure.message}`));
   await exited.promise;
   clientInput.close();
   agentInput.close();
-  process.stdin.pause();
+  if (!client) process.stdin.pause();
   for (const signal of signals) process.off(signal, handleSignal);
   if (error) throw new Error(error);
 }
@@ -407,10 +421,11 @@ async function relay(launch, claudeEnv) {
 try {
   await withLifecycleLock({ root: location }, async () => {
     if (process.argv[3] !== `tp-launch-${config.id}`) throw new Error("invalid launch marker");
-    closeSync(openSync(join(location, "started"), "wx", 0o600));
+    const marker = openSync(join(location, "started"), "wx", 0o600);
+    try { writeSync(marker, String(process.pid)); } finally { closeSync(marker); }
     try {
       verifyLaunch(config);
-      if (!/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
+      if (!client && !/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
       if (readJson(shutdown)) writeState({ state: "exited", session: config.resume, ended: true });
       else await startAgent();
     } catch (failure) {
@@ -419,7 +434,7 @@ try {
       }
       throw failure;
     }
-  }, ".agent.lock");
+  }, ".agent.lock", { wait: client ? 2000 : 0 });
 } catch (failure) {
   console.error(failure.message);
   process.exitCode = 1;

@@ -1,19 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, renameSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { agentAdapter, agentNames, agentProfile, executable } from "./config.mjs";
 import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
-import { LifecycleBusy, withLifecycleLock } from "./lifecycle-lock.mjs";
+import { released } from "./lifecycle-lock.mjs";
+import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
 import { dirIdentity } from "./working-copy.mjs";
 import * as frontends from "./frontends.mjs";
 
 const runner = join(REPO, "bin", "acp-agent.mjs");
-const promptFiles = (dir) => readdirSync(dir).filter((file) => /^[a-f0-9]{64}\.json$/.test(file));
-const bootstrapFile = `${sha256("launch")}.json`;
 
 export const panePath = (project, id, ...parts) => project.path(".state", "panes", id, ...parts);
 // Directory identity and launch checks belong to the working-copy module; re-exported for older importers.
 export { dirIdentity, verifyLaunch } from "./working-copy.mjs";
+// The prompt queue is shared by every execution backend; re-exported for older importers.
+export { claimPrompt, interruptTurn, nextPrompt, promptReceipt, queuePrompt } from "./prompt-queue.mjs";
 
 const connectionFile = (project) => project.path(".state", "tern.json");
 
@@ -92,13 +93,6 @@ function matching(view, id) {
   return panes[0];
 }
 
-function stopped(location) {
-  // No lock file means no agent ever held it; do not create one just to look.
-  if (!lstatSync(join(location, ".agent.lock"), { throwIfNoEntry: false })) return true;
-  try { return withLifecycleLock({ root: location }, () => true, ".agent.lock"); }
-  catch (error) { if (error instanceof LifecycleBusy) return false; throw error; }
-}
-
 export function live(project, launch, view) {
   if (!launch) return { state: "unstarted" };
   if (!view) return { state: "unknown" };
@@ -107,7 +101,7 @@ export function live(project, launch, view) {
   const state = readJson(join(location, "runtime.json"), {});
   if (!pane && !state.ended && !launch.confirmed) return { ...state, state: "uncertain" };
   if (!pane || pane.exited != null) {
-    const ended = Boolean(state.ended || stopped(location));
+    const ended = Boolean(state.ended || released(location));
     return { ...state, ended, state: state.state === "error" ? "error" : ended ? "exited" : "gone", block: pane?.pane };
   }
   const queued = promptFiles(join(location, "queue")).length;
@@ -148,15 +142,8 @@ export function dispatch(project, existing, record, options) {
   mkdirSync(join(location, "queue"), { recursive: true, mode: 0o700 });
   mkdirSync(join(location, "sent"), { mode: 0o700 });
   mkdirSync(nativeConfig, { mode: 0o700 });
-  const { previous, ...launchConfig } = options;
-  if (previous) {
-    for (const folder of ["queue", "sent"]) {
-      const prior = panePath(project, previous.id, folder);
-      for (const file of promptFiles(prior)) {
-        if (file !== bootstrapFile) writeJson(join(location, folder, file), readJson(join(prior, file)), true);
-      }
-    }
-  }
+  const { previous, previousLocation, ...launchConfig } = options;
+  if (previous) carryPrompts(previousLocation ?? panePath(project, previous.id), location);
   const file = join(location, "launch.json");
   writeJson(file, { ...launchConfig, identity: dirIdentity(options.cwd), id, adapter, tern: { command, socket, configDir } }, true);
   writeJson(join(nativeConfig, "settings.json"), {
@@ -197,39 +184,6 @@ export function queue(project, launch, text, key = randomUUID(), view = inspect(
   queuePrompt(panePath(project, launch.id), text, key, { steer });
 }
 
-export function promptReceipt(location, key, { sentOnly = false } = {}) {
-  const file = `${sha256(key)}.json`;
-  if (!sentOnly) {
-    const queued = readJson(join(location, "queue", file));
-    if (queued) return queued;
-  }
-  return readJson(join(location, "sent", file));
-}
-
-export function queuePrompt(location, text, key, { steer = false } = {}) {
-  const clean = text.trim();
-  if (!clean || Buffer.byteLength(clean) > 128 * 1024 || clean.includes("\0")) throw new Error("prompt must be nonempty text under 128 KiB");
-  const prior = promptReceipt(location, key);
-  if (prior) {
-    if (prior.text !== clean) throw new Error("prompt request ID already has different text");
-    return;
-  }
-  writeJson(join(location, "queue", `${sha256(key)}.json`), { text: clean, at: Date.now(), ...(steer && { steer }) }, true);
-}
-
-export function claimPrompt(location, file) {
-  renameSync(join(location, "queue", file), join(location, "sent", file));
-}
-
-export function nextPrompt(location, { steerOnly = false } = {}) {
-  const queue = join(location, "queue");
-  return promptFiles(queue)
-    .map((file) => ({ file, ...readJson(join(queue, file), {}) }))
-    .filter((item) => item.text && (!steerOnly || item.steer))
-    .sort((first, second) => Number(second.file === bootstrapFile) - Number(first.file === bootstrapFile)
-      || first.at - second.at || first.file.localeCompare(second.file))[0];
-}
-
 export function focus(project, launch) {
   const state = live(project, launch, inspect(project));
   if (!state.block) throw new Error(`pane is ${state.state}`);
@@ -241,10 +195,6 @@ export function interrupt(project, launch) {
   const state = live(project, launch, inspect(project));
   if (!state.turn || !["working", "blocked"].includes(state.state)) throw new Error(`there is no active turn (${state.state})`);
   interruptTurn(panePath(project, launch.id), state.turn);
-}
-
-export function interruptTurn(location, turn) {
-  writeJson(join(location, "interrupt.json"), { turn, at: now() });
 }
 
 function closeBlock(project, block) {
@@ -294,13 +244,13 @@ export function close(project, launch, { withAttachments = false } = {}) {
     const delay = new Int32Array(new SharedArrayBuffer(4));
     for (let attempt = 0; attempt < 50; attempt++) {
       if (readJson(join(location, "runtime.json"))?.ended) break;
-      if (launch.ui === "acp" && stopped(location)) break;
+      if (launch.ui === "acp" && released(location)) break;
       Atomics.wait(delay, 0, 0, 50);
     }
   }
   const view = inspect(project);
   const final = live(project, launch, view);
-  if (!final.ended && !(launch.ui === "acp" && stopped(location))) {
+  if (!final.ended && !(launch.ui === "acp" && released(location))) {
     throw new Error("Agent stop could not be confirmed; retry after it exits");
   }
   if (withAttachments) {

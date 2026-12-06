@@ -719,8 +719,10 @@ exec ${quote(ternBinary)} "$@"
   tp(["new", "demo", "--repo", repo, "--goal", "Fixture goals"]);
   const project = Project.open(root, "demo");
   writeFileSync(project.recordPath("memory", "coordinator.md"), "Coordinator-only instructions.\n");
+  // A new root defaults to the CLI frontend; this flow exercises the Tern executor.
   writeJson(join(root, "config.json"), {
     profiles: { "review-fixture": { provider: "claude/group/fixture-review", thinking: "high", mode: "bypassPermissions" } },
+    defaults: { frontend: "tern" },
   });
   const opened = tp(["open", "demo"]);
   const coordinatorId = Number(/block (\d+)/.exec(opened)[1]);

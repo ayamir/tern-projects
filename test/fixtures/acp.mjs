@@ -75,9 +75,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     const sandboxed = !process.env.TERN_CONFIG_DIR;
     if (sandboxed) {
-      const threadDir = params.additionalDirectories[0];
-      state = mkdtempSync(join(threadDir, "fixture-acp-"));
-      writeFileSync(join(threadDir, "fixture-transcript"), state);
+      // A coordinator started without Tern has no thread directory; keep its state in its cwd.
+      const threadDir = params.additionalDirectories?.[0];
+      state = mkdtempSync(join(threadDir ?? process.cwd(), "fixture-acp-"));
+      if (threadDir) writeFileSync(join(threadDir, "fixture-transcript"), state);
     }
     const { additionalDirectories, native } = sandboxed ? {} : JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
     if (additionalDirectories) assert.deepEqual(params.additionalDirectories, additionalDirectories);
