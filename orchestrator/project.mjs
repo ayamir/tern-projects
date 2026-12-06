@@ -1,9 +1,9 @@
-import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { defaultRoot, namedProfile, readProfiles, validateProfileName } from "./config.mjs";
 import { TP_LAUNCHER, git, humanize, now, parseToml, quote, readJson, readText, scanToml, splitFront, tomlLine, validateSlug, writeAtomic, writeJson } from "./lib.mjs";
-import { withLifecycleLock } from "./lifecycle-lock.mjs";
+import { holds, withLifecycleLock } from "./lifecycle-lock.mjs";
 
 const DEFAULTS = {
   name: "", goal: "", coordinator_profile: "codex", thread_profile: "codex",
@@ -24,6 +24,8 @@ export function rootOf(value = defaultRoot()) {
   catch (error) { if (error.code === "ENOENT") return root; throw error; }
 }
 
+const JOIN_ROOT = Symbol("join root protocol");
+
 export const PROJECT_OWNER = "tern-projects";
 export const SCHEMA_VERSION = 2;
 
@@ -39,6 +41,28 @@ export function registrationStatus(dir) {
   if (!state || typeof state !== "object" || Array.isArray(state)) return "unreadable";
   if (state.owner === PROJECT_OWNER) return Number.isSafeInteger(state.schemaVersion) && state.schemaVersion >= SCHEMA_VERSION ? "registered" : "unreadable";
   return state.owner === undefined && state.schemaVersion === undefined && state.backend === "tern" ? "registered" : "foreign";
+}
+
+// Present while TP versions that only know the root lock still write this root (#13 migration).
+// Every write then takes the root lock. Older TP also registers `tp new --repo` without any lock,
+// so worktree cleanup keeps every directory while the marker exists.
+export const LEGACY_WRITERS = ".legacy-writers";
+export const legacyWriters = (root) => Boolean(lstatSync(join(root, LEGACY_WRITERS), { throwIfNoEntry: false }));
+
+// Turns the legacy protocol on before an older TP may write. Under the root lock it writes the
+// marker, then takes each project lock once: a writer that entered before the marker held only
+// its project lock and has finished when this returns; every later writer takes the root lock.
+// Off removes the marker; run it only after every older TP has been upgraded or stopped.
+export function setLegacyWriters(root, enabled) {
+  const marker = join(root, LEGACY_WRITERS);
+  return withLifecycleLock({ root }, () => {
+    if (!enabled) return rmSync(marker, { force: true });
+    writeAtomic(marker, "Older TP versions write this data root; remove with tp legacy-writers off after upgrading them.\n", true);
+    for (const { slug } of slugDirectories(root)) {
+      const state = join(root, slug, ".state");
+      if (lstatSync(join(state, ".project.lock"), { throwIfNoEntry: false })) withLifecycleLock({ root: state }, () => {}, ".project.lock", { wait: 15_000 });
+    }
+  }, undefined, { wait: 15_000 });
 }
 
 export const prefix = (root) => `${quote(TP_LAUNCHER)} --root ${quote(root)}`;
@@ -66,7 +90,22 @@ export class Project {
   }
   // Every project writer takes this lock, so a newer format is refused before any write.
   // Commits are short, so a writer waits briefly for a concurrent one instead of failing.
-  lock(fn) { return withLifecycleLock(this, () => { this.assertWritable(); return fn(); }, undefined, { wait: 15_000 }); }
+  // Ordinary records take only this project's lock, so unrelated projects write in parallel.
+  // `root` also takes the data-root lock first, for changes to references other projects'
+  // worktree cleanup reads (repositories, thread directories) and for the final removal.
+  // A root with legacy writers keeps their protocol: every write takes the root lock.
+  lock(fn, { root = false } = {}) {
+    // Refuse a newer format before creating any lock file; the check inside the lock still decides.
+    this.assertWritable();
+    const wait = { wait: 15_000 }, state = this.path(".state");
+    const records = () => withLifecycleLock({ root: state }, () => { this.assertWritable(); return fn(); }, ".project.lock", wait);
+    if (root || legacyWriters(this.root)) return withLifecycleLock(this, records, undefined, wait);
+    if (holds(state, ".project.lock")) return records();
+    // setLegacyWriters drains project locks after writing its marker. A writer that checked
+    // before the marker and locked after the drain sees it here and joins the root protocol.
+    const result = withLifecycleLock({ root: state }, () => legacyWriters(this.root) ? JOIN_ROOT : records(), ".project.lock", wait);
+    return result === JOIN_ROOT ? this.lock(fn, { root: true }) : result;
+  }
   assertWritable() {
     const version = this.state().schemaVersion;
     if (Number.isSafeInteger(version) && version > SCHEMA_VERSION) {
@@ -105,16 +144,24 @@ export class Project {
   displayName(settings = this.read().settings) { return settings.name || humanize(this.slug); }
 }
 
-// Directories with a PROJECT.md and their registration status; listSlugs keeps registered ones.
-export function projectDirectories(root) {
+// Child directories named like a project: registration status and whether PROJECT.md is in place.
+function slugDirectories(root) {
   try {
-    return readdirSync(root, { withFileTypes: true }).filter((entry) =>
-      entry.isDirectory() && /^[a-z0-9][a-z0-9-]{0,39}$/.test(entry.name)
-      && lstatSync(join(root, entry.name, "PROJECT.md"), { throwIfNoEntry: false })?.isFile())
-      .map((entry) => ({ slug: entry.name, status: registrationStatus(join(root, entry.name)) }))
+    return readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^[a-z0-9][a-z0-9-]{0,39}$/.test(entry.name))
+      .map((entry) => ({
+        slug: entry.name, status: registrationStatus(join(root, entry.name)),
+        settings: Boolean(lstatSync(join(root, entry.name, "PROJECT.md"), { throwIfNoEntry: false })?.isFile()),
+      }))
       .sort((first, second) => first.slug.localeCompare(second.slug));
   } catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
+
+// Directories with a PROJECT.md and their registration status; listSlugs keeps registered ones.
+export const projectDirectories = (root) => slugDirectories(root).filter(({ settings }) => settings).map(({ slug, status }) => ({ slug, status }));
+
+// Every directory with a TP registration, readable or not, even one whose PROJECT.md is missing:
+// worktree cleanup must still account for its references.
+export const registrations = (root) => slugDirectories(root).filter(({ status }) => status !== "foreign");
 
 export const listSlugs = (root) => projectDirectories(root).filter(({ status }) => status === "registered").map(({ slug }) => slug);
 
@@ -197,9 +244,15 @@ function updateSettings(project, before, after) {
   writeAtomic(file, `+++\n${front}+++\n${split.body}`, true);
 }
 
-export function create(root, slug, {
+// A new project's repositories are references the cleanup of other projects must see.
+export function create(root, slug, options = {}) {
+  mkdirSync(root, { recursive: true });
+  return withLifecycleLock({ root }, () => createLocked(root, slug, options), undefined, { wait: 15_000 });
+}
+
+function createLocked(root, slug, {
   name = "", goal = "", repos = [], coordinatorProfile, threadProfile,
-} = {}) {
+}) {
   const project = new Project(root, slug);
   const { profiles, defaults } = readProfiles(root);
   const settings = {
@@ -207,7 +260,6 @@ export function create(root, slug, {
     coordinator_profile: namedProfile(profiles, coordinatorProfile ?? defaults.coordinator_profile ?? DEFAULTS.coordinator_profile).name,
     thread_profile: namedProfile(profiles, threadProfile ?? defaults.thread_profile ?? DEFAULTS.thread_profile).name,
   };
-  mkdirSync(root, { recursive: true });
   mkdirSync(project.dir);
   for (const dir of SUBDIRS) mkdirSync(project.path(dir), { recursive: true });
   writeAtomic(project.recordPath("TASKS.md"), "# Tasks\n\n## Backlog\n");
@@ -249,5 +301,5 @@ export function set(project, key, value) {
     else throw new Error(`invalid project setting ${key}=${value}`);
     updateSettings(project, before, settings);
     return settings;
-  });
+  }, { root: key.startsWith("repos.") });
 }

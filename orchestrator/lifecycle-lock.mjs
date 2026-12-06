@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const scope = new AsyncLocalStorage();
 const flock = `use Fcntl qw(:flock);
@@ -15,19 +15,35 @@ export class LifecycleBusy extends Error {
   constructor() { super("working-copy lifecycle is busy; retry shortly"); }
 }
 
-// The kernel releases this lock only after TP and any in-flight backend child close it.
-export function lifecycleStdio() {
-  const fd = scope.getStore()?.fd;
-  return fd === undefined ? undefined : ["pipe", "pipe", "pipe", fd];
+// Locks held in this async context, innermost first.
+function* holding() {
+  for (let held = scope.getStore(); held; held = held.parent) if (held.fd !== undefined) yield held;
 }
+
+// Whether this async context already holds the lock file `file` under `root`.
+export const holds = (root, file) => [...holding()].some(({ path }) => path === join(realpathSync(root), file));
+
+// The kernel releases these locks only after TP and any in-flight backend child close them.
+export function lifecycleStdio() {
+  const fds = [...holding()].map(({ fd }) => fd);
+  return fds.length ? ["pipe", "pipe", "pipe", ...fds] : undefined;
+}
+
+// Ordered locks: the data-root lock comes before a project's lock, and one project's lock
+// never nests another's. Acquiring out of order is refused, so two TP processes cannot deadlock.
+const RANKS = { ".working-copy.lock": 0, ".project.lock": 1 };
 
 // `wait` (ms) retries a busy lock, for short commits that a concurrent caller releases soon.
 export function withLifecycleLock(project, fn, file = ".working-copy.lock", { wait = 0 } = {}) {
   const path = join(realpathSync(project.root), file);
-  if (scope.getStore()?.path === path && scope.getStore().fd !== undefined) return fn();
+  if ([...holding()].some((held) => held.path === path)) return fn();
+  const rank = RANKS[file];
+  if (rank !== undefined && [...holding()].some((held) => RANKS[basename(held.path)] >= rank)) {
+    throw new Error(`lock order violation: ${path} must be taken before any project lock`);
+  }
   const { O_CREAT, O_RDWR, O_NOFOLLOW, O_NONBLOCK } = constants;
   const fd = openSync(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0o600);
-  const held = { path, fd };
+  const held = { path, fd, parent: scope.getStore() };
   const close = () => { held.fd = undefined; closeSync(fd); };
   try {
     const st = fstatSync(fd);
