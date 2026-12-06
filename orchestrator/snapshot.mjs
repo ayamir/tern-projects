@@ -2,6 +2,7 @@
 // optional observer; without one it is reported as unknown.
 import { readText } from "./lib.mjs";
 import * as runs from "./runs.mjs";
+import * as interactions from "./interactions.mjs";
 import { prefix } from "./project.mjs";
 import * as records from "./thread-records.mjs";
 import * as inbox from "./inbox.mjs";
@@ -31,7 +32,11 @@ export function board(project, { seen = false, observe = records.unobserved } = 
   };
   return {
     snapshotVersion: SNAPSHOT_VERSION, slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
-    coordinator: { ...observe(record?.launch), profile: record ? record.profile ?? "codex" : settings.coordinator_profile },
+    coordinator: {
+      ...observe(record?.launch), profile: record ? record.profile ?? "codex" : settings.coordinator_profile,
+      // Requests of an independent coordinator launch waiting for a person.
+      ...(runs.owns(record?.launch) && { interactions: interactions.list(runs.runPath(project, record.launch.id)).filter(({ state }) => state === "pending") }),
+    },
     threads: threads.map((thread) => records.row(project, thread, observe)),
     activity: activity.list(project, threads),
     paths, tasks: tasks.compact(readText(paths.tasks)).trim(),

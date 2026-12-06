@@ -191,9 +191,10 @@ export function focus(project, launch) {
   return state.block;
 }
 
-export function interrupt(project, launch) {
+export function interrupt(project, launch, turn) {
   const state = live(project, launch, inspect(project));
   if (!state.turn || !["working", "blocked"].includes(state.state)) throw new Error(`there is no active turn (${state.state})`);
+  if (turn !== undefined && turn !== state.turn) throw new Error(`turn ${turn} is not the active turn ${state.turn}`);
   interruptTurn(panePath(project, launch.id), state.turn);
 }
 

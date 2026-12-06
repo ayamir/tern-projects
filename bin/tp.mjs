@@ -20,6 +20,7 @@ import * as dashboard from "../orchestrator/dashboard.mjs";
 import * as frontends from "../orchestrator/frontends.mjs";
 import * as activity from "../orchestrator/activity.mjs";
 import * as migrate from "../orchestrator/migrate.mjs";
+import * as interactions from "../orchestrator/interactions.mjs";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.mjs";
 
 const text = { type: "string" }, flag = { type: "boolean" };
@@ -29,7 +30,7 @@ const options = {
   github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
-  frontend: text, cursor: text,
+  frontend: text, cursor: text, option: text, turn: text,
 };
 const help = `TP (Tern Project)
 
@@ -55,6 +56,7 @@ tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--frontend ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
+tp thread stop <slug> <id> [--turn TURN]
 tp thread attach <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
 tp thread events <slug> <id> [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
@@ -63,6 +65,7 @@ tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-fi
 tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run]
 tp thread prompt <slug> <id> --text TEXT [--request-id ID] [--json]
+tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--json]
 tp thread next <slug> <id> [--add TEXT | --line N]
 tp library organize <slug>
 tp report --thread <slug>/<id> --percent N --activity TEXT
@@ -87,7 +90,10 @@ Use --root PATH to select a TP root. migrate preview only reads the root;
 apply moves legacy projects to schemaVersion 2 and rollback restores a
 migration's snapshot while no newer data exists. Use --task-file - or --text-file -
 to pass multiline text on standard input. Thread prompt and next --line steer
-active turns and start a turn in idle panes. Approvals appear in the Tern block.
+active turns and start a turn in idle panes. Approvals appear in the Tern block;
+any connection lists pending approvals and questions with thread attach and
+answers them with interaction answer. thread stop interrupts only the active
+turn (or only --turn); the launch keeps its session for the next prompt.
 With the cli frontend each Worker and coordinator runs in its own local process
 that keeps running after the command exits; open and thread start --frontend
 default to the root's defaults.frontend (cli for new roots).`;
@@ -122,6 +128,9 @@ const requireOne = (value, name) => {
 };
 const contents = (file) => file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8");
 const message = (args) => args["text-file"] ? contents(args["text-file"]) : requireOne(args.text, "--text or --text-file");
+
+const interactionLine = ({ id, kind, title, message, options, schema }) => [`interaction ${id}`, kind, title ?? message,
+  options?.map(({ optionId, name }) => `${optionId} (${name})`).join(", ") ?? `fields: ${Object.keys(schema?.properties ?? {}).join(", ")}`].filter(Boolean).join(" · ");
 
 function showThread(thread, json) {
   if (json) nice(thread);
@@ -159,7 +168,9 @@ function threadCommand(project, action, id, args) {
       if (args.json) nice({ project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), thread: row, report, ...(events && { events }) });
       else {
         showThread(row, false);
-        console.log(`${selected.id} · launch ${row.launch?.id ?? "none"} · ${row.live.state}\n${report.trim()}`);
+        console.log(`${selected.id} · launch ${row.launch?.id ?? "none"} · ${row.live.state}`);
+        for (const interaction of row.interactions) console.log(interactionLine(interaction));
+        console.log(report.trim());
         if (events) showEvents(events);
       }
       break;
@@ -204,7 +215,7 @@ function threadCommand(project, action, id, args) {
       frontends.requireActive(project.root, "tern");
       console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;
     case "stop":
-      project.lock(() => launches.interrupt(project, threads.load(project, id).launch));
+      project.lock(() => launches.interrupt(project, threads.load(project, id).launch, args.turn));
       console.log(`${id} interrupt requested`);
       break;
     case "restart": showThread(threads.restart(project, id, args.fresh, args), args.json); break;
@@ -454,6 +465,13 @@ async function main() {
     const [slug, id, extra] = requireOne(args.thread, "--thread <slug>/<id>").split("/");
     if (extra !== undefined) throw new Error("--thread expects <slug>/<id>");
     threads.progress(openProject(slug), id, args.percent, args.activity);
+    return;
+  }
+  if (command === "interaction") {
+    if (rest[0] !== "answer" || rest.length !== 3) throw new Error("use tp interaction answer <slug> <interaction-id> --option ID | --text TEXT");
+    const result = threads.answer(openProject(rest[1]), rest[2], { option: args.option, text: args.text });
+    if (args.json) nice(result);
+    else console.log(`${result.id} · ${result.thread} · ${result.state} · ${interactions.describe(result.decision)}`);
     return;
   }
   if (command === "thread") return threadCommand(openProject(rest[1]), rest[0], rest[2], args);

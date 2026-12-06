@@ -207,6 +207,8 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 `tp thread events <slug> <id> [--cursor CURSOR] --json` 与 `tp thread attach … --cursor CURSOR` 按游标补读执行事件：游标为 `<launchId>:<seq>`，返回其后按序的事件和新游标。游标来自较早的启动（`reset.reason: "launch"`，先给出新的 `launchId`）或早于保留范围（`reset.reason: "stale"`；`events.jsonl` 超过 8 MiB 时只保留较新的一半）时，返回完整快照（线程状态与报告）、当前启动保留的全部事件和新游标；旧启动的迟到事件不会混入新启动。
 
+无前端附着时，Worker 的权限审批和结构化提问（ACP 表单 `elicitation/create`）保持待处理，记录在启动目录的 `interactions/` 下。任一连接用 `tp thread attach <slug> <id> [--json]` 看到原交互 ID、选项或所需字段，再用 `tp interaction answer <slug> <interaction-id> --option ID` 或 `--text TEXT`（单字段表单直接填值，多字段传 JSON 对象）作答。回答按请求给出的选项和表单字段校验，只把选中的选项或校验后的字段交给 Agent，不扩大 Worker 的宿主文件或终端访问。多个连接同时回答时只有第一个生效；重复相同决定返回原结果，相反决定、已取消、已过期或其他启动及其他项目的交互 ID 返回明确错误。`tp thread stop <slug> <id> [--turn TURN]` 只中断当前活动轮次（或仅中断指定轮次，不匹配时不做任何事并报错），并把该轮待决请求记为已取消；断开连接不会取消，下一条消息继续使用原会话。
+
 恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
 
 ### 迁移旧项目

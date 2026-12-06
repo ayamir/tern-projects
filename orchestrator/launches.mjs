@@ -53,5 +53,5 @@ export function defaultExecutor(root) {
   catch { return "tern"; }
 }
 
-export const interrupt = (project, launch) => runs.owns(launch) ? runs.interrupt(project, launch) : tern.interrupt(project, launch);
+export const interrupt = (project, launch, turn) => runs.owns(launch) ? runs.interrupt(project, launch, turn) : tern.interrupt(project, launch, turn);
 export const close = (project, launch, options) => runs.owns(launch) ? runs.close(project, launch) : tern.close(project, launch, options);

@@ -22,7 +22,7 @@ const orchestrator = "gemini-pro-orchestrator";
 if (antigravity) models.push([orchestrator, "Orchestrator"]);
 const customModel = process.env.ANTHROPIC_CUSTOM_MODEL_OPTION;
 if (profile === "claude" && customModel) models.push([customModel, customModel]);
-let sessionId, promptId, pending, detail, counter = 0, mode = initialMode, model = "fixture-model", effort = "default";
+let sessionId, promptId, pending, detail, capabilities, counter = 0, mode = initialMode, model = "fixture-model", effort = "default";
 
 const emit = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 const reply = (id, result) => emit({ id, result });
@@ -56,6 +56,17 @@ function askPermission() {
   ] } });
 }
 
+// A structured question (form elicitation), asked only of a client that declares form support.
+function askFormat() {
+  if (!capabilities?.elicitation?.form) return complete("refusal");
+  const id = `elicit-${++counter}`;
+  pending = { id, elicitation: true };
+  emit({ id, method: "elicitation/create", params: { sessionId, mode: "form", message: "Which format?", requestedSchema: {
+    type: "object", required: ["format"],
+    properties: { format: { type: "string", title: "Format", oneOf: [{ const: "json", title: "JSON" }, { const: "yaml", title: "YAML" }] } },
+  } } });
+}
+
 function report(allowed) {
   if (allowed) writeFileSync(join(detail, "library", "result.txt"), output);
   writeFileSync(join(detail, "report.md"), `## Report\n\n${allowed ? "Approved" : "Denied"} in fixture.\n\n## Next\n\n- Review the result\n\n## Remember\n\nKeep this lesson.\n`);
@@ -64,6 +75,7 @@ function report(allowed) {
 createInterface({ input: process.stdin }).on("line", (line) => {
   const { method, params, id, result } = JSON.parse(line);
   if (method === "initialize") {
+    capabilities = params.clientCapabilities;
     const _meta = antigravity ? { antigravity: { tier: true } }
       : process.env.TP_FIXTURE_NO_STEERING ? {} : { steering: { supported: true } };
     reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta });
@@ -140,6 +152,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       report(true);
       complete();
     } else if (brief?.[2] === "perform" || text === "wait for permission") askPermission();
+    else if (text === "ask structured") askFormat();
     else if (text !== "wait for interrupt" && text !== "hold for steering") {
       if (text === "ask a question") chunk("Which format?");
       if (text === "Summary") chunk("Question answered");
@@ -173,6 +186,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   } else if (method === "session/cancel" && promptId !== undefined) {
     if (pending) emit({ method: "$/cancel_request", params: { requestId: pending.id } });
     complete("cancelled");
+  } else if (!method && pending?.elicitation && id === pending.id) {
+    chunk(`Format ${result?.action === "accept" ? result.content.format : result?.action}`);
+    complete();
   } else if (!method && pending && id === pending.id) {
     const allowed = result?.outcome?.optionId === "allow";
     report(allowed);

@@ -11,6 +11,7 @@ import { withWorkerSandbox } from "../orchestrator/safehouse.mjs";
 import { headlessClient } from "../orchestrator/acp-client.mjs";
 import { acceptDelivery, beginDelivery, completeDelivery, deliveryRpc, endDelivery, nextPrompt } from "../orchestrator/prompt-queue.mjs";
 import { verifyLaunch } from "../orchestrator/working-copy.mjs";
+import * as interactions from "../orchestrator/interactions.mjs";
 
 const config = readJson(process.argv[2]);
 // Older thread launch records carry the brief but predate the sandbox field.
@@ -23,7 +24,6 @@ const runtime = join(location, "runtime.json");
 const shutdown = join(location, "shutdown.json");
 const interrupt = join(location, "interrupt.json");
 const sessionMethods = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
-const interactions = new Set(["session/request_permission", "elicitation/create"]);
 const steeringMethod = "_session/steering";
 const inputTimeout = 15_000;
 const writeFrame = (stream, frame) => stream.write(`${JSON.stringify(frame)}\n`);
@@ -93,6 +93,7 @@ async function relay(launch, claudeEnv) {
   const optionRequests = new Map();
   const setups = new Map();
   const prompts = new Map();
+  // Pending requests for a person, by the agent's JSON-RPC ID: { session, id (interaction ID), record }.
   const dialogs = new Map();
   const exited = Promise.withResolvers();
   let session = config.resume, ready = false, ending = false, ended = false, error = "";
@@ -146,6 +147,29 @@ async function relay(launch, claudeEnv) {
       delete delivery.attempt;
       if (outcome !== "promptRequired") deliveryError = message.error?.message ?? "ACP could not steer the active turn";
     }
+    status();
+  }
+
+  // Sends the decision in force (this one unless another came first) to the agent, once.
+  function settleDialog(rpc, decision) {
+    const dialog = dialogs.get(rpc);
+    dialogs.delete(rpc);
+    const final = interactions.decide(location, dialog.id, decision);
+    let result;
+    try { result = interactions.reply(dialog.record, interactions.check(dialog.record, final)); }
+    catch { result = interactions.reply(dialog.record, { outcome: "cancelled" }); }
+    if (!final.outcome) interactions.answered(location, dialog.id);
+    const frame = { jsonrpc: "2.0", id: rpc, result };
+    if (client) client.respond(frame);
+    else writeFrame(child.stdin, frame);
+    status();
+  }
+
+  // The agent no longer waits for this request; a later answer is refused.
+  function endDialog(rpc, outcome, reason) {
+    const dialog = dialogs.get(rpc);
+    dialogs.delete(rpc);
+    interactions.decide(location, dialog.id, { outcome, reason });
     status();
   }
 
@@ -223,8 +247,14 @@ async function relay(launch, claudeEnv) {
   function fromTern(message) {
     let accepted;
     if (!message.method) {
-      if (dialogs.delete(message.id)) status();
-      return;
+      const dialog = dialogs.get(message.id);
+      if (!dialog) return;
+      // A frontend answered natively; it competes with every other connection for the one decision.
+      let decision;
+      try { decision = interactions.check(dialog.record, interactions.fromReply(dialog.record, message)); }
+      catch { return false; }
+      settleDialog(message.id, decision);
+      return false;
     }
     if (message.method === "initialize") {
       initializeId = message.id;
@@ -307,10 +337,13 @@ async function relay(launch, claudeEnv) {
       return false;
     }
     if (message.method) {
-      if (interactions.has(message.method)) {
-        dialogs.set(message.id, message.params?.sessionId);
+      if (interactions.methods.has(message.method) && message.id !== undefined) {
+        const record = { launchId: config.id, turn: currentTurn(), method: message.method, params: message.params ?? {} };
+        dialogs.set(message.id, { session: message.params?.sessionId, id: interactions.open(location, record), record });
         status();
-      } else if (message.method === "$/cancel_request" && dialogs.delete(message.params?.requestId)) status();
+      } else if (message.method === "$/cancel_request" && dialogs.has(message.params?.requestId)) {
+        endDialog(message.params.requestId, "cancelled", "the agent withdrew it");
+      }
       return;
     }
     const optionRequest = optionRequests.get(message.id);
@@ -363,7 +396,7 @@ async function relay(launch, claudeEnv) {
       prompts.delete(message.id);
       if (![...prompts.values()].some((entry) => entry.turn === prompt.turn)) completeTurn(prompt.turn, message);
       if (![...prompts.values()].some((entry) => entry.session === prompt.session)) {
-        for (const [id, owner] of dialogs) if (owner === prompt.session) dialogs.delete(id);
+        for (const [id, { session: owner }] of dialogs) if (owner === prompt.session) endDialog(id, "expired", "its turn ended");
       }
       if (prompt.replaces === undefined && prompt.replyTo !== undefined) {
         message.id = prompt.replyTo;
@@ -394,12 +427,22 @@ async function relay(launch, claudeEnv) {
 
   function poll() {
     if (readJson(shutdown)) { stop(); return; }
+    // Answers another connection recorded for a pending request.
+    for (const [rpc, { id }] of dialogs) {
+      const decision = interactions.read(location, id)?.decision;
+      if (decision) settleDialog(rpc, decision);
+    }
     const request = readJson(interrupt);
     if (request) {
       rmSync(interrupt);
-      if (request.turn === prompts.values().next().value?.turn) {
-        if (client) client.cancel(session);
-        else send("keys", "Escape");
+      if (request.turn === currentTurn()) {
+        if (client) {
+          // ACP: after session/cancel the client answers the turn's pending requests as cancelled.
+          client.cancel(session);
+          for (const [rpc, dialog] of dialogs) {
+            if (dialog.session === session) settleDialog(rpc, { outcome: "cancelled", reason: "its turn was interrupted" });
+          }
+        } else send("keys", "Escape");
       }
     }
     if (delivery) {
@@ -438,7 +481,7 @@ async function relay(launch, claudeEnv) {
     if (delivery && !crashed) {
       endDelivery(location, delivery.file, delivery.steerId === undefined ? "failed" : "uncertain", error || "the runner stopped");
     }
-    dialogs.clear();
+    for (const id of dialogs.keys()) endDialog(id, "expired", "the runner stopped");
     prompts.clear();
     status();
     exited.resolve();

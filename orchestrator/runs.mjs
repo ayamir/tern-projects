@@ -119,9 +119,11 @@ export function events(project, launch) {
   return { first: list[0]?.seq ?? 1, events: list };
 }
 
-export function interrupt(project, launch) {
+// Interrupts the active turn, or only `turn` when given; the runner ignores a turn that already ended.
+export function interrupt(project, launch, turn) {
   const state = live(project, launch);
   if (!state.turn || !["working", "blocked"].includes(state.state)) throw new Error(`there is no active turn (${state.state})`);
+  if (turn !== undefined && turn !== state.turn) throw new Error(`turn ${turn} is not the active turn ${state.turn}`);
   interruptTurn(runPath(project, launch.id), state.turn);
 }
 

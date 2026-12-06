@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
@@ -11,6 +11,7 @@ import * as tern from "./tern.mjs";
 import * as launches from "./launches.mjs";
 import * as runs from "./runs.mjs";
 import * as queue from "./prompt-queue.mjs";
+import * as interactions from "./interactions.mjs";
 import * as snapshot from "./snapshot.mjs";
 import * as worktree from "./working-copy.mjs";
 import * as records from "./thread-records.mjs";
@@ -27,7 +28,11 @@ export { GROUPS, homeReportPath, isDeferred, isOpen, list, load, nextLines } fro
 const scratchPath = (project, id) => project.agentPath("scratch", "threads", id);
 export const row = (project, thread, view) => records.row(project, thread, (launch) => launches.live(project, launch, view));
 // A row for a caller that has not inspected Tern; Tern is only consulted for a Tern launch.
-export const observedRow = (project, thread) => records.row(project, thread, launches.observer(project).live);
+// It lists the requests of the current launch still waiting for a person.
+export const observedRow = (project, thread) => ({
+  ...records.row(project, thread, launches.observer(project).live),
+  interactions: thread.launch && isOpen(thread) ? interactions.list(launches.location(project, thread.launch)).filter(({ state }) => state === "pending") : [],
+});
 
 // The Worker's current report while the thread is open, otherwise the archived copy.
 export function reportText(project, thread) {
@@ -448,6 +453,37 @@ export function deliveries(project, thread, key) {
   if (!location) return key === undefined ? [] : null;
   const read = (write) => key === undefined ? queue.deliveries(location, { write }) : queue.delivery(location, key, undefined, { write });
   return project.writable ? project.lock(() => read(true)) : read(false);
+}
+
+// Answers a pending request of one of this project's current launches (a thread's or the
+// coordinator's). The first decision wins; repeating it returns that result, and an answer to a
+// cancelled, expired or other launch's request is refused.
+export function answer(project, id, flags) {
+  if (!interactions.idPattern.test(id ?? "")) throw new Error("expected an interaction ID");
+  project.assertWritable();
+  const owners = [...list(project).filter(isOpen).map(({ id: thread, launch }) => ({ thread, launch })),
+    { thread: "coordinator", launch: project.coordinator()?.launch }].filter(({ launch }) => launch);
+  const owner = owners.find(({ launch }) => interactions.read(launches.location(project, launch), id));
+  if (!owner) {
+    const earlier = ["runs", "panes"].some((kind) => {
+      const dir = project.path(".state", kind);
+      return existsSync(dir) && readdirSync(dir).some((launch) => interactions.read(join(dir, launch), id));
+    });
+    throw new Error(earlier ? `interaction ${id} belongs to an earlier launch and can no longer be answered` : `no interaction ${id} in project ${project.slug}`);
+  }
+  const location = launches.location(project, owner.launch);
+  let record = interactions.read(location, id);
+  const decision = interactions.check(record, interactions.fromFlags(record, flags));
+  if (record.state === "pending") {
+    const { state } = launches.observer(project).live(owner.launch);
+    if (state !== "blocked") throw new Error(`interaction ${id} expired: its launch is ${state}`);
+    interactions.decide(location, id, decision);
+    record = interactions.read(location, id);
+  }
+  const { outcome, reason } = record.decision;
+  if (outcome) throw new Error(`interaction ${id} was ${outcome}${reason ? ` (${reason})` : ""}; it can no longer be answered`);
+  if (!interactions.same(record.decision, decision)) throw new Error(`interaction ${id} was already answered with ${interactions.describe(record.decision)}`);
+  return { ...record, thread: owner.thread };
 }
 
 export const events = (project, thread, cursor) => snapshot.events(project, thread.launch, cursor,
