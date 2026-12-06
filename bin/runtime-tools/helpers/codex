@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+# Codex refuses to install internal helpers under its own TMPDIR. Its private
+# CODEX_HOME and temporary directory are siblings within the launch runtime.
+codex_tmp="${TP_TEST_RUNTIME_DIR:?}/codex-tmp"
+mkdir -p "$codex_tmp"
+exec /usr/bin/env TMPDIR="$codex_tmp" CODEX_HOME="${TP_TEST_CODEX_HOME:?}" "${TP_TEST_CODEX_BIN:?}" "$@"

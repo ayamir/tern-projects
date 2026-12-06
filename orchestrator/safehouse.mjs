@@ -60,7 +60,19 @@ export function sandboxWorker(config, projectDir, env, services, runtime) {
   const runtimePaths = ["bin", "orchestrator", "skill", "node_modules", "mise.toml", "package.json"].map(part => join(REPO, part));
   if (config.testRuntime) {
     if (!runtime) throw new Error("missing test runtime");
-    launcherEnv.PATH = join(REPO, "bin/runtime-tools") + ":" + launcherEnv.PATH;
+    launcherEnv.PATH = [join(REPO, "bin/runtime-tools"), runtime.tools, launcherEnv.PATH].filter(Boolean).join(":");
+    launcherEnv.TMPDIR = launcherEnv.TP_TEST_RUNTIME_DIR = runtime.dir;
+    pass.push("TMPDIR", "TP_TEST_RUNTIME_DIR");
+    if (runtime.codexBin) {
+      launcherEnv.TP_TEST_CODEX_BIN = runtime.codexBin;
+      launcherEnv.TP_TEST_CODEX_HOME = runtime.codexHome;
+      pass.push("TP_TEST_CODEX_BIN", "TP_TEST_CODEX_HOME");
+      // The native Codex adapter still needs its own login and session state.
+      if (config.profile !== "codex") {
+        launcherEnv.CODEX_HOME = runtime.codexHome;
+        pass.push("CODEX_HOME");
+      }
+    }
   }
   const readonly = [...runtimePaths, projectDir, dirname(process.execPath), config.adapter.command, config.program].filter(Boolean);
   if (config.ideTest) {

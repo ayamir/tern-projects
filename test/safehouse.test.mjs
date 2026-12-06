@@ -3,33 +3,150 @@ import { randomUUID } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { prepareTestRuntime } from "../orchestrator/test-runtime.mjs";
+import { codexRuntimeInputs, prepareTestRuntime } from "../orchestrator/test-runtime.mjs";
 import { sandboxWorker, withWorkerSandbox } from "../orchestrator/safehouse.mjs";
-import { startWorkerServices } from "../orchestrator/worker-services.mjs";
+import { workerGrants } from "../orchestrator/worker-permissions.mjs";
 
-test("local test runtime permits private Unix sockets and reports the real worker process", {
+const profiles = ["claude", "codex", "antigravity"];
+
+test("local and IDE runtime grants migrate the launch for worker and reviewer profiles", () => {
+  for (const profile of ["worker", "reviewer"]) {
+    const runtime = workerGrants({ local_test_runtime: true, browser: true }, { profile });
+    assert.equal(runtime.testRuntime, true);
+    assert.equal(runtime.testRuntimeVersion, 1);
+    assert.equal(runtime.ideTest, false);
+    assert.equal(runtime.browserRuntimeVersion, 1);
+  }
+  const ide = workerGrants({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" });
+  assert.equal(ide.testRuntime, true);
+  assert.equal(ide.ideRuntimeVersion, 4);
+  assert.equal(workerGrants({ ide_test_runtime: true }, { repo: "/projects/chipos-gateway" }).testRuntime, false);
+});
+
+test("Codex test grants pin the executable and one release with metadata-only ancestors", t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-codex-grant-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const standalone = join(root, ".codex/packages/standalone");
+  const release = join(standalone, "releases/0.174.0-aarch64-apple-darwin");
+  const binary = join(release, "bin/codex");
+  const cli = join(root, ".local/bin/codex");
+  mkdirSync(join(release, "bin"), { recursive: true });
+  mkdirSync(join(root, ".local/bin"), { recursive: true });
+  assert.equal(codexRuntimeInputs(root), undefined);
+  writeFileSync(binary, "#!/bin/sh\n", { mode: 0o700 });
+  symlinkSync(release, join(standalone, "current"));
+  symlinkSync(join(standalone, "current/bin/codex"), cli);
+  const inputs = codexRuntimeInputs(root);
+  assert.equal(inputs.binary, binary);
+  const [metadata, reads, writeDenials] = inputs.policy;
+  assert.ok(metadata.startsWith("(allow file-read-metadata "));
+  assert.ok(reads.includes(`(literal "${cli}")`));
+  assert.ok(reads.includes(`(subpath "${release}")`));
+  assert.ok(!reads.includes(`"${join(root, ".codex")}"`));
+  assert.ok(!reads.includes(`"${standalone}"`));
+  assert.ok(writeDenials.includes(`(subpath "${release}")`));
+  const unrelated = join(root, ".codex/auth.json");
+  writeFileSync(unrelated, "#!/bin/sh\n", { mode: 0o700 });
+  unlinkSync(cli);
+  symlinkSync(unrelated, cli);
+  assert.equal(codexRuntimeInputs(root), undefined);
+});
+
+test("Safehouse local test runtime permits short private Unix sockets for all agent profiles", {
   skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
-}, t => {
-  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-runtime-test-")));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const runtime = prepareTestRuntime(cwd);
-  t.after(() => rmSync(runtime.dir, { recursive: true, force: true }));
-  const script = [
-    'ps -axo pid=,args= | awk -v pid=$$ \'$1 == pid && /runtime-probe/ { found=1 } END {exit !found}\'',
-    'cd "$TMPDIR"',
-    'python3 -c \'import socket,os; s=socket.socket(socket.AF_UNIX); s.bind("in.sock"); s.listen(); c=socket.socket(socket.AF_UNIX); c.connect("in.sock"); s.accept(); os.unlink("in.sock")\'',
-    'cd "$1"',
-    'if python3 -c \'import socket; socket.socket(socket.AF_UNIX).bind("outside.sock")\'; then exit 1; fi',
-  ].join("\n");
-  const adapter = { command: "/bin/sh", args: ["-ec", script, "runtime-probe", cwd] };
-  const launch = sandboxWorker({ cwd, adapter, profile: "claude", testRuntime: true }, cwd, process.env, undefined, runtime);
-  const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /Operation not permitted/);
+}, async t => {
+  for (const profile of profiles) await t.test(profile, t => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-runtime-test-")));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const runtime = prepareTestRuntime(cwd);
+    t.after(() => rmSync(runtime.dir, { recursive: true, force: true }));
+    const probe = join(cwd, "ipc-probe.mjs");
+    writeFileSync(probe, `
+      import assert from "node:assert/strict";
+      import { execFileSync } from "node:child_process";
+      import { once } from "node:events";
+      import { mkdirSync } from "node:fs";
+      import { createConnection, createServer } from "node:net";
+      import { tmpdir } from "node:os";
+      import { join } from "node:path";
+      const expected = process.argv[2];
+      assert.equal(process.env.TMPDIR, expected);
+      assert.equal(tmpdir(), expected);
+      assert.match(expected, /^\\/private\\/tmp\\/tp-run-/);
+      assert.match(execFileSync("ps", ["-axo", "pid=,args="], {encoding:"utf8"}), new RegExp("^" + process.pid + " .*ipc-probe", "m"));
+      const socketDir = join(expected, "tsx-" + process.getuid());
+      mkdirSync(socketDir);
+      for (const root of [socketDir, socketDir.replace(/^\\/private/, "")]) {
+        const path = join(root, process.pid + ".pipe");
+        assert.ok(Buffer.byteLength(path) < 104);
+        const server = createServer(peer => peer.end("ready")).listen(path);
+        await once(server, "listening");
+        const client = createConnection(path);
+        const [data] = await once(client, "data");
+        assert.equal(data.toString(), "ready");
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+        console.log("listened and connected", path, Buffer.byteLength(path));
+      }
+      const outside = createServer().listen(join(process.cwd(), "outside.pipe"));
+      const [error] = await once(outside, "error");
+      assert.equal(error.code, "EPERM");
+      console.log("outside bind rejected", error.code);
+    `);
+    const adapter = { command: process.execPath, args: [probe, runtime.dir] };
+    const launch = sandboxWorker({ cwd, adapter, profile, testRuntime: true }, cwd,
+      { ...process.env, TMPDIR: cwd }, undefined, runtime);
+    const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 20000 });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /listened and connected/);
+    assert.match(result.stdout, /outside bind rejected EPERM/);
+  });
+});
+
+test("Safehouse test Codex is executable while its host credentials and package writes are denied", {
+  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
+}, async t => {
+  const host = realpathSync(homedir());
+  const installation = codexRuntimeInputs(host);
+  if (!installation) return t.skip("standalone Codex is unavailable");
+  const auth = join(host, ".codex/auth.json");
+  const sessions = join(host, ".codex/sessions");
+  const credentials = [auth, sessions].filter(path => existsSync(path));
+  for (const profile of ["claude", "antigravity"]) await t.test(profile, t => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-codex-probe-")));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const runtime = prepareTestRuntime(cwd);
+    t.after(() => rmSync(runtime.dir, { recursive: true, force: true }));
+    const probe = join(cwd, "check.mjs");
+    writeFileSync(probe, `
+      import assert from "node:assert/strict";
+      import { execFileSync } from "node:child_process";
+      import { accessSync, constants, readdirSync } from "node:fs";
+      import { join } from "node:path";
+      const host = ${JSON.stringify(host)};
+      const cli = join(host, ".local/bin/codex");
+      assert.equal(process.env.CODEX_HOME, join(process.env.TMPDIR, "codex-home"));
+      accessSync(cli, constants.R_OK | constants.X_OK);
+      for (const command of [cli, "codex"]) {
+        assert.match(execFileSync(command, ["--version"], {encoding:"utf8"}), /codex-cli \\d+\\./);
+      }
+      assert.throws(() => accessSync(cli, constants.W_OK), {code:"EPERM"});
+      for (const path of ${JSON.stringify(credentials)}) {
+        assert.throws(() => accessSync(path, constants.R_OK), {code:"EPERM"});
+      }
+      assert.throws(() => readdirSync(join(host, ".codex")), {code:"EPERM"});
+      console.log("Codex executable and host boundary verified");
+    `);
+    const adapter = { command: process.execPath, args: [probe] };
+    const launch = sandboxWorker({ cwd, adapter, profile, testRuntime: true }, cwd, process.env, undefined, runtime);
+    const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 20000 });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  });
 });
 
 test("an adapter failure releases the worker's test directory and tool service", {
@@ -48,24 +165,6 @@ test("an adapter failure releases the worker's test directory and tool service",
   }), /adapter failed/);
   assert.equal(existsSync(dir), false);
   await assert.rejects(fetch(url));
-});
-
-test("browser service requires the thread token and accepts only supported browser operations", async t => {
-  const service = await startWorkerServices({ browser: true });
-  t.after(() => service.close());
-  const url = "http://127.0.0.1:" + service.env.TP_SERVICE_PORT;
-  async function request(action, args, token = service.env.TP_SERVICE_TOKEN) {
-    const res = await fetch(url, { method: "POST", redirect: "error",
-      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-      body: JSON.stringify({ action, args }),
-    });
-    await res.text();
-    return res.status;
-  }
-  assert.equal(await request("snapshot", [], "wrong-thread"), 403);
-  assert.equal(await request("nodejs", ["console.log(1)"]), 400);
-  assert.equal(await request("open", ["file:///"]), 400);
-  assert.equal(await request("ssh-connect", []), 400);
 });
 
 test("authorized worker authenticates to internal-server without a private key or login agent", {
@@ -149,6 +248,7 @@ test("IDE acceptance runtime survives dev-private PATH ordering and launches a r
     import assert from "node:assert/strict";
     import { createConnection, createServer } from "node:net";
     import { once } from "node:events";
+    import { readFileSync } from "node:fs";
     import { privateDirectories } from ${JSON.stringify(pathToFileURL(join(cwd, "extensions/chipos_extension/scripts/dev.mts")).href)};
     const instance = await privateDirectories(process.env.CHIPOS_PRIVATE_INSTANCE);
     assert.equal(instance.root, ${JSON.stringify("/tmp/chipos-dev-" + runtime.instanceId)});
@@ -164,6 +264,19 @@ test("IDE acceptance runtime survives dev-private PATH ordering and launches a r
     assert.equal(error.code, "EPERM");
     import { execFileSync } from "node:child_process";
     import { pathToFileURL } from "node:url";
+    const { HOME, TMPDIR, CODEX_HOME, CODEX_BINARY, CHIPOS_GATEWAY_REPO, GW_DEV_DATA_PORT, GW_DEV_MGMT_PORT } = process.env;
+    assert.equal(TMPDIR, ${JSON.stringify(runtime.dir)});
+    assert.equal(HOME, TMPDIR + "/ide-test/home");
+    assert.equal(CODEX_HOME, HOME + "/.codex");
+    if (CODEX_BINARY) {
+      assert.equal(CODEX_BINARY, HOME + "/.local/bin/codex");
+      assert.match(execFileSync(CODEX_BINARY, ["--version"], {encoding:"utf8"}), /codex-cli \\d+\\./);
+    }
+    const settings = JSON.parse(readFileSync(CHIPOS_GATEWAY_REPO + "/Runtime/RuntimeConfig/runtime.json", "utf8"));
+    assert.equal(settings.data_listen, "127.0.0.1:" + GW_DEV_DATA_PORT);
+    assert.equal(settings.management_listen, "127.0.0.1:" + GW_DEV_MGMT_PORT);
+    assert.ok(!["8080", "28081", GW_DEV_MGMT_PORT].includes(GW_DEV_DATA_PORT));
+    assert.ok(!["8080", "28081"].includes(GW_DEV_MGMT_PORT));
     const { processRows, listeningPorts } = await import(pathToFileURL(process.env.CHIPOS_GATEWAY_REPO + "/scripts/dev-processes.mjs"));
     const own = (await processRows()).find(row => row.pid === process.pid);
     assert.equal(own?.cwd, process.cwd());

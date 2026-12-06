@@ -2,13 +2,17 @@ import { basename } from "node:path";
 
 export function workerGrants(settings, thread) {
   const ideTest = settings.ide_test_runtime === true && basename(thread.repo || "") === "ide-dsh";
+  const testRuntime = settings.local_test_runtime === true || ideTest;
+  const browser = settings.browser === true || thread.browser === true;
   return {
     lark: settings.lark === true || thread.lark === true,
-    browser: settings.browser === true || thread.browser === true,
+    browser,
     internalSsh: settings.internal_server_ssh === true,
-    testRuntime: settings.local_test_runtime === true || ideTest,
+    testRuntime,
     ideTest,
-    ...(ideTest ? { ideRuntimeVersion: 3 } : {}),
+    ...(browser ? { browserRuntimeVersion: 1 } : {}),
+    ...(testRuntime ? { testRuntimeVersion: 1 } : {}),
+    ...(ideTest ? { ideRuntimeVersion: 4 } : {}),
   };
 }
 
@@ -24,8 +28,8 @@ export function grantInstructions(thread, grants) {
   return [
     ...(thread.docker ? ["- Docker uses chipos-linux-x64. Send files via the build context or docker cp. Host directories are not mounted."] : []),
     ...(grants.lark ? ["- Lark CLI has access to the configured identity. Use lark-cli docs with --as user for the assigned documents."] : []),
-    ...(grants.browser ? ["- Use ego-browser skill for the TP worker command syntax. Use ego-browser screenshot FILE to save a PNG in your workspace."] : []),
-    ...(grants.testRuntime ? ["- Create isolated test services, Gateway roots and Unix sockets under the launch-specific $TMPDIR. Use ps from PATH for the Gateway writer check."] : []),
-    ...(grants.ideTest ? ["- Run IDE build and acceptance commands through tp-ide-test, e.g. tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE. It prepares a private HOME (including extensions), Gateway checkout, process tools, pinned Node/Corepack and native build caches."] : []),
+    ...(grants.browser ? ["- Run ego-browser skill for browser commands. Use ego-browser viewport WIDTH HEIGHT [DPR], ego-browser select CSS_SELECTOR VALUE and ego-browser screenshot FILE. Wait for an app selector before capturing a local service."] : []),
+    ...(grants.testRuntime ? ["- Keep the launch-specific short $TMPDIR for tsx and other Unix sockets. Create Gateway test roots under it and use ps from PATH for the writer check. If the host standalone Codex CLI is installed, codex --version is available through PATH with a read-only release and private Codex state."] : []),
+    ...(grants.ideTest ? ["- Run IDE build, startup and teardown through tp-ide-test in the same launch, e.g. tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE. It supplies a private HOME and Codex state, pinned Node/Corepack, build caches and a Gateway checkout with two private loopback ports. To choose ports, set GW_DEV_DATA_PORT and GW_DEV_MGMT_PORT on the first tp-ide-test invocation."] : []),
   ];
 }

@@ -1,35 +1,45 @@
 #!/usr/bin/env node
 import { writeFile } from "node:fs/promises";
+import { request } from "node:http";
+import { buffer } from "node:stream/consumers";
 
 const [action, ...args] = process.argv.slice(2);
 if (!action || ["skill", "help", "--help"].includes(action)) {
   console.log(`Ego Lite commands for this TP thread (one TaskSpace and page):
   ego-browser open URL
-  ego-browser viewport WIDTH HEIGHT
+  ego-browser viewport WIDTH HEIGHT [DPR]
   ego-browser snapshot
   ego-browser click SELECTOR
   ego-browser fill SELECTOR TEXT
+  ego-browser select CSS_SELECTOR VALUE
   ego-browser press SELECTOR KEY
   ego-browser wait SELECTOR
   ego-browser screenshot FILE.png
   ego-browser finish
-Use an HTTP(S) URL. Use selectors from the snapshot. Finish the space after successful browser work.
+Use an HTTP(S) URL. For localhost apps, wait for an app selector before taking screenshots.
+DPR defaults to 1 and accepts decimals from 0.5 to 4. Select uses a CSS selector for a native <select> and the option's value.
+Finish the space after successful browser work.
 [ego-browser:skill] end of guide (TP sandbox)`);
 } else {
   try {
     const file = action === "screenshot" ? args.shift() : undefined;
     if (action === "screenshot" && !file) throw new Error("screenshot requires an output file");
-    const response = await fetch("http://127.0.0.1:" + process.env.TP_SERVICE_PORT, {
-      method: "POST", redirect: "error",
-      headers: { authorization: "Bearer " + process.env.TP_SERVICE_TOKEN, "content-type": "application/json" },
-      body: JSON.stringify({ action, args }),
+    const port = process.env.TP_SERVICE_PORT;
+    const token = process.env.TP_SERVICE_TOKEN;
+    if (!port || !token) throw new Error("TP browser service is unavailable");
+    // Keep the launch token on loopback even when Node enables environment proxies.
+    const response = await new Promise((resolve, reject) => {
+      const bridge = request({
+        hostname: "127.0.0.1", port, method: "POST", agent: false,
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+      }, resolve);
+      bridge.once("error", reject);
+      bridge.end(JSON.stringify({ action, args }));
     });
-    if (!response.ok) throw new Error((await response.text()) || "browser access denied");
-    if (file) await writeFile(file, Buffer.from(await response.arrayBuffer()));
-    else {
-      const text = await response.text();
-      if (text) console.log(text);
-    }
+    const result = await buffer(response);
+    if (response.statusCode < 200 || response.statusCode >= 300) throw new Error(result.toString() || "browser access denied");
+    if (file) await writeFile(file, result);
+    else if (result.length) console.log(result.toString());
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

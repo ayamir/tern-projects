@@ -1,13 +1,53 @@
 #!/usr/bin/python3
 """Run IDE acceptance commands with a launch-local Gateway and build caches."""
+from contextlib import ExitStack
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import socket
 import subprocess
 import sys
 import tempfile
+
+GATEWAY_PORTS = {"GW_DEV_DATA_PORT": "data_listen", "GW_DEV_MGMT_PORT": "management_listen"}
+SHARED_PORTS = {8080, 28081}
+LOOPBACK = "127.0.0.1"
+
+
+def private_port(name, value):
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 65535:
+        sys.exit(f"{name} must be a decimal port from 1 to 65535")
+    port = int(value)
+    if port in SHARED_PORTS:
+        sys.exit(f"{name} cannot use a shared Gateway port ({port})")
+    return port
+
+
+def prepare_gateway_settings(config, env):
+    settings = {"admin_username": "admin", "admin_password": secrets.token_hex(32),
+                "disable_content_logging": True}
+    # Hold both loopback ports while choosing the pair. Gateway checks that they
+    # are still available when it starts.
+    with ExitStack() as listeners:
+        for name in sorted(GATEWAY_PORTS, key=lambda name: not env.get(name)):
+            requested = private_port(name, env[name]) if env.get(name) else 0
+            while True:
+                listener = listeners.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                try:
+                    listener.bind((LOOPBACK, requested))
+                except OSError as error:
+                    sys.exit(f"cannot allocate {name} on {LOOPBACK}:{requested} ({error.strerror})")
+                port = listener.getsockname()[1]
+                if port not in SHARED_PORTS:
+                    break
+            settings[GATEWAY_PORTS[name]] = f"{LOOPBACK}:{port}"
+        config.parent.mkdir(parents=True, mode=0o700)
+        with os.fdopen(os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            json.dump(settings, stream)
+
 
 if not os.environ.get("TP_GATEWAY_COMMIT") or len(sys.argv) < 2:
     sys.exit("usage: enable ide_test_runtime, then run tp-ide-test COMMAND [ARG ...]")
@@ -15,8 +55,10 @@ if not os.environ.get("TP_GATEWAY_COMMIT") or len(sys.argv) < 2:
 env = os.environ.copy()
 if not (Path(env["TP_IDE_NODE"]) / "bin/corepack").is_file():
     sys.exit("install the IDE's pinned Node and Corepack before starting native IDE tests")
-tmp = Path(env["TMPDIR"])
+tmp = Path(env.get("TP_TEST_RUNTIME_DIR") or env["TMPDIR"])
 fixture = tmp / "ide-test"
+gateway = Path("chipos-gateway")
+gateway_config = gateway / "Runtime/RuntimeConfig/runtime.json"
 src_home = Path(env["TP_IDE_HOST_HOME"])
 pin = json.loads((Path(env["TP_IDE_ROOT"]) / "package.json").read_text())["packageManager"]
 if not re.fullmatch(r"pnpm@\d+\.\d+\.\d+", pin):
@@ -30,11 +72,13 @@ with (tmp / "ide-test.lock").open("a") as lock:
         with tempfile.TemporaryDirectory(dir=tmp) as staging:
             root = Path(staging) / "fixture"
             root.mkdir()
-            gateway = root / "chipos-gateway"
-            subprocess.run(["git", "init", "-q", gateway], check=True)
-            (gateway / ".git/objects/info/alternates").write_text(env["TP_GATEWAY_OBJECTS"] + "\n")
-            subprocess.run(["git", "-C", gateway, "-c", "core.hooksPath=/dev/null", "checkout",
+            checkout = root / gateway
+            subprocess.run(["git", "init", "-q", checkout], check=True)
+            (checkout / ".git/objects/info/alternates").write_text(env["TP_GATEWAY_OBJECTS"] + "\n")
+            subprocess.run(["git", "-C", checkout, "-c", "core.hooksPath=/dev/null", "checkout",
                             "--detach", "-q", env["TP_GATEWAY_COMMIT"]], check=True)
+            # Gateway reads runtime.json. GW_DEV_* are the IDE's matching URLs.
+            prepare_gateway_settings(root / gateway_config, env)
             for source, dest in [(src_home / ".cache/node" / pnpm_cache, root / pnpm_cache),
                                  (src_home / "Library/Caches/node-gyp", root / "node-gyp"),
                                  (src_home / "Library/Caches/electron", root / "electron")]:
@@ -43,6 +87,19 @@ with (tmp / "ide-test.lock").open("a") as lock:
                     subprocess.run(["/bin/cp", "-cR", source, dest], check=True)
             root.rename(fixture)
 
+    settings = json.loads((fixture / gateway_config).read_text())
+    for name, setting in GATEWAY_PORTS.items():
+        address = settings[setting]
+        if not address.startswith(LOOPBACK + ":"):
+            sys.exit(f"isolated Gateway {setting} must use {LOOPBACK}")
+        port = address.split(":", 1)[1]
+        private_port(name, port)
+        if env.get(name) and env[name] != port:
+            sys.exit(f"{name} is already assigned to {port} for this launch")
+        env[name] = port
+    if len({env[name] for name in GATEWAY_PORTS}) != len(GATEWAY_PORTS):
+        sys.exit("isolated Gateway ports must be distinct")
+
     # dev-private.sh prepends system directories, then selects Node from HOME.
     # Keep its process tools alongside that pinned Node even after PATH is rebuilt.
     home = fixture / "home"
@@ -50,18 +107,33 @@ with (tmp / "ide-test.lock").open("a") as lock:
     version = (Path(env["TP_IDE_ROOT"]) / ".nvmrc").read_text().strip()
     tools = home / ".local/share/mise/installs/node" / version / "bin"
     tools.mkdir(parents=True, exist_ok=True)
-    for name, target in {
+    tool_targets = {
         **{name: node / "bin" / name for name in ("node", "npm", "npx", "corepack")},
         "pnpm": node / "lib/node_modules/corepack/dist/pnpm.js",
         "ps": Path(__file__).resolve().with_name("ps"),
         "lsof": Path("/usr/sbin/lsof"),
-    }.items():
+    }
+    codex = env.get("TP_TEST_CODEX_BIN")
+    if codex:
+        local_bin = home / ".local/bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        local_codex = local_bin / "codex"
+        if not local_codex.is_symlink():
+            local_codex.symlink_to(Path(__file__).resolve().with_name("helpers") / "codex")
+        tool_targets["codex"] = local_codex
+        env.setdefault("CODEX_BINARY", str(local_codex))
+        env.setdefault("NATIVE_CODEX_BINARY", str(local_codex))
+    for name, target in tool_targets.items():
         link = tools / name
         if not link.is_symlink():
             link.symlink_to(target)
 
-env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), ELECTRON_DISABLE_SANDBOX="1",
-           CHIPOS_GATEWAY_REPO=str(fixture / "chipos-gateway"), COREPACK_HOME=str(fixture / "corepack"),
+codex_home = home / ".codex"
+codex_home.mkdir(mode=0o700, exist_ok=True)
+env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), CODEX_HOME=str(codex_home),
+           ELECTRON_DISABLE_SANDBOX="1", TMPDIR=str(tmp), TP_TEST_RUNTIME_DIR=str(tmp),
+           TP_TEST_CODEX_HOME=str(codex_home),
+           CHIPOS_GATEWAY_REPO=str(fixture / gateway), COREPACK_HOME=str(fixture / "corepack"),
            npm_config_devdir=str(fixture / "node-gyp"), electron_config_cache=str(fixture / "electron"),
            TMUX_TMPDIR=str(tmp), PATH=str(tools) + ":" + env["PATH"])
 if env.get("TP_IDE_INSTANCE"):

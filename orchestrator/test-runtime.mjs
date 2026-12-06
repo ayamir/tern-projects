@@ -1,10 +1,52 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { git } from "./lib.mjs";
+import {
+  accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  rmdirSync, statSync, writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { git, REPO } from "./lib.mjs";
+
+export function codexRuntimeInputs(home) {
+  const cli = join(home, ".local/bin/codex");
+  let binary;
+  try {
+    binary = realpathSync(cli);
+    if (!statSync(binary).isFile()) return;
+    accessSync(binary, constants.X_OK);
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes(error.code)) return;
+    throw error;
+  }
+  const standalone = join(home, ".codex/packages/standalone");
+  const release = dirname(dirname(binary));
+  if (binary !== cli && (binary !== join(release, "bin/codex") ||
+      ![standalone, join(standalone, "releases")].includes(dirname(release)) ||
+      !/^v?\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(basename(release)))) return;
+
+  const literal = path => `(literal ${JSON.stringify(path)})`;
+  const paths = [literal(cli), literal(binary)];
+  const ancestors = new Set();
+  for (const file of [cli, binary]) {
+    for (let dir = dirname(file); dir !== home; dir = dirname(dir)) ancestors.add(literal(dir));
+  }
+  if (binary !== cli) {
+    paths.push(`(subpath ${JSON.stringify(release)})`);
+    ancestors.add(literal(join(standalone, "current")));
+  }
+  return { binary, policy: [
+    // Dynamic directory grants also allow listing every ancestor.
+    `(allow file-read-metadata ${[...ancestors].join(" ")})`,
+    `(allow file-read* ${paths.join(" ")})`,
+    `(deny file-write* ${paths.join(" ")})`,
+  ] };
+}
 
 export function prepareTestRuntime(location, ideRoot) {
+  const codex = codexRuntimeInputs(realpathSync(homedir()));
   const dir = mkdtempSync("/private/tmp/tp-run-");
+  const tools = codex && join(REPO, "bin/runtime-tools/helpers");
+  const codexHome = codex && join(dir, "codex-home");
   const policy = join(location, "test-runtime.sb");
   const socketPath = `(path-regex #"^(/private)?${dir.slice("/private".length)}/")`;
   // ChipOS uses /tmp on Darwin regardless of TMPDIR. Its explicit instance
@@ -14,13 +56,16 @@ export function prepareTestRuntime(location, ideRoot) {
   const mainSocket = `(path-regex #"^(/private)?${instanceRoot}/user/[0-9.]+-main[.]sock$")`;
   let ownsInstance = false;
   function close() {
-    for (const path of [dir, ownsInstance && instanceRoot].filter(Boolean)) {
+    for (const path of [codexHome, codex && join(dir, "codex-tmp"), dir, ownsInstance && instanceRoot].filter(Boolean)) {
       try { rmdirSync(path); } catch (error) {
         if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error;
       }
     }
   }
   try {
+    if (codex) {
+      mkdirSync(codexHome, { mode: 0o700 });
+    }
     if (instanceRoot) {
       mkdirSync(instanceRoot, { mode: 0o700 });
       ownsInstance = true;
@@ -28,6 +73,7 @@ export function prepareTestRuntime(location, ideRoot) {
     writeFileSync(policy, [
       `(allow network-bind network-inbound (local unix-socket ${socketPath}))`,
       `(allow network-outbound (remote unix-socket ${socketPath}))`,
+      ...(codex?.policy ?? []),
       ...(ideRoot ? [
         `(allow network-bind network-inbound (local unix-socket ${mainSocket}))`,
         `(allow network-outbound (remote unix-socket ${mainSocket}))`,
@@ -39,7 +85,7 @@ export function prepareTestRuntime(location, ideRoot) {
     close();
     throw error;
   }
-  return { dir, policy, instanceId, close };
+  return { dir, policy, instanceId, tools, codexBin: codex?.binary, codexHome, close };
 }
 
 export function ideRuntimeInputs(config, home, instanceId) {
