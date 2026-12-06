@@ -49,7 +49,9 @@ export function ensure(project, launch, timeout = 10_000) {
   const location = runPath(project, launch.id);
   const config = join(location, "launch.json");
   const started = join(location, "started");
-  if (existsSync(config) && !existsSync(started) && released(location)) {
+  // close() marked an intent that never started: it must not come up later.
+  const closed = () => existsSync(join(location, "shutdown.json"));
+  if (existsSync(config) && !existsSync(started) && !closed() && released(location)) {
     const log = openSync(join(location, "runner.log"), "a", 0o600);
     try {
       // The runner belongs to no caller: drop the caller's fault hook and Tern pane identity.
@@ -60,7 +62,7 @@ export function ensure(project, launch, timeout = 10_000) {
       spawn(process.execPath, [runner, config, `tp-launch-${launch.id}`], { cwd, env, detached: true, stdio: ["ignore", log, log] }).unref();
     } finally { closeSync(log); }
   }
-  for (const deadline = Date.now() + timeout; existsSync(config) && !readText(started) && Date.now() < deadline;) pause(50);
+  for (const deadline = Date.now() + timeout; existsSync(config) && !readText(started) && !closed() && Date.now() < deadline;) pause(50);
   return live(project, launch);
 }
 
@@ -95,7 +97,7 @@ export function live(project, launch) {
   const pid = Number(readText(join(location, "started"))) || undefined;
   let running;
   try { running = !released(location); }
-  catch (error) { return { ...state, state: "uncertain", reason: `runner liveness could not be checked: ${error.message}` }; }
+  catch (error) { return { ...state, state: "uncertain", ended: false, reason: `runner liveness could not be checked: ${error.message}` }; }
   if (running) {
     const queued = promptFiles(join(location, "queue")).length;
     const current = state.ended ? (state.state === "error" ? "error" : "exited")
@@ -103,8 +105,9 @@ export function live(project, launch) {
     return { ...state, pid, queued, state: current };
   }
   if (state.ended) return { ...state, pid, ended: true, state: state.state === "error" ? "error" : "exited" };
-  // Intent recorded but no runner has started: ensure() may still start this same launch.
-  if (!pid) return { state: "starting", pending: true };
+  // Intent recorded but no runner has started: ensure() may still start this same launch,
+  // unless close() ended it first. A runner that starts anyway sees shutdown.json and exits.
+  if (!pid) return existsSync(join(location, "shutdown.json")) ? { state: "exited", ended: true } : { state: "starting", pending: true };
   if (!launch.confirmed) return { ...state, pid, state: "uncertain", reason: "the runner exited before its launch was confirmed" };
   return { ...state, pid, ended: true, state: "gone" };
 }
