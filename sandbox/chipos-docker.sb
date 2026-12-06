@@ -1,5 +1,0 @@
-;; Grant access to the single forwarded Docker API socket.
-(allow file-read* (home-literal "/.colima/chipos-linux-x64/docker.sock"))
-(allow network-outbound
-  (remote unix-socket
-    (path-literal (string-append HOME_DIR "/.colima/chipos-linux-x64/docker.sock"))))
