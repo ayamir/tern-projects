@@ -106,9 +106,13 @@ export class Project {
     const result = withLifecycleLock({ root: state }, () => legacyWriters(this.root) ? JOIN_ROOT : records(), ".project.lock", wait);
     return result === JOIN_ROOT ? this.lock(fn, { root: true }) : result;
   }
-  assertWritable() {
+  get writable() {
     const version = this.state().schemaVersion;
-    if (Number.isSafeInteger(version) && version > SCHEMA_VERSION) {
+    return !(Number.isSafeInteger(version) && version > SCHEMA_VERSION);
+  }
+  assertWritable() {
+    if (!this.writable) {
+      const version = this.state().schemaVersion;
       throw new Error(`${this.slug} uses project schemaVersion ${version}; this TP writes schemaVersion ${SCHEMA_VERSION}. Files were left unchanged; upgrade TP to modify this project.`);
     }
   }

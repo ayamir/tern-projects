@@ -435,16 +435,19 @@ export function prompt(project, id, text, key = randomUUID(), { view, steer = fa
     if (!task.split("\n").includes(marker)) {
       writeAtomic(taskFile, `${task.trimEnd()}${task.includes("\n## Follow-ups\n") ? "" : "\n\n## Follow-ups"}\n\n${marker}\n\n${text.trim()}\n`, true);
     }
-    launches.queue(project, thread.launch, text, key, observer.view, { steer });
+    launches.queue(project, thread.launch, text, key, observer.viewFor(thread.launch), { steer });
     return queue.delivery(location, key);
   });
 }
 
 // Delivery records of the thread's current launch (carried across normal restarts), or one by request ID.
+// A writable project records the settlement of crashed claims under the lock; a newer-format
+// project only gets it projected in memory, so this query never changes its files.
 export function deliveries(project, thread, key) {
   const location = thread.launch && launches.location(project, thread.launch);
-  if (key === undefined) return location ? queue.deliveries(location) : [];
-  return (location && queue.delivery(location, key)) ?? null;
+  if (!location) return key === undefined ? [] : null;
+  const read = (write) => key === undefined ? queue.deliveries(location, { write }) : queue.delivery(location, key, undefined, { write });
+  return project.writable ? project.lock(() => read(true)) : read(false);
 }
 
 export const events = (project, thread, cursor) => snapshot.events(project, thread.launch, cursor,
