@@ -19,8 +19,9 @@ export function open(project, fresh = false, requested) {
   settle(project, opened.record.launch);
   const record = project.coordinator();
   // An independent launch is observed until its session opened, as recover() does.
-  const status = runs.owns(record.launch) ? runs.ready(project, record.launch, `${prefix(project.root)} open ${project.slug} --fresh`)
-    : launches.observer(project).live(record.launch);
+  const status = runs.owns(record.launch) ? runs.ready(project, record.launch, {
+    fresh: `${prefix(project.root)} open ${project.slug} --fresh`, check: `${prefix(project.root)} board ${project.slug}`,
+  }) : launches.observer(project).live(record.launch);
   return { record, status };
 }
 
@@ -44,10 +45,12 @@ function openIntent(project, fresh, requested) {
   if (active.includes(status.state) && !migrate && resume) return { record, status };
   if (status.state === "uncertain") throw new Error(`coordinator launch is unconfirmed${status.reason ? ` (${status.reason})` : ""}; check it before retrying`);
   if (status.state === "unknown") throw new Error(`coordinator launch cannot be observed${observer.error ? ` (${observer.error})` : ""}; check it before retrying`);
-  if (resume && status.ended && !status.session) {
+  // Whatever profile open would pick now, only --fresh may replace a launch that left no session.
+  if (!fresh && record?.launch && status.ended && !status.session) {
     throw new Error(`launch ${record.launch.id} has no saved session to resume; run ${prefix(project.root)} open ${project.slug} --fresh to open a new one`);
   }
-  if (!fresh && requested === undefined && active.includes(status.state) && status.state !== "idle") {
+  // A running turn is never cut short: --fresh or another profile waits for it to finish.
+  if (active.includes(status.state) && status.state !== "idle") {
     throw new Error(`wait for the ${previousProfile} coordinator to finish its current turn before opening ${profile}`);
   }
   const agentSettings = profileSettings(profiles, profile, resume ? record?.agent_settings : undefined);
@@ -56,7 +59,11 @@ function openIntent(project, fresh, requested) {
   agentAdapter(agent, program, options.mode);
   const cwd = realpathSync(project.dir);
   if (cwd !== project.dir || !lstatSync(project.dir).isDirectory()) throw new Error("project directory changed");
-  if (record) launches.close(project, record.launch);
+  // An idle launch is ended only if its runner still finds itself idle.
+  if (record) {
+    try { launches.close(project, record.launch, { ifIdle: status.state === "idle" }); }
+    catch (error) { throw error.busy ? new Error(`${error.message}. Wait for its turn to finish, then retry`) : error; }
+  }
   const command = prefix(project.root);
   const save = (next) => project.setCoordinator({ launch: next, profile, agent_settings: agentSettings });
   const launchOptions = {
@@ -122,9 +129,11 @@ export async function recover(project) {
     }
     try {
       const fresh = result.id === "coordinator" ? `${command} open ${project.slug} --fresh` : `${command} thread restart ${project.slug} ${result.id} --fresh`;
-      Object.assign(result, { state: runs.ready(project, result.launch, fresh).state });
+      Object.assign(result, { state: runs.ready(project, result.launch, { fresh, check: `${command} recover ${project.slug}` }).state });
     } catch (error) {
-      Object.assign(result, { state: "error", outcome: "error", error: error.message });
+      // Still opening: unconfirmed, left running; ended: failed.
+      Object.assign(result, error.pending ? { state: "starting", outcome: "needs_reconcile", reason: error.message }
+        : { state: "error", outcome: "error", error: error.message });
     }
   }
   let pending = results.filter(({ launch }) => launch && !runs.owns(launch));

@@ -5,6 +5,7 @@
 //                          handing it to ACP; "uncertain" or "failed" once that runner is gone
 //   sent/    "accepted"    the client accepted it; `completed` is added when its turn ends.
 // A claim whose runner exited is settled from the launch transcript and is never sent again.
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { readEvents } from "./acp-client.mjs";
@@ -165,6 +166,23 @@ export function nextPrompt(location, { steerOnly = false } = {}) {
     .sort((first, second) => Number(second.file === bootstrapFile) - Number(first.file === bootstrapFile)
       || first.at - second.at || first.file.localeCompare(second.file))[0];
 }
+
+// Asks the launch's runner to end. With `ifIdle` it ends only while nothing is queued, claimed or
+// running: otherwise it withdraws the request and records why, and it never claims a prompt
+// between checking and accepting. Returns a check giving that reason once the runner refused.
+export function requestShutdown(location, ifIdle = false) {
+  const id = randomUUID();
+  writeJson(join(location, "shutdown.json"), { at: now(), ...(ifIdle && { ifIdle, id }) }, true);
+  return () => {
+    const refused = readJson(join(location, "shutdown-refused.json"));
+    return refused?.id === id ? refused.reason : undefined;
+  };
+}
+
+// An idle-only request nobody answered in time: withdrawn, so it cannot end a later turn.
+export const withdrawShutdown = (location) => rmSync(join(location, "shutdown.json"), { force: true });
+
+export const busyError = (id, reason) => Object.assign(new Error(`launch ${id} is busy: ${reason}; it keeps running`), { busy: true });
 
 export function interruptTurn(location, turn) {
   writeJson(join(location, "interrupt.json"), { turn, at: now() });

@@ -64,10 +64,10 @@ export const interrupt = (project, launch, turn) => runs.owns(launch) ? runs.int
 
 // Ends the launch, then closes the Tern view that showed it while Tern is enabled. With
 // attachments the view's tab splits and PiPs close too, and a view that stays open is an error;
-// otherwise closing the view is best effort.
+// otherwise closing the view is best effort. With ifIdle a busy launch keeps running and throws.
 export function close(project, launch, options = {}) {
   if (!runs.owns(launch)) return tern.close(project, launch, options);
-  runs.close(project, launch);
+  runs.close(project, launch, options);
   if (!tern.viewRecords(project, launch).length || !frontends.active(project.root, "tern")) return;
   try { tern.detach(project, launch, options); }
   catch (error) { if (options.withAttachments) throw error; }

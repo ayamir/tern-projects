@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { agentNames, executable } from "./config.mjs";
 import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
 import { released, withLifecycleLock } from "./lifecycle-lock.mjs";
-import { delivering, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
+import { busyError, delivering, interruptTurn, promptFiles, queuePrompt, requestShutdown, withdrawShutdown } from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { assertCurrent, runPath } from "./runs.mjs";
 import * as frontends from "./frontends.mjs";
@@ -99,16 +99,18 @@ export function live(project, launch, view) {
   if (!view) return { state: "unknown" };
   const pane = matching(view, launch.id);
   const location = panePath(project, launch.id);
+  // Read in the reverse order a prompt advances, as runs.live() does.
+  const queued = promptFiles(join(location, "queue")).length;
+  const claimed = delivering(location);
   const state = readJson(join(location, "runtime.json"), {});
   if (!pane && !state.ended && !launch.confirmed) return { ...state, state: "uncertain" };
   if (!pane || pane.exited != null) {
     const ended = Boolean(state.ended || released(location));
     return { ...state, ended, state: state.state === "error" ? "error" : ended ? "exited" : "gone", block: pane?.pane };
   }
-  const queued = promptFiles(join(location, "queue")).length;
   return {
     ...state, queued, block: pane.pane,
-    state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && (queued || delivering(location)) ? "working" : state.state ?? "starting",
+    state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && (queued || claimed) ? "working" : state.state ?? "starting",
   };
 }
 
@@ -282,20 +284,24 @@ function closeAttachments(project, launch, owner, layout, view, endpoint) {
   return view;
 }
 
-export function close(project, launch, { withAttachments = false } = {}) {
+// `ifIdle` ends an ACP launch only if its runner finds nothing queued, claimed or running (runs.close()).
+export function close(project, launch, { withAttachments = false, ifIdle = false } = {}) {
   if (!launch) return;
   const before = inspect(project);
   const state = live(project, launch, before);
   if (state.state === "uncertain") throw new Error("cannot close an unconfirmed launch");
   const location = panePath(project, launch.id);
   if (state.block && !state.ended && ["starting", "working", "blocked", "idle"].includes(state.state)) {
-    writeJson(join(location, "shutdown.json"), { at: now() }, true);
+    const refused = requestShutdown(location, ifIdle && launch.ui === "acp");
     const delay = new Int32Array(new SharedArrayBuffer(4));
     for (let attempt = 0; attempt < 50; attempt++) {
+      if (refused()) throw busyError(launch.id, refused());
       if (readJson(join(location, "runtime.json"))?.ended) break;
       if (launch.ui === "acp" && released(location)) break;
       Atomics.wait(delay, 0, 0, 50);
     }
+    if (refused()) throw busyError(launch.id, refused());
+    if (ifIdle && !readJson(join(location, "runtime.json"))?.ended && !(launch.ui === "acp" && released(location))) withdrawShutdown(location);
   }
   const view = inspect(project);
   const final = live(project, launch, view);

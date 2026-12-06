@@ -9,7 +9,9 @@ import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-loc
 import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
 import { withWorkerSandbox } from "../orchestrator/safehouse.mjs";
 import { headlessClient } from "../orchestrator/acp-client.mjs";
-import { acceptDelivery, beginDelivery, completeDelivery, deliveryRpc, endDelivery, nextPrompt } from "../orchestrator/prompt-queue.mjs";
+import {
+  acceptDelivery, beginDelivery, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles,
+} from "../orchestrator/prompt-queue.mjs";
 import { verifyLaunch } from "../orchestrator/working-copy.mjs";
 import * as interactions from "../orchestrator/interactions.mjs";
 
@@ -518,8 +520,24 @@ async function relay(launch, claudeEnv) {
     client[delivery.attempt](session, delivery.text, deliveryRpc(delivery.file, delivery.attempt));
   }
 
+  // What keeps an idle-only shutdown from being accepted, or "" when idle.
+  function busy() {
+    if (!ready || setups.size) return "its session is opening";
+    if (dialogs.size) return "a request waits for an answer";
+    if (prompts.size) return "a turn is running";
+    if (delivery || delivering(location)) return "a prompt is claimed";
+    return promptFiles(join(location, "queue")).length ? "a prompt is queued" : "";
+  }
+
   function poll() {
-    if (readJson(shutdown)) { stop(); return; }
+    // Checked before anything is claimed below, so an accepted idle-only request ends an idle runner.
+    const request = readJson(shutdown);
+    if (request) {
+      const reason = request.ifIdle ? busy() : "";
+      if (!reason) { stop(); return; }
+      writeJson(join(location, "shutdown-refused.json"), { id: request.id, reason, at: now() }, true);
+      rmSync(shutdown, { force: true });
+    }
     // An accepted interrupt goes first, so no answer decided meanwhile reaches its turn.
     takeInterrupt();
     // Answers another connection recorded for a pending request.

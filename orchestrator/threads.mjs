@@ -280,9 +280,14 @@ export const restart = (project, id, fresh, grants) => launched(project, project
 // not be resumed (or an adapter that crashed) fails the restart with its reason.
 function launched(project, thread) {
   thread = settle(project, thread);
-  if (runs.owns(thread.launch)) runs.ready(project, thread.launch, `${prefix(project.root)} thread restart ${project.slug} ${thread.id} --fresh`);
+  if (runs.owns(thread.launch)) runs.ready(project, thread.launch, readyHints(project, thread.id));
   return thread;
 }
+
+const readyHints = (project, id) => ({
+  fresh: `${prefix(project.root)} thread restart ${project.slug} ${id} --fresh`,
+  check: `${prefix(project.root)} thread show ${project.slug} ${id}`,
+});
 
 // The locked part of a restart. An independent launch it records still needs settle().
 export function restartIntent(project, id, fresh, grants = {}) {
@@ -342,7 +347,15 @@ function reopenPane(project, thread, status, fresh, newRound = false) {
     safehouseExecutable();
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
-    if (status.block || runs.owns(thread.launch)) launches.close(project, thread.launch);
+    if (status.block || runs.owns(thread.launch)) {
+      // An idle launch is ended only if its runner still finds itself idle; --revoke ends a busy one.
+      try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" }); }
+      catch (error) {
+        if (!error.busy) throw error;
+        throw new Error(`${error.message}. Wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${thread.id}, `
+          + "then retry, or add --revoke to end the launch now");
+      }
+    }
     launching = true;
     return startPane(project, prepare(project, thread), {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
@@ -421,7 +434,10 @@ export async function recheck(project, id, ref, fresh) {
     return { thread: reopenPane(project, thread, status, fresh, true), resuming: !fresh && Boolean(status.session) };
   });
   attempt.thread = settle(project, attempt.thread);
-  if (!attempt.resuming) return attempt.thread;
+  if (!attempt.resuming) {
+    if (runs.owns(attempt.thread.launch)) runs.ready(project, attempt.thread.launch, readyHints(project, id));
+    return attempt.thread;
+  }
   const deadline = Date.now() + 15_000;
   const runtimePath = join(launches.location(project, attempt.thread.launch), "runtime.json");
   while (Date.now() < deadline) {
@@ -433,7 +449,12 @@ export async function recheck(project, id, ref, fresh) {
       });
       return next ? launched(project, next) : load(project, id);
     }
-    if (runtime?.ended || ["idle", "working", "blocked"].includes(runtime?.state)) break;
+    // Only an unknown session falls back to a new one; any other failure is reported, never replaced.
+    if (runtime?.ended) {
+      throw new Error(`launch ${attempt.thread.launch.id} could not resume session ${runtime.session}: ${runtime.error || "the runner exited"}. `
+        + `No other session was opened; check it, or run ${prefix(project.root)} thread recheck ${project.slug} ${id} --ref ${ref} --fresh to open a new session.`);
+    }
+    if (["idle", "working", "blocked"].includes(runtime?.state)) break;
     await sleep(100);
   }
   return attempt.thread;
