@@ -22,3 +22,6 @@
 
 ;; The browser reads attachment copies outside Safehouse, including after setFiles returns.
 (deny file-read* file-write* (home-prefix "/.tp-ego-upload-"))
+
+;; The host hdiutil bridge snapshots its inputs here before opening them.
+(deny file-read* file-write* (home-prefix "/.tp-hdiutil-"))

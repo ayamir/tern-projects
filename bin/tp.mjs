@@ -41,6 +41,7 @@ tp quota --json
 tp profile choose <slug> <name> [name ...]
 tp coordinator prompt <slug> --text TEXT
 tp set <slug> KEY VALUE [--json]
+tp set <slug> release_packaging true|false
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]

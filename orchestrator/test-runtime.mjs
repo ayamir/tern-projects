@@ -43,7 +43,7 @@ export function codexRuntimeInputs(home) {
   ] };
 }
 
-export function prepareTestRuntime(location, ideRoot) {
+export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const codex = codexRuntimeInputs(realpathSync(homedir()));
   const dir = mkdtempSync("/private/tmp/tp-run-");
   const tools = codex && join(REPO, "bin/runtime-tools/helpers");
@@ -81,6 +81,7 @@ export function prepareTestRuntime(location, ideRoot) {
         `(allow file-issue-extension (require-all (extension-class "com.apple.app-sandbox.read") (subpath ${JSON.stringify(join(ideRoot, ".build/electron/ChipOS.app"))})))`,
         String.raw`(allow mach-register mach-lookup (global-name-regex #"^com\.chipos\.code\.MachPortRendezvousServer\.[0-9]+$"))`,
       ] : []),
+      ...extraPolicy,
     ].join("\n"), { flag: "wx", mode: 0o600 });
   } catch (error) {
     close();
@@ -103,16 +104,32 @@ export function developerRuntimeInputs(selected, canonicalize = realpathSync) {
   return { readonly: [root], env: { DEVELOPER_DIR: selected } };
 }
 
-export function ideRuntimeInputs(config, home, instanceId, env = process.env) {
+export function selectedDeveloperRuntime(env) {
   const selected = env.DEVELOPER_DIR ?? execFileSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf8", timeout: 5000 }).trim();
-  const developer = developerRuntimeInputs(selected);
-  const version = readFileSync(join(config.cwd, ".nvmrc"), "utf8").trim();
+  return developerRuntimeInputs(selected);
+}
+
+export function pinnedNodeDirectory(repo, home) {
+  const version = readFileSync(join(repo, ".nvmrc"), "utf8").trim();
   if (!/^v?\d+\.\d+\.\d+$/.test(version)) throw new Error("expected an exact Node version in .nvmrc");
-  const nodeDir = join(home, ".local/share/mise/installs/node", version.replace(/^v/, ""));
+  return join(home, ".local/share/mise/installs/node", version.replace(/^v/, ""));
+}
+
+export function hostBuildCaches(home) {
+  return {
+    nodeGyp: join(home, "Library/Caches/node-gyp"),
+    electron: join(home, "Library/Caches/electron"),
+    pnpm: join(home, ".cache/node/corepack/v1/pnpm"),
+  };
+}
+
+export function ideRuntimeInputs(config, home, instanceId, env = process.env) {
+  const developer = selectedDeveloperRuntime(env);
+  const nodeDir = pinnedNodeDirectory(config.cwd, home);
   const objectDir = join(config.gatewayRepo, ".git/objects");
   if (realpathSync(objectDir) !== objectDir) throw new Error("expected the registered Gateway checkout's own Git object store");
   const commit = git(config.gatewayRepo, "rev-parse", "--verify", "HEAD^{commit}");
-  const inputs = [nodeDir, ...["Library/Caches/node-gyp", "Library/Caches/electron", ".cache/node/corepack/v1/pnpm"].map(path => join(home, path))];
+  const inputs = [nodeDir, ...Object.values(hostBuildCaches(home))];
   return {
     readonly: [...developer.readonly, objectDir, ...inputs.filter(path => existsSync(path) && realpathSync(path) === path)],
     env: { ...developer.env, TP_IDE_ROOT: config.cwd, TP_IDE_NODE: nodeDir, TP_IDE_HOST_HOME: home,

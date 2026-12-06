@@ -1,0 +1,122 @@
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { parse } from "yaml";
+import { executable } from "./config.mjs";
+import { sh } from "./lib.mjs";
+import { hostBuildCaches, pinnedNodeDirectory, selectedDeveloperRuntime } from "./test-runtime.mjs";
+
+const profile = "chipos-release-x64";
+const sharedFilesystems = ["virtiofs", "9p", "sshfs", "fuse.sshfs"];
+const cacheKeys = {
+  nodeGyp: "TP_RELEASE_NODE_GYP_CACHE",
+  electron: "TP_RELEASE_ELECTRON_CACHE",
+  pnpm: "TP_RELEASE_COREPACK_PNPM_CACHE",
+};
+
+const within = (path, root) => path === root || path.startsWith(root === sep ? sep : root + sep);
+export const pathsOverlap = (a, b) => within(a, b) || within(b, a);
+const subpath = path => `(subpath ${JSON.stringify(path)})`;
+
+export function protectedReleasePath(path, home) {
+  return within(home, path) || [".ssh", ".codex", ".config", ".colima"].some(directory =>
+    pathsOverlap(path, join(home, directory)));
+}
+
+export function validateReleaseColimaConfig(yaml, workspaceRoot, canonicalize = resolve) {
+  const invalid = `${profile} colima.yaml must mount only ${workspaceRoot}`;
+  let valid;
+  try {
+    const mounts = parse(yaml)?.mounts;
+    valid = Array.isArray(mounts) && mounts.length > 0 && mounts.every(mount =>
+      typeof mount?.location === "string" && isAbsolute(mount.location) && canonicalize(mount.location) === workspaceRoot
+    );
+  } catch (error) {
+    throw new Error(invalid, { cause: error });
+  }
+  if (!valid) throw new Error(invalid);
+}
+
+export function validateReleaseMounts(output, workspaceRoot) {
+  const invalid = `${profile} must be running with only ${workspaceRoot} shared from the host`;
+  let workspace = false;
+  let rosetta = false;
+  for (const row of output.trim().split(/\r?\n/)) {
+    const fields = row.trim().split(/\s+/);
+    if (fields.length !== 3 || !sharedFilesystems.includes(fields[1])) throw new Error(invalid);
+    const target = fields[0].replace(/\\x([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (!rosetta && target === "/mnt/lima-rosetta" && fields[2] === "vz-rosetta") rosetta = true;
+    else if (!workspace && target === workspaceRoot) workspace = true;
+    else throw new Error(invalid);
+  }
+  if (!workspace) throw new Error(invalid);
+}
+
+export function releaseDockerHost(home, workspaceRoot, findMounts = args =>
+  sh([executable("colima"), ...args], home, undefined, { timeout: 10000, env: { COLIMA_HOME: join(home, ".colima") } })) {
+  const directory = join(home, ".colima", profile);
+  const yaml = readFileSync(join(directory, "colima.yaml"), "utf8");
+  validateReleaseColimaConfig(yaml, workspaceRoot, realpathSync.native);
+  const mounts = findMounts(["ssh", "-p", profile, "--", "findmnt", "-rn", "-t", sharedFilesystems.join(","), "-o", "TARGET,FSTYPE,SOURCE"]);
+  if (!mounts.ok) throw new Error(`cannot grant Docker access: ${profile} live mount check failed`);
+  validateReleaseMounts(mounts.stdout, workspaceRoot);
+  return "unix://" + join(directory, "docker.sock");
+}
+
+function canonicalDirectory(path) {
+  return !/[\x00-\x1f\x7f:]/.test(path) && realpathSync.native(path) === path && lstatSync(path).isDirectory();
+}
+
+export function prepareReleasePackaging(config, home, env, dockerHost = releaseDockerHost) {
+  const { ide, cliTui, harness } = config.releaseRepos;
+  const repos = [ide, cliTui, harness];
+  if (repos.some(path => !canonicalDirectory(path) || protectedReleasePath(path, home))) {
+    throw new Error("unsafe release repository path");
+  }
+  const workspaceRoot = join(dirname(realpathSync(ide)), ".tp-release-work");
+  if (!canonicalDirectory(workspaceRoot) || protectedReleasePath(workspaceRoot, home) || repos.some(path => pathsOverlap(path, workspaceRoot))) {
+    throw new Error(`unsafe release workspace root: ${workspaceRoot}`);
+  }
+  const threadId = config.title;
+  if (!/^t-\d{4,}$/.test(threadId ?? "")) throw new Error("release_packaging requires a thread ID such as t-0001");
+
+  const developer = selectedDeveloperRuntime(env);
+  if (!lstatSync(join(ide, ".nvmrc")).isFile()) throw new Error("expected the registered ide-dsh checkout's own .nvmrc");
+  const nodeDir = pinnedNodeDirectory(ide, home);
+  const nodeBin = join(nodeDir, "bin");
+  const node = join(nodeBin, "node");
+  if (!canonicalDirectory(nodeDir) || !statSync(node).isFile() || realpathSync.native(node) !== node) {
+    throw new Error(`expected the pinned Node installation at ${nodeDir}`);
+  }
+  accessSync(node, constants.X_OK);
+  const caches = Object.entries(hostBuildCaches(home)).filter(([, path]) => {
+    try { return canonicalDirectory(path); }
+    catch (error) { if (error.code === "ENOENT") return false; throw error; }
+  });
+  const workDir = join(workspaceRoot, threadId);
+  const host = dockerHost(home, workspaceRoot);
+  mkdirSync(workDir, { recursive: true, mode: 0o700 });
+  if (!canonicalDirectory(workDir) || (lstatSync(workDir).mode & 0o077)) {
+    throw new Error(`expected a private release workspace at ${workDir}`);
+  }
+  const readonly = [...developer.readonly, nodeDir, ...repos, ...caches.map(([, path]) => path)];
+  return {
+    workDir, nodeBin, readonly,
+    policy: [
+      `(deny file-write* ${readonly.map(subpath).join(" ")})`,
+      `(deny file-write* (require-all ${subpath(workspaceRoot)} (require-not ${subpath(workDir)})))`,
+    ],
+    env: {
+      ...developer.env,
+      ...Object.fromEntries(caches.map(([name, path]) => [cacheKeys[name], path])),
+      TP_RELEASE_WORKSPACE: workDir,
+      TP_RELEASE_IDE_REPO: ide,
+      TP_RELEASE_CLI_TUI_REPO: cliTui,
+      TP_RELEASE_HARNESS_REPO: harness,
+      DOCKER_HOST: host,
+      DOCKER_CONFIG: join(config.brief ? dirname(config.brief) : config.cwd, ".docker"),
+      CHIPOS_DOCKER_CONTEXT: "default",
+      CHIPOS_REH_DOCKER_CONTEXT_LINUX_X64: "default",
+      CHIPOS_REH_CONTAINER_RUNTIME: "docker",
+    },
+  };
+}

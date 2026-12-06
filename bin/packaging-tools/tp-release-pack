@@ -1,0 +1,53 @@
+#!/usr/bin/python3
+"""Run a packaging command with private home and build caches."""
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def private_directory(path):
+    if path.resolve() != path:
+        sys.exit(f"release packaging directory must not be a symbolic link: {path}")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def seed(cache, destination, source):
+    if destination.resolve() != destination:
+        sys.exit(f"release packaging cache must not be a symbolic link: {destination}")
+    if not source or destination.exists():
+        return
+    private_directory(destination.parent)
+    with tempfile.TemporaryDirectory(dir=cache) as staging:
+        copy = Path(staging) / "cache"
+        # Clone where supported so tools can update their own cache entries
+        # without changing the host cache or sharing writable inodes.
+        subprocess.run(["/bin/cp", "-cR", source, copy], check=True)
+        copy.rename(destination)
+
+
+workspace = os.environ.get("TP_RELEASE_WORKSPACE")
+if not workspace or len(sys.argv) < 2:
+    sys.exit("usage: enable release_packaging, then run tp-release-pack COMMAND [ARG ...]")
+
+root = Path(workspace)
+if not root.is_absolute() or root.resolve() != root:
+    sys.exit("TP_RELEASE_WORKSPACE must be an absolute, canonical path")
+home = private_directory(root / ".home")
+cache = private_directory(root / ".cache")
+env = os.environ.copy()
+with (cache / ".seed.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    seed(cache, cache / "node-gyp", env.get("TP_RELEASE_NODE_GYP_CACHE"))
+    seed(cache, cache / "electron", env.get("TP_RELEASE_ELECTRON_CACHE"))
+    seed(cache, cache / "corepack/v1/pnpm", env.get("TP_RELEASE_COREPACK_PNPM_CACHE"))
+
+env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), XDG_CACHE_HOME=str(cache),
+           npm_config_cache=str(private_directory(cache / "npm")),
+           npm_config_devdir=str(private_directory(cache / "node-gyp")),
+           electron_config_cache=str(private_directory(cache / "electron")),
+           COREPACK_HOME=str(private_directory(cache / "corepack")))
+os.execvpe(sys.argv[1], sys.argv[1:], env)

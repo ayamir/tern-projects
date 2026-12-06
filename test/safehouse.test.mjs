@@ -3,10 +3,14 @@ import { randomUUID } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
+  symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { prepareReleasePackaging } from "../orchestrator/release-runtime.mjs";
 import { codexRuntimeInputs, prepareTestRuntime } from "../orchestrator/test-runtime.mjs";
 import { sandboxWorker, withWorkerSandbox } from "../orchestrator/safehouse.mjs";
 import { workerGrants } from "../orchestrator/worker-permissions.mjs";
@@ -205,6 +209,76 @@ test("only a Docker-enabled worker can reach the chipos-linux-x64 daemon", {
     assert.notEqual(other.status, 0);
     assert.match(other.stderr, /(?:operation not permitted|permission denied)/i);
   }
+});
+
+test("Safehouse release packaging creates and verifies DMGs within the thread's writable scope", {
+  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
+}, async t => {
+  // Keep the release fixtures out of the system temp roots that Safehouse
+  // grants by default. Docker itself is covered by the mount validator tests.
+  const root = realpathSync(mkdtempSync(join(homedir(), ".tp-release-boundary-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "global_script");
+  const location = join(root, "project/.state/panes/launch");
+  const fakeHome = join(root, "host");
+  const workspaceRoot = join(root, ".tp-release-work");
+  const otherThread = join(workspaceRoot, "t-0181");
+  const releaseRepos = {
+    ide: join(root, "ide-dsh"), cliTui: join(root, "ide-dsh-cli-tui"), harness: join(root, "harness-cordis-based"),
+  };
+  const version = process.versions.node;
+  const nodeBin = join(fakeHome, ".local/share/mise/installs/node", version, "bin");
+  for (const dir of [location, cwd, otherThread, nodeBin, ...Object.values(releaseRepos)]) mkdirSync(dir, { recursive: true });
+  copyFileSync(process.execPath, join(nodeBin, "node"), constants.COPYFILE_FICLONE);
+  writeFileSync(join(releaseRepos.ide, ".nvmrc"), version + "\n");
+  const probe = join(cwd, "release-probe.mjs");
+  writeFileSync(probe, `
+    import assert from "node:assert/strict";
+    import { execFileSync, spawnSync } from "node:child_process";
+    import { accessSync, constants, mkdirSync, statSync, writeFileSync, unlinkSync } from "node:fs";
+    import { join } from "node:path";
+    const { HOME, TMPDIR, TP_RELEASE_WORKSPACE, DEVELOPER_DIR } = process.env;
+    assert.equal(HOME, join(TP_RELEASE_WORKSPACE, ".home"));
+    assert.match(TMPDIR, /^\\/private\\/tmp\\/tp-run-/);
+    const src = join(TP_RELEASE_WORKSPACE, "payload");
+    const image = join(TMPDIR, "release fixture.dmg");
+    mkdirSync(src);
+    writeFileSync(join(src, "test.txt"), "hello from Safehouse");
+    const create = (source, target) => ["create", "-volname", "TestChipOS", "-srcfolder", source, "-fs", "HFS+", "-format", "UDZO", "-ov", target];
+    execFileSync("hdiutil", create(src, image));
+    assert.ok(statSync(image).size > 0);
+    execFileSync("hdiutil", ["verify", image]);
+    for (const args of [["attach", image], create("/etc", image), create(src, ${JSON.stringify(join(otherThread, "escape.dmg"))})]) {
+      const denied = spawnSync("hdiutil", args, {encoding: "utf8"});
+      assert.equal(denied.status, 1, denied.stderr);
+      assert.match(denied.stderr, /only create and verify are allowed|outside this thread/);
+    }
+    for (const path of [DEVELOPER_DIR, process.env.TP_RELEASE_IDE_REPO, process.env.TP_RELEASE_CLI_TUI_REPO, process.env.TP_RELEASE_HARNESS_REPO]) {
+      accessSync(path, constants.R_OK);
+    }
+    for (const path of [DEVELOPER_DIR, process.env.TP_RELEASE_IDE_REPO, process.env.TP_RELEASE_CLI_TUI_REPO,
+      process.env.TP_RELEASE_HARNESS_REPO, ${JSON.stringify(otherThread)}]) {
+      const marker = join(path, "tp-release-write-" + process.pid);
+      try {
+        assert.throws(() => writeFileSync(marker, "forbidden", {flag:"wx"}), {code:"EPERM"});
+      } finally {
+        try { unlinkSync(marker); } catch (error) { if (error.code !== "ENOENT" && error.code !== "EPERM") throw error; }
+      }
+    }
+    unlinkSync(image);
+    console.log("created and verified DMG; attach, outside paths and read-only writes denied");
+  `);
+  const config = {
+    cwd, title: "t-0180", profile: "claude", releasePackaging: true, releaseRepos,
+    adapter: { command: "/usr/bin/env", args: ["tp-release-pack", "node", probe] },
+  };
+  await withWorkerSandbox(config, location, process.env, async launch => {
+    const runtime = launch.env.TMPDIR;
+    t.after(() => rmSync(runtime, { recursive: true, force: true }));
+    const { stdout } = await promisify(execFile)(launch.command, launch.args, { cwd, env: launch.env, timeout: 90000 });
+    assert.match(stdout, /created and verified DMG; attach, outside paths and read-only writes denied/);
+  }, (cfg, _home, env) => prepareReleasePackaging(cfg, fakeHome, env,
+    () => "unix://" + join(fakeHome, ".colima/chipos-release-x64/docker.sock")));
 });
 
 test("Safehouse worker shell can write its workspace but cannot overwrite or unlink a home file", {

@@ -10,6 +10,7 @@ const DEFAULTS = {
   coordinator_profiles: [], thread_profiles: [], start_threads: "propose",
   max_parallel_threads: 10, auto_resolve_days: 7, nudge: true, mute: false, pr_checks: true,
   internal_server_ssh: false, lark: false, browser: false, local_test_runtime: false, ide_test_runtime: false,
+  release_packaging: false,
 };
 const dispatchModes = ["propose", "auto"];
 const profileLists = ["coordinator_profiles", "thread_profiles"];

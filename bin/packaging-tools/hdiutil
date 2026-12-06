@@ -1,0 +1,26 @@
+#!/usr/bin/env node
+import { request } from "node:http";
+import { buffer } from "node:stream/consumers";
+
+try {
+  const { TP_SERVICE_PORT: port, TP_SERVICE_TOKEN: token } = process.env;
+  if (!port || !token) throw new Error("TP release packaging service is unavailable");
+  const response = await new Promise((resolve, reject) => {
+    const bridge = request({
+      hostname: "127.0.0.1", port, method: "POST", agent: false,
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    }, resolve);
+    bridge.once("error", reject);
+    bridge.end(JSON.stringify({ action: "hdiutil", args: process.argv.slice(2), cwd: process.cwd() }));
+  });
+  const body = (await buffer(response)).toString();
+  if (response.statusCode !== 200) throw new Error(body || "hdiutil access denied");
+  const result = JSON.parse(body);
+  process.stdout.write(Buffer.from(result.stdout, "base64"));
+  process.stderr.write(Buffer.from(result.stderr, "base64"));
+  process.exitCode = result.code;
+  if (result.signal) process.kill(process.pid, result.signal);
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}

@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { executable } from "./config.mjs";
 import { REPO, sh } from "./lib.mjs";
+import { pathsOverlap, prepareReleasePackaging, protectedReleasePath } from "./release-runtime.mjs";
 import { prepareTestRuntime, ideRuntimeInputs } from "./test-runtime.mjs";
 import { startWorkerServices } from "./worker-services.mjs";
 
@@ -26,20 +27,27 @@ export function safehouseExecutable() {
   return executable("safehouse");
 }
 
-function workerWritableDirectories(config, home) {
-  const writable = [config.cwd, ...(config.additionalDirectories ?? [])];
+function workerWritableDirectories(config, home, releaseWorkDir) {
+  const writable = [config.cwd, ...(config.additionalDirectories ?? []), ...(releaseWorkDir ? [releaseWorkDir] : [])];
   for (const path of writable) {
     if (path !== realpathSync(path) || path.includes(":") || path === "/" || path === home || home.startsWith(path + sep)) {
       throw new Error(`unsafe Safehouse write grant: ${path}`);
+    }
+    if (releaseWorkDir && protectedReleasePath(realpathSync.native(path), home)) {
+      throw new Error(`unsafe release packaging write grant: ${path}`);
     }
   }
   return writable;
 }
 
-export function sandboxWorker(config, projectDir, env, services, runtime) {
+export function sandboxWorker(config, projectDir, env, services, runtime, release) {
   const command = safehouseExecutable();
-  const home = realpathSync(homedir());
-  const writable = workerWritableDirectories(config, home);
+  const home = realpathSync.native(homedir());
+  const releasePackaging = config.releasePackaging === true;
+  const testRuntime = config.testRuntime || releasePackaging;
+  const docker = config.docker === true && !releasePackaging;
+  if (releasePackaging && !release) throw new Error("missing release packaging runtime");
+  const writable = workerWritableDirectories(config, home, releasePackaging ? release.workDir : undefined);
   if (!["codex", "claude", "antigravity"].includes(config.profile)) throw new Error("unsupported sandbox agent");
   // Do not inherit machine-level policy grants or shell startup hooks.
   const launcherEnv = {};
@@ -51,19 +59,19 @@ export function sandboxWorker(config, projectDir, env, services, runtime) {
     || (config.profile === "claude" && /^(?:CLAUDE_CODE_|ANTHROPIC_)/.test(key))
     || (config.profile === "codex" && /^(?:CODEX_|MODEL_PROVIDER$)/.test(key)));
   for (const key of pass) launcherEnv[key] = env[key];
-  if (config.docker === true) {
+  if (docker) {
     launcherEnv.DOCKER_HOST = dockerHost(home);
     launcherEnv.DOCKER_CONFIG = join(config.brief ? dirname(config.brief) : config.cwd, ".docker");
     pass.push("DOCKER_HOST", "DOCKER_CONFIG");
   }
-  if (config.browser || config.internalSsh) {
+  if (config.browser || config.internalSsh || releasePackaging) {
     if (!services) throw new Error("Worker tool service is unavailable");
     launcherEnv.PATH = [config.browser && join(REPO, "bin/worker-tools"), config.internalSsh && join(REPO, "bin/ssh-tools"), launcherEnv.PATH].filter(Boolean).join(":");
     Object.assign(launcherEnv, services.env);
     pass.push(...Object.keys(services.env));
   }
   const runtimePaths = ["bin", "orchestrator", "skill", "node_modules", "mise.toml", "package.json"].map(part => join(REPO, part));
-  if (config.testRuntime) {
+  if (testRuntime) {
     if (!runtime) throw new Error("missing test runtime");
     launcherEnv.PATH = [join(REPO, "bin/runtime-tools"), runtime.tools, launcherEnv.PATH].filter(Boolean).join(":");
     launcherEnv.TMPDIR = launcherEnv.TP_TEST_RUNTIME_DIR = runtime.dir;
@@ -86,6 +94,20 @@ export function sandboxWorker(config, projectDir, env, services, runtime) {
     Object.assign(launcherEnv, inputs.env);
     pass.push(...Object.keys(inputs.env));
   }
+  if (releasePackaging) {
+    const writableRoots = [...writable, runtime.dir];
+    if (release.readonly.some(input => writableRoots.some(dir => pathsOverlap(dir, input)))) {
+      throw new Error("release packaging read-only inputs overlap a writable directory");
+    }
+    if (writable.slice(0, -1).some(dir => pathsOverlap(dir, dirname(release.workDir)))) {
+      throw new Error("release packaging workspace overlaps another writable directory");
+    }
+    readonly.push(...release.readonly);
+    Object.assign(launcherEnv, release.env);
+    delete launcherEnv.DOCKER_CONTEXT;
+    pass.push(...Object.keys(release.env));
+    launcherEnv.PATH = [join(REPO, "bin/packaging-tools"), release.nodeBin, launcherEnv.PATH].filter(Boolean).join(":");
+  }
   if (readonly.some(path => path.includes(":"))) throw new Error("Safehouse path grants cannot contain a colon");
   const args = [
     `--workdir=${config.cwd}`, "--trust-workdir-config=false", config.ideTest ? "--enable=keychain,electron" : "--enable=keychain",
@@ -94,27 +116,32 @@ export function sandboxWorker(config, projectDir, env, services, runtime) {
     `--append-profile=${join(REPO, "sandbox", config.profile + ".sb")}`,
     `--append-profile=${join(REPO, "sandbox", "worker.sb")}`,
     ...(config.lark === true ? [`--append-profile=${join(REPO, "sandbox", "lark.sb")}`] : []),
-    ...(config.testRuntime ? [`--append-profile=${runtime.policy}`] : []),
+    ...(testRuntime ? [`--append-profile=${runtime.policy}`] : []),
     ...(config.browser === true ? [`--append-profile=${join(REPO, "sandbox", "ego-skill.sb")}`] : []),
     ...(config.internalSsh === true ? [`--append-profile=${services.sshPolicy}`] : []),
-    ...(config.docker === true ? [`--append-profile=${join(REPO, "sandbox", "chipos-docker.sb")}`] : []),
+    ...(docker ? [`--append-profile=${join(REPO, "sandbox", "chipos-docker.sb")}`] : []),
+    ...(releasePackaging ? [`--append-profile=${join(REPO, "sandbox", "chipos-release-docker.sb")}`] : []),
     ...(pass.length ? [`--env-pass=${pass.join(",")}`] : []),
-    "--", ...(config.testRuntime ? ["/usr/bin/env", `TMPDIR=${runtime.dir}`] : []), config.adapter.command, ...config.adapter.args,
+    "--", ...(testRuntime ? ["/usr/bin/env", `TMPDIR=${runtime.dir}`] : []), config.adapter.command, ...config.adapter.args,
   ];
   return { command, args, env: launcherEnv };
 }
 
 // Keep per-launch host resources alive until the adapter exits.
-export async function withWorkerSandbox(config, location, env, run) {
+export async function withWorkerSandbox(config, location, env, run, prepareRelease = prepareReleasePackaging) {
   let services, runtime;
   try {
-    if (config.testRuntime) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined);
-    if (config.browser || config.internalSsh) {
-      const uploadRoots = config.browser ? workerWritableDirectories(config, realpathSync(homedir())) : [];
-      if (config.browser && runtime) uploadRoots.push(runtime.dir);
-      services = await startWorkerServices(config, { uploadRoots });
+    const home = realpathSync.native(homedir());
+    const release = config.releasePackaging === true ? prepareRelease(config, home, env) : undefined;
+    if (config.testRuntime || release) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined, release?.policy);
+    if (config.browser || config.internalSsh || release) {
+      const roots = config.browser || release ? workerWritableDirectories(config, home, release?.workDir) : [];
+      if (runtime && roots.length) roots.push(runtime.dir);
+      services = await startWorkerServices(config, {
+        uploadRoots: roots, hdiutilRoots: roots, hdiutilOptions: { developerDir: release?.env.DEVELOPER_DIR },
+      });
     }
-    const launch = sandboxWorker(config, resolve(location, "../../.."), env, services, runtime);
+    const launch = sandboxWorker(config, resolve(location, "../../.."), env, services, runtime, release);
     return await run(launch);
   } finally {
     try { await services?.close(); } finally { runtime?.close(); }

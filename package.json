@@ -8,7 +8,8 @@
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "0.113.0",
     "@agentclientprotocol/codex-acp": "2.12.1",
-    "@stencil-hq/tern": "0.2.0"
+    "@stencil-hq/tern": "0.2.0",
+    "yaml": "2.9.1"
   },
   "scripts": {
     "tp": "bin/tp",

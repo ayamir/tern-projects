@@ -3,15 +3,21 @@ import { createServer } from "node:http";
 import { workerBrowser } from "./worker-browser.mjs";
 import { browserUploads } from "./browser-uploads.mjs";
 import { internalSsh } from "./internal-ssh.mjs";
+import { workerHdiutil } from "./worker-hdiutil.mjs";
 
-export async function startWorkerServices(config, { uploadRoots = [], uploadParent, runBrowserCommand } = {}) {
+export async function startWorkerServices(config, {
+  uploadRoots = [], uploadParent, runBrowserCommand,
+  hdiutilRoots = [], hdiutilOptions,
+} = {}) {
   const token = randomBytes(32).toString("hex");
   const uploads = config.browser ? browserUploads(uploadRoots, uploadParent) : undefined;
   const browser = config.browser ? workerBrowser(runBrowserCommand, uploads) : undefined;
   const ssh = config.internalSsh === true ? internalSsh() : undefined;
+  const hdiutilLifetime = config.releasePackaging === true ? new AbortController() : undefined;
+  const hdiutilCommands = new Set();
   let browserCommand;
   const server = createServer(async (request, response) => {
-    if (request.method !== "POST" || request.url !== "/" || request.headers.origin ||
+    if (request.method !== "POST" || request.url !== "/" || request.headers.origin !== undefined ||
         request.headers.authorization !== "Bearer " + token || request.headers["content-type"] !== "application/json") {
       response.writeHead(403).end();
       return;
@@ -21,10 +27,20 @@ export async function startWorkerServices(config, { uploadRoots = [], uploadPare
       let size = 0;
       for await (const chunk of request) {
         size += chunk.length;
-        if (size > 32768) throw new Error("browser command too long");
+        if (size > 32768) throw new Error("worker service command too long");
         chunks.push(chunk);
       }
-      const { action, args } = JSON.parse(Buffer.concat(chunks).toString());
+      const { action, args, cwd } = JSON.parse(Buffer.concat(chunks).toString());
+      if (action === "hdiutil") {
+        if (!hdiutilLifetime) { response.writeHead(403).end(); return; }
+        const command = workerHdiutil(args, cwd, hdiutilRoots, { ...hdiutilOptions, signal: hdiutilLifetime.signal });
+        hdiutilCommands.add(command);
+        try {
+          const result = await command;
+          response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(result));
+        } finally { hdiutilCommands.delete(command); }
+        return;
+      }
       if (action === "ssh-connect" && ssh) {
         await ssh.connect();
         response.end();
@@ -54,8 +70,10 @@ export async function startWorkerServices(config, { uploadRoots = [], uploadPare
     async close() {
       server.close();
       server.closeAllConnections();
+      hdiutilLifetime?.abort();
       try {
         await browserCommand?.catch(() => {});
+        await Promise.allSettled(hdiutilCommands);
         uploads?.close();
       } finally { await ssh?.close(); }
     },
