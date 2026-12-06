@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
@@ -346,4 +347,125 @@ test("#8: a configuration change a frontend makes during the session is what a l
   request(2, "session/set_config_option", { sessionId, configId: "model", value: "another-model" });
   await eventually(() => runtime()?.session_config?.model === "another-model");
   assert.deepEqual(runtime().session_config, { model: "another-model", mode: "workspace-write", thinking: "default" });
+});
+
+// Round 2 (review t-0228).
+
+test("#8 M-1: --fresh on a live thread replaces its session; during a turn it is refused unless --revoke ends the turn", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, repo, runDirs } = run;
+  const source = repo("fresh-repo");
+  tp(["new", "alpha", "--repo", source]);
+  const started = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "alpha", started.id);
+  const idle = await t.state("idle");
+
+  // Idle, the usual steady state: no need to stop the runner first.
+  const fresh = json(["thread", "restart", "alpha", started.id, "--fresh"]);
+  assert.notEqual(fresh.launch.id, idle.launch.id);
+  assert.deepEqual(fresh.launch.fresh_from, { launch: idle.launch.id, session: idle.live.session });
+  const renewed = await t.state("idle");
+  assert.notEqual(renewed.live.session, idle.live.session);
+  assert.equal(json(["thread", "show", "alpha", started.id]).launch.id, fresh.launch.id);
+
+  // Working: refused, nothing changes.
+  t.prompt("held", "hold for steering");
+  await t.until("held", ({ state }) => state === "accepted");
+  const before = runDirs("alpha").length;
+  const refused = fail(["thread", "restart", "alpha", started.id, "--fresh"]);
+  assert.match(refused.stderr, /working.*thread stop.*--revoke/);
+  assert.equal(t.show().launch.id, fresh.launch.id);
+  assert.equal(runDirs("alpha").length, before);
+  // --revoke ends the turn, then opens the new session.
+  const revoked = json(["thread", "restart", "alpha", started.id, "--fresh", "--revoke"]);
+  assert.deepEqual(revoked.launch.fresh_from, { launch: fresh.launch.id, session: renewed.live.session });
+  assert.notEqual((await t.state("idle")).live.session, renewed.live.session);
+});
+
+test("#8 S-2: tp open does not quietly open a new coordinator session when the previous one ended before opening any", async (context) => {
+  const run = fixture(context);
+  const { root, tp, json, fail, tools, runDirs } = run;
+  tp(["new", "alpha"]);
+  const crashed = fail(["open", "alpha", "--frontend", "cli", "--no-ticker"], { env: { TP_CODEX_ACP: join(tools, "acp-crash") } });
+  assert.match(crashed.stderr, /ended before its session opened: ACP adapter exited \(3\)/);
+  const [first] = runDirs("alpha");
+  const refused = fail(["open", "alpha", "--frontend", "cli", "--no-ticker"]);
+  assert.match(refused.stderr, new RegExp(`launch ${first} has no saved session to resume.*open alpha --fresh`));
+  assert.deepEqual(runDirs("alpha"), [first]);
+  const opened = json(["open", "alpha", "--frontend", "cli", "--no-ticker", "--fresh"]);
+  assert.notEqual(opened.coordinator.launchId, first);
+  assert.deepEqual(readJson(join(root, "alpha", ".state", "coordinator.json")).launch.fresh_from, { launch: first });
+});
+
+// A Tern-path runner for `launch` (written into its own directory under `cwd`); returns its controls.
+function relay(context, cwd, launch) {
+  const location = join(cwd, launch.id);
+  mkdirSync(join(location, "queue"), { recursive: true });
+  mkdirSync(join(location, "sent"));
+  writeJson(join(location, "launch.json"), { cwd, identity: dirIdentity(cwd), tern: { command: "/usr/bin/true" }, ...launch });
+  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.mjs"), join(location, "launch.json"), `tp-launch-${launch.id}`], {
+    cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: join(cwd, "tern") }, stdio: ["pipe", "pipe", "inherit"],
+  });
+  const replies = new Map();
+  createInterface({ input: runner.stdout }).on("line", (line) => { const message = JSON.parse(line); if (message.id !== undefined) replies.set(message.id, message); });
+  const exited = once(runner, "exit");
+  context.after(async () => {
+    if (runner.exitCode === null && runner.signalCode === null) { runner.stdin.end(); await exited; }
+  });
+  return {
+    request: (id, method, params) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`),
+    reply: (id) => eventually(() => replies.get(id)),
+    runtime: () => readJson(join(location, "runtime.json")),
+    end: async () => { runner.stdin.end(); await exited; },
+    exited,
+  };
+}
+
+function relayWorkspace(context) {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-relay-")));
+  mkdirSync(join(cwd, "tern"));
+  // The fixture agent reads its Tern-path settings from here.
+  writeJson(join(cwd, "launch.json"), {});
+  context.after(() => rmSync(cwd, { force: true, recursive: true }));
+  return cwd;
+}
+
+test("#8 S-1: a Claude session without a configured mode that switched to plan resumes in plan", async (context) => {
+  const cwd = relayWorkspace(context);
+  const adapter = { command: process.execPath, args: [acpFixture, "claude"], env: {} };
+  const first = relay(context, cwd, { id: "first", profile: "claude", adapter });
+  first.request(1, "session/new", { cwd });
+  const sessionId = (await first.reply(1)).result.sessionId;
+  first.request(2, "session/set_config_option", { sessionId, configId: "mode", value: "plan" });
+  await eventually(() => first.runtime()?.session_config?.mode === "plan");
+  const original = first.runtime().session_config;
+  await first.end();
+
+  const second = relay(context, cwd, { id: "second", profile: "claude", adapter, resume: sessionId, original });
+  second.request(1, "session/load", { cwd, sessionId });
+  const loaded = await second.reply(1);
+  assert.equal(loaded.error, undefined, JSON.stringify(loaded.error));
+  assert.equal(loaded.result.configOptions.find(({ id }) => id === "mode").currentValue, "plan");
+  await eventually(() => second.runtime()?.state === "idle");
+  assert.deepEqual(second.runtime().session_config, original);
+});
+
+test("#8 S-3: a resumed launch that fails before its session opens keeps the original configuration for the next attempt", async (context) => {
+  const cwd = relayWorkspace(context);
+  const original = { model: "another-model", mode: "plan", thinking: "high" };
+  const adapter = { command: process.execPath, args: [acpFixture, "codex"], env: {} };
+  // The working directory no longer matches the recorded identity: the runner stops before relaying.
+  const failed = relay(context, cwd, { id: "moved", profile: "codex", adapter, resume: "original-session", original, identity: "changed" });
+  await failed.exited;
+  assert.match(failed.runtime().error, /unexpected working directory/);
+  assert.equal(failed.runtime().session, "original-session");
+  assert.deepEqual(failed.runtime().session_config, original);
+  // A shutdown requested before the runner started ends it the same way.
+  const location = join(cwd, "closed");
+  mkdirSync(location);
+  writeJson(join(location, "shutdown.json"), { at: 1 });
+  const closed = relay(context, cwd, { id: "closed", profile: "codex", adapter, resume: "original-session", original });
+  await closed.exited;
+  assert.equal(closed.runtime().state, "exited");
+  assert.deepEqual(closed.runtime().session_config, original);
 });

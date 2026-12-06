@@ -21,6 +21,8 @@ const location = dirname(process.argv[2]);
 const client = config.executor === "run"
   ? headlessClient({ cwd: config.cwd, resume: config.resume, transcript: join(location, "events.jsonl") }) : undefined;
 const runtime = join(location, "runtime.json");
+// A resumed launch keeps the original session's configuration until its session opens.
+const original = config.resume ? config.original : undefined;
 const shutdown = join(location, "shutdown.json");
 const interrupt = join(location, "interrupt.json");
 const sessionMethods = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
@@ -106,7 +108,7 @@ async function relay(launch, claudeEnv) {
   let session = config.resume, ready = false, ending = false, ended = false, error = "";
   // The session's model, mode and thinking setting as the client reported them. Until a resumed
   // session opens, the original session's are kept, as `session` keeps its ID.
-  let startupMode, resumeFailed, sessionConfig = config.resume ? config.original : undefined, pipeFailed = false;
+  let startupMode, resumeFailed, sessionConfig = original, pipeFailed = false;
   let initializeId, steering = false, delivery, deliveryError = "", killTimer, interval, crashed = false;
   // Deliveries accepted into each turn, recorded as completed when that turn ends.
   const turnDeliveries = new Map();
@@ -369,7 +371,9 @@ async function relay(launch, claudeEnv) {
       if (!antigravity) {
         const options = (message.params.configOptions ?? []).filter(({ configId }) => !expected.some((entry) => entry.configId === configId));
         options.push(...expected);
-        if (claude && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")) {
+        // Claude's default mode, unless a resumed session has its own to keep.
+        if (claude && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")
+          && (fresh || config.original?.mode === undefined)) {
           options.push({ configId: "mode", value: "default" });
         }
         if (options.length) message.params.configOptions = options;
@@ -595,11 +599,11 @@ try {
     try {
       verifyLaunch(config);
       if (!client && !/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
-      if (readJson(shutdown)) writeState({ state: "exited", session: config.resume, ended: true });
+      if (readJson(shutdown)) writeState({ state: "exited", session: config.resume, session_config: original, ended: true });
       else await startAgent();
     } catch (failure) {
       if (!readJson(runtime)?.ended) {
-        writeState({ state: "error", session: config.resume, ended: true, error: failure.message });
+        writeState({ state: "error", session: config.resume, session_config: original, ended: true, error: failure.message });
       }
       throw failure;
     }

@@ -44,6 +44,9 @@ function openIntent(project, fresh, requested) {
   if (active.includes(status.state) && !migrate && resume) return { record, status };
   if (status.state === "uncertain") throw new Error(`coordinator launch is unconfirmed${status.reason ? ` (${status.reason})` : ""}; check it before retrying`);
   if (status.state === "unknown") throw new Error(`coordinator launch cannot be observed${observer.error ? ` (${observer.error})` : ""}; check it before retrying`);
+  if (resume && status.ended && !status.session) {
+    throw new Error(`launch ${record.launch.id} has no saved session to resume; run ${prefix(project.root)} open ${project.slug} --fresh to open a new one`);
+  }
   if (!fresh && requested === undefined && active.includes(status.state) && status.state !== "idle") {
     throw new Error(`wait for the ${previousProfile} coordinator to finish its current turn before opening ${profile}`);
   }

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { quote, readJson } from "../../orchestrator/lib.mjs";
+import { quote, readJson, readText } from "../../orchestrator/lib.mjs";
 import { released } from "../../orchestrator/lifecycle-lock.mjs";
 
 export const base = fileURLToPath(new URL("../..", import.meta.url));
@@ -50,7 +50,7 @@ ${env}exec ${quote(process.execPath)} ${quote(acpFixture)} ${client}${extra}
       for (const id of existsSync(runs) ? readdirSync(runs) : []) {
         // Only a runner still holding its launch lock: an exited runner's PID may belong to
         // another test's process by now.
-        const pid = readJson(join(runs, id, "runtime.json"))?.pid;
+        const pid = readJson(join(runs, id, "runtime.json"))?.pid ?? (Number(readText(join(runs, id, "started"))) || undefined);
         if (pid && !released(join(runs, id))) runners.add(pid);
       }
     }

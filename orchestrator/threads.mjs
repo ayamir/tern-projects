@@ -291,7 +291,8 @@ export function restartIntent(project, id, fresh, grants = {}) {
   if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
   const status = launches.observer(project).live(thread.launch);
   const updated = { ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser) };
-  const desired = resolveGrant(project, updated);
+  // --fresh rebuilds with the profile's current client, as reopenPane() does.
+  const desired = resolveGrant(project, updated, fresh ? launchSettings(project, thread, fresh).agent : undefined);
   const changes = thread.launch ? grantDrift(desired, launchGrant(project, thread.launch)) : [];
   const grantChange = changes.length > 0;
   if (grantChange && ["starting", "working", "blocked"].includes(status.state)) {
@@ -301,8 +302,14 @@ export function restartIntent(project, id, fresh, grants = {}) {
     if (grants.revoke === true) return reopenPane(project, waiting, status, fresh);
     throw new Error(`wait for the current turn to finish before changing thread permissions, or use --revoke to stop it now; pending: ${changes.join("; ")}`);
   }
+  if (fresh && ["starting", "working", "blocked"].includes(status.state)) {
+    // --revoke ends the launch now: reopenPane rebuilds only after close() confirms it exited.
+    if (grants.revoke === true) return reopenPane(project, updated, status, fresh);
+    throw new Error(`launch ${thread.launch.id} is ${status.state}; wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${id}, `
+      + "then retry --fresh, or add --revoke to end the launch now");
+  }
   const mode = thread.agent_settings?.mode;
-  const migrate = status.state === "idle" && (grantChange || !["acp", "run"].includes(thread.launch?.ui) || status.steering === undefined
+  const migrate = status.state === "idle" && (fresh || grantChange || !["acp", "run"].includes(thread.launch?.ui) || status.steering === undefined
     || (mode !== undefined && status.startup_mode !== mode));
   if (liveStates.includes(status.state) && !migrate) {
     return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant
@@ -319,14 +326,19 @@ export function restartIntent(project, id, fresh, grants = {}) {
   return reopenPane(project, updated, status, fresh);
 }
 
+// The agent settings a restart launches with: --fresh takes the profile's current ones.
+function launchSettings(project, thread, fresh) {
+  const profile = thread.profile ?? "codex";
+  const { profiles } = project.read();
+  const stored = fresh && !thread.recheck && profiles.has(profile) ? undefined : thread.agent_settings;
+  return profileSettings(profiles, profile, stored);
+}
+
 function reopenPane(project, thread, status, fresh, newRound = false) {
   let launching = false;
   try {
-    const profile = thread.profile ?? "codex";
-    const { settings, profiles } = project.read();
-    requireAllowedProfile(settings, "thread", profile);
-    const stored = fresh && !thread.recheck && profiles.has(profile) ? undefined : thread.agent_settings;
-    const agentSettings = profileSettings(profiles, profile, stored);
+    requireAllowedProfile(project.read().settings, "thread", thread.profile ?? "codex");
+    const agentSettings = launchSettings(project, thread, fresh);
     safehouseExecutable();
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);

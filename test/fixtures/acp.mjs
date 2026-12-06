@@ -112,8 +112,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       assert.equal(JSON.parse(process.env.CODEX_CONFIG).model_provider, "openai");
     }
     if (profile === "claude") {
-      const requestedMode = params.configOptions.find(({ configId }) => configId === "mode")?.value;
-      assert.equal(requestedMode, native || customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);
+      const requestedMode = params.configOptions?.find(({ configId }) => configId === "mode")?.value;
+      // A resumed session without a configured mode keeps its own.
+      if (requestedMode !== undefined || !params.sessionId) {
+        assert.equal(requestedMode, native || customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);
+      }
       if (native) {
         const { env, settings } = params._meta.claudeCode.options;
         for (const variables of [process.env, env, settings.env]) {
@@ -123,7 +126,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         }
         assert.equal(settings.apiKeyHelper, "");
       }
-      mode = requestedMode;
+      if (requestedMode !== undefined) mode = requestedMode;
     } else if (!antigravity) assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
     for (const { configId, value } of antigravity ? [] : params.configOptions ?? []) {
       if (configId === "mode" && modes.some(([option]) => option === value)) mode = value;
@@ -192,7 +195,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       }
     }
     if (params.configId === "model") model = params.value;
-    else if (params.configId === "thought_level") effort = params.value;
+    else if (["effort", "reasoning_effort", "thought_level"].includes(params.configId)) effort = params.value;
     else mode = params.modeId ?? params.value;
     saveSession();
     reply(id, { configOptions: configOptions() });
