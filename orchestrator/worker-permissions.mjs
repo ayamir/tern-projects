@@ -110,9 +110,13 @@ function legacyResources({ gatewayRepo, releaseRepos, dockerInstance }) {
 
 function bindLegacy(capability, settings) {
   if (capability === "ide-test") {
-    const gatewayRepo = settings.repos.find((repo) => basename(repo.path) === "chipos-gateway")?.path;
-    if (!gatewayRepo) throw new Error("ide_test_runtime requires a registered chipos-gateway repository");
-    return legacyResources({ gatewayRepo });
+    const gateways = settings.repos.filter((repo) => basename(repo.path) === "chipos-gateway");
+    if (!gateways.length) throw new Error("ide_test_runtime requires a registered chipos-gateway repository");
+    // A directory name cannot tell two checkouts apart; only a declared workflow input can.
+    if (gateways.length > 1) {
+      throw new Error(`ide_test_runtime: ${gateways.map(({ path }) => path).join(", ")} are all named chipos-gateway; give the Gateway a repos.id and declare an ide-test [[workflows]] entry with its git-objects-read input`);
+    }
+    return legacyResources({ gatewayRepo: gateways[0].path });
   }
   const releaseRepo = (name) => {
     const path = settings.repos?.find((repo) => typeof repo?.path === "string" && basename(repo.path) === name)?.path;
