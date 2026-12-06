@@ -2,9 +2,11 @@
 // The launch's runner records each one under <launch>/interactions/<id>.json when the agent asks,
 // so it stays pending with no frontend attached and any later connection can find and answer it.
 // The one decision is <id>.decision.json, created exclusively: of several connections answering,
-// or the runner cancelling or expiring the request, exactly one decides. Only that decision, checked
-// against what the request offered, reaches the agent. The Worker cannot write here: its sandbox
-// gets the project directory read-only.
+// or the runner cancelling or expiring the request, exactly one decides, and it never changes.
+// Whether an answer reached the agent is recorded apart, by the runner, after it sent the reply:
+// <id>.delivery.json is "delivered", or "withdrawn" when the agent stopped waiting first. Only the
+// decision, checked against what the request offered, reaches the agent. The Worker cannot write
+// here: its sandbox gets the project directory read-only.
 import { randomUUID } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -16,15 +18,17 @@ const folder = (location) => join(location, "interactions");
 const file = (location, id, suffix = "") => join(folder(location), `${id}${suffix}.json`);
 const permission = (record) => record.method === "session/request_permission";
 
-// The public view of a request: what it asks and the options or input it takes.
-function view({ params = {}, method, ...record }, decision) {
-  const state = !decision ? "pending" : decision.outcome ?? (record.answered_at ? "answered" : "decided");
+// The public view of a request: what it asks, the options or input it takes, and where it stands:
+// pending, cancelled or expired (no answer will be taken), decided (answer not yet sent), answered
+// (sent to the agent) or withdrawn (the agent stopped waiting before the answer was sent).
+function view({ params = {}, method, ...record }, decision, delivery) {
+  const state = !decision ? "pending" : decision.outcome ?? (delivery?.state === "delivered" ? "answered" : delivery?.state ?? "decided");
   return {
     ...record, state, method, kind: method === "session/request_permission" ? "permission" : "input",
     ...(params.toolCall && { title: params.toolCall.title }), ...(params.message && { message: params.message }),
     ...(params.options && { options: params.options.map(({ optionId, name, kind }) => ({ optionId, name, kind })) }),
     ...(params.requestedSchema && { schema: params.requestedSchema }), ...(params.mode && { mode: params.mode }),
-    ...(decision && { decision }), params,
+    ...(decision && { decision }), ...(delivery && { delivery }), params,
   };
 }
 
@@ -37,7 +41,7 @@ export function open(location, record) {
 
 export function read(location, id) {
   const record = idPattern.test(id ?? "") && readJson(file(location, id));
-  return record ? view(record, readJson(file(location, id, ".decision"))) : null;
+  return record ? view(record, readJson(file(location, id, ".decision")), readJson(file(location, id, ".delivery"))) : null;
 }
 
 export function list(location) {
@@ -57,9 +61,26 @@ export function decide(location, id, decision) {
   return readJson(path);
 }
 
-export function answered(location, id) {
-  const path = file(location, id);
-  writeJson(path, { ...readJson(path), answered_at: now() }, true);
+// Claims "cancelled" for the turn's requests nobody decided yet, so an answer after the stop is refused.
+export function cancelTurn(location, turn) {
+  for (const record of list(location)) {
+    if (record.state === "pending" && record.turn === turn) decide(location, record.id, { outcome: "cancelled", reason: "its turn was interrupted" });
+  }
+}
+
+// Where a request stands given its launch's state: with no runner left, a request nobody
+// decided has expired and an answer not confirmed as sent is uncertain.
+export function settle(record, launchState) {
+  if (["starting", "working", "blocked", "idle"].includes(launchState)) return record;
+  if (record.state === "pending") return { ...record, state: "expired", reason: `its launch is ${launchState}` };
+  if (record.state === "decided") return { ...record, state: "uncertain", reason: `its launch is ${launchState} and delivery was not confirmed` };
+  return record;
+}
+
+// The runner's record of an answer: "delivered" once its reply was written to the agent,
+// "withdrawn" when the agent no longer waited for it.
+export function delivered(location, id, state, reason) {
+  writeJson(file(location, id, ".delivery"), { state, ...(reason && { reason }), at: now() }, true);
 }
 
 // A decision from CLI flags: permissions take an offered option ID; questions take an action,
@@ -87,17 +108,40 @@ export function fromReply(record, { result, error }) {
 
 const choices = (schema) => (schema.enum ?? schema.oneOf?.map((entry) => entry.const) ?? schema.anyOf?.map((entry) => entry.const))?.map(String);
 
+// Format checks for the string formats ACP v1 forms declare.
+const formats = {
+  email: (value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value),
+  uri: (value) => URL.canParse(value),
+  date: (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value)),
+  "date-time": (value) => /^\d{4}-\d{2}-\d{2}T/.test(value) && !Number.isNaN(Date.parse(value)),
+};
+const given = (bound) => bound !== undefined && bound !== null;
+
+// One form field against the constraints its schema declares (ACP v1 property schemas).
 function field(name, schema, value) {
   const fail = (expected) => { throw new Error(`${name} must be ${expected}`); };
   if (schema.type === "string") {
     if (typeof value !== "string") fail("text");
     const allowed = choices(schema);
     if (allowed && !allowed.includes(value)) fail(`one of: ${allowed.join(", ")}`);
+    const length = [...value].length;
+    if (given(schema.minLength) && length < schema.minLength) fail(`at least ${schema.minLength} characters`);
+    if (given(schema.maxLength) && length > schema.maxLength) fail(`at most ${schema.maxLength} characters`);
+    if (given(schema.pattern) && !new RegExp(schema.pattern, "u").test(value)) fail(`text matching ${schema.pattern}`);
+    if (given(schema.format)) {
+      if (!formats[schema.format]) fail(`in an unsupported format ${schema.format}`);
+      if (!formats[schema.format](value)) fail(`a valid ${schema.format}`);
+    }
     return value;
   }
   if (schema.type === "number" || schema.type === "integer") {
     const number = typeof value === "string" && value.trim() ? Number(value) : value;
-    if (typeof number !== "number" || !Number.isFinite(number) || (schema.type === "integer" && !Number.isInteger(number))) fail(`a ${schema.type}`);
+    if (typeof number !== "number" || !Number.isFinite(number) || (schema.type === "integer" && !Number.isInteger(number))) fail(schema.type === "integer" ? "an integer" : "a number");
+    if (given(schema.minimum) && number < schema.minimum) fail(`at least ${schema.minimum}`);
+    if (given(schema.maximum) && number > schema.maximum) fail(`at most ${schema.maximum}`);
+    if (given(schema.exclusiveMinimum) && number <= schema.exclusiveMinimum) fail(`greater than ${schema.exclusiveMinimum}`);
+    if (given(schema.exclusiveMaximum) && number >= schema.exclusiveMaximum) fail(`less than ${schema.exclusiveMaximum}`);
+    if (given(schema.multipleOf) && !Number.isInteger(number / schema.multipleOf)) fail(`a multiple of ${schema.multipleOf}`);
     return number;
   }
   if (schema.type === "boolean") {
@@ -111,6 +155,9 @@ function field(name, schema, value) {
     if (!Array.isArray(items) || items.some((item) => typeof item !== "string" || (allowed && !allowed.includes(item)))) {
       fail(allowed ? `a list of: ${allowed.join(", ")}` : "a list of text");
     }
+    if (given(schema.minItems) && items.length < schema.minItems) fail(`at least ${schema.minItems} choices`);
+    if (given(schema.maxItems) && items.length > schema.maxItems) fail(`at most ${schema.maxItems} choices`);
+    if (schema.uniqueItems && new Set(items).size !== items.length) fail("distinct choices");
     return items;
   }
   throw new Error(`${name} has an unsupported type ${schema.type}`);
@@ -154,5 +201,17 @@ export const same = (first, second) => {
   return key(first) === key(second);
 };
 
-export const describe = (decision) => decision.option !== undefined ? `--option ${decision.option}`
+// One line per request for text views: the options, or each form field with its type, choices and
+// whether it is required.
+export function line({ id, kind, title, message, options, schema }) {
+  const fields = Object.entries(schema?.properties ?? {}).map(([name, property]) => {
+    const allowed = choices(property) ?? choices(property.items ?? {});
+    const required = schema.required?.includes(name) ? ", required" : "";
+    return `${name} (${property.type}${allowed ? ` of ${allowed.join("|")}` : ""}${required})`;
+  });
+  const takes = options ? options.map(({ optionId, name }) => `${optionId} (${name})`).join(", ") : `--text ${fields.join(", ") || "(no fields)"} or --option accept|decline|cancel`;
+  return [`interaction ${id}`, kind, title ?? message, takes].filter(Boolean).join(" · ");
+}
+
+export const describe = (decision) => decision.outcome ? decision.outcome : decision.option !== undefined ? `--option ${decision.option}`
   : decision.content ? `--text ${JSON.stringify(decision.content)}` : `--option ${decision.action}`;

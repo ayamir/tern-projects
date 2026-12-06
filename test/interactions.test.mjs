@@ -2,16 +2,18 @@
 // any later connection finds and answers them exactly once, and thread stop interrupts only the
 // matching turn while the launch keeps its session for the next one.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { eventually, fixture, startArgs } from "./fixtures/runs.mjs";
+import { base, eventually, fixture, startArgs } from "./fixtures/runs.mjs";
 
 function threadTools({ tp, json, fail }, slug) {
   const show = () => json(["thread", "show", slug, "t-0001"]);
   const attach = () => json(["thread", "attach", slug, "t-0001"]);
-  const pending = () => attach().thread.interactions;
+  const pending = () => attach().thread.live.interactions ?? [];
   const answer = (id, ...flags) => json(["interaction", "answer", slug, id, ...flags]);
   const refuse = (id, ...flags) => fail(["interaction", "answer", slug, id, ...flags]).stderr;
   const state = (wanted) => eventually(() => show().live.state === wanted);
@@ -43,7 +45,7 @@ test("#6: an approval waits with nobody attached, a new connection answers it on
   const runner = show().live.pid;
   await sleep(1500);
   const again = attach();
-  assert.deepEqual(again.thread.interactions, [asked]);
+  assert.deepEqual(again.thread.live.interactions, [asked]);
   assert.equal(again.thread.live.state, "blocked");
   assert.equal(again.thread.live.pid, runner);
   assert.match(tp(["thread", "attach", "alpha", "t-0001"]), new RegExp(`interaction ${asked.id} · permission · Write fixture output · allow \\(Allow once\\), reject \\(Deny\\)`));
@@ -104,7 +106,9 @@ test("#6: a structured question is answered from another connection with input c
   assert.equal(asked.kind, "input");
   assert.equal(asked.message, "Which format?");
   assert.deepEqual(asked.schema.required, ["format"]);
+  assert.match(tp(["thread", "attach", "gamma", "t-0001"]), /· input · Which format\? · --text format \(string of json\|yaml, required\) or --option accept\|decline\|cancel/);
   assert.match(refuse(asked.id, "--text", "xml"), /format must be one of: json, yaml/);
+  assert.equal(pending()[0].state, "pending", "a refused answer leaves the question pending");
   assert.match(refuse(asked.id, "--option", "allow"), /accept, decline or cancel/);
   const answered = answer(asked.id, "--text", "yaml");
   const { at, ...decision } = answered.decision;
@@ -164,4 +168,106 @@ test("#6: thread stop interrupts only the matching turn, cancels its pending req
   assert.notEqual(show().launch.id, before.launch.id);
   assert.deepEqual(pending(), []);
   assert.match(refuse(third.id, "--option", "allow"), /earlier launch/);
+});
+
+const outFrames = (events) => events.filter(({ direction, message }) => direction === "out"
+  && (message.method === "session/cancel" || (!message.method && message.result?.outcome))).map(({ message }) => message.method ?? message.result.outcome.outcome);
+
+test("#6 M2/S1: an accepted stop wins over an answer submitted after it, and an answer not yet sent never reaches the interrupted turn", async (context) => {
+  const run = fixture(context);
+  const { tp, repo, tools } = run;
+  const source = repo("eta-repo");
+  tp(["new", "eta", "--repo", source]);
+  run.json(startArgs("eta", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
+  const { show, pending, answer, refuse, state, prompt, stop, events } = threadTools(run, "eta");
+  await state("blocked");
+  const [asked] = pending();
+  // S1: the board, the default thread show and attach list the same pending request.
+  assert.deepEqual(run.json(["board", "eta"]).threads[0].live.interactions.map(({ id }) => id), [asked.id]);
+  assert.match(tp(["board", "eta"]), new RegExp(`- t-0001 .* · blocked[^\\n]*\\n  interaction ${asked.id} · permission`));
+  assert.match(tp(["thread", "show", "eta", "t-0001"]), new RegExp(`Waiting on you · blocked\\ninteraction ${asked.id} · permission`));
+
+  // The runner is paused, so both commands land before its next poll: stop, then answer.
+  let live = show().live;
+  process.kill(live.pid, "SIGSTOP");
+  try {
+    stop("--turn", live.turn);
+    assert.match(refuse(asked.id, "--option", "allow"), /was cancelled \(its turn was interrupted\)/);
+  } finally { process.kill(live.pid, "SIGCONT"); }
+  await state("idle");
+  assert.deepEqual(outFrames(events()), ["session/cancel", "cancelled"]);
+
+  // Answer first, then stop, both before the runner's next poll: the stop still goes first and the
+  // recorded approval is never sent; it is kept as withdrawn.
+  prompt("again", "wait for permission");
+  await state("blocked");
+  const [second] = pending();
+  live = show().live;
+  process.kill(live.pid, "SIGSTOP");
+  try {
+    assert.equal(answer(second.id, "--option", "allow").state, "decided");
+    stop("--turn", live.turn);
+  } finally { process.kill(live.pid, "SIGCONT"); }
+  await state("idle");
+  assert.deepEqual(outFrames(events()), ["session/cancel", "cancelled", "session/cancel", "cancelled"]);
+  const kept = run.json(["interaction", "show", "eta", second.id]);
+  assert.equal(kept.state, "withdrawn");
+  assert.equal(kept.decision.option, "allow");
+  assert.match(kept.delivery.reason, /its turn was interrupted before the answer was sent/);
+  assert.match(refuse(second.id, "--option", "allow"), /withdrawn before it was sent/);
+});
+
+test("#6 M3: an answer commits under the project lock and waits for a legacy writer holding the root lock", async (context) => {
+  const run = fixture(context);
+  const { tp, repo, tools, root, temp } = run;
+  const source = repo("theta-repo");
+  tp(["new", "theta", "--repo", source]);
+  run.json(startArgs("theta", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
+  const { pending, state, show } = threadTools(run, "theta");
+  await state("blocked");
+  const [asked] = pending();
+  tp(["legacy-writers", "on"]);
+  const ready = join(temp, "held");
+  const holder = spawn(process.execPath, [join(base, "test", "fixtures", "hold-lock.mjs"), "root", root, "theta", ready, "2000"]);
+  const held = once(holder, "close");
+  await eventually(() => existsSync(ready));
+  const answers = await Promise.all(["allow", "reject", "allow", "reject"].map((option) =>
+    run.background(["interaction", "answer", "theta", asked.id, "--option", option, "--json"]).then((result) => ({ ...result, finished: Date.now() }))));
+  await held;
+  const released = Number(readFileSync(`${ready}.released`, "utf8"));
+  for (const { finished } of answers) assert.ok(finished >= released, "an answer committed while a legacy writer held the root lock");
+  const won = answers.filter(({ status }) => status === 0).map(({ stdout }) => JSON.parse(stdout).decision.option);
+  assert.equal(won.length, 2, answers.map(({ stderr }) => stderr).join(""));
+  assert.equal(new Set(won).size, 1, "both successful answers carry the same, first decision");
+  await state("idle");
+  assert.match(show().report, won[0] === "allow" ? /Approved/ : /Denied/);
+});
+
+test("#6 M5/S1: when the runner dies after an answer was recorded but before it was sent, retries and queries report it as uncertain", async (context) => {
+  const run = fixture(context);
+  const { tp, repo, tools, root } = run;
+  const source = repo("iota-repo");
+  tp(["new", "iota", "--repo", source]);
+  const thread = run.json(startArgs("iota", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
+  const { show, pending, answer, refuse, state, events } = threadTools(run, "iota");
+  await state("blocked");
+  const [asked] = pending();
+  const { pid } = show().live;
+  process.kill(pid, "SIGSTOP");
+  try { assert.equal(answer(asked.id, "--option", "allow").state, "decided"); }
+  finally { process.kill(-pid, "SIGKILL"); }
+  await state("gone");
+  assert.match(refuse(asked.id, "--option", "allow"), /answered with --option allow; delivery is uncertain: its launch is gone/);
+  const shown = run.json(["interaction", "show", "iota", asked.id]);
+  assert.equal(shown.state, "uncertain");
+  assert.equal(shown.decision.option, "allow");
+  assert.match(tp(["interaction", "show", "iota", asked.id]), /· uncertain · --option allow · its launch is gone and delivery was not confirmed/);
+  // On disk: the decision is kept, no delivery was recorded, and the agent received no reply.
+  const store = join(root, "iota", ".state", "runs", thread.launch.id, "interactions");
+  assert.equal(existsSync(join(store, `${asked.id}.decision.json`)), true);
+  assert.equal(existsSync(join(store, `${asked.id}.delivery.json`)), false);
+  assert.deepEqual(outFrames(events()), []);
+  // A gone launch lists nothing as pending.
+  assert.equal(show().live.interactions, undefined);
+  assert.doesNotMatch(tp(["thread", "show", "iota", "t-0001"]), /interaction /);
 });

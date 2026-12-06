@@ -66,6 +66,7 @@ tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run]
 tp thread prompt <slug> <id> --text TEXT [--request-id ID] [--json]
 tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--json]
+tp interaction show <slug> <interaction-id> [--json]
 tp thread next <slug> <id> [--add TEXT | --line N]
 tp library organize <slug>
 tp report --thread <slug>/<id> --percent N --activity TEXT
@@ -129,9 +130,6 @@ const requireOne = (value, name) => {
 const contents = (file) => file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8");
 const message = (args) => args["text-file"] ? contents(args["text-file"]) : requireOne(args.text, "--text or --text-file");
 
-const interactionLine = ({ id, kind, title, message, options, schema }) => [`interaction ${id}`, kind, title ?? message,
-  options?.map(({ optionId, name }) => `${optionId} (${name})`).join(", ") ?? `fields: ${Object.keys(schema?.properties ?? {}).join(", ")}`].filter(Boolean).join(" · ");
-
 function showThread(thread, json) {
   if (json) nice(thread);
   else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && thread.launch?.block ? ` · Tern block ${thread.launch.block}` : ""}\n${thread.cwd}`);
@@ -169,7 +167,7 @@ function threadCommand(project, action, id, args) {
       else {
         showThread(row, false);
         console.log(`${selected.id} · launch ${row.launch?.id ?? "none"} · ${row.live.state}`);
-        for (const interaction of row.interactions) console.log(interactionLine(interaction));
+        for (const request of row.live.interactions ?? []) console.log(interactions.line(request));
         console.log(report.trim());
         if (events) showEvents(events);
       }
@@ -194,6 +192,7 @@ function threadCommand(project, action, id, args) {
       else {
         showThread(row, false);
         console.log(`${threads.GROUPS[row.group]} · ${row.live.state}`);
+        for (const request of row.live.interactions ?? []) console.log(interactions.line(request));
         if (row.research) console.log(`GitHub: ${row.research.github}\nLast checked: ${row.research.last_checked ?? row.research.baseline}`);
         if (row.live.error || row.error) console.log(row.live.error || row.error);
         const { effective, changes, error } = row.grant_status;
@@ -468,10 +467,11 @@ async function main() {
     return;
   }
   if (command === "interaction") {
-    if (rest[0] !== "answer" || rest.length !== 3) throw new Error("use tp interaction answer <slug> <interaction-id> --option ID | --text TEXT");
-    const result = threads.answer(openProject(rest[1]), rest[2], { option: args.option, text: args.text });
+    if (!["answer", "show"].includes(rest[0]) || rest.length !== 3) throw new Error("use tp interaction answer <slug> <interaction-id> --option ID | --text TEXT, or tp interaction show <slug> <interaction-id>");
+    const result = rest[0] === "show" ? threads.interaction(openProject(rest[1]), rest[2])
+      : threads.answer(openProject(rest[1]), rest[2], { option: args.option, text: args.text });
     if (args.json) nice(result);
-    else console.log(`${result.id} · ${result.thread} · ${result.state} · ${interactions.describe(result.decision)}`);
+    else console.log([result.id, result.thread, result.state, result.decision && interactions.describe(result.decision), result.delivery?.reason ?? result.reason].filter(Boolean).join(" · "));
     return;
   }
   if (command === "thread") return threadCommand(openProject(rest[1]), rest[0], rest[2], args);

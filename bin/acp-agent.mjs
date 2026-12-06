@@ -95,6 +95,12 @@ async function relay(launch, claudeEnv) {
   const prompts = new Map();
   // Pending requests for a person, by the agent's JSON-RPC ID: { session, id (interaction ID), record }.
   const dialogs = new Map();
+  // Requests already resolved: a late reply from a frontend to one of these never reaches the agent.
+  const settled = new Set();
+  // The runner's own replies passing through the headless client, by JSON-RPC ID: run once written.
+  const ownReplies = new Map();
+  // The turn an accepted interrupt cancelled: its requests are only ever answered as cancelled.
+  let cancelledTurn;
   const exited = Promise.withResolvers();
   let session = config.resume, ready = false, ending = false, ended = false, error = "";
   let startupMode, resumeFailed;
@@ -150,26 +156,43 @@ async function relay(launch, claudeEnv) {
     status();
   }
 
-  // Sends the decision in force (this one unless another came first) to the agent, once.
+  // Writes a reply to the agent, then runs `sent`.
+  function reply(rpc, result, sent) {
+    const frame = { jsonrpc: "2.0", id: rpc, result };
+    if (client) {
+      ownReplies.set(rpc, sent);
+      client.respond(frame);
+    } else {
+      writeFrame(child.stdin, frame);
+      sent();
+    }
+  }
+
+  // Sends the decision in force (this one unless another came first) to the agent, once. A request
+  // of an interrupted turn is answered as cancelled whatever was decided.
   function settleDialog(rpc, decision) {
     const dialog = dialogs.get(rpc);
     dialogs.delete(rpc);
+    settled.add(rpc);
     const final = interactions.decide(location, dialog.id, decision);
-    let result;
-    try { result = interactions.reply(dialog.record, interactions.check(dialog.record, final)); }
-    catch { result = interactions.reply(dialog.record, { outcome: "cancelled" }); }
-    if (!final.outcome) interactions.answered(location, dialog.id);
-    const frame = { jsonrpc: "2.0", id: rpc, result };
-    if (client) client.respond(frame);
-    else writeFrame(child.stdin, frame);
+    let checked;
+    try { checked = interactions.check(dialog.record, final); } catch { checked = { outcome: "cancelled" }; }
+    const interrupted = !checked.outcome && dialog.record.turn !== undefined && dialog.record.turn === cancelledTurn;
+    reply(rpc, interactions.reply(dialog.record, interrupted ? { outcome: "cancelled" } : checked), () => {
+      if (checked.outcome) return;
+      if (interrupted) interactions.delivered(location, dialog.id, "withdrawn", "its turn was interrupted before the answer was sent");
+      else interactions.delivered(location, dialog.id, "delivered");
+    });
     status();
   }
 
-  // The agent no longer waits for this request; a later answer is refused.
+  // The agent no longer waits for this request: an undecided one is closed, an answer not yet
+  // sent is recorded as withdrawn.
   function endDialog(rpc, outcome, reason) {
     const dialog = dialogs.get(rpc);
     dialogs.delete(rpc);
-    interactions.decide(location, dialog.id, { outcome, reason });
+    settled.add(rpc);
+    if (!interactions.decide(location, dialog.id, { outcome, reason }).outcome) interactions.delivered(location, dialog.id, "withdrawn", reason);
     status();
   }
 
@@ -247,8 +270,16 @@ async function relay(launch, claudeEnv) {
   function fromTern(message) {
     let accepted;
     if (!message.method) {
+      const sent = ownReplies.get(message.id);
+      if (sent) {
+        ownReplies.delete(message.id);
+        writeFrame(child.stdin, message);
+        sent();
+        return false;
+      }
       const dialog = dialogs.get(message.id);
-      if (!dialog) return;
+      // A late frontend reply to a request already resolved stays here; other replies pass.
+      if (!dialog) return settled.has(message.id) ? false : undefined;
       // A frontend answered natively; it competes with every other connection for the one decision.
       let decision;
       try { decision = interactions.check(dialog.record, interactions.fromReply(dialog.record, message)); }
@@ -339,6 +370,7 @@ async function relay(launch, claudeEnv) {
     if (message.method) {
       if (interactions.methods.has(message.method) && message.id !== undefined) {
         const record = { launchId: config.id, turn: currentTurn(), method: message.method, params: message.params ?? {} };
+        settled.delete(message.id);
         dialogs.set(message.id, { session: message.params?.sessionId, id: interactions.open(location, record), record });
         status();
       } else if (message.method === "$/cancel_request" && dialogs.has(message.params?.requestId)) {
@@ -427,15 +459,12 @@ async function relay(launch, claudeEnv) {
 
   function poll() {
     if (readJson(shutdown)) { stop(); return; }
-    // Answers another connection recorded for a pending request.
-    for (const [rpc, { id }] of dialogs) {
-      const decision = interactions.read(location, id)?.decision;
-      if (decision) settleDialog(rpc, decision);
-    }
+    // An accepted interrupt goes first, so no answer decided meanwhile reaches its turn.
     const request = readJson(interrupt);
     if (request) {
       rmSync(interrupt);
       if (request.turn === currentTurn()) {
+        cancelledTurn = request.turn;
         if (client) {
           // ACP: after session/cancel the client answers the turn's pending requests as cancelled.
           client.cancel(session);
@@ -444,6 +473,12 @@ async function relay(launch, claudeEnv) {
           }
         } else send("keys", "Escape");
       }
+    }
+    // Answers another connection recorded for a pending request.
+    for (const [rpc, { id, record }] of dialogs) {
+      if (record.turn !== undefined && record.turn === cancelledTurn) continue;
+      const decision = interactions.read(location, id)?.decision;
+      if (decision) settleDialog(rpc, decision);
     }
     if (delivery) {
       // The headless client may confirm synchronously, clearing `delivery`.
@@ -489,9 +524,10 @@ async function relay(launch, claudeEnv) {
   const signals = ["SIGHUP", "SIGTERM", "SIGINT"];
   const handleSignal = () => stop();
   for (const signal of signals) process.on(signal, handleSignal);
+  // TP_RUNNER_POLL_MS lets tests hold a recorded decision before the runner delivers it.
   interval = setInterval(() => {
     try { poll(); } catch (failure) { stop(failure.message); }
-  }, 250);
+  }, Number(process.env.TP_RUNNER_POLL_MS) || 250);
   client?.open().catch((failure) => stop(`ACP session: ${failure.message}`));
   await exited.promise;
   clientInput.close();

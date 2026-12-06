@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import * as frontends from "./frontends.mjs";
+import * as interactions from "./interactions.mjs";
 import { queuePrompt } from "./prompt-queue.mjs";
 import * as runs from "./runs.mjs";
 import * as tern from "./tern.mjs";
@@ -13,7 +14,13 @@ export const location = (project, launch) => runs.owns(launch) ? runs.runPath(pr
 export const locationOf = (project, id) => existsSync(runs.runPath(project, id)) ? runs.runPath(project, id) : tern.panePath(project, id);
 
 // Live state from a Tern view the caller already has; without one a Tern launch is unknown.
-export const live = (project, launch, view) => runs.owns(launch) ? runs.live(project, launch) : tern.live(project, launch, view);
+// A blocked launch lists the requests a person can still answer; every view (board, thread
+// show and attach) reads them here.
+export function live(project, launch, view) {
+  const state = runs.owns(launch) ? runs.live(project, launch) : tern.live(project, launch, view);
+  if (state.state !== "blocked") return state;
+  return { ...state, interactions: interactions.list(location(project, launch)).filter((record) => record.state === "pending") };
+}
 
 // For callers that have not inspected Tern: the first Tern launch observed triggers one inspection.
 // `probed` tells whether Tern itself was asked, so its outage can be told from its absence.

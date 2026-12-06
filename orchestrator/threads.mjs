@@ -28,11 +28,7 @@ export { GROUPS, homeReportPath, isDeferred, isOpen, list, load, nextLines } fro
 const scratchPath = (project, id) => project.agentPath("scratch", "threads", id);
 export const row = (project, thread, view) => records.row(project, thread, (launch) => launches.live(project, launch, view));
 // A row for a caller that has not inspected Tern; Tern is only consulted for a Tern launch.
-// It lists the requests of the current launch still waiting for a person.
-export const observedRow = (project, thread) => ({
-  ...records.row(project, thread, launches.observer(project).live),
-  interactions: thread.launch && isOpen(thread) ? interactions.list(launches.location(project, thread.launch)).filter(({ state }) => state === "pending") : [],
-});
+export const observedRow = (project, thread) => records.row(project, thread, launches.observer(project).live);
 
 // The Worker's current report while the thread is open, otherwise the archived copy.
 export function reportText(project, thread) {
@@ -455,35 +451,60 @@ export function deliveries(project, thread, key) {
   return project.writable ? project.lock(() => read(true)) : read(false);
 }
 
-// Answers a pending request of one of this project's current launches (a thread's or the
-// coordinator's). The first decision wins; repeating it returns that result, and an answer to a
-// cancelled, expired or other launch's request is refused.
-export function answer(project, id, flags) {
+// Finds a request among this project's launches: the current launch of an open thread or of the
+// coordinator, otherwise an earlier launch (kept for the record, no longer answerable).
+function findInteraction(project, id) {
   if (!interactions.idPattern.test(id ?? "")) throw new Error("expected an interaction ID");
-  project.assertWritable();
   const owners = [...list(project).filter(isOpen).map(({ id: thread, launch }) => ({ thread, launch })),
     { thread: "coordinator", launch: project.coordinator()?.launch }].filter(({ launch }) => launch);
-  const owner = owners.find(({ launch }) => interactions.read(launches.location(project, launch), id));
-  if (!owner) {
-    const earlier = ["runs", "panes"].some((kind) => {
-      const dir = project.path(".state", kind);
-      return existsSync(dir) && readdirSync(dir).some((launch) => interactions.read(join(dir, launch), id));
-    });
-    throw new Error(earlier ? `interaction ${id} belongs to an earlier launch and can no longer be answered` : `no interaction ${id} in project ${project.slug}`);
+  for (const owner of owners) {
+    const location = launches.location(project, owner.launch);
+    const record = interactions.read(location, id);
+    if (record) return { ...owner, location, record, launchState: () => launches.observer(project).live(owner.launch).state };
   }
-  const location = launches.location(project, owner.launch);
-  let record = interactions.read(location, id);
-  const decision = interactions.check(record, interactions.fromFlags(record, flags));
-  if (record.state === "pending") {
-    const { state } = launches.observer(project).live(owner.launch);
-    if (state !== "blocked") throw new Error(`interaction ${id} expired: its launch is ${state}`);
-    interactions.decide(location, id, decision);
-    record = interactions.read(location, id);
+  for (const kind of ["runs", "panes"]) {
+    const dir = project.path(".state", kind);
+    for (const launch of existsSync(dir) ? readdirSync(dir) : []) {
+      const record = interactions.read(join(dir, launch), id);
+      if (record) return { earlier: true, location: join(dir, launch), record, launchState: () => "replaced" };
+    }
   }
-  const { outcome, reason } = record.decision;
-  if (outcome) throw new Error(`interaction ${id} was ${outcome}${reason ? ` (${reason})` : ""}; it can no longer be answered`);
-  if (!interactions.same(record.decision, decision)) throw new Error(`interaction ${id} was already answered with ${interactions.describe(record.decision)}`);
-  return { ...record, thread: owner.thread };
+  throw new Error(`no interaction ${id} in project ${project.slug}`);
+}
+
+// A request and where it stands, including ones that can no longer be answered.
+export function interaction(project, id) {
+  const { thread, record, launchState } = findInteraction(project, id);
+  return { ...interactions.settle(record, launchState()), thread: thread ?? null };
+}
+
+// Answers a pending request of one of this project's current launches (a thread's or the
+// coordinator's) in a short commit under the project lock. The first decision wins and never
+// changes; repeating it returns its result while it is in force. An answer to a cancelled, expired
+// or other launch's request is refused, and so is a retry whose delivery cannot be confirmed.
+export function answer(project, id, flags) {
+  if (!interactions.idPattern.test(id ?? "")) throw new Error("expected an interaction ID");
+  return project.lock(() => {
+    const found = findInteraction(project, id);
+    if (found.earlier) throw new Error(`interaction ${id} belongs to an earlier launch and can no longer be answered`);
+    const { location, thread } = found;
+    let record = found.record;
+    const decision = interactions.check(record, interactions.fromFlags(record, flags));
+    const launchState = found.launchState();
+    if (record.state === "pending") {
+      if (launchState !== "blocked") throw new Error(`interaction ${id} expired: its launch is ${launchState}`);
+      interactions.decide(location, id, decision);
+      record = interactions.read(location, id);
+    }
+    record = interactions.settle(record, launchState);
+    const { outcome, reason } = record.decision;
+    if (outcome) throw new Error(`interaction ${id} was ${outcome}${reason ? ` (${reason})` : ""}; it can no longer be answered`);
+    const chosen = interactions.describe(record.decision);
+    if (!interactions.same(record.decision, decision)) throw new Error(`interaction ${id} was already answered with ${chosen}`);
+    if (record.state === "withdrawn") throw new Error(`interaction ${id} was answered with ${chosen} but withdrawn before it was sent (${record.delivery.reason})`);
+    if (record.state === "uncertain") throw new Error(`interaction ${id} was answered with ${chosen}; delivery is uncertain: ${record.reason}`);
+    return { ...record, thread };
+  });
 }
 
 export const events = (project, thread, cursor) => snapshot.events(project, thread.launch, cursor,

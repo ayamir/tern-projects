@@ -6,6 +6,7 @@ import * as launches from "./launches.mjs";
 import * as runs from "./runs.mjs";
 import * as tern from "./tern.mjs";
 import * as frontends from "./frontends.mjs";
+import * as interactions from "./interactions.mjs";
 import * as snapshot from "./snapshot.mjs";
 import * as threads from "./threads.mjs";
 
@@ -160,6 +161,7 @@ export function renderBoard(data, details = false) {
     `# ${data.settings.name || data.slug} · ${data.status}`,
     ...(data.settings.goal ? [`Goal: ${data.settings.goal}`] : []),
     `Coordinator: ${data.coordinator.profile} · ${data.coordinator.state}${data.coordinator.block ? ` · block ${data.coordinator.block}` : ""}`,
+    ...(data.coordinator.interactions ?? []).map((request) => `  ${interactions.line(request)}`),
     ...(data.ternError ? [`Tern: ${data.ternError}`] : []),
   ];
   if (details) lines.push(
@@ -190,6 +192,7 @@ export function renderBoard(data, details = false) {
         const { github, baseline, last_checked } = thread.research;
         lines.push(`  GitHub: ${github} · Last checked: ${last_checked ?? baseline}`);
       }
+      for (const request of thread.live.interactions ?? []) lines.push(`  ${interactions.line(request)}`);
       if (thread.error || thread.live.error || thread.sync_error) lines.push(`  ${thread.error || thread.live.error || thread.sync_error}`);
       if (thread.cleanup?.blocked || thread.cleanup?.error) lines.push(`  Cleanup: ${thread.cleanup.blocked || thread.cleanup.error}`);
       for (const [index, next] of thread.next.entries()) lines.push(`  ${index + 1}. ${next}`);
