@@ -63,7 +63,10 @@ function openIntent(project, fresh, requested) {
   // An idle launch is ended only if its runner still finds itself idle.
   if (record) {
     try { launches.close(project, record.launch, { ifIdle: status.state === "idle" }); }
-    catch (error) { throw error.busy ? new Error(`${error.message}. Wait for its turn to finish, then retry`) : error; }
+    catch (error) {
+      if (error.older) throw new Error(`${error.message}, then run ${prefix(project.root)} open ${project.slug} once it has exited`);
+      throw error.busy ? new Error(`${error.message}. Wait for its turn to finish, then retry`) : error;
+    }
   }
   const command = prefix(project.root);
   const save = (next) => project.setCoordinator({ launch: next, profile, agent_settings: agentSettings });
@@ -178,7 +181,7 @@ export function prompt(project, text, key, options) {
 // when a frontend uses the Tern adapter, Tern live states plus ternError. Tern is only
 // inspected when a Tern launch is shown.
 export function board(project, { seen = false } = {}) {
-  const observer = launches.observer(project);
+  const observer = launches.observer(project, undefined, { views: true });
   const data = snapshot.board(project, { seen, observe: observer.live });
   return frontends.active(project.root, "tern") ? { ...data, ternError: observer.error } : data;
 }

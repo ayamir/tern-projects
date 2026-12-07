@@ -4,11 +4,14 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.mjs";
+import * as interactions from "../orchestrator/interactions.mjs";
 import { Project, create, registrationStatus } from "../orchestrator/project.mjs";
+import { queuePrompt } from "../orchestrator/prompt-queue.mjs";
+import * as tern from "../orchestrator/tern.mjs";
 import * as threads from "../orchestrator/threads.mjs";
 import { resolveWorkerGrant } from "../orchestrator/worker-permissions.mjs";
 
@@ -392,4 +395,102 @@ test("#15 O-1: apply checks for older writers again once it holds the root lock"
   assert.notEqual(await status, 0);
   assert.match(stderr, /legacy-writers off/);
   assert.deepEqual(files(chipos), before);
+});
+
+// Round 1 of the #15 review (t-0237).
+const registration = (dir) => ["PROJECT.md", ".state/project.json", ".state/tern.json"].map((file) => existsSync(join(dir, file)) ? readFileSync(join(dir, file)) : null);
+
+test("#15 r1 M-2: rollback refuses, each on its own, a new run, a prompt queued for a legacy launch, and an approval pending in a legacy pane", async (t) => {
+  const cases = {
+    // Only a new schemaVersion 2 run.
+    run: (chipos) => { mkdirSync(join(chipos, ".state", "runs", "new-run"), { recursive: true }); return join(chipos, ".state", "runs", "new-run"); },
+    // No run: one prompt queued for the legacy coordinator, as tp coordinator prompt records it.
+    queued: (chipos) => { queuePrompt(join(chipos, ".state", "panes", "pane-c"), "ordinary queued message", "after-migration"); return join(chipos, ".state", "panes", "pane-c", "queue", receipt("after-migration")); },
+    // No run: an approval a compatible runner recorded in its waiting legacy pane.
+    approval: (chipos) => {
+      const location = join(chipos, ".state", "panes", "pane-1");
+      const id = interactions.open(location, { method: "session/request_permission", rpc: 7, turn: "turn-1", params: { options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } });
+      return join(location, "interactions", `${id}.json`);
+    },
+  };
+  for (const [name, add] of Object.entries(cases)) {
+    const { chipos, exec, json, tp } = fixture(t);
+    json("migrate", "apply", "chipos");
+    const added = add(chipos);
+    if (name !== "run") assert.equal(readdirSync(join(chipos, ".state")).includes("runs") ? readdirSync(join(chipos, ".state", "runs")).length : 0, 0, name);
+    // Undecided (pending); tp interaction show would need Tern to observe this legacy pane.
+    if (name === "approval") assert.equal(interactions.read(dirname(dirname(added)), basename(added, ".json")).state, "pending");
+    const before = registration(chipos);
+    const refused = exec(["migrate", "rollback", "chipos"]);
+    assert.notEqual(refused.status, 0, `${name}: ${refused.stdout}`);
+    assert.match(refused.stderr, name === "run" ? /new-run started after the migration/ : new RegExp(`not reconciled: .*${added.split("/.state/")[1].replaceAll(".", "\\.")}`), name);
+    assert.deepEqual(registration(chipos), before, `${name}: the registration changed`);
+    assert.equal(readJson(join(chipos, ".state", "project.json")).schemaVersion, 2);
+    // Once it is reconciled (here: gone) the rollback goes ahead.
+    rmSync(added, { recursive: true });
+    assert.equal(json("migrate", "rollback", "chipos").outcome, "restored", name);
+    tp(["migrate", "preview", "chipos"]);
+  }
+});
+
+test("#15 r1 M-2: rollback refuses while a launch's runner is still running a turn", async (t) => {
+  const { temp, chipos, exec, json } = fixture(t);
+  json("migrate", "apply", "chipos");
+  // pane-3 keeps its runner: it holds the launch lock while its runtime says it is working.
+  const location = join(chipos, ".state", "panes", "pane-3");
+  writeJson(join(location, "runtime.json"), { state: "working", ended: false });
+  const ready = join(temp, "runner-held");
+  const holder = spawn(process.execPath, ["--input-type=module", "-e", `
+import { writeFileSync } from "node:fs";
+import { withLifecycleLock } from ${JSON.stringify(new URL("../orchestrator/lifecycle-lock.mjs", import.meta.url).href)};
+await withLifecycleLock({ root: process.argv[1] }, async () => { writeFileSync(process.argv[2], ""); await new Promise((resolve) => setTimeout(resolve, 20_000)); }, ".agent.lock");
+`, location, ready], { stdio: "ignore" });
+  t.after(() => holder.kill("SIGKILL"));
+  for (const until = Date.now() + 10_000; !existsSync(ready); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < until);
+  const before = registration(chipos);
+  const refused = exec(["migrate", "rollback", "chipos"]);
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /panes\/pane-3 \(working\)/);
+  assert.deepEqual(registration(chipos), before);
+});
+
+test("#15 r1 M-3: after a migration stopped before the registration, an edit made since survives rollback and apply", (t) => {
+  for (const point of ["migrate-after-snapshot", "migrate-after-declarations"]) {
+    const { chipos, exec, tp } = fixture(t);
+    assert.equal(exec(["migrate", "apply", "chipos"], { TP_FAULT_POINT: point }).status, 86, point);
+    tp(["set", "chipos", "goal", "preserve-this-edit"]);
+    const kept = files(chipos);
+    for (const args of [["migrate", "rollback", "chipos"], ["migrate", "apply", "chipos", "--json"]]) {
+      const result = exec(args);
+      assert.notEqual(result.status, 0, `${point} ${args[1]}: ${result.stdout}`);
+      // apply reports the refusal per project; rollback as its error.
+      const reason = args[1] === "apply" ? JSON.parse(result.stdout).projects[0].error : result.stderr;
+      assert.match(reason, /PROJECT\.md changed after the migration started/, `${point} ${args[1]}`);
+      assert.deepEqual(files(chipos), kept, `${point} ${args[1]} changed the project`);
+      assert.equal(front(join(chipos, "PROJECT.md")).goal, "preserve-this-edit");
+    }
+  }
+});
+
+test("#15 r1 S-3: preview finds a Library archive not yet sorted into a category, and the sorted one", (t) => {
+  const { chipos, json } = fixture(t);
+  const library = () => json("migrate", "preview", "chipos").projects[0].threads.find(({ id }) => id === "t-0002").library;
+  mkdirSync(join(chipos, "library", "t-0002"));
+  writeFileSync(join(chipos, "library", "t-0002", "result.txt"), "delivered\n");
+  assert.equal(library(), join(chipos, "library", "t-0002"));
+  mkdirSync(join(chipos, "library", "Work"));
+  spawnSync("mv", [join(chipos, "library", "t-0002"), join(chipos, "library", "Work", "t-0002")]);
+  assert.equal(library(), join(chipos, "library", "Work", "t-0002"));
+});
+
+test("#15 r1 S-5: a legacy launch whose runtime record holds null is observed like one without a record", (t) => {
+  const { root, chipos } = fixture(t);
+  writeJson(join(chipos, ".state", "panes", "pane-3", "runtime.json"), null);
+  const project = new Project(root, "chipos");
+  const launch = { id: "pane-3", confirmed: true, ui: "acp", block: 13 };
+  // Its pane still shows it: running, state not yet known. Without its pane and launch lock: exited.
+  const shown = tern.live(project, launch, { panes: [{ pane: 13, args: ["tp-launch-pane-3"] }], sessions: [] });
+  assert.deepEqual([shown.state, Boolean(shown.ended)], ["starting", false]);
+  const gone = tern.live(project, launch, { panes: [], sessions: [] });
+  assert.deepEqual([gone.state, gone.ended], ["exited", true]);
 });

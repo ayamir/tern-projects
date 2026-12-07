@@ -915,3 +915,17 @@ test("#15 M-3: a recheck whose load fails with \"Session is missing a required t
   assert.equal(runDirs("gamma").length, 2);
   assert.deepEqual([t.show().live.state, t.show().live.resume_failed, t.show().live.session], ["error", false, original]);
 });
+
+// #15 review t-0237 S-4: the clause must name the session as gone; an attribute, token or
+// parameter of the session is a configuration error that keeps the original session.
+test("#15 r1 S-4 (unit): \"Unknown session attribute\" keeps the session; \"Session is missing from storage\" does not", async () => {
+  const { unknownSession } = await import("../orchestrator/acp-client.mjs");
+  for (const message of ["Unknown session", "Unknown session: abc", "Unknown session 4b391461-00bb", "Session not found", "Session not found in storage",
+    "Session has expired", "Session is missing from storage", "session id was not found", "Session no longer exists"]) {
+    assert.equal(unknownSession({ message }), true, message);
+  }
+  for (const message of ["Unknown session attribute", "Unknown session attribute: color", "Session is missing a required token", "Unknown session mode",
+    "Invalid session configuration", "Session has expired credentials", "Session not found handler", "Session parameter cwd is missing"]) {
+    assert.equal(unknownSession({ code: -32602, message }), false, message);
+  }
+});

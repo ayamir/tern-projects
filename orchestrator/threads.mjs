@@ -27,7 +27,7 @@ export { GROUPS, homeReportPath, isDeferred, isOpen, list, load, nextLines } fro
 const scratchPath = (project, id) => project.agentPath("scratch", "threads", id);
 export const row = (project, thread, view) => records.row(project, thread, (launch) => launches.live(project, launch, view));
 // A row for a caller that has not inspected Tern; Tern is only consulted for a Tern launch.
-export const observedRow = (project, thread) => records.row(project, thread, launches.observer(project).live);
+export const observedRow = (project, thread) => records.row(project, thread, launches.observer(project, undefined, { views: true }).live);
 
 // The Worker's current report while the thread is open, otherwise the archived copy.
 export function reportText(project, thread) {
@@ -352,6 +352,7 @@ function reopenPane(project, thread, status, fresh, newRound = false) {
       // An idle launch is ended only if its runner still finds itself idle; --revoke ends a busy one.
       try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" }); }
       catch (error) {
+        if (error.older) throw new Error(`${error.message}, then run ${prefix(project.root)} thread restart ${project.slug} ${thread.id} once it has exited`);
         if (!error.busy) throw error;
         throw new Error(`${error.message}. Wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${thread.id}, `
           + "then retry, or add --revoke to end the launch now");

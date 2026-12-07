@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { host, parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.mjs";
@@ -277,20 +277,28 @@ test("project registration and read-only snapshot modules do not depend on Tern 
 });
 
 // #15: after the legacy launches are handed over, the independent run, delivery, interaction,
-// ticker routine/Inbox and worktree reclamation modules need neither Tern nor a project name.
-// Routing to the legacy Tern bridge stays in launches.mjs until every legacy launch has handed over.
-test("#15 run, delivery, routine and reclamation modules do not depend on Tern or project names", () => {
-  const seen = new Set();
+// routine/Inbox, worktree reclamation and frontend registry modules need neither Tern nor a
+// project name. The scan follows static relative imports and re-exports, including ones that span
+// several lines, and require() calls; these modules have no dynamic imports. The ticker and
+// dispatch (threads.mjs, coordinator.mjs) are not in it: they reach the legacy Tern bridge
+// through launches.mjs until every legacy launch has handed over, and that they then make no
+// Tern call is checked at run time (active-handoff.test.mjs).
+test("#15 r1 O-1: the core run, delivery, routine, reclamation and frontend modules and everything they import leave out tern.mjs and project names", () => {
+  const seen = new Set(), edges = new Set();
   const visit = (file) => {
     if (seen.has(file)) return;
     seen.add(file);
     const text = readFileSync(file, "utf8");
-    for (const [, spec] of [...text.matchAll(/^(?:import|export)[^"'\n]*from\s+["'](\.[^"']+)["']/gm), ...text.matchAll(/require\(["'](\.[^"']+)["']\)/g)]) {
+    assert.doesNotMatch(text, /\bimport\s*\(/, `${file} has a dynamic import the scan cannot follow`);
+    for (const [, spec] of [...text.matchAll(/^(?:import|export)\b[^;]*?\bfrom\s+["'](\.[^"']+)["']/gms), ...text.matchAll(/require\(["'](\.[^"']+)["']\)/g)]) {
+      edges.add(`${basename(file)} -> ${basename(spec)}`);
       visit(join(dirname(file), spec));
     }
   };
   const modules = ["runs.mjs", "prompt-queue.mjs", "interactions.mjs", "inbox.mjs", "routines.mjs", "working-copy.mjs", "git-disposal.cjs", "lifecycle-lock.mjs", "frontends.mjs"];
   for (const name of modules) visit(join(base, "orchestrator", name));
+  // runs.mjs imports prompt-queue.mjs over several lines.
+  assert.ok(edges.has("runs.mjs -> prompt-queue.mjs"), [...edges].join("\n"));
   assert.deepEqual([...seen].filter((file) => /tern\.mjs$/.test(file)), []);
   for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos|ide-dsh|global_script|dock\.composer/i, file);
 });

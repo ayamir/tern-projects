@@ -74,9 +74,17 @@ export function headlessClient({ cwd, resume, transcript }) {
 
 // ACP's resource-not-found code, or a message that the session itself is gone (unknown, missing,
 // expired, not found). Anything else (a service error, "an unknown error", an invalid session
-// configuration, a session "missing a required token", a timeout) may pass, so it never replaces the session.
-export const unknownSession = ({ code, message = "" } = {}) => code === -32002
-  || /\b(?:unknown|missing|expired|non[- ]?existent)\s+session\b(?!\s+(?:configuration|config|mode|options?|token|parameters?|params|request|state|settings?))|\bno such session\b|\bsession(?:\s+id)?\s+(?:(?:has|is|was)\s+)?(?:expired|not found|unknown|missing\b(?!\s+\w))\b|\bsession(?:\s+id)?\s+(?:does not|no longer)\s+exists?\b/i.test(message);
+// configuration, a session "missing a required token", an "unknown session attribute", a
+// timeout) may pass, so it never replaces the session. A phrase naming the session as gone
+// counts only when the clause ends there, names an ID, or says where it was looked up.
+const clauseEnd = String.raw`(?=\s*$|\s*[:.,;!)]|\s+["'\x60]?[\w-]*\d|\s+(?:from|in|on|at|for)\b)`;
+const sessionGone = new RegExp([
+  String.raw`\b(?:unknown|missing|expired|non[- ]?existent)\s+session${clauseEnd}`,
+  String.raw`\bsession(?:\s+id)?\s+(?:(?:has|is|was)\s+)?(?:been\s+)?(?:expired|not found|unknown|missing)${clauseEnd}`,
+  String.raw`\bno such session\b`,
+  String.raw`\bsession(?:\s+id)?\s+(?:does not|no longer)\s+exists?\b`,
+].join("|"), "i");
+export const unknownSession = ({ code, message = "" } = {}) => code === -32002 || sessionGone.test(message);
 
 // A transcript's complete lines in order. Lines written before sequence numbers count from 1.
 export function readEvents(file) {

@@ -103,14 +103,20 @@ only detaches that view. open and thread start --frontend default to the
 root's defaults.frontend (cli for new roots); without Tern, use --frontend cli.
 
 Legacy launches that older TP versions started in a Tern pane stay there while
-working or waiting for an answer. Once one is idle, thread restart (or open for
-the coordinator) hands it over to an independent run: TP waits until its runner
-has exited, then resumes the same session and configuration; it starts nothing
-when the exit cannot be confirmed. migrate preview lists them under handoff.
+working or waiting for an answer. thread restart (or open for the coordinator)
+hands one over to an independent run, resuming the same session: TP waits until
+its runner has exited and starts nothing when the exit cannot be confirmed. A
+compatible runner is asked to end once idle. A runner of an older release
+(c4df246) would stop on any request, even mid-turn, so TP never asks it: finish
+or answer its turn in its Tern pane, exit that Agent, then hand over. It kept
+no session configuration and answered approvals only in its pane, so neither
+is carried over. migrate preview lists these launches under handoff.
 Run legacy-writers on before an older TP writes the same root and off once
-every older TP is upgraded or stopped. Roll back with migrate rollback only
-while no new launch exists; otherwise stay on this version and reconcile with
-thread delivery, interaction show|answer and recover. tp doctor reports both.`;
+every older TP is upgraded or stopped. migrate rollback restores the registration
+only while no new launch, prompt, receipt or approval was recorded since the
+migration, no turn is running and the registration files hold no other edits;
+otherwise stay on this version and reconcile with thread delivery, interaction
+show|answer and recover. tp doctor reports both.`;
 
 const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }) =>
   `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
@@ -367,7 +373,7 @@ function migrationPreview({ ticker, legacyWriters, frontend, foreign, projects }
       if (ended && !unknown.length && !receipts.queued && !receipts.delivering && !receipts.uncertain && !receipts.failed) continue;
       console.log(`  launch ${id} · ${executor} · ${owner ?? "history"} · ${ended ? "ended" : "not ended"}${counts(receipts) ? ` · ${counts(receipts)}` : ""}${unknown.length ? ` · unknown ${unknown.join(", ")}` : ""}`);
     }
-    for (const { target, launchId, state, approval } of project.handoff) console.log(`  handoff · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""}`);
+    for (const { target, launchId, state, approval, executor } of project.handoff) console.log(`  handoff · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · ${executor} executor`);
   }
 }
 
@@ -492,9 +498,12 @@ async function main() {
     // Migration state: the legacy writers protocol and, for a project, legacy launches awaiting handoff.
     console.log("\n## Data root");
     console.log(`legacy writers · ${legacyWriters(root) ? "on; worktree removal waits until tp legacy-writers off" : "off"}`);
-    for (const { target, launchId, state, approval } of project ? migrate.preview(root, [project.slug]).projects[0]?.handoff ?? [] : []) {
+    for (const { target, launchId, state, approval, executor } of project ? migrate.preview(root, [project.slug]).projects[0]?.handoff ?? [] : []) {
       const how = target === "coordinator" ? `tp open ${project.slug}` : `tp thread restart ${project.slug} ${target}`;
-      console.log(`legacy launch · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · hand over with ${how} once idle`);
+      // An older runner stops on any shutdown request, so only its own pane may end it.
+      const next = executor === "older" ? `older executor · finish${approval ? " or answer" : ""} its turn in its Tern pane, exit that Agent, then hand over with ${how}`
+        : `hand over with ${how} once idle`;
+      console.log(`legacy launch · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · ${next}`);
     }
     console.log("\n## Frontends");
     const observed = frontends.active(root, "tern")?.id;

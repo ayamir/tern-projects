@@ -18,9 +18,19 @@ const runner = join(base, "bin", "acp-agent.mjs");
 function ternStub(temp) {
   const inventory = join(temp, "tern-inventory.json"), log = join(temp, "tern-calls.log"), script = join(temp, "tern-stub.mjs");
   writeJson(inventory, { panes: [], sessions: [] });
-  writeFileSync(script, `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+  writeFileSync(script, `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 const [command, ...rest] = process.argv.slice(2);
 appendFileSync(${JSON.stringify(log)}, [command, ...rest].join(" ") + "\\n");
+// A hold file naming N stops the Nth inspect (writing <hold>.held) until the file is removed.
+const hold = ${JSON.stringify(join(temp, "tern-hold"))};
+if (command === "inspect" && existsSync(hold)) {
+  const count = (existsSync(hold + ".count") ? Number(readFileSync(hold + ".count", "utf8")) : 0) + 1;
+  writeFileSync(hold + ".count", String(count));
+  if (count === Number(readFileSync(hold, "utf8"))) {
+    writeFileSync(hold + ".held", "");
+    while (existsSync(hold)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+}
 const view = JSON.parse(readFileSync(${JSON.stringify(inventory)}, "utf8"));
 if (command === "--version") console.log("tern stub 1.0");
 else if (command === "inspect") console.log(JSON.stringify(view));
@@ -35,6 +45,9 @@ else process.exit(1);
     hide: (block) => writeJson(inventory, { ...readJson(inventory), panes: readJson(inventory).panes.filter(({ pane }) => pane !== block) }),
     calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : []),
     reset: () => rmSync(log, { force: true }),
+    hold: (count) => { rmSync(join(temp, "tern-hold.count"), { force: true }); rmSync(join(temp, "tern-hold.held"), { force: true }); writeFileSync(join(temp, "tern-hold"), String(count)); },
+    held: () => existsSync(join(temp, "tern-hold.held")),
+    release: () => rmSync(join(temp, "tern-hold"), { force: true }),
   };
 }
 
@@ -177,12 +190,29 @@ test("#15: working, waiting, idle and ended legacy launches hand over to indepen
   assert.deepEqual(s.tern.calls(), []);
 });
 
-// Every file under `dir` with its hash, leaving out launch directories a live runner writes.
+// Every file under `dir` (run directories included) with its hash.
 function snapshotFiles(dir) {
   return Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name))
-    .filter((file) => !/\/\.state\/runs\//.test(file)).sort()
+    .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name)).sort()
     .map((file) => [file, createHash("sha256").update(readFileSync(file)).digest("hex")]));
+}
+
+// The source tree of the release at c4df246, exported with git archive. Skips only when this clone
+// does not have that commit; an export or unpack that fails is a test failure.
+function exportRelease(s, context) {
+  if (spawnSync("git", ["-C", base, "cat-file", "-e", "c4df246^{commit}"]).status !== 0) {
+    context.skip("release commit c4df246 is not in this clone");
+    return;
+  }
+  const older = join(s.temp, "tp-c4df246"), archive = join(s.temp, "c4df246.tar");
+  mkdirSync(older);
+  const exported = spawnSync("git", ["-C", base, "archive", "-o", archive, "c4df246"], { encoding: "utf8" });
+  assert.equal(exported.status, 0, `git archive c4df246: ${exported.stderr}`);
+  const unpacked = spawnSync("tar", ["-xf", archive, "-C", older], { encoding: "utf8" });
+  assert.equal(unpacked.status, 0, `unpacking c4df246: ${unpacked.stderr}`);
+  for (const file of ["bin/tp.mjs", "bin/acp-agent.mjs"]) assert.ok(existsSync(join(older, file)), `c4df246 has no ${file}`);
+  symlinkSync(join(base, "node_modules"), join(older, "node_modules"));
+  return older;
 }
 
 test("#15: with schemaVersion 2 runs and pending records, compatible TP reconciles with legacy writers on and off, rollback refuses, and the c4df246 binary cannot open or overwrite the project", async (context) => {
@@ -209,19 +239,18 @@ test("#15: with schemaVersion 2 runs and pending records, compatible TP reconcil
   assert.match(s.fail(["migrate", "rollback", "legacy"]).stderr, /started after the migration/);
   assert.deepEqual(registration(), before);
 
-  // The release at c4df246 cannot open, write or re-register the project (fail closed).
-  const older = join(s.temp, "tp-c4df246");
-  mkdirSync(older);
-  spawnSync("sh", ["-c", 'git -C "$1" archive c4df246 | tar -x -C "$2"', "sh", base, older]);
-  if (!existsSync(join(older, "bin", "tp.mjs"))) return context.skip("release commit c4df246 is not available in this clone");
-  symlinkSync(join(base, "node_modules"), join(older, "node_modules"));
+  // The release at c4df246 cannot open, write or re-register the project (fail closed). The
+  // thread's runner waits for the answer, so its run directory holds still and is hashed too.
+  const older = exportRelease(s, context);
+  if (!older) return;
   const untouched = snapshotFiles(s.root);
   for (const args of [["set", "legacy", "goal", "older"], ["thread", "list", "legacy"], ["thread", "show", "legacy", thread.id],
     ["report", "--thread", `legacy/${thread.id}`, "--percent", "5", "--activity", "older"], ["ticker", "tick", "legacy"],
     ["thread", "resolve", "legacy", thread.id], ["coordinator", "prompt", "legacy", "--text", "older"], ["new", "legacy"], ["list"]]) {
     const result = spawnSync(process.execPath, [join(older, "bin", "tp.mjs"), "--root", s.root, ...args], { env: { ...s.env, TP_TERN: s.tern.program }, encoding: "utf8", timeout: 30_000 });
     assert.notEqual(result.status, 0, `c4df246 tp ${args.join(" ")} succeeded:\n${result.stdout}`);
-    if (args[0] !== "new") assert.match(result.stderr, /legacy belongs to another project backend/, args.join(" "));
+    // Each command refuses for its own reason: the project belongs to another backend, or (new) it exists.
+    assert.match(result.stderr, args[0] === "new" ? /EEXIST: file already exists, mkdir .*\/legacy'/ : /legacy belongs to another project backend/, args.join(" "));
   }
   assert.deepEqual(snapshotFiles(s.root), untouched, "the c4df246 binary changed the data root");
 
@@ -235,4 +264,124 @@ test("#15: with schemaVersion 2 runs and pending records, compatible TP reconcil
   await eventually(() => s.json(["thread", "delivery", "legacy", thread.id, "--request-id", "after"])?.completed);
   const preview = s.json(["migrate", "preview", "legacy"]).projects[0];
   assert.deepEqual([preview.status, preview.handoff], ["current", []]);
+});
+
+// Round 1 of the #15 review (t-0237).
+
+// Runs the coordinator's session in a legacy pane under the c4df246 runner itself, with this test
+// as the Tern ACP client on its stdin and stdout, as Tern drove it.
+async function olderCoordinator(s, context, older) {
+  const file = join(s.root, "alpha", ".state", "coordinator.json");
+  const current = readJson(file);
+  const from = join(s.root, "alpha", ".state", "runs", current.launch.id);
+  const opened = await eventually(() => { const state = readJson(join(from, "runtime.json")); return state?.state === "idle" && state; });
+  process.kill(-opened.pid, "SIGKILL");
+  await eventually(() => released(from));
+  const id = "older-coordinator", block = 300;
+  const location = join(s.root, "alpha", ".state", "panes", id);
+  mkdirSync(join(location, "queue"), { recursive: true });
+  mkdirSync(join(location, "sent"));
+  const { prompt, ...config } = readJson(join(from, "launch.json"));
+  writeJson(join(location, "launch.json"), { ...config, id, resume: opened.session });
+  const child = spawn(process.execPath, [join(older, "bin", "acp-agent.mjs"), join(location, "launch.json"), `tp-launch-${id}`],
+    { cwd: config.cwd, env: { ...s.env, TERN_PANE: String(block) }, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+  context.after(() => { try { process.kill(-child.pid, "SIGKILL"); } catch {} });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const messages = [];
+  let buffer = "";
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    for (let end; (end = buffer.indexOf("\n")) >= 0; buffer = buffer.slice(end + 1)) if (buffer.slice(0, end).trim()) messages.push(JSON.parse(buffer.slice(0, end)));
+  });
+  const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  const reply = (id) => eventually(() => messages.find((message) => message.id === id && !message.method));
+  send({ id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } } });
+  await reply(1);
+  send({ id: 2, method: "session/load", params: { sessionId: opened.session, cwd: config.cwd, mcpServers: [] } });
+  assert.equal((await reply(2)).error, undefined, stderr);
+  const runtime = () => readJson(join(location, "runtime.json"));
+  await eventually(() => runtime()?.state === "idle");
+  writeJson(file, { ...readJson(file), launch: { id, at: new Date().toISOString(), confirmed: true, ui: "acp", block } });
+  s.tern.show(block, id);
+  return { id, location, child, session: opened.session, runtime, send, reply, messages, stderr: () => stderr };
+}
+
+test("#15 r1 M-1: a live c4df246 runner is never asked to end, even when a native turn starts during open; once it exited, open hands its session over", async (context) => {
+  const s = setup(context);
+  const older = exportRelease(s, context);
+  if (!older) return;
+  const source = s.repo("older-runner-repo");
+  s.tp(["new", "alpha", "--repo", source]);
+  s.json(["open", "alpha", "--frontend", "cli", "--no-ticker"]);
+  const legacy = await olderCoordinator(s, context, older);
+  assert.equal(legacy.runtime().close_if_idle, undefined, "the c4df246 runner does not declare conditional shutdown");
+  assert.equal(s.json(["migrate", "preview", "alpha"]).projects[0].handoff[0].executor, "older");
+  assert.match(s.exec(["doctor", "alpha"], { env: s.ternEnv }).stdout,
+    /legacy launch · coordinator · older-coordinator · idle · older executor · finish its turn in its Tern pane, exit that Agent, then hand over with tp open alpha/);
+  const runCount = s.runDirs("alpha").length;
+
+  // open saw the runner idle (first inspect); before it decides (second inspect) a native turn
+  // starts in the pane and asks a question.
+  s.tern.hold(2);
+  const opening = s.background(["open", "alpha", "--frontend", "cli", "--no-ticker"], { env: s.ternEnv });
+  await eventually(() => s.tern.held());
+  legacy.send({ id: 3, method: "session/prompt", params: { sessionId: legacy.session, prompt: [{ type: "text", text: "ask structured" }] } });
+  const question = await eventually(() => legacy.messages.find(({ method }) => method === "elicitation/create"));
+  await eventually(() => legacy.runtime().state === "blocked");
+  s.tern.release();
+  const refused = await opening;
+  assert.notEqual(refused.status, 0, refused.stdout);
+  assert.match(refused.stderr, /older executor that cannot be ended only when idle.*then run .* open alpha once it has exited/s);
+  // Nothing asked the runner to end; its question is still waiting and nothing new started.
+  assert.equal(existsSync(join(legacy.location, "shutdown.json")), false);
+  assert.deepEqual([legacy.runtime().state, legacy.runtime().ended], ["blocked", false]);
+  assert.equal(released(legacy.location), false);
+  assert.equal(s.runDirs("alpha").length, runCount);
+  assert.equal(readJson(join(s.root, "alpha", ".state", "coordinator.json")).launch.id, legacy.id);
+
+  // Answered in the pane, the turn finishes there. Idle and alive, it is still never asked to end.
+  legacy.send({ id: question.id, result: { action: "accept", content: { format: "yaml" } } });
+  await legacy.reply(3);
+  await eventually(() => legacy.runtime().state === "idle");
+  assert.match(s.fail(["open", "alpha", "--frontend", "cli", "--no-ticker"], { env: s.ternEnv }).stderr, /older executor/);
+  assert.equal(existsSync(join(legacy.location, "shutdown.json")), false);
+  assert.equal(legacy.runtime().ended, false);
+  assert.equal(s.runDirs("alpha").length, runCount);
+
+  // Exiting the Agent in its pane (Tern closes its input) ends the runner; open then resumes its session.
+  legacy.child.stdin.end();
+  await eventually(() => legacy.runtime().ended === true && released(legacy.location));
+  const opened = s.json(["open", "alpha", "--frontend", "cli", "--no-ticker"], { env: s.ternEnv }).coordinator;
+  const launch = readJson(join(s.root, "alpha", ".state", "coordinator.json")).launch;
+  assert.deepEqual([launch.id, launch.ui], [opened.launchId, "run"]);
+  const config = readJson(join(s.root, "alpha", ".state", "runs", launch.id, "launch.json"));
+  assert.equal(config.resume, legacy.session);
+  // c4df246 recorded no session configuration, so none is carried over.
+  assert.equal(config.original, undefined);
+  assert.equal(s.runDirs("alpha").length, runCount + 1);
+  await eventually(() => readJson(join(s.root, "alpha", ".state", "runs", launch.id, "runtime.json"))?.session === legacy.session);
+  assert.deepEqual(s.json(["migrate", "preview", "alpha"]).projects[0].handoff, []);
+});
+
+test("#15 r1 S-2: with a Tern view recorded for its runs, the ticker observes them without asking Tern; the board asks once to show the view", async (context) => {
+  const s = setup(context);
+  const source = s.repo("view-record-repo");
+  s.tp(["new", "alpha", "--repo", source]);
+  s.json(["open", "alpha", "--frontend", "cli", "--no-ticker"]);
+  const thread = s.json([...startArgs("alpha", source, "viewed")], { input: "Fixture task." });
+  await waitState(s, "alpha", thread.id, "idle");
+  // Each run has a view record in the layout attach writes, for the endpoint observers use.
+  const endpoint = { socket: "", configDir: "" };
+  const key = createHash("sha256").update(`${endpoint.socket}\0${endpoint.configDir}`).digest("hex").slice(0, 16);
+  for (const launch of [readJson(join(s.root, "alpha", ".state", "coordinator.json")).launch, show(s, "alpha", thread.id).launch]) {
+    const dir = join(s.root, "alpha", ".state", "views", "tern", launch.id, key);
+    mkdirSync(dir, { recursive: true });
+    writeJson(join(dir, "view.json"), { launchId: launch.id, block: 400, frontend: "tern", endpoint, at: new Date().toISOString() });
+  }
+  s.tern.reset();
+  s.tp(["ticker", "tick", "alpha"]);
+  assert.deepEqual(s.tern.calls(), []);
+  s.json(["board", "alpha"]);
+  assert.deepEqual(s.tern.calls(), ["inspect --json"]);
 });
