@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import { sandboxWorker, withWorkerSandbox } from "../orchestrator/safehouse.mjs";
 import { prepareTestRuntime } from "../orchestrator/test-runtime.mjs";
-import { validateHostTest } from "../orchestrator/worker-host-test.mjs";
+import { hostTest, validateHostTest } from "../orchestrator/worker-host-test.mjs";
 import { grantInstructions, resolveWorkerGrant, workerGrants } from "../orchestrator/worker-permissions.mjs";
 import { startWorkerServices } from "../orchestrator/worker-services.mjs";
 
@@ -17,6 +20,17 @@ const mac = process.platform === "darwin";
 const cli = fileURLToPath(new URL("../bin/runtime-tools/tp-host-test", import.meta.url));
 const exec = promisify(execFile);
 const gone = pid => { try { process.kill(-pid, 0); return false; } catch (error) { return error.code === "ESRCH"; } };
+// Launch fields of an explicit local_test_runtime grant.
+const HOST = { testRuntime: true, hostTest: true };
+const mise = spawnSync("mise", ["--version"]).status === 0;
+
+// Posts one host-test request and returns the response without reading it.
+const post = (env, body) => new Promise((resolve, reject) => {
+  request({
+    hostname: "127.0.0.1", port: env.TP_SERVICE_PORT, method: "POST", agent: false,
+    headers: { authorization: "Bearer " + env.TP_SERVICE_TOKEN, "content-type": "application/json" },
+  }, resolve).once("error", reject).end(JSON.stringify({ action: "host-test", ...body }));
+});
 
 function fixture(t) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "tp-host-test-")));
@@ -32,6 +46,9 @@ test("host test requests stay inside the launch's writable directories and envir
   const outside = join(root, "outside");
   mkdirSync(outside);
   symlinkSync(outside, join(work, "escape"));
+  // Dangling links could later be created to point anywhere.
+  symlinkSync(join(outside, "later"), join(work, "dangling"));
+  symlinkSync(join(root, "missing/later"), join(work, "dangling-dir"));
   const ok = { args: ["/usr/bin/true"], cwd: work };
   assert.equal(validateHostTest({ ...ok, cwd: join(work, ".") }, roots).cwd, work);
   assert.deepEqual(validateHostTest({ ...ok, env: { NODE_OPTIONS: "--no-warnings", CHIPOS_HOME: join(work, "new/home") } }, roots).env,
@@ -41,6 +58,7 @@ test("host test requests stay inside the launch's writable directories and envir
     { ...ok, args: [] }, { ...ok, args: [""] }, { ...ok, args: ["true", "a\0b"] }, { ...ok, args: "true" },
     { ...ok, env: { HOME: "/Users/someone" } }, { ...ok, env: { GH_TOKEN: "x" } }, { ...ok, env: { SSH_AUTH_SOCK: "/tmp/agent" } },
     { ...ok, env: { CHIPOS_HOME: join(work, "escape/chipos") } }, { ...ok, env: { CODEX_HOME: "relative" } },
+    { ...ok, env: { CHIPOS_HOME: join(work, "dangling") } }, { ...ok, env: { CODEX_HOME: join(work, "dangling-dir/codex") } },
     { ...ok, timeout: 0 }, { ...ok, timeout: 3601 }, { ...ok, timeout: "60" },
   ]) assert.throws(() => validateHostTest(request, roots), /^Error: tp-host-test:/, JSON.stringify(request));
 });
@@ -51,7 +69,7 @@ test("tp-host-test streams output and status from a private host HOME without ho
   const saved = Object.fromEntries(Object.keys(secrets).map(key => [key, process.env[key]]));
   Object.assign(process.env, secrets);
   t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
-  const services = await startWorkerServices({ testRuntime: true }, { hostTestRoots: roots, hostTestRuntime: runtime });
+  const services = await startWorkerServices(HOST, { hostTestRoots: roots, hostTestRuntime: runtime });
   t.after(() => services.close());
   const env = { ...process.env, ...services.env };
   const run = (args, options = {}) => exec(cli, args, { cwd: work, env, encoding: "utf8", maxBuffer: 1 << 24, ...options });
@@ -88,9 +106,103 @@ test("tp-host-test streams output and status from a private host HOME without ho
   await assert.rejects(run(["/usr/bin/true"], { env: { ...process.env, ...plain.env } }), error => error.code === 1 && /access denied/.test(error.stderr));
 });
 
+test("only an explicit local_test_runtime grant opens host test execution", { skip: !mac }, async t => {
+  const { work, runtime, roots } = fixture(t);
+  for (const [name, config, status] of [
+    ["IDE test workflow", workerGrants({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" }), 403],
+    ["release packaging workflow", workerGrants({ release_packaging: true }, { repo: "/projects/global_script" }), 403],
+    ["local_test_runtime", workerGrants({ local_test_runtime: true }, {}), 200],
+  ]) {
+    assert.equal(config.testRuntime, true, name);
+    assert.equal(config.hostTest, status === 200, name);
+    const services = await startWorkerServices(config, { hostTestRoots: roots, hostTestRuntime: runtime });
+    try {
+      const response = await post(services.env, { args: ["/usr/bin/true"], cwd: work });
+      assert.equal(response.statusCode, status, name);
+      response.resume();
+      await once(response, "end");
+    } finally { await services.close(); }
+  }
+});
+
+test("a timed out command fails even when it exits 0 after SIGTERM", { skip: !mac }, async t => {
+  const { work, runtime, roots } = fixture(t);
+  const services = await startWorkerServices(HOST, { hostTestRoots: roots, hostTestRuntime: runtime });
+  t.after(() => services.close());
+  const error = await exec(cli, ["--timeout", "1", "/bin/sh", "-c", "trap 'exit 0' TERM; sleep 30 & wait"], {
+    cwd: work, env: { ...process.env, ...services.env }, encoding: "utf8",
+  }).catch(error => error);
+  assert.equal(error.code, 124, error.stderr);
+  assert.match(error.stderr, /timed out after 1s/);
+});
+
+test("a request and the service end only after the whole process group is gone", { skip: !mac }, async t => {
+  const { work, runtime, roots } = fixture(t);
+  const services = await startWorkerServices(HOST, { hostTestRoots: roots, hostTestRuntime: runtime });
+  t.after(() => services.close());
+  const env = { ...process.env, ...services.env };
+  // The grandchild closes its output and ignores SIGTERM, so only SIGKILL ends it.
+  const orphan = `(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 &`;
+  const { stdout } = await exec(cli, ["/bin/sh", "-c", `${orphan} echo $$`], { cwd: work, env, encoding: "utf8" });
+  assert.ok(gone(Number(stdout)), "a grandchild outlived its request");
+
+  const client = spawn(cli, ["/bin/sh", "-c", `trap '' TERM; ${orphan} echo $$; wait`], { cwd: work, env, stdio: ["ignore", "pipe", "ignore"] });
+  const [data] = await once(client.stdout, "data");
+  const group = Number(data.toString());
+  assert.ok(!gone(group));
+  await services.close();
+  assert.ok(gone(group), "a grandchild outlived services.close()");
+  client.kill("SIGKILL");
+});
+
+test("a slow tp-host-test client holds back the command's output without losing bytes", { skip: !mac }, async t => {
+  const { work, runtime, roots } = fixture(t);
+  const services = await startWorkerServices(HOST, { hostTestRoots: roots, hostTestRuntime: runtime });
+  t.after(() => services.close());
+  const marker = join(work, "written"), size = 16 << 20;
+  const script = `const data = Buffer.alloc(${size});
+    for (let i = 0; i < data.length; i++) data[i] = i % 251;
+    process.stdout.write(data, () => require("node:fs").writeFileSync(${JSON.stringify(marker)}, ""));`;
+  const response = await post(services.env, { args: [process.execPath, "-e", script], cwd: work });
+  assert.equal(response.statusCode, 200);
+  response.pause();
+  await sleep(1500);
+  // Socket and pipe buffers hold far less than 16 MiB, so the command is still blocked on output.
+  assert.equal(existsSync(marker), false, "the service buffered the output of a client that read nothing");
+  const chunks = [];
+  let status;
+  for await (const line of createInterface({ input: response, crlfDelay: Infinity })) {
+    const message = JSON.parse(line);
+    if (message.stdout) chunks.push(Buffer.from(message.stdout, "base64"));
+    else if (message.stderr === undefined) status = message;
+  }
+  assert.deepEqual(status, { code: 0 });
+  const output = Buffer.concat(chunks);
+  assert.equal(output.length, size);
+  assert.ok(output.every((byte, index) => byte === index % 251), "output bytes changed");
+  assert.ok(existsSync(marker));
+});
+
+test("host tests do not load the host account's mise configuration", { skip: !mac || !mise }, async t => {
+  const { root, work, runtime, roots } = fixture(t);
+  const home = join(root, "host-home");
+  mkdirSync(join(home, ".config/mise"), { recursive: true });
+  writeFileSync(join(home, ".config/mise/config.toml"), '[env]\nTP_HOST_MISE_SECRET = "leaked"\n');
+  // The host account's own mise would export the variable.
+  const direct = spawnSync("mise", ["env", "--json"], { cwd: work, encoding: "utf8", env: { PATH: process.env.PATH, HOME: home } });
+  assert.equal(JSON.parse(direct.stdout).TP_HOST_MISE_SECRET, "leaked", direct.stderr);
+
+  let stdout = "", stderr = "";
+  const result = await hostTest({ args: ["mise", "env", "--json"], cwd: work }, roots, runtime, {
+    environment: { home }, write: (name, data) => { name === "stdout" ? stdout += data : stderr += data; },
+  });
+  assert.deepEqual(result, { code: 0 }, stderr);
+  assert.equal(JSON.parse(stdout).TP_HOST_MISE_SECRET, undefined);
+});
+
 test("interrupting tp-host-test or closing the service kills the host command's process group", { skip: !mac }, async t => {
   const { work, runtime, roots } = fixture(t);
-  const services = await startWorkerServices({ testRuntime: true }, { hostTestRoots: roots, hostTestRuntime: runtime });
+  const services = await startWorkerServices(HOST, { hostTestRoots: roots, hostTestRuntime: runtime });
   t.after(() => services.close());
   const start = () => {
     const client = spawn(cli, ["/bin/sh", "-c", "trap '' TERM; sleep 60 & sleep 60 & echo $$; wait"], {
@@ -112,11 +224,11 @@ test("interrupting tp-host-test or closing the service kills the host command's 
 
   const second = await start();
   await services.close();
-  await reaped(second.group);
+  assert.ok(gone(second.group));
   second.client.kill("SIGKILL");
 });
 
-test("a local test runtime launch gets a private CHIPOS_HOME and its host test service", { skip: !mac }, async t => {
+test("a local test runtime launch gets a private CHIPOS_HOME and its host test service, and removes its state", { skip: !mac }, async t => {
   const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "tp-chipos-home-")));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const runtime = prepareTestRuntime(cwd);
@@ -125,12 +237,21 @@ test("a local test runtime launch gets a private CHIPOS_HOME and its host test s
     assert.equal(statSync(path).mode & 0o777, 0o700);
     assert.ok(path.startsWith(runtime.dir + "/"));
   }
-  const config = { cwd, profile: "claude", testRuntime: true, adapter: { command: "/usr/bin/true", args: [] } };
+  const config = { cwd, profile: "claude", ...HOST, adapter: { command: "/usr/bin/true", args: [] } };
+  // Without the explicit grant the launch neither needs nor gets the host test service.
+  const derived = sandboxWorker({ ...config, hostTest: false }, cwd, process.env, undefined, runtime);
+  assert.equal(derived.env.CHIPOS_HOME, runtime.chiposHome);
+  assert.equal(derived.env.TP_SERVICE_PORT, undefined);
   assert.throws(() => sandboxWorker(config, cwd, process.env, undefined, runtime), /Worker tool service is unavailable/);
   const launch = sandboxWorker(config, cwd, process.env, { env: { TP_SERVICE_PORT: "1", TP_SERVICE_TOKEN: "t" } }, runtime);
   assert.equal(launch.env.CHIPOS_HOME, runtime.chiposHome);
   const passed = launch.args.find(arg => arg.startsWith("--env-pass=")).slice("--env-pass=".length).split(",");
   for (const key of ["CHIPOS_HOME", "TP_SERVICE_PORT", "TP_SERVICE_TOKEN"]) assert.ok(passed.includes(key), key);
+  // Tools leave caches, including read-only directories, in the private state.
+  mkdirSync(join(runtime.hostHome, ".cache/tool/pkg"), { recursive: true });
+  writeFileSync(join(runtime.hostHome, ".cache/tool/pkg/data"), "cache");
+  writeFileSync(join(runtime.chiposHome, "config.json"), "{}");
+  chmodSync(join(runtime.hostHome, ".cache/tool/pkg"), 0o500);
   runtime.close();
   assert.equal(existsSync(runtime.dir), false);
 
@@ -140,7 +261,7 @@ test("a local test runtime launch gets a private CHIPOS_HOME and its host test s
   await withWorkerSandbox(config, location, process.env, async launch => {
     dir = launch.env.TP_TEST_RUNTIME_DIR;
     assert.equal(launch.env.CHIPOS_HOME, join(dir, "chipos-home"));
-    const { stdout } = await exec(cli, ["/bin/sh", "-c", 'printf "%s %s" "$HOME" "$CHIPOS_HOME"'], { cwd, env: { ...process.env, ...launch.env } });
+    const { stdout } = await exec(cli, ["/bin/sh", "-c", 'mkdir -p "$HOME/.cache" && printf "%s %s" "$HOME" "$CHIPOS_HOME"'], { cwd, env: { ...process.env, ...launch.env } });
     assert.equal(stdout, `${join(dir, "host-test-home")} ${join(dir, "chipos-home")}`);
   });
   assert.equal(existsSync(dir), false);
@@ -151,4 +272,6 @@ test("the local test runtime grant revision and brief introduce tp-host-test", (
   const instructions = grantInstructions(resolveWorkerGrant({ local_test_runtime: true }, {})).join("\n");
   assert.match(instructions, /tp-host-test/);
   assert.match(instructions, /sandbox-exec/);
+  const ide = grantInstructions(resolveWorkerGrant({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" }, { legacy: true, bind: false })).join("\n");
+  assert.doesNotMatch(ide, /tp-host-test/);
 });

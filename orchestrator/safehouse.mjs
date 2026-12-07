@@ -102,7 +102,7 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
     launcherEnv.DOCKER_CONFIG = join(config.brief ? dirname(config.brief) : config.cwd, ".docker");
     pass.push("DOCKER_HOST", "DOCKER_CONFIG");
   }
-  if (config.browser || config.internalSsh || testRuntime) {
+  if (config.browser || config.internalSsh || releasePackaging || config.hostTest) {
     if (!services) throw new Error("Worker tool service is unavailable");
     launcherEnv.PATH = [config.browser && join(REPO, "bin/worker-tools"), config.internalSsh && join(REPO, "bin/ssh-tools"), launcherEnv.PATH].filter(Boolean).join(":");
     Object.assign(launcherEnv, services.env);
@@ -184,9 +184,9 @@ export async function withWorkerSandbox(config, location, env, run, prepareRelea
     const docker = release ? { host: release.env.DOCKER_HOST, policy: writeDockerPolicy(location, config.releaseInstance) }
       : config.docker === true ? workerDocker(config, home, location) : undefined;
     if (config.testRuntime || release) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined, release?.policy);
-    if (config.browser || config.internalSsh || runtime) {
-      const roots = config.browser || runtime ? workerWritableDirectories(config, home, release?.workDir) : [];
-      if (runtime) roots.push(runtime.dir);
+    if (config.browser || config.internalSsh || config.hostTest || release) {
+      const roots = config.browser || config.hostTest || release ? workerWritableDirectories(config, home, release?.workDir) : [];
+      if (runtime && roots.length) roots.push(runtime.dir);
       services = await startWorkerServices(config, {
         uploadRoots: roots, hdiutilRoots: roots, hdiutilOptions: { developerDir: release?.env.DEVELOPER_DIR },
         hostTestRoots: roots, hostTestRuntime: runtime,

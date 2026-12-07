@@ -43,9 +43,48 @@ test("runtime ps answers -p/-o queries in either order without the setuid /bin/p
   }
 });
 
-test("runtime ps exits 1 for a process that does not exist", { skip: process.platform !== "darwin" }, () => {
-  const missing = run("-o", "pgid=", "-p", "2147483646");
-  assert.equal(missing.status, 1);
-  assert.equal(missing.stdout, "");
-  assert.equal(missing.stderr, "");
+test("runtime ps exits 1 for a process that does not exist or an ID outside pid_t", { skip: process.platform !== "darwin" }, () => {
+  // 4294967297, 2**32 + this PID and 2147483648 would wrap to PID 1, this process and a negative pid_t in a C int.
+  for (const pid of ["2147483646", "2147483648", "4294967297", `${2 ** 32 + process.pid}`, "0", "abc"]) {
+    const missing = run("-o", "pid=,comm=", "-p", pid);
+    assert.equal(missing.status, 1, pid);
+    assert.equal(missing.stdout, "", pid);
+    assert.equal(missing.stderr, "", pid);
+  }
+  const mixed = run("-o", "pid=", "-p", `4294967297,${process.pid}`);
+  assert.equal(mixed.status, 0, mixed.stderr);
+  assert.equal(mixed.stdout.trim(), `${process.pid}`);
+});
+
+test("runtime ps keeps listing when one process's arguments cannot be read", { skip: process.platform !== "darwin" }, async t => {
+  const children = ["31", "32"].map(seconds => spawn("/bin/sleep", [seconds], { stdio: "ignore" }));
+  t.after(() => children.forEach(child => child.kill("SIGKILL")));
+  await Promise.all(children.map(child => once(child, "spawn")));
+  const [failing, readable] = children.map(child => child.pid);
+  // Make KERN_PROCARGS2 fail with EIO for one process, as some host processes do.
+  const harness = `
+import ctypes, errno, runpy, sys
+real = ctypes.CDLL
+class Lib:
+    def __init__(self, *args, **kwargs): self.lib = real(*args, **kwargs)
+    def __getattr__(self, name): return getattr(self.lib, name)
+    def sysctl(self, mib, *rest):
+        if mib[2] == ${failing}:
+            ctypes.set_errno(errno.EIO)
+            return -1
+        return self.lib.sysctl(mib, *rest)
+ctypes.CDLL = Lib
+sys.argv = [sys.argv[1], *sys.argv[2:]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`;
+  const inject = (...args) => spawnSync("/usr/bin/python3", ["-I", "-c", harness, ps, ...args], { encoding: "utf8" });
+  for (const args of [["-axo", "pid=,args="], ["-ax", "-o", "pid=,ppid=,command="]]) {
+    const listing = inject(...args);
+    assert.equal(listing.status, 0, listing.stderr);
+    assert.match(listing.stdout, new RegExp(`^${readable} .*sleep 32$`, "m"));
+    assert.doesNotMatch(listing.stdout, new RegExp(`^${failing} `, "m"));
+  }
+  const single = inject("-p", `${failing}`, "-o", "pid=,args=");
+  assert.equal(single.status, 0, single.stderr);
+  assert.equal(single.stdout, `${failing} (sleep)\n`);
 });

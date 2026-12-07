@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
-  rmdirSync, statSync, writeFileSync,
+  rmdirSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -70,6 +70,15 @@ export function ternRuntimeInputs(selected = process.env.TP_TERN, {
   ] };
 }
 
+// Removes a directory this launch created, including read-only trees left by tool caches.
+function removeTree(path) {
+  try { rmSync(path, { recursive: true, force: true }); } catch (error) {
+    if (!["EACCES", "EPERM", "ENOTEMPTY"].includes(error.code)) throw error;
+    execFileSync("/bin/chmod", ["-RP", "u+rwx", path]);
+    rmSync(path, { recursive: true, force: true });
+  }
+}
+
 export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const codex = codexRuntimeInputs(realpathSync(homedir()));
   const tern = ternRuntimeInputs();
@@ -87,9 +96,12 @@ export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const instanceRoot = instanceId && `/tmp/chipos-dev-${instanceId}`;
   const mainSocket = `(path-regex #"^(/private)?${instanceRoot}/user/[0-9.]+-main[.]sock$")`;
   let ownsInstance = false;
+  // Called after every worker and host test process of the launch has exited. The mkdtemp
+  // directory and all private state in it belong to this launch alone.
   function close() {
-    for (const path of [codexHome, codex && join(dir, "codex-tmp"), chiposHome, hostHome, dir, ownsInstance && instanceRoot].filter(Boolean)) {
-      try { rmdirSync(path); } catch (error) {
+    removeTree(dir);
+    if (ownsInstance) {
+      try { rmdirSync(instanceRoot); } catch (error) {
         if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error;
       }
     }

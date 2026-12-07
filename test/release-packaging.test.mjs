@@ -63,7 +63,7 @@ test("release packaging is scoped to global_script and requires each registered 
       { message: `release_packaging requires a registered ${basename(missing.path)} repository` });
   }
   assert.deepEqual(workerLaunchGrants(settings, thread), {
-    lark: false, browser: false, internalSsh: false, ideTest: false,
+    lark: false, browser: false, internalSsh: false, ideTest: false, hostTest: false,
     testRuntime: true, testRuntimeVersion: 3, releasePackaging: true, releasePackagingVersion: 1,
     releaseInputs: { ide: releaseRepos.ide, "cli-tui": releaseRepos.cliTui, harness: releaseRepos.harness },
     releaseNode: releaseRepos.ide, releaseInstance: "chipos-release-x64", releaseWorkspace: join(root, ".tp-release-work"),

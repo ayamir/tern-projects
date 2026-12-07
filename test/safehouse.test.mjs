@@ -53,11 +53,10 @@ test("Safehouse adds the Tern bundle and renderer only to a test runtime with Te
   const cases = [
     [true, installed, true], [true, runtime, false], [false, installed, false], [false, undefined, false],
   ];
-  const services = { env: {} };
   for (const profile of profiles) {
     const config = { cwd, profile, adapter: { command: "/usr/bin/true", args: [] } };
     for (const [testRuntime, inputs, tern] of cases) {
-      const { args, env } = sandboxWorker({ ...config, testRuntime }, cwd, hostEnv, services, inputs);
+      const { args, env } = sandboxWorker({ ...config, testRuntime }, cwd, hostEnv, undefined, inputs);
       assert.equal(args.find(arg => arg.startsWith("--enable=")), tern ? "--enable=keychain,electron" : "--enable=keychain");
       const readonly = args.find(arg => arg.startsWith("--add-dirs-ro=")).slice("--add-dirs-ro=".length).split(":");
       assert.equal(readonly.includes(ternApp), tern);
@@ -235,7 +234,7 @@ test("Safehouse Tern captures a private Retina PNG while denying host Tern acces
   `;
   const adapter = { command: process.execPath, args: ["--input-type=module", "-e", probe, daemon, pane, appProbe, ...privatePaths] };
   const launch = sandboxWorker({ cwd, adapter, profile: "claude", testRuntime: true }, cwd,
-    { ...process.env, TERN_DAEMON_SOCKET: daemon, TERN_PANE_SOCKET: pane, TERN_CONFIG_DIR: dirname(daemon) }, { env: {} }, runtime);
+    { ...process.env, TERN_DAEMON_SOCKET: daemon, TERN_PANE_SOCKET: pane, TERN_CONFIG_DIR: dirname(daemon) }, undefined, runtime);
   const { stdout } = await promisify(execFile)(launch.command, launch.args, { cwd, env: launch.env, timeout: 55000 });
   assert.match(stdout, /宿主机 Tern socket、状态与应用包写入均受限/);
   assert.match(stdout, /已生成 1280×720 离屏 PNG，Tern 正常退出/);
@@ -285,7 +284,7 @@ test("Safehouse local test runtime permits short private Unix sockets for all ag
     `);
     const adapter = { command: process.execPath, args: [probe, runtime.dir] };
     const launch = sandboxWorker({ cwd, adapter, profile, testRuntime: true }, cwd,
-      { ...process.env, TMPDIR: cwd }, { env: {} }, runtime);
+      { ...process.env, TMPDIR: cwd }, undefined, runtime);
     const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 20000 });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /listened and connected/);
@@ -328,7 +327,7 @@ test("Safehouse test Codex is executable while its host credentials and package 
       console.log("Codex executable and host boundary verified");
     `);
     const adapter = { command: process.execPath, args: [probe] };
-    const launch = sandboxWorker({ cwd, adapter, profile, testRuntime: true }, cwd, process.env, { env: {} }, runtime);
+    const launch = sandboxWorker({ cwd, adapter, profile, testRuntime: true }, cwd, process.env, undefined, runtime);
     const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 20000 });
     assert.equal(result.status, 0, result.stdout + result.stderr);
   });
@@ -351,7 +350,7 @@ test("Safehouse worker runs native sandbox-exec through tp-host-test with a priv
     'grep -q "outside this thread\'s writable directories" "$TMPDIR/outside.err"',
     "echo host test verified",
   ].join("\n");
-  const config = { cwd, profile: "claude", testRuntime: true, adapter: { command: "/bin/sh", args: ["-ec", script] } };
+  const config = { cwd, profile: "claude", testRuntime: true, hostTest: true, adapter: { command: "/bin/sh", args: ["-ec", script] } };
   const { stdout } = await withWorkerSandbox(config, cwd, process.env, launch =>
     promisify(execFile)(launch.command, launch.args, { cwd, env: launch.env, timeout: 60000 }));
   assert.match(stdout, /host test verified/);
@@ -657,7 +656,7 @@ test("IDE acceptance runtime survives dev-private PATH ordering and launches a r
   const config = { cwd, ideTest: true, testRuntime: true, profile: "claude",
     gatewayRepo: realpathSync(process.env.TP_TEST_GATEWAY_REPO),
     adapter: { command: "/usr/bin/env", args: ["tp-ide-test", "/bin/sh", "-ec", script] } };
-  const launch = sandboxWorker(config, location, process.env, { env: {} }, runtime);
+  const launch = sandboxWorker(config, location, process.env, undefined, runtime);
   const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 90000 });
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.match(result.stdout, /TP renderer result 42/);
@@ -703,7 +702,7 @@ test("IDE runtime permits Apple C++ compilation while denying toolchain writes",
   `;
   const launch = sandboxWorker({ cwd, profile: "claude", ideTest: true, testRuntime: true,
     gatewayRepo: cwd, adapter: { command: process.execPath, args: ["--input-type=module", "-e", probe] } },
-  cwd, process.env, { env: {} }, runtime);
+  cwd, process.env, undefined, runtime);
   const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 30000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /toolchain write rejected EPERM/);

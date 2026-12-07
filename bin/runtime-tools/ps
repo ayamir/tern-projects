@@ -5,19 +5,19 @@ Seatbelt denies the setuid /bin/ps, so -p/-o and -ax[o] queries are answered
 from libproc and KERN_PROCARGS2. Other option sets still go to /bin/ps.
 """
 import ctypes as c
-import errno
 import os
 import re
 import sys
 import time
 
+PID_MAX = 2**31 - 1  # largest positive pid_t; larger values would wrap in ctypes
 HEADERS = {"pid": "PID", "ppid": "PPID", "pgid": "PGID", "uid": "UID", "stat": "STAT", "state": "STAT",
            "lstart": "STARTED", "comm": "COMM", "command": "COMMAND", "args": "ARGS"}
 
 
 def parse(argv):
     """Return (pids or None for every process, [(field, header)]), or None when unsupported."""
-    pids, fields, flags = [], [], set()
+    pids, fields, flags, by_pid = [], [], set(), False
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -36,10 +36,10 @@ def parse(argv):
                     return None
                 value = argv[i]
             if flag == "p":
-                for pid in re.split(r"[,\s]+", value.strip()):
-                    if not pid.isdecimal():
-                        return None
-                    pids.append(int(pid))
+                by_pid = True
+                # Like a missing process, an invalid or out-of-range ID selects nothing.
+                pids.extend(int(pid) for pid in re.split(r"[,\s]+", value.strip())
+                            if pid.isascii() and pid.isdecimal() and 1 <= int(pid) <= PID_MAX)
             else:
                 for spec in re.split(r"[,\s]+", value.strip()):
                     name, eq, header = spec.partition("=")
@@ -49,9 +49,9 @@ def parse(argv):
             break
         i += 1
     listing = "A" in flags or {"a", "x"} <= flags
-    if not fields or (bool(pids) == listing) or (flags and not listing):
+    if not fields or by_pid == listing or (flags and not listing):
         return None
-    return (list(dict.fromkeys(pids)) or None), fields
+    return (list(dict.fromkeys(pids)) if by_pid else None), fields
 
 
 query = parse(sys.argv[1:])
@@ -90,9 +90,8 @@ def arguments(pid):
     mib = (c.c_int * 3)(1, 49, pid)
     size = c.c_size_t(len(buf))
     if lib.sysctl(mib, len(mib), buf, c.byref(size), None, 0) != 0:
-        if c.get_errno() in (errno.EPERM, errno.EACCES, errno.EINVAL, errno.ESRCH):
-            return None
-        raise OSError(c.get_errno(), "cannot inspect process")
+        # EPERM, ESRCH, EIO and the like concern this one process only.
+        return None
     argc = c.c_int.from_buffer(buf).value
     data = buf[:size.value]
     path_end = data.find(b"\0", c.sizeof(c.c_int))
@@ -119,7 +118,7 @@ wants_args = any(name in ("comm", "command", "args") for name, _ in fields)
 if any(header for _, header in fields):
     sys.stdout.buffer.write(" ".join(header for _, header in fields).encode() + b"\n")
 found = False
-for pid in selected or all_pids():
+for pid in all_pids() if selected is None else selected:
     if pid <= 0:
         continue
     info = BsdInfo()

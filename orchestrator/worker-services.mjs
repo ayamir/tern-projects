@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { workerBrowser } from "./worker-browser.mjs";
 import { browserUploads } from "./browser-uploads.mjs";
@@ -16,7 +17,7 @@ export async function startWorkerServices(config, {
   const ssh = config.internalSsh === true ? internalSsh() : undefined;
   const hdiutilLifetime = config.releasePackaging === true ? new AbortController() : undefined;
   const hdiutilCommands = new Set();
-  const hostTestLifetime = config.testRuntime === true && hostTestRuntime ? new AbortController() : undefined;
+  const hostTestLifetime = config.hostTest === true && hostTestRuntime ? new AbortController() : undefined;
   const hostTests = new Set();
   let browserCommand;
   const server = createServer(async (request, response) => {
@@ -42,6 +43,8 @@ export async function startWorkerServices(config, {
         const command = hostTest({ args, cwd, env, timeout }, hostTestRoots, hostTestRuntime, {
           signal: AbortSignal.any([hostTestLifetime.signal, disconnected.signal]),
           write: (stream, data) => response.write(JSON.stringify({ [stream]: data.toString("base64") }) + "\n"),
+          // A slow client holds back the command's output instead of growing this process.
+          drain: () => once(response, "drain", { signal: disconnected.signal }).catch(() => {}),
         });
         response.writeHead(200, { "content-type": "application/x-ndjson" });
         hostTests.add(command);

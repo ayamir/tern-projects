@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
@@ -19,10 +19,14 @@ function within(path, roots) {
 }
 
 // Canonical form of a path that may not exist yet: its nearest existing ancestor is resolved.
+// A dangling symbolic link on the way could later be created anywhere, so it is refused.
 function canonical(path) {
   for (let existing = path; ; existing = dirname(existing)) {
     try { return join(realpathSync.native(existing), relative(existing, path)); }
-    catch (error) { if (error.code !== "ENOENT" || existing === dirname(existing)) throw error; }
+    catch (error) {
+      if (error.code !== "ENOENT" || existing === dirname(existing)) throw error;
+      if (lstatSync(existing, { throwIfNoEntry: false })) throw invalid(`${path} passes through a dangling symbolic link`);
+    }
   }
 }
 
@@ -57,54 +61,79 @@ export function hostTestEnv(runtime, overrides = {}, { home = realpathSync.nativ
       "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].filter(Boolean).join(":"),
     HOME: testHome, CFFIXED_USER_HOME: testHome, TMPDIR: runtime.dir, TP_TEST_RUNTIME_DIR: runtime.dir,
     CHIPOS_HOME: privateDirectory(runtime.chiposHome),
-    // Tool versions and package caches, never credentials, stay those of the host account.
+    // Tool installations and package caches stay those of the host account. mise configuration
+    // and state, which can set environment variables, default to the private HOME.
     COREPACK_HOME: join(home, ".cache/node/corepack"),
-    MISE_DATA_DIR: join(home, ".local/share/mise"), MISE_CONFIG_DIR: join(home, ".config/mise"),
-    MISE_STATE_DIR: join(home, ".local/state/mise"), MISE_CACHE_DIR: join(home, "Library/Caches/mise"),
+    MISE_DATA_DIR: join(home, ".local/share/mise"), MISE_CACHE_DIR: join(home, "Library/Caches/mise"),
     ...(runtime.codexBin && { CODEX_HOME: privateDirectory(runtime.codexHome), NATIVE_CODEX_BINARY: runtime.codexBin }),
   };
   for (const key of ["USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL"]) if (host[key] !== undefined) env[key] = host[key];
   return { ...env, ...overrides };
 }
 
-// Runs one command in its own process group and resolves with its status once every
-// member of the group has exited or been killed. Output is passed to write as it arrives.
-export function hostTest(request, roots, runtime, { signal, write, environment } = {}) {
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Whether the group still has members; EPERM means a member exists that cannot be signalled.
+const signalGroup = (pid, name) => {
+  try { process.kill(-pid, name); return true; } catch (error) { return error.code !== "ESRCH"; }
+};
+
+// Whether the process group became empty within the given time.
+async function emptied(pid, ms) {
+  for (const deadline = Date.now() + ms; signalGroup(pid, 0); await sleep(50)) if (Date.now() >= deadline) return false;
+  return true;
+}
+
+// SIGTERM, then SIGKILL after a grace period; resolves once no member of the group is left
+// (or, for a member this user cannot signal, after the second grace period).
+async function reapGroup(pid) {
+  if (!signalGroup(pid, "SIGTERM") || await emptied(pid, KILL_GRACE)) return;
+  signalGroup(pid, "SIGKILL");
+  await emptied(pid, KILL_GRACE);
+}
+
+// Runs one command in its own process group. Output goes to write as it arrives; when write
+// returns false, reading pauses until drain resolves. The status is resolved only after every
+// member of the group has exited or been killed, so nothing outlives the request.
+export function hostTest(request, roots, runtime, { signal, write, drain, environment } = {}) {
   const { args, cwd, env, timeout } = validateHostTest(request, roots);
   const child = spawn(args[0], args.slice(1), {
     cwd, env: hostTestEnv(runtime, env, environment), detached: true, stdio: ["ignore", "pipe", "pipe"],
   });
   const limit = AbortSignal.any([AbortSignal.timeout(timeout * 1000), ...(signal ? [signal] : [])]);
-  let killer;
-  const group = name => {
-    try { process.kill(-child.pid, name); } catch (error) { if (error.code !== "ESRCH") throw error; }
-  };
-  // Leftover members are terminated as well when the command itself exits.
-  const stop = () => {
-    if (!child.pid || killer) return;
-    group("SIGTERM");
-    killer = setTimeout(group, KILL_GRACE, "SIGKILL");
-  };
+  let timedOut = false, reaping;
+  const reap = () => (reaping ??= child.pid ? reapGroup(child.pid) : Promise.resolve());
   const aborted = () => {
-    if (limit.reason?.name === "TimeoutError") write("stderr", Buffer.from(`tp-host-test: timed out after ${timeout}s\n`));
-    stop();
+    if (limit.reason?.name === "TimeoutError") {
+      timedOut = true;
+      write("stderr", Buffer.from(`tp-host-test: timed out after ${timeout}s\n`));
+    }
+    reap();
   };
   limit.addEventListener("abort", aborted, { once: true });
   if (limit.aborted) aborted();
-  child.stdout.on("data", data => write("stdout", data));
-  child.stderr.on("data", data => write("stderr", data));
-  child.once("exit", stop);
-  return new Promise(resolve => {
-    child.once("error", error => {
-      limit.removeEventListener("abort", aborted);
+  const streams = [child.stdout, child.stderr];
+  for (const [name, stream] of [["stdout", child.stdout], ["stderr", child.stderr]]) {
+    stream.on("data", data => {
+      if (write(name, data) !== false || !drain) return;
+      for (const output of streams) output.pause();
+      drain().then(() => { for (const output of streams) output.resume(); });
+    });
+  }
+  // Leftover members are terminated as well when the command itself exits.
+  child.once("exit", reap);
+  const finished = new Promise(resolve => {
+    child.once("error", error => resolve({ error }));
+    child.once("close", (code, name) => resolve({ code, name }));
+  });
+  return finished.then(async ({ code, name, error }) => {
+    limit.removeEventListener("abort", aborted);
+    await reap();
+    if (error) {
       write("stderr", Buffer.from(`tp-host-test: ${error.message}\n`));
-      resolve({ code: 127 });
-    });
-    child.once("close", (code, name) => {
-      limit.removeEventListener("abort", aborted);
-      // Once the group is empty, its ID may be reused and must not be signalled again.
-      try { process.kill(-child.pid, 0); } catch { clearTimeout(killer); }
-      resolve(name ? { code: null, signal: name } : { code });
-    });
+      return { code: 127 };
+    }
+    // A command that handles SIGTERM and exits 0 must still fail its timeout.
+    if (timedOut) return { code: 124 };
+    return name ? { code: null, signal: name } : { code };
   });
 }
