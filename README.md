@@ -35,7 +35,7 @@ macOS 上新派工、重启和恢复的任务线程都通过 Agent Safehouse 启
 
 本地测试策略版本 2 支持 Tern 离屏截图。宿主的 `tern` 入口解析到 `/Applications/Tern.app/Contents/MacOS/tern` 时，测试线程可通过 PATH 调用它，只读访问应用包并使用 Metal 渲染。用 `tp thread restart <slug> <id>` 在空闲时加载新版策略。
 
-在后台用 `TERN_CONFIG_DIR="$TMPDIR/tern-cfg" TERN_DAEMON_SOCKET="$TMPDIR/tern-d.sock" tern serve --control "$TMPDIR/tern-ctl.sock" --out "$TMPDIR/tern-out"` 启动无窗口会话。控制 socket 就绪后，通过 `tern ctl --control "$TMPDIR/tern-ctl.sock"` 依次发送 `size 800 450 2`、`ready`、`shot NAME` 和 `quit`，PNG 会保存到 `$TMPDIR/tern-out`。控制 socket 须直接放在本次启动的短 `$TMPDIR` 下，以满足 Unix socket 路径长度限制。宿主 Tern 的配置、daemon socket 与应用包写入仍受沙箱限制。
+在后台用 `TERN_CONFIG_DIR="$TMPDIR/tern-cfg" TERN_DAEMON_SOCKET="$TMPDIR/tern-d.sock" tern serve --control "$TMPDIR/tern-ctl.sock" --out "$TMPDIR/tern-out"` 启动无窗口会话。控制 socket 就绪后，通过 `tern ctl --control "$TMPDIR/tern-ctl.sock"` 依次发送 `size 800 450 2`、`ready`、`shot NAME` 和 `quit`。PNG 保存在 `$TMPDIR/tern-out/serve/<NAME>.png`，也可从 `tern ctl shot` 返回的 JSON `png` 字段读取路径。控制 socket 须直接放在本次启动的短 `$TMPDIR` 下，以满足 Unix socket 路径长度限制。宿主 Tern 的配置、daemon socket 与应用包写入仍受沙箱限制。
 
 项目同时托管 ide-dsh 与 chipos-gateway 时，可用 `tp set <slug> ide_test_runtime true` 授权 IDE 实机验收。IDE Worker 用 `tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE` 启动测试，并在同一次线程启动中用 `tp-ide-test scripts/dev-private-down.sh` 收尾。包装器在 `$TMPDIR/ide-test` 生成 Gateway checkout、Runtime 和私有 HOME，并在 Gateway 的 `RuntimeConfig/runtime.json` 写入两个空闲回环端口。IDE 通过相同的 `GW_DEV_DATA_PORT` 和 `GW_DEV_MGMT_PORT` 连接。可在首次调用时显式指定两个端口，或只指定其中一个，避开共享的 8080 和 28081。同一启动复用已分配的端口。IDE runtime 策略版本 5 只读开放选定的 Apple C/C++ 工具链，并安全设置 `DEVELOPER_DIR`；支持标准 CommandLineTools、Xcode.app 和 Xcode-beta.app，拒绝越界或重定向路径，不授予工具链写权限。升级后重启空闲 IDE Worker 即可迁移策略。
 

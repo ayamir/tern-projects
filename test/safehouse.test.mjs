@@ -203,6 +203,7 @@ test("Safehouse Tern captures a private Retina PNG while denying host Tern acces
         env, encoding: "utf8", timeout: 10000,
       }));
       assert.equal(result.ok, true, args.join(" ") + ": " + result.error);
+      return result;
     };
     try {
       const deadline = Date.now() + 10000;
@@ -212,11 +213,12 @@ test("Safehouse Tern captures a private Retina PNG while denying host Tern acces
       assert.ok(existsSync(control), "Tern 控制 socket 未就绪：" + stderr);
       ctl("size", "640", "360", "2");
       ctl("ready");
-      ctl("shot", "safehouse");
+      const result = ctl("shot", "safehouse");
       ctl("quit");
       const [status] = await Promise.race([closed, delay(5000, ["退出超时"], { ref: false })]);
       assert.equal(status, 0, stderr);
-      const png = readFileSync(join(out, "safehouse.png"));
+      assert.equal(result.png, join(out, "serve", "safehouse.png"));
+      const png = readFileSync(result.png);
       assert.ok(png.length > 24);
       assert.deepEqual(png.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
       assert.equal(png.readUInt32BE(16), 1280);
