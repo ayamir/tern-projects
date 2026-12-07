@@ -929,3 +929,34 @@ test("#15 r1 S-4 (unit): \"Unknown session attribute\" keeps the session; \"Sess
     assert.equal(unknownSession({ code: -32602, message }), false, message);
   }
 });
+
+// #15 review t-0244 S-1: -32002 is about the session only unless it names another resource
+// (ACP resourceNotFound carries data.uri; sessionNotFound carries data.sessionId).
+test("#15 r2 S-1 (unit): a -32002 that names a missing file keeps the session; sessionNotFound and a bare -32002 do not", async () => {
+  const { unknownSession } = await import("../orchestrator/acp-client.mjs");
+  for (const error of [{ code: -32002, message: "Resource not found", data: { sessionId: "s-1" } }, { code: -32002, message: "Resource not found" },
+    { code: -32002, message: "Resource not found", data: { uri: "file:///x", sessionId: "s-1" } }, { message: "Unknown session ID: abc-123" },
+    { message: "No such session: abc" }, { message: "no such session" }]) {
+    assert.equal(unknownSession(error), true, JSON.stringify(error));
+  }
+  for (const error of [{ code: -32002, message: "Resource not found: file:///fixture/missing-input", data: { uri: "file:///fixture/missing-input" } },
+    { message: "No such session attribute" }, { message: "No such session option mode" }]) {
+    assert.equal(unknownSession(error), false, JSON.stringify(error));
+  }
+});
+
+test("#15 r2 S-1: a recheck whose load reports a missing file (-32002 with data.uri) fails visibly and keeps the session", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, repo, runDirs } = run;
+  const source = repo("recheck-missing-file-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "gamma", thread.id);
+  const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; })).live.session;
+  tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
+  const missing = { code: -32002, message: "Resource not found: file:///fixture/missing-input", data: { uri: "file:///fixture/missing-input" } };
+  const failed = fail(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: run.adapter("codex", { TP_FIXTURE_LOAD_ERROR: JSON.stringify(missing) }) });
+  assert.match(failed.stderr, new RegExp(`could not resume session ${original}: Resource not found: file:///fixture/missing-input`));
+  assert.equal(runDirs("gamma").length, 2);
+  assert.deepEqual([t.show().live.state, t.show().live.resume_failed, t.show().live.session], ["error", false, original]);
+});

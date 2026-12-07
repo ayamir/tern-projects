@@ -72,19 +72,22 @@ export function headlessClient({ cwd, resume, transcript }) {
   };
 }
 
-// ACP's resource-not-found code, or a message that the session itself is gone (unknown, missing,
+// ACP's resource-not-found code (unless it names another resource), or a message that the session itself is gone (unknown, missing,
 // expired, not found). Anything else (a service error, "an unknown error", an invalid session
 // configuration, a session "missing a required token", an "unknown session attribute", a
 // timeout) may pass, so it never replaces the session. A phrase naming the session as gone
 // counts only when the clause ends there, names an ID, or says where it was looked up.
 const clauseEnd = String.raw`(?=\s*$|\s*[:.,;!)]|\s+["'\x60]?[\w-]*\d|\s+(?:from|in|on|at|for)\b)`;
 const sessionGone = new RegExp([
-  String.raw`\b(?:unknown|missing|expired|non[- ]?existent)\s+session${clauseEnd}`,
+  String.raw`\b(?:unknown|missing|expired|non[- ]?existent)\s+session(?:\s+id)?${clauseEnd}`,
   String.raw`\bsession(?:\s+id)?\s+(?:(?:has|is|was)\s+)?(?:been\s+)?(?:expired|not found|unknown|missing)${clauseEnd}`,
-  String.raw`\bno such session\b`,
+  String.raw`\bno such session(?:\s+id)?${clauseEnd}`,
   String.raw`\bsession(?:\s+id)?\s+(?:does not|no longer)\s+exists?\b`,
 ].join("|"), "i");
-export const unknownSession = ({ code, message = "" } = {}) => code === -32002 || sessionGone.test(message);
+// ACP's -32002 names what is missing in `data`: `sessionId` for the session (sessionNotFound), `uri`
+// for a file or other resource (resourceNotFound). Only the latter is not about the session.
+const missingResource = (data) => data?.uri !== undefined && data?.sessionId === undefined;
+export const unknownSession = ({ code, message = "", data } = {}) => (code === -32002 && !missingResource(data)) || sessionGone.test(message);
 
 // A transcript's complete lines in order. Lines written before sequence numbers count from 1.
 export function readEvents(file) {

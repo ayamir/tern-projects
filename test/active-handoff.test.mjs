@@ -34,6 +34,7 @@ if (command === "inspect" && existsSync(hold)) {
 const view = JSON.parse(readFileSync(${JSON.stringify(inventory)}, "utf8"));
 if (command === "--version") console.log("tern stub 1.0");
 else if (command === "inspect") console.log(JSON.stringify(view));
+else if (command === "send") {}
 else if (command === "close") writeFileSync(${JSON.stringify(inventory)}, JSON.stringify({ ...view, panes: view.panes.filter(({ pane }) => pane !== Number(rest[0])) }));
 else process.exit(1);
 `);
@@ -268,21 +269,23 @@ test("#15: with schemaVersion 2 runs and pending records, compatible TP reconcil
 
 // Round 1 of the #15 review (t-0237).
 
-// Runs the coordinator's session in a legacy pane under the c4df246 runner itself, with this test
-// as the Tern ACP client on its stdin and stdout, as Tern drove it.
-async function olderCoordinator(s, context, older) {
-  const file = join(s.root, "alpha", ".state", "coordinator.json");
+// Runs the owner's session (the coordinator or a thread) in a legacy pane under the c4df246 runner
+// itself, with this test as the Tern ACP client on its stdin and stdout, as Tern drove it. Its
+// Tern input (Escape for a stop) goes to the stand-in, which logs it.
+let olderBlocks = 300;
+async function olderLegacy(s, context, older, owner = "coordinator") {
+  const file = join(s.root, "alpha", ...(owner === "coordinator" ? [".state", "coordinator.json"] : ["threads", `${owner}.json`]));
   const current = readJson(file);
   const from = join(s.root, "alpha", ".state", "runs", current.launch.id);
   const opened = await eventually(() => { const state = readJson(join(from, "runtime.json")); return state?.state === "idle" && state; });
   process.kill(-opened.pid, "SIGKILL");
   await eventually(() => released(from));
-  const id = "older-coordinator", block = 300;
+  const id = `older-${owner}`, block = ++olderBlocks;
   const location = join(s.root, "alpha", ".state", "panes", id);
   mkdirSync(join(location, "queue"), { recursive: true });
   mkdirSync(join(location, "sent"));
   const { prompt, ...config } = readJson(join(from, "launch.json"));
-  writeJson(join(location, "launch.json"), { ...config, id, resume: opened.session });
+  writeJson(join(location, "launch.json"), { ...config, id, tern: { command: s.tern.program }, resume: opened.session });
   const child = spawn(process.execPath, [join(older, "bin", "acp-agent.mjs"), join(location, "launch.json"), `tp-launch-${id}`],
     { cwd: config.cwd, env: { ...s.env, TERN_PANE: String(block) }, detached: true, stdio: ["pipe", "pipe", "pipe"] });
   context.after(() => { try { process.kill(-child.pid, "SIGKILL"); } catch {} });
@@ -314,7 +317,7 @@ test("#15 r1 M-1: a live c4df246 runner is never asked to end, even when a nativ
   const source = s.repo("older-runner-repo");
   s.tp(["new", "alpha", "--repo", source]);
   s.json(["open", "alpha", "--frontend", "cli", "--no-ticker"]);
-  const legacy = await olderCoordinator(s, context, older);
+  const legacy = await olderLegacy(s, context, older);
   assert.equal(legacy.runtime().close_if_idle, undefined, "the c4df246 runner does not declare conditional shutdown");
   assert.equal(s.json(["migrate", "preview", "alpha"]).projects[0].handoff[0].executor, "older");
   assert.match(s.exec(["doctor", "alpha"], { env: s.ternEnv }).stdout,
@@ -384,4 +387,42 @@ test("#15 r1 S-2: with a Tern view recorded for its runs, the ticker observes th
   assert.deepEqual(s.tern.calls(), []);
   s.json(["board", "alpha"]);
   assert.deepEqual(s.tern.calls(), ["inspect --json"]);
+  // A CLI attach observes the run without Tern and asks once for the view's block (r2 S-3).
+  s.tern.reset();
+  s.json(["thread", "attach", "alpha", thread.id, "--frontend", "cli"]);
+  assert.deepEqual(s.tern.calls(), ["inspect --json"]);
+});
+
+// Round 2 of the #15 review (t-0244).
+test("#15 r2 M-1: after a permission is withdrawn, a plain restart keeps an idle c4df246 thread, while restart --revoke ends it, idle or waiting, and rebuilds with the new permissions", async (context) => {
+  const s = setup(context);
+  const older = exportRelease(s, context);
+  if (!older) return;
+  const source = s.repo("older-revoke-repo");
+  s.tp(["new", "alpha", "--repo", source]);
+  s.tp(["set", "alpha", "lark", "true"]);
+  const [idle, waiting] = ["idle", "waiting"].map((key) => s.json([...startArgs("alpha", source, key, key), "--frontend", "cli"], { input: "Fixture task." }).id);
+  const legacy = { [idle]: await olderLegacy(s, context, older, idle), [waiting]: await olderLegacy(s, context, older, waiting) };
+  s.tp(["set", "alpha", "lark", "false"]);
+  for (const id of [idle, waiting]) assert.deepEqual(show(s, "alpha", id).grant_status.changes, ["lark 1 -> off"]);
+  const runCount = s.runDirs("alpha").length;
+
+  // (a) A plain restart is the automatic handoff: the idle c4df246 runner is not asked to end.
+  assert.match(s.fail(["thread", "restart", "alpha", idle, "--frontend", "cli"], { env: s.ternEnv }).stderr, /older executor that cannot be ended only when idle/);
+  assert.equal(existsSync(join(legacy[idle].location, "shutdown.json")), false);
+  assert.deepEqual([legacy[idle].runtime().state, released(legacy[idle].location), s.runDirs("alpha").length], ["idle", false, runCount]);
+  assert.deepEqual(show(s, "alpha", idle).grant_status.changes, ["lark 1 -> off"]);
+
+  // (b) --revoke ends the idle runner now, and rebuilds once it exited, on the same session.
+  // (c) Likewise for one waiting for an answer in its pane.
+  legacy[waiting].send({ id: 3, method: "session/prompt", params: { sessionId: legacy[waiting].session, prompt: [{ type: "text", text: "ask structured" }] } });
+  await eventually(() => legacy[waiting].runtime().state === "blocked");
+  for (const id of [idle, waiting]) {
+    const restarted = s.json(["thread", "restart", "alpha", id, "--revoke", "--frontend", "cli"], { env: s.ternEnv });
+    assert.deepEqual([legacy[id].runtime().ended, released(legacy[id].location)], [true, true], id);
+    assert.equal(restarted.launch.ui, "run");
+    assert.equal(readJson(join(s.root, "alpha", ".state", "runs", restarted.launch.id, "launch.json")).resume, legacy[id].session);
+    assert.deepEqual(show(s, "alpha", id).grant_status?.changes ?? [], [], `${id} runs with the new permissions`);
+  }
+  assert.equal(s.runDirs("alpha").length, runCount + 2);
 });

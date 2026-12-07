@@ -303,12 +303,12 @@ export function restartIntent(project, id, fresh, grants = {}) {
     // The running launch keeps its grant until it exits; the difference stays visible meanwhile.
     const waiting = save(project, updated, { pending_grant: pendingGrant(desired, changes) });
     // --revoke ends the launch now: reopenPane rebuilds only after close() confirms it exited.
-    if (grants.revoke === true) return reopenPane(project, waiting, status, fresh);
+    if (grants.revoke === true) return reopenPane(project, waiting, status, fresh, false, true);
     throw new Error(`wait for the current turn to finish before changing thread permissions, or use --revoke to stop it now; pending: ${changes.join("; ")}`);
   }
   if (fresh && ["starting", "working", "blocked"].includes(status.state)) {
     // --revoke ends the launch now: reopenPane rebuilds only after close() confirms it exited.
-    if (grants.revoke === true) return reopenPane(project, updated, status, fresh);
+    if (grants.revoke === true) return reopenPane(project, updated, status, fresh, false, true);
     throw new Error(`launch ${thread.launch.id} is ${status.state}; wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${id}, `
       + "then retry --fresh, or add --revoke to end the launch now");
   }
@@ -329,7 +329,9 @@ export function restartIntent(project, id, fresh, grants = {}) {
   if (!fresh && status.ended && !status.session) {
     throw new Error(`launch ${thread.launch.id} has no saved session to resume; run ${prefix(project.root)} thread restart ${project.slug} ${id} --fresh to open a new one`);
   }
-  return reopenPane(project, updated, status, fresh);
+  // An explicit --revoke for a permission change or --fresh ends an idle launch too, even one whose
+  // runner cannot end only when idle (c4df246); a plain restart keeps the idle-only handoff.
+  return reopenPane(project, updated, status, fresh, false, grants.revoke === true && (grantChange || fresh));
 }
 
 // The agent settings a restart launches with: --fresh takes the profile's current ones.
@@ -340,7 +342,7 @@ function launchSettings(project, thread, fresh) {
   return profileSettings(profiles, profile, stored);
 }
 
-function reopenPane(project, thread, status, fresh, newRound = false) {
+function reopenPane(project, thread, status, fresh, newRound = false, revoke = false) {
   let launching = false;
   try {
     requireAllowedProfile(project.read().settings, "thread", thread.profile ?? "codex");
@@ -349,8 +351,8 @@ function reopenPane(project, thread, status, fresh, newRound = false) {
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
     if (status.block || runs.owns(thread.launch)) {
-      // An idle launch is ended only if its runner still finds itself idle; --revoke ends a busy one.
-      try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" }); }
+      // An idle launch is ended only if its runner still finds itself idle; --revoke ends it regardless.
+      try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" && !revoke }); }
       catch (error) {
         if (error.older) throw new Error(`${error.message}, then run ${prefix(project.root)} thread restart ${project.slug} ${thread.id} once it has exited`);
         if (!error.busy) throw error;

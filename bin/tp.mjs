@@ -107,8 +107,11 @@ working or waiting for an answer. thread restart (or open for the coordinator)
 hands one over to an independent run, resuming the same session: TP waits until
 its runner has exited and starts nothing when the exit cannot be confirmed. A
 compatible runner is asked to end once idle. A runner of an older release
-(c4df246) would stop on any request, even mid-turn, so TP never asks it: finish
-or answer its turn in its Tern pane, exit that Agent, then hand over. It kept
+(c4df246) would stop on any request, even mid-turn, so this automatic handoff
+never asks it: finish or answer its turn in its Tern pane, exit that Agent, then
+hand over. Explicit actions still end it: thread restart --revoke (a permission
+change or --fresh) and thread resolve stop it at once, mid-turn too; thread stop
+only interrupts the current turn. It kept
 no session configuration and answered approvals only in its pane, so neither
 is carried over. migrate preview lists these launches under handoff.
 Run legacy-writers on before an older TP writes the same root and off once
@@ -192,8 +195,9 @@ function threadCommand(project, action, id, args) {
     case "attach": {
       // Attaching reads the thread's current state; it never dispatches or restarts.
       const selected = frontends.select(project.root, args.frontend, projectProbes(project));
-      // A Tern view of a launch that still runs; an ended launch only has its record to show.
-      const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(threads.observedRow(project, thread).live.state)
+      // A Tern view of a launch that still runs; an ended launch only has its record to show. Its
+      // state needs no Tern view; the row below asks for the view's block once.
+      const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(launches.observer(project).live(thread.launch).state)
         ? attachView(selected, project, thread.launch, threadRetry(project, id)) : {};
       const row = threads.observedRow(project, thread);
       const report = threads.reportText(project, thread);
