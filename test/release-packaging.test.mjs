@@ -63,7 +63,7 @@ test("release packaging is scoped to global_script and requires each registered 
   }
   assert.deepEqual(workerLaunchGrants(settings, thread), {
     lark: false, browser: false, internalSsh: false, ideTest: false,
-    testRuntime: true, testRuntimeVersion: 1, releasePackaging: true, releasePackagingVersion: 1, releaseRepos,
+    testRuntime: true, testRuntimeVersion: 2, releasePackaging: true, releasePackagingVersion: 1, releaseRepos,
   });
   rmSync(join(releaseRepos.ide, ".git"), { recursive: true });
   assert.throws(() => workerLaunchGrants(settings, thread), /invalid registered ide-dsh repository/);

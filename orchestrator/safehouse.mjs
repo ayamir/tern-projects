@@ -45,6 +45,7 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
   const home = realpathSync.native(homedir());
   const releasePackaging = config.releasePackaging === true;
   const testRuntime = config.testRuntime || releasePackaging;
+  const tern = testRuntime ? runtime?.tern : undefined;
   const docker = config.docker === true && !releasePackaging;
   if (releasePackaging && !release) throw new Error("missing release packaging runtime");
   const writable = workerWritableDirectories(config, home, releasePackaging ? release.workDir : undefined);
@@ -73,7 +74,8 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
   const runtimePaths = ["bin", "orchestrator", "skill", "node_modules", "mise.toml", "package.json"].map(part => join(REPO, part));
   if (testRuntime) {
     if (!runtime) throw new Error("missing test runtime");
-    launcherEnv.PATH = [join(REPO, "bin/runtime-tools"), runtime.tools, launcherEnv.PATH].filter(Boolean).join(":");
+    launcherEnv.PATH = [join(REPO, "bin/runtime-tools"), runtime.tools, tern && dirname(tern.binary), launcherEnv.PATH]
+      .filter(Boolean).join(":");
     launcherEnv.TMPDIR = launcherEnv.TP_TEST_RUNTIME_DIR = runtime.dir;
     pass.push("TMPDIR", "TP_TEST_RUNTIME_DIR");
     if (runtime.codexBin) {
@@ -87,7 +89,9 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
       }
     }
   }
-  const readonly = [...runtimePaths, projectDir, dirname(process.execPath), config.adapter.command, config.program].filter(Boolean);
+  const readonly = [...runtimePaths, projectDir, dirname(process.execPath), config.adapter.command, config.program,
+    ...(tern?.readonly ?? []),
+  ].filter(Boolean);
   if (config.ideTest) {
     const inputs = ideRuntimeInputs(config, home, runtime.instanceId, env);
     readonly.push(...inputs.readonly);
@@ -109,8 +113,9 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
     launcherEnv.PATH = [join(REPO, "bin/packaging-tools"), release.nodeBin, launcherEnv.PATH].filter(Boolean).join(":");
   }
   if (readonly.some(path => path.includes(":"))) throw new Error("Safehouse path grants cannot contain a colon");
+  const features = config.ideTest || tern ? "keychain,electron" : "keychain";
   const args = [
-    `--workdir=${config.cwd}`, "--trust-workdir-config=false", config.ideTest ? "--enable=keychain,electron" : "--enable=keychain",
+    `--workdir=${config.cwd}`, "--trust-workdir-config=false", `--enable=${features}`,
     `--add-dirs-ro=${readonly.join(":")}`,
     ...(writable.length > 1 ? [`--add-dirs=${writable.slice(1).join(":")}`] : []),
     `--append-profile=${join(REPO, "sandbox", config.profile + ".sb")}`,
