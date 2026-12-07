@@ -19,9 +19,9 @@ export const host = {
   },
 };
 
-export function sh(tokens, cwd, input, { timeout = 60_000, env, maxBuffer = 4 * 1024 * 1024 } = {}) {
+export function sh(tokens, cwd, input, { timeout = 60_000, env, maxBuffer = 4 * 1024 * 1024, stdio = lifecycleStdio() } = {}) {
   const result = spawnSync(tokens[0], tokens.slice(1), {
-    encoding: "utf8", cwd, input, timeout, maxBuffer, stdio: lifecycleStdio(), env: env ? { ...process.env, ...env } : undefined,
+    encoding: "utf8", cwd, input, timeout, maxBuffer, stdio, env: env ? { ...process.env, ...env } : undefined,
   });
   const stdout = result.stdout ?? "", stderr = result.stderr ?? "";
   const out = [stdout, stderr, result.error?.message].filter(Boolean).join("\n").trim();
@@ -95,23 +95,50 @@ function tomlValue(raw, where) {
   throw new Error(`${where}: unsupported value ${value}`);
 }
 
-export function parseToml(text, where = "front matter") {
-  const out = Object.create(null);
-  let target = out;
-  const lines = text.split("\n");
+// The part of a line before a comment that starts outside a string.
+function uncommented(line) {
+  let string = null;
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index];
+    if (string) {
+      if (char === "\\" && string === '"') index++;
+      else if (char === string) string = null;
+    } else if (char === '"' || char === "'") string = char;
+    else if (char === "#") return line.slice(0, index);
+  }
+  return line;
+}
+
+// Tables and settings in source order with their line spans [start, end), so writers can
+// change one setting and keep the rest of the text, comments and layout as written.
+export function scanToml(text, where = "front matter") {
+  const lines = text.split("\n"), items = [];
+  let table = null;
   for (let index = 0; index < lines.length; index++) {
-    let line = splitTop(lines[index], "#").parts[0].trim();
+    let line = uncommented(lines[index]).trim();
     if (!line) continue;
-    const table = /^\[\[([A-Za-z0-9_-]+)\]\]$/.exec(line);
-    if (table) {
-      (out[table[1]] ??= []).push((target = Object.create(null)));
+    const header = /^\[\[([A-Za-z0-9_-]+)\]\]$/.exec(line);
+    if (header) {
+      items.push(table = { type: "table", name: header[1], start: index, end: index + 1 });
       continue;
     }
     const pair = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
     if (!pair) throw new Error(`${where}: invalid setting on line ${index + 1}`);
+    const start = index;
     line = pair[2];
-    while (splitTop(line).depth > 0 && index + 1 < lines.length) line += ` ${splitTop(lines[++index], "#").parts[0].trim()}`;
-    target[pair[1]] = tomlValue(line, `${where}: ${pair[1]}`);
+    while (splitTop(line).depth > 0 && index + 1 < lines.length) line += ` ${uncommented(lines[++index]).trim()}`;
+    items.push({ type: "pair", table, key: pair[1], raw: line, start, end: index + 1 });
+    if (table) table.end = index + 1;
+  }
+  return { lines, items, comment: (index) => lines[index].slice(uncommented(lines[index]).length) };
+}
+
+export function parseToml(text, where = "front matter") {
+  const out = Object.create(null);
+  const targets = new Map([[null, out]]);
+  for (const item of scanToml(text, where).items) {
+    if (item.type === "table") (out[item.name] ??= []).push(targets.set(item, Object.create(null)).get(item));
+    else targets.get(item.table)[item.key] = tomlValue(item.raw, `${where}: ${item.key}`);
   }
   return out;
 }

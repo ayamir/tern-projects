@@ -6,31 +6,37 @@ import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile } from "../orchestrator/config.mjs";
 import { REPO, readText, sh } from "../orchestrator/lib.mjs";
-import { Project, create, listSlugs, rootOf, set } from "../orchestrator/project.mjs";
+import { Project, create, legacyWriters, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.mjs";
 import * as coordinator from "../orchestrator/coordinator.mjs";
 import * as threads from "../orchestrator/threads.mjs";
 import * as tern from "../orchestrator/tern.mjs";
+import * as launches from "../orchestrator/launches.mjs";
+import * as runs from "../orchestrator/runs.mjs";
 import { safehouseExecutable } from "../orchestrator/safehouse.mjs";
 import * as ticker from "../orchestrator/ticker.mjs";
 import * as inbox from "../orchestrator/inbox.mjs";
 import * as routines from "../orchestrator/routines.mjs";
 import * as dashboard from "../orchestrator/dashboard.mjs";
+import * as frontends from "../orchestrator/frontends.mjs";
 import * as activity from "../orchestrator/activity.mjs";
+import * as migrate from "../orchestrator/migrate.mjs";
+import * as interactions from "../orchestrator/interactions.mjs";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.mjs";
 
 const text = { type: "string" }, flag = { type: "boolean" };
 const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
-  github: text, ref: text, docker: flag, lark: flag, browser: flag,
-  reviews: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
-  add: text, line: text, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
+  github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag,
+  reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
+  add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
+  frontend: text, cursor: text, option: text, turn: text,
 };
 const help = `TP (Tern Project)
 
 tp new <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
     [--coordinator-profile NAME] [--thread-profile NAME]
-tp open <slug> [--profile NAME] [--fresh] [--no-ticker]
+tp open <slug> [--frontend ID] [--profile NAME] [--fresh] [--no-ticker] [--json]
 tp recover <slug> [--json]
 tp list [--json]
 tp context [<slug>] [--json]
@@ -44,15 +50,24 @@ tp set <slug> KEY VALUE [--json]
 tp set <slug> release_packaging true|false
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
+tp legacy-writers on|off
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
-    [--kind worktree|tab|checkout] [--profile NAME] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
+    [--kind worktree|tab|checkout] [--profile NAME] [--role worker|reviewer|researcher] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
+    [--frontend ID]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
-tp thread restart <slug> <id> [--lark] [--browser]
+tp thread focus <slug> <id> [--frontend ID]
+tp thread stop <slug> <id> [--turn TURN]
+tp thread attach <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
+tp thread events <slug> <id> [--cursor CURSOR] [--json]
+tp thread delivery <slug> <id> [--request-id ID] [--json]
+tp thread restart <slug> <id> [--fresh] [--lark] [--browser] [--revoke] [--frontend ID]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
 tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run]
-tp thread prompt <slug> <id> --text TEXT
+tp thread prompt <slug> <id> --text TEXT [--request-id ID] [--json]
+tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--json]
+tp interaction show <slug> <interaction-id> [--json]
 tp thread next <slug> <id> [--add TEXT | --line N]
 tp library organize <slug>
 tp report --thread <slug>/<id> --percent N --activity TEXT
@@ -65,14 +80,83 @@ tp inbox list|done <slug> [id ... | --all]
 tp routine list|approve <slug> [name]
 tp ticker start|status|stop|run
 tp ticker tick <slug>
+tp frontend list [--json]
+tp frontend add <id> --adapter cli|tern [--update]
+tp frontend enable|disable <id>
 tp doctor [slug] [--profile NAME]
+tp migrate preview|apply [<slug> ...] [--json]
+tp migrate rollback <slug> [--json]
 
 Run tp context from a project directory to omit the slug.
-Use --root PATH to select a TP root. Use --task-file - or --text-file -
+Use --root PATH to select a TP root. migrate preview only reads the root;
+apply moves legacy projects to schemaVersion 2 and rollback restores a
+migration's snapshot while no newer data exists. Use --task-file - or --text-file -
 to pass multiline text on standard input. Thread prompt and next --line steer
-active turns and start a turn in idle panes. Approvals appear in the Tern block.`;
+active turns and start a turn in idle panes. Approvals appear in the Tern block;
+any connection lists pending approvals and questions with thread attach and
+answers them with interaction answer. thread stop interrupts only the active
+turn (or only --turn); the launch keeps its session for the next prompt.
+Each Worker and coordinator runs in its own local process that keeps running
+after the command exits. With the tern frontend, open, thread start and thread
+attach also show the launch in a native Tern chat; closing it or quitting Tern
+only detaches that view. open and thread start --frontend default to the
+root's defaults.frontend (cli for new roots); without Tern, use --frontend cli.
 
+Legacy launches that older TP versions started in a Tern pane stay there while
+working or waiting for an answer. thread restart (or open for the coordinator)
+hands one over to an independent run, resuming the same session: TP waits until
+its runner has exited and starts nothing when the exit cannot be confirmed. A
+compatible runner is asked to end once idle. A runner of an older release
+(c4df246) would stop on any request, even mid-turn, so this automatic handoff
+never asks it: finish or answer its turn in its Tern pane, exit that Agent, then
+hand over. Explicit actions still end it: thread restart --revoke (a permission
+change or --fresh) and thread resolve stop it at once, mid-turn too; thread stop
+only interrupts the current turn. It kept
+no session configuration and answered approvals only in its pane, so neither
+is carried over. migrate preview lists these launches under handoff.
+Run legacy-writers on before an older TP writes the same root and off once
+every older TP is upgraded or stopped. migrate rollback restores the registration
+only while no new launch, prompt, receipt or approval was recorded since the
+migration, no turn is running and the registration files hold no other edits;
+otherwise stay on this version and reconcile with thread delivery, interaction
+show|answer and recover. tp doctor reports both.`;
+
+const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }) =>
+  `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
+// Each adapter's availability probe; the CLI adapter is always available.
+const probes = { tern: tern.unavailable };
+// For one project, probe the Tern endpoint that project would use with each frontend.
+const projectProbes = (project) => ({ tern: (settings) => {
+  const { socket, configDir } = tern.connection(project, settings);
+  return tern.unavailable({ socket, config_dir: configDir });
+} });
+// Every launch runs on its own; a Tern frontend shows a running one in a native view it attaches
+// (the CLI needs none). Closing that view or quitting Tern never ends the launch.
+const viewIn = (selected, project, launch) => selected.adapter === "tern" && runs.owns(launch)
+  ? tern.attach(project, launch, runs.runPath(project, launch.id), selected) : undefined;
+// After a launch is confirmed, a view that cannot be opened is reported with the command that
+// retries it (`retry`: the tp arguments after the root); the launch keeps running.
+function attachView(selected, project, launch, retry) {
+  try { return { view: viewIn(selected, project, launch) }; }
+  catch (error) {
+    process.exitCode = 1;
+    return { viewError: `${error.message}; the launch keeps running, retry with: ${prefix(project.root)} ${retry} --frontend ${selected.id}` };
+  }
+}
+const threadRetry = (project, id) => `thread attach ${project.slug} ${id}`;
 const nice = (value) => console.log(JSON.stringify(value, null, 2));
+// Acceptance by the client and completion of its turn are shown separately.
+const deliveryLine = ({ key, state, completed, error }) => [key, state,
+  completed && `turn ${completed.error ? `failed: ${completed.error}` : completed.stopReason ?? "ended"}`, error].filter(Boolean).join(" · ");
+
+function showEvents({ reset, launchId, cursor, events }) {
+  if (reset) console.log(reset.reason === "launch" ? `New launch ${launchId}; the earlier report and thread state are kept.` : `Cursor is older than the retained events; replaying from the snapshot.`);
+  for (const { message } of events) {
+    const text = message.method === "session/update" && message.params?.update?.content?.text;
+    if (text) process.stdout.write(text);
+  }
+  console.log(`\ncursor ${cursor}`);
+}
 const requireOne = (value, name) => {
   if (!value) throw new Error(`${name} is required`);
   return value;
@@ -81,19 +165,24 @@ const contents = (file) => file === "-" ? readFileSync(0, "utf8") : readFileSync
 const message = (args) => args["text-file"] ? contents(args["text-file"]) : requireOne(args.text, "--text or --text-file");
 
 function showThread(thread, json) {
+  const block = thread.view?.block ?? thread.live?.block ?? thread.launch?.block;
   if (json) nice(thread);
-  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && thread.launch?.block ? ` · Tern block ${thread.launch.block}` : ""}\n${thread.cwd}`);
+  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : ""}\n${thread.cwd}`);
+  if (!json && thread.viewError) console.error(thread.viewError);
 }
 
 function threadCommand(project, action, id, args) {
   if (action === "start") {
     if (args.repo?.length > 1) throw new Error("a thread takes one --repo");
-    return showThread(threads.start(project, {
+    // Dispatch keeps an unavailable preferred frontend an error rather than silently changing executor.
+    const selected = frontends.select(project.root, args.frontend, projectProbes(project), { fallback: false });
+    const started = threads.start(project, {
       title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
-      requestId: args["request-id"], reviews: args.reviews, fromTask: args["from-task"], docker: args.docker,
+      requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], docker: args.docker,
       lark: args.lark, browser: args.browser,
-    }), args.json);
+    });
+    return showThread(threads.isOpen(started) && !threads.isDeferred(started) ? { ...started, ...attachView(selected, project, started.launch, threadRetry(project, started.id)) } : started, args.json);
   }
   if (action === "list") {
     const data = coordinator.board(project);
@@ -103,32 +192,84 @@ function threadCommand(project, action, id, args) {
   }
   const thread = threads.load(project, id);
   switch (action) {
-    case "show": {
-      let view;
-      try { view = tern.inspect(project); } catch {}
-      const row = threads.row(project, thread, view);
-      if (args.json) nice(row);
+    case "attach": {
+      // Attaching reads the thread's current state; it never dispatches or restarts.
+      const selected = frontends.select(project.root, args.frontend, projectProbes(project));
+      // A Tern view of a launch that still runs; an ended launch only has its record to show. Its
+      // state needs no Tern view; the row below asks for the view's block once.
+      const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(launches.observer(project).live(thread.launch).state)
+        ? attachView(selected, project, thread.launch, threadRetry(project, id)) : {};
+      const row = threads.observedRow(project, thread);
+      const report = threads.reportText(project, thread);
+      // With --cursor, attaching also replays the events this view missed.
+      const events = args.cursor === undefined ? undefined : threads.events(project, thread, args.cursor);
+      if (args.json) nice({ project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), thread: row, report, ...(events && { events }), ...(view && { view }), ...(viewError && { viewError }) });
       else {
-        showThread(row, false);
-        console.log(`${threads.GROUPS[row.group]} · ${row.live.state}`);
-        if (row.research) console.log(`GitHub: ${row.research.github}\nLast checked: ${row.research.last_checked ?? row.research.baseline}`);
-        if (row.live.error || row.error) console.log(row.live.error || row.error);
-        if (row.pr) console.log(`${row.pr_state}: ${row.pr}`);
-        if (row.cleanup) nice(row.cleanup);
-        console.log(readText(threads.homeReportPath(project, id)).trim());
+        showThread({ ...row, view, viewError }, false);
+        console.log(`${selected.id} · launch ${row.launch?.id ?? "none"} · ${row.live.state}`);
+        for (const request of row.live.interactions ?? []) console.log(interactions.line(request));
+        console.log(report.trim());
+        if (events) showEvents(events);
       }
       break;
     }
-    case "prompt":
-      threads.prompt(project, id, message(args), args["request-id"], { steer: true });
-      console.log(`${id} follow-up submitted`);
+    case "events": {
+      const events = threads.events(project, thread, args.cursor);
+      if (args.json) nice(events);
+      else showEvents(events);
       break;
-    case "focus": console.log(`Tern block ${tern.focus(project, thread.launch)}`); break;
+    }
+    case "delivery": {
+      const records = threads.deliveries(project, thread, args["request-id"]);
+      if (args.json) nice(records);
+      else for (const record of [records].flat().filter(Boolean)) console.log(deliveryLine(record));
+      break;
+    }
+    case "show": {
+      const row = { ...threads.observedRow(project, thread), grant_status: threads.grantStatus(project, thread) };
+      const report = threads.reportText(project, thread);
+      if (args.json) nice({ ...row, report });
+      else {
+        showThread(row, false);
+        console.log(`${threads.GROUPS[row.group]} · ${row.live.state}`);
+        for (const request of row.live.interactions ?? []) console.log(interactions.line(request));
+        if (row.research) console.log(`GitHub: ${row.research.github}\nLast checked: ${row.research.last_checked ?? row.research.baseline}`);
+        if (row.live.error || row.error) console.log(row.live.error || row.error);
+        const { effective, changes, error } = row.grant_status;
+        if (effective) console.log(`Grant ${effective.fingerprint.slice(0, 12)}${changes.length ? ` · pending: ${changes.join("; ")}` : ""}`);
+        if (error) console.log(`Grant: ${error}`);
+        if (row.pr) console.log(`${row.pr_state}: ${row.pr}`);
+        if (row.cleanup) nice(row.cleanup);
+        console.log(report.trim());
+      }
+      break;
+    }
+    case "prompt": {
+      const record = threads.prompt(project, id, message(args), args["request-id"], { steer: true });
+      if (args.json) nice(record);
+      else console.log(`${id} follow-up submitted: ${deliveryLine(record)}`);
+      break;
+    }
+    case "focus": {
+      // Focus is a display operation of the frontend that shows the thread; others refuse it.
+      const selected = args.frontend === undefined ? frontends.requireActive(project.root, "tern")
+        : frontends.select(project.root, args.frontend, projectProbes(project));
+      frontends.requireOperation(selected, "focus");
+      console.log(`Tern block ${tern.focus(project, thread.launch, selected)}`);
+      break;
+    }
     case "stop":
-      project.lock(() => tern.interrupt(project, threads.load(project, id).launch));
+      project.lock(() => launches.interrupt(project, threads.load(project, id).launch, args.turn));
       console.log(`${id} interrupt requested`);
       break;
-    case "restart": showThread(threads.restart(project, id, args.fresh, args), args.json); break;
+    case "restart": {
+      // The new launch is shown in the requested frontend, else where the root prefers; an
+      // unavailable preference needs no view. An unavailable --frontend fails before any launch.
+      const selected = frontends.select(project.root, args.frontend, projectProbes(project));
+      const restarted = threads.restart(project, id, args.fresh, args);
+      showThread({ ...restarted, ...attachView(selected, project, restarted.launch, threadRetry(project, id)) }, args.json);
+      break;
+    }
     case "defer":
       showThread(threads.defer(project, id, {
         github: args.github, base: args.base,
@@ -195,7 +336,7 @@ function activityCommand(project, action, id, args) {
 function archive(project) {
   return project.lock(() => {
     for (const launch of [project.coordinator()?.launch, ...threads.list(project).filter(threads.isOpen).map((item) => item.launch)]) {
-      tern.close(project, launch);
+      launches.close(project, launch);
     }
     project.setState({ status: "archived" });
   });
@@ -214,6 +355,32 @@ async function approve(project, name) {
   console.log(`approved ${name}`);
 }
 
+function migrationPreview({ ticker, legacyWriters, frontend, foreign, projects }) {
+  console.log(`ticker · ${ticker.upgraded ? "ready" : `pid ${ticker.pid} writes an older format; restart it with this TP before apply`}`);
+  if (legacyWriters) console.log("legacy writers · on; upgrade older TP versions and run tp legacy-writers off before apply");
+  if (frontend.planned) console.log(`frontend · default becomes ${frontend.planned}`);
+  for (const { slug, reason } of foreign) console.log(`foreign · ${slug} · ${reason}`);
+  for (const project of projects) {
+    console.log(`\n${project.slug} · ${project.status} · ${project.action} · ${project.threads.length} threads · ${project.launches.length} launches`);
+    for (const blocker of project.blockers ?? []) console.log(`  blocked · ${blocker}`);
+    for (const note of project.notes ?? []) console.log(`  note · ${note}`);
+    for (const { id, capability, repo, inputs } of project.plan?.workflows ?? []) console.log(`  workflow ${id} · ${capability} · ${repo} · ${inputs.join(", ")}`);
+    for (const { id, kind, repo, instance } of project.plan?.resources ?? []) console.log(`  resource ${id} · ${kind} · ${repo ?? instance}`);
+    if (project.plan?.endpoint) console.log(`  endpoint · ${JSON.stringify(project.plan.endpoint)}`);
+    if (project.endpoints.differs) console.log(`  endpoints differ · ${JSON.stringify({ legacy: project.endpoints.legacy, own: project.endpoints.own, frontend: project.endpoints.frontend })}`);
+    const counts = (receipts) => Object.entries(receipts).filter(([, count]) => count).map(([state, count]) => `${state} ${count}`).join(", ");
+    const total = {};
+    for (const { receipts } of project.launches) for (const [state, count] of Object.entries(receipts)) total[state] = (total[state] ?? 0) + count;
+    console.log(`  history · ${project.launches.length} launches · ${counts(total) || "no receipts"}`);
+    // Only launches that still need attention: not ended, unsettled receipts or unknown files.
+    for (const { id, executor, owner, ended, receipts, unknown } of project.launches) {
+      if (ended && !unknown.length && !receipts.queued && !receipts.delivering && !receipts.uncertain && !receipts.failed) continue;
+      console.log(`  launch ${id} · ${executor} · ${owner ?? "history"} · ${ended ? "ended" : "not ended"}${counts(receipts) ? ` · ${counts(receipts)}` : ""}${unknown.length ? ` · unknown ${unknown.join(", ")}` : ""}`);
+    }
+    for (const { target, launchId, state, approval, executor } of project.handoff) console.log(`  handoff · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · ${executor} executor`);
+  }
+}
+
 async function main() {
   const { positionals, values: args } = parseArgs({ options, allowPositionals: true, strict: true });
   const [command, ...rest] = positionals;
@@ -225,7 +392,40 @@ async function main() {
     const created = create(root, requireOne(rest[0], "project slug"), {
       name: args.name, goal: args.goal, repos: args.repo, coordinatorProfile: args["coordinator-profile"], threadProfile: args["thread-profile"],
     });
+    tern.rememberConnection(created);
     console.log(realpathSync(created.dir));
+    return;
+  }
+  if (command === "legacy-writers") {
+    if (!["on", "off"].includes(rest[0]) || rest.length !== 1) throw new Error("use tp legacy-writers on or off");
+    setLegacyWriters(root, rest[0] === "on");
+    console.log(rest[0] === "on" ? "legacy writers protocol on; worktree removal waits until it is off" : "legacy writers protocol off");
+    return;
+  }
+  if (command === "frontend") {
+    const [action, id] = rest;
+    if (action === "list" && rest.length === 1) {
+      const entries = frontends.list(root, probes);
+      if (args.json) nice(entries);
+      else for (const entry of entries) console.log(frontendLine(entry));
+    } else if (action === "add" && rest.length === 2) {
+      nice(frontends.register(root, id, requireOne(args.adapter, "--adapter"), { replace: args.update }));
+    } else if (["enable", "disable"].includes(action) && rest.length === 2) nice(frontends.setEnabled(root, id, action === "enable"));
+    else throw new Error("use tp frontend list, add <id> --adapter ADAPTER, enable <id> or disable <id>");
+    return;
+  }
+  if (command === "migrate") {
+    const [action, ...slugs] = rest;
+    let result;
+    if (action === "preview") result = migrate.preview(root, slugs);
+    else if (action === "apply") result = migrate.apply(root, slugs);
+    else if (action === "rollback" && slugs.length === 1) result = migrate.rollback(openProject(slugs[0]));
+    else throw new Error("use tp migrate preview|apply [<slug> ...] or tp migrate rollback <slug>");
+    if (args.json) nice(result);
+    else if (action === "rollback") console.log(`${result.slug} · ${result.outcome} · ${result.files.join(", ")}`);
+    else if (action === "apply") for (const { slug, outcome, blockers = [], error } of result.projects) console.log([slug, outcome, ...blockers, error].filter(Boolean).join(" · "));
+    else migrationPreview(result);
+    if (action === "apply" && result.projects.some(({ outcome }) => outcome === "error")) process.exitCode = 1;
     return;
   }
   if (command === "list") {
@@ -279,26 +479,61 @@ async function main() {
     const project = rest[0] ? openProject(rest[0]) : undefined;
     const { settings, profiles } = project ? project.read() : readProfiles(root);
     const names = args.profile !== undefined ? [args.profile] : settings ? [settings.coordinator_profile, settings.thread_profile] : ["codex"];
-    for (const program of [process.env.TP_TERN || "tern", "git", "perl", "rsync", "gh"]) {
-      console.log(`${program} · ${executable(program)}`);
-    }
-    console.log(`worker sandbox · ${safehouseExecutable()}`);
+    // Core and Worker problems fail the check; an unavailable frontend only reports its reason.
+    const check = (label, find) => {
+      try { console.log(`${label} · ${find()}`); }
+      catch (error) {
+        console.log(`${label} · missing · ${error.message}`);
+        process.exitCode = 1;
+      }
+    };
+    console.log("## Core");
+    for (const program of ["git", "perl", "rsync", "gh"]) check(program, () => executable(program));
+    console.log("\n## Worker");
+    check("worker sandbox", safehouseExecutable);
     for (const name of new Set(names)) {
-      const { agent, mode } = namedProfile(profiles, name);
-      const program = agentExecutable(agent);
-      agentAdapter(agent, program, mode);
-      console.log(`${name} · ${program}`);
+      check(name, () => {
+        const { agent, mode } = namedProfile(profiles, name);
+        const program = agentExecutable(agent);
+        agentAdapter(agent, program, mode);
+        return program;
+      });
     }
-    const version = sh([process.env.TP_TERN || "tern", "--version"]);
-    if (!version.ok) throw new Error(version.out);
-    console.log(version.stdout.trim());
-    if (project) console.log(`${tern.inspect(project).panes.length} Tern panes visible`);
+    // Migration state: the legacy writers protocol and, for a project, legacy launches awaiting handoff.
+    console.log("\n## Data root");
+    console.log(`legacy writers · ${legacyWriters(root) ? "on; worktree removal waits until tp legacy-writers off" : "off"}`);
+    for (const { target, launchId, state, approval, executor } of project ? migrate.preview(root, [project.slug]).projects[0]?.handoff ?? [] : []) {
+      const how = target === "coordinator" ? `tp open ${project.slug}` : `tp thread restart ${project.slug} ${target}`;
+      // An older runner stops on any shutdown request, so only its own pane may end it.
+      const next = executor === "older" ? `older executor · finish${approval ? " or answer" : ""} its turn in its Tern pane, exit that Agent, then hand over with ${how}`
+        : `hand over with ${how} once idle`;
+      console.log(`legacy launch · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · ${next}`);
+    }
+    console.log("\n## Frontends");
+    const observed = frontends.active(root, "tern")?.id;
+    for (const entry of frontends.list(root, probes)) {
+      console.log(frontendLine(entry));
+      if (entry.id !== observed || !entry.available) continue;
+      console.log(sh([process.env.TP_TERN || "tern", "--version"]).stdout.trim());
+      if (project) {
+        try { console.log(`${tern.inspect(project).panes.length} Tern panes visible`); }
+        catch (error) { console.log(`Tern panes unavailable · ${error.message}`); }
+      }
+    }
     return;
   }
   if (command === "report") {
     const [slug, id, extra] = requireOne(args.thread, "--thread <slug>/<id>").split("/");
     if (extra !== undefined) throw new Error("--thread expects <slug>/<id>");
     threads.progress(openProject(slug), id, args.percent, args.activity);
+    return;
+  }
+  if (command === "interaction") {
+    if (!["answer", "show"].includes(rest[0]) || rest.length !== 3) throw new Error("use tp interaction answer <slug> <interaction-id> --option ID | --text TEXT, or tp interaction show <slug> <interaction-id>");
+    const result = rest[0] === "show" ? threads.interaction(openProject(rest[1]), rest[2])
+      : threads.answer(openProject(rest[1]), rest[2], { option: args.option, text: args.text });
+    if (args.json) nice(result);
+    else console.log([result.id, result.thread, result.state, result.decision && interactions.describe(result.decision), result.delivery?.reason ?? result.reason].filter(Boolean).join(" · "));
     return;
   }
   if (command === "thread") return threadCommand(openProject(rest[1]), rest[0], rest[2], args);
@@ -318,7 +553,8 @@ async function main() {
   }
   if (command === "routine") {
     const project = openProject(rest[1]);
-    if (rest[0] === "list") nice(routines.loadAll(project));
+    // `pending`: claims still recorded and lost results awaiting reconciliation, as in the Inbox.
+    if (rest[0] === "list") nice({ ...routines.loadAll(project), pending: ticker.pendingRoutines(project) });
     else if (rest[0] === "approve") await approve(project, rest[2]);
     else throw new Error("routine takes list or approve");
     return;
@@ -329,19 +565,35 @@ async function main() {
     : openProject(rest[0]);
   switch (command) {
     case "open": {
+      // An explicit frontend that cannot be used fails here, before any launch exists.
+      const selected = frontends.select(root, args.frontend, projectProbes(project));
       const opened = coordinator.open(project, args.fresh, args.profile);
+      const { launch, profile } = opened.record;
+      const { view, viewError } = attachView(selected, project, launch, `open ${project.slug}`);
       if (!args["no-ticker"]) await ticker.start(root);
-      const block = opened.status.block || opened.record.launch.block;
-      console.log(`${project.slug} coordinator · Tern block ${block}`);
+      const block = view?.block || opened.status.block || launch.block;
+      if (args.json) {
+        nice({
+          project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }),
+          coordinator: { launchId: launch.id, profile, state: opened.status.state, confirmed: launch.confirmed, ...(block && { block }) },
+          ...(view && { view }), ...(viewError && { viewError }),
+        });
+        break;
+      }
+      if (selected.fallback) console.error(`frontend ${selected.fallback.from} is unavailable (${selected.fallback.reason}); using ${selected.id}`);
+      if (viewError) console.error(viewError);
+      console.log(block
+        ? `${project.slug} coordinator · Tern block ${block} · launch ${launch.id}`
+        : `${project.slug} coordinator · ${selected.id} · launch ${launch.id} · ${opened.status.state}`);
       break;
     }
     case "recover": {
       const results = await coordinator.recover(project);
       if (args.json) nice(results);
-      else for (const { id, state, resumed, block, error } of results) {
-        console.log(`${id} · ${resumed ? "resumed · " : ""}${state}${block ? ` · Tern block ${block}` : ""}${error ? ` · ${error}` : ""}`);
+      else for (const { id, launchId, outcome, state, resumed, block, error, reason } of results) {
+        console.log(`${id} · ${resumed ? "resumed · " : ""}${state}${block ? ` · Tern block ${block}` : ""}${launchId ? ` · launch ${launchId} · ${outcome}` : ""}${error || reason ? ` · ${error || reason}` : ""}`);
       }
-      if (results.some(({ error }) => error)) process.exitCode = 1;
+      if (results.some(({ error, outcome }) => error || outcome === "needs_reconcile")) process.exitCode = 1;
       break;
     }
     case "context":

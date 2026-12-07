@@ -123,12 +123,13 @@ function worktreeDisposal({ action, w, expected, dependencies }, { remote = fals
       if (absent(rows)) return { gone: true, repository };
       if (action === "check-resolved") return { gone: false, repository };
       const original = verify(rows);
-      checkMounts(roots);
       const preview = action === "preview-resolved";
       const checked = preview ? rows : registry(git);
       for (const dependency of [...dependencies, source, ...checked.filter((row) => row.path !== path).map((row) => row.path)]) {
         if (roots.some((root) => inside(resolve(dependency), root) || inside(canonicalPrefix(dependency), root))) fail(`dependency uses this worktree: ${dependency}`);
       }
+      // After the reference check, so a reference is reported even where host mounts are unreadable.
+      checkMounts(roots);
       if (preview) return { gone: false, repository };
       const current = verify(checked);
       if (current.directory !== original.directory || current.registration !== original.registration || sourceIdentity() !== repository) fail("worktree identity changed during disposal");

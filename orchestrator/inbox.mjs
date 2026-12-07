@@ -57,7 +57,7 @@ export function unhandled(project) {
 export const seen = (project) => new Set(readJson(project.path(".state", "inbox-seen.json"), []) ?? []);
 
 function needsNudge({ kind, event }) {
-  if (kind === "routine") return ["due", "output", "config error"].includes(event);
+  if (kind === "routine") return ["due", "output", "uncertain", "config error"].includes(event);
   if (kind === "thread-state") return ["waiting on you", "report sync blocked"].includes(event);
   return kind === "thread-completion" || kind === "routine-approval" || (kind === "cleanup" && event === "resource blocked");
 }

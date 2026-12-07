@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { prepareReleasePackaging } from "../orchestrator/release-runtime.mjs";
 import { codexRuntimeInputs, prepareTestRuntime, ternRuntimeInputs } from "../orchestrator/test-runtime.mjs";
-import { sandboxWorker, withWorkerSandbox } from "../orchestrator/safehouse.mjs";
+import { sandboxWorker, withWorkerSandbox, workerDocker } from "../orchestrator/safehouse.mjs";
 import { workerGrants } from "../orchestrator/worker-permissions.mjs";
 
 const profiles = ["claude", "codex", "antigravity"];
@@ -370,9 +370,12 @@ test("only a Docker-enabled worker can reach the chipos-linux-x64 daemon", {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-safehouse-docker-")));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const host = "unix://" + join(homedir(), ".colima/chipos-linux-x64/docker.sock");
+  const policyDir = realpathSync(mkdtempSync(join(tmpdir(), "tp-safehouse-docker-policy-")));
+  t.after(() => rmSync(policyDir, { recursive: true, force: true }));
   function run(docker, args) {
     const config = { docker, cwd, profile: "codex", adapter: { command: "/bin/sh", args: ["-c", 'exec docker "$@"', "probe", ...args] } };
-    const launch = sandboxWorker(config, cwd, process.env);
+    const access = docker ? workerDocker(config, realpathSync.native(homedir()), policyDir) : undefined;
+    const launch = sandboxWorker(config, cwd, process.env, undefined, undefined, undefined, access);
     return spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 20000 });
   }
   const enabled = run(true, ["info", "--format", "{{.Name}}"]);
@@ -446,7 +449,9 @@ test("Safehouse release packaging creates and verifies DMGs within the thread's 
     console.log("created and verified DMG; attach, outside paths and read-only writes denied");
   `);
   const config = {
-    cwd, title: "t-0180", profile: "claude", releasePackaging: true, releaseRepos,
+    cwd, title: "t-0180", profile: "claude", releasePackaging: true, releaseNode: releaseRepos.ide,
+    releaseInputs: { ide: releaseRepos.ide, "cli-tui": releaseRepos.cliTui, harness: releaseRepos.harness },
+    releaseInstance: "chipos-release-x64", releaseWorkspace: workspaceRoot,
     adapter: { command: "/usr/bin/env", args: ["tp-release-pack", "node", probe] },
   };
   await withWorkerSandbox(config, location, process.env, async launch => {
@@ -454,8 +459,8 @@ test("Safehouse release packaging creates and verifies DMGs within the thread's 
     t.after(() => rmSync(runtime, { recursive: true, force: true }));
     const { stdout } = await promisify(execFile)(launch.command, launch.args, { cwd, env: launch.env, timeout: 90000 });
     assert.match(stdout, /created and verified DMG; attach, outside paths and read-only writes denied/);
-  }, (cfg, _home, env) => prepareReleasePackaging(cfg, fakeHome, env,
-    () => "unix://" + join(fakeHome, ".colima/chipos-release-x64/docker.sock")));
+  }, (cfg, _home, env, _host, outside) => prepareReleasePackaging(cfg, fakeHome, env,
+    () => "unix://" + join(fakeHome, ".colima/chipos-release-x64/docker.sock"), outside));
 });
 
 test("Safehouse worker shell can write its workspace but cannot overwrite or unlink a home file", {

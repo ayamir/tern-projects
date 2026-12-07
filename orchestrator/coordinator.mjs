@@ -2,86 +2,154 @@ import { lstatSync, realpathSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
 import { prefix } from "./project.mjs";
-import { readText } from "./lib.mjs";
+import * as launches from "./launches.mjs";
+import * as runs from "./runs.mjs";
 import * as tern from "./tern.mjs";
+import * as frontends from "./frontends.mjs";
+import * as interactions from "./interactions.mjs";
+import * as snapshot from "./snapshot.mjs";
 import * as threads from "./threads.mjs";
-import * as inbox from "./inbox.mjs";
-import * as tasks from "./tasks.mjs";
-import * as routines from "./routines.mjs";
-import * as activity from "./activity.mjs";
 
 const active = ["starting", "working", "blocked", "idle"];
 
+// Opens or reuses the project's coordinator as an independent launch, started outside the root
+// lock. A frontend attaches its own view afterwards.
 export function open(project, fresh = false, requested) {
-  return project.lock(() => {
-    if (project.status === "archived") throw new Error("project is archived");
-    const record = project.coordinator();
-    const previousProfile = record?.profile ?? "codex";
-    const { settings, profiles } = project.read();
-    const allowed = settings.coordinator_profiles;
-    const reuse = !fresh && record && (!allowed.length || allowed.includes(previousProfile));
-    const profile = requireAllowedProfile(settings, "coordinator", requested ?? (reuse ? previousProfile : settings.coordinator_profile));
-    const resume = !fresh && profile === previousProfile;
-    const view = tern.inspect(project);
-    const status = tern.live(project, record?.launch, view);
-    const migrate = record?.launch?.ui !== "acp" && status.state === "idle";
-    if (active.includes(status.state) && !migrate && resume) return { record, status };
-    if (status.state === "uncertain") throw new Error("coordinator launch is unconfirmed; inspect Tern before retrying");
-    if (!fresh && requested === undefined && active.includes(status.state) && status.state !== "idle") {
-      throw new Error(`wait for the ${previousProfile} coordinator to finish its current turn before opening ${profile}`);
-    }
-    const agentSettings = profileSettings(profiles, profile, resume ? record?.agent_settings : undefined);
-    const { agent, ...options } = agentSettings;
-    const program = agentExecutable(agent);
-    agentAdapter(agent, program, options.mode);
-    const cwd = realpathSync(project.dir);
-    if (cwd !== project.dir || !lstatSync(project.dir).isDirectory()) throw new Error("project directory changed");
-    if (record) tern.close(project, record.launch);
-    const command = prefix(project.root);
-    const launch = tern.dispatch(project, null, (next) => project.setCoordinator({ launch: next, profile, agent_settings: agentSettings }), {
-      ...options,
-      title: `${project.displayName(settings)} · coordinator`, cwd, profile: agent, program,
-      resume: resume ? status.session : undefined,
-      previous: resume ? record?.launch : undefined,
-      prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} and follow those instructions.`,
-    });
-    return { record: { launch, profile }, status: tern.live(project, launch, tern.inspect(project)) };
-  });
+  const opened = project.lock(() => openIntent(project, fresh, requested));
+  settle(project, opened.record.launch);
+  const record = project.coordinator();
+  // An independent launch is observed until its session opened, as recover() does.
+  const status = runs.owns(record.launch) ? runs.ready(project, record.launch, {
+    fresh: `${prefix(project.root)} open ${project.slug} --fresh`, check: `${prefix(project.root)} board ${project.slug}`,
+  }) : launches.observer(project).live(record.launch);
+  return { record, status };
 }
 
+function settle(project, launch) {
+  runs.settle(project, launch, () => project.coordinator(), (record, change) => project.setCoordinator({ ...record, ...change }), "coordinator");
+}
+
+// The locked part of open(). An independent launch it records still needs settle().
+function openIntent(project, fresh, requested) {
+  if (project.status === "archived") throw new Error("project is archived");
+  const record = project.coordinator();
+  const previousProfile = record?.profile ?? "codex";
+  const { settings, profiles } = project.read();
+  const allowed = settings.coordinator_profiles;
+  const reuse = !fresh && record && (!allowed.length || allowed.includes(previousProfile));
+  const profile = requireAllowedProfile(settings, "coordinator", requested ?? (reuse ? previousProfile : settings.coordinator_profile));
+  const resume = !fresh && profile === previousProfile;
+  const observer = launches.observer(project);
+  const status = observer.live(record?.launch);
+  // An idle legacy launch hands over to an independent run once its runner confirms it exited.
+  const migrate = !runs.owns(record?.launch) && status.state === "idle";
+  if (active.includes(status.state) && !migrate && resume) return { record, status };
+  if (status.state === "uncertain") throw new Error(`coordinator launch is unconfirmed${status.reason ? ` (${status.reason})` : ""}; check it before retrying`);
+  if (status.state === "unknown") throw new Error(`coordinator launch cannot be observed${observer.error ? ` (${observer.error})` : ""}; check it before retrying`);
+  // Whatever profile open would pick now, only --fresh may replace a launch that left no session.
+  if (!fresh && record?.launch && status.ended && !status.session) {
+    throw new Error(`launch ${record.launch.id} has no saved session to resume; run ${prefix(project.root)} open ${project.slug} --fresh to open a new one`);
+  }
+  // A running turn is never cut short: --fresh or another profile waits for it to finish.
+  if (active.includes(status.state) && status.state !== "idle") {
+    throw new Error(`wait for the ${previousProfile} coordinator to finish its current turn before opening ${profile}`);
+  }
+  const agentSettings = profileSettings(profiles, profile, resume ? record?.agent_settings : undefined);
+  const { agent, ...options } = agentSettings;
+  const program = agentExecutable(agent);
+  agentAdapter(agent, program, options.mode);
+  const cwd = realpathSync(project.dir);
+  if (cwd !== project.dir || !lstatSync(project.dir).isDirectory()) throw new Error("project directory changed");
+  // An idle launch is ended only if its runner still finds itself idle.
+  if (record) {
+    try { launches.close(project, record.launch, { ifIdle: status.state === "idle" }); }
+    catch (error) {
+      if (error.older) throw new Error(`${error.message}, then run ${prefix(project.root)} open ${project.slug} once it has exited`);
+      throw error.busy ? new Error(`${error.message}. Wait for its turn to finish, then retry`) : error;
+    }
+  }
+  const command = prefix(project.root);
+  const save = (next) => project.setCoordinator({ launch: next, profile, agent_settings: agentSettings });
+  const launchOptions = {
+    ...options,
+    title: `${project.displayName(settings)} · coordinator`, cwd, profile: agent, program,
+    resume: resume ? status.session : undefined,
+    original: resume ? status.session_config : undefined,
+    fresh_from: !resume && record?.launch ? { launch: record.launch.id, session: status.session } : undefined,
+    previous: resume ? record?.launch : undefined,
+    previousLocation: resume && record?.launch ? launches.location(project, record.launch) : undefined,
+    prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} and follow those instructions.`,
+  };
+  const launch = runs.dispatch(project, save, { ...launchOptions, binding: { coordinator: project.slug } });
+  return { record: { launch, profile } };
+}
+
+// For each coordinator and open thread launch: its last verifiable state and what recovery did.
+// outcome is running, unstarted, started or confirmed (an unconfirmed independent launch),
+// restarted (an ended launch resumed), needs_reconcile (state unverifiable; slot kept) or error.
 export async function recover(project) {
   const results = project.lock(() => {
     if (project.status !== "active") throw new Error("recovery needs an active project");
-    const view = tern.inspect(project);
+    const observer = launches.observer(project);
     const record = project.coordinator();
     const targets = [
       {
         id: "coordinator", launch: record?.launch,
-        reopen: () => open(project, false, record.profile ?? "codex").record.launch,
+        reopen: () => openIntent(project, false, record.profile ?? "codex").record.launch,
       },
       ...threads.list(project).filter((thread) => threads.isOpen(thread) && !threads.isDeferred(thread) && thread.launch).map((thread) => ({
-        id: thread.id, launch: thread.launch, reopen: () => threads.restart(project, thread.id).launch,
+        id: thread.id, launch: thread.launch, reopen: () => threads.restartIntent(project, thread.id).launch,
       })),
     ];
     return targets.map(({ id, launch, reopen }) => {
+      const launchId = launch?.id;
       try {
-        const status = tern.live(project, launch, view);
-        if (!launch || active.includes(status.state)) return { id, state: status.state, block: status.block };
+        const status = observer.live(launch);
+        if (runs.owns(launch) && !launch.confirmed && !status.ended && status.state !== "uncertain") {
+          return { id, launchId, state: status.state, launch, outcome: status.pid ? "confirmed" : "started" };
+        }
+        // A runner still opening its session is observed below like one recovery starts.
+        if (runs.owns(launch) && status.state === "starting") return { id, launchId, state: status.state, launch, outcome: "running", opening: true };
+        if (!launch || active.includes(status.state)) return { id, launchId, state: status.state, block: status.block, outcome: launch ? "running" : "unstarted" };
+        if (["uncertain", "unknown"].includes(status.state)) {
+          return { id, launchId, state: status.state, outcome: "needs_reconcile", reason: status.reason ?? observer.error ?? "the launch could not be verified" };
+        }
         if (!status.ended) throw new Error(`could not confirm the previous agent exited (${status.state})`);
         if (!status.session) throw new Error("previous agent has no saved session");
         const next = reopen();
-        return { id, state: "starting", block: next.block, launch: next };
-      } catch (error) { return { id, state: "error", error: error.message }; }
+        return { id, launchId: next.id, previousLaunchId: launchId, state: "starting", block: next.block, launch: next, outcome: "restarted" };
+      } catch (error) { return { id, launchId, state: "error", outcome: "error", error: error.message }; }
     });
   });
 
-  let pending = results.filter(({ launch }) => launch);
+  // Independent launches are started and confirmed outside the lock, then observed until their
+  // session opened: one that ended first (a session not resumed as recorded, a crashed adapter) failed.
+  const command = prefix(project.root);
+  for (const result of results.filter(({ launch, opening }) => runs.owns(launch) && (opening || !launch.confirmed))) {
+    try {
+      if (result.opening) delete result.opening;
+      else if (result.id === "coordinator") settle(project, result.launch);
+      else threads.settle(project, { id: result.id, launch: result.launch });
+    } catch (error) {
+      Object.assign(result, { state: "uncertain", outcome: "needs_reconcile", reason: error.message });
+      continue;
+    }
+    try {
+      const fresh = result.id === "coordinator" ? `${command} open ${project.slug} --fresh` : `${command} thread restart ${project.slug} ${result.id} --fresh`;
+      Object.assign(result, { state: runs.ready(project, result.launch, { fresh, check: `${command} recover ${project.slug}` }).state });
+    } catch (error) {
+      // Still opening: unconfirmed, left running; ended: failed.
+      Object.assign(result, error.pending ? { state: "starting", outcome: "needs_reconcile", reason: error.message }
+        : { state: "error", outcome: "error", error: error.message });
+    }
+  }
+  let pending = results.filter(({ launch }) => launch && !runs.owns(launch));
   const deadline = Date.now() + 15_000;
   while (pending.length) {
     let view;
     try { view = tern.inspect(project); }
     catch (error) {
-      for (const result of pending) Object.assign(result, { state: "error", error: error.message });
+      for (const result of pending) Object.assign(result, { state: "error", outcome: "error", error: error.message });
       break;
     }
     for (const result of pending) {
@@ -101,41 +169,21 @@ export async function recover(project) {
   return results.map(({ launch, ...result }) => result);
 }
 
-export function prompt(project, text) {
+export function prompt(project, text, key, options) {
   return project.lock(() => {
     const record = project.coordinator();
     if (!record) throw new Error("open the coordinator first");
-    tern.queue(project, record.launch, text);
+    launches.queue(project, record.launch, text, key, undefined, options);
   });
 }
 
+// Legacy board/dashboard JSON: the frontend-independent snapshot with independent runs and,
+// when a frontend uses the Tern adapter, Tern live states plus ternError. Tern is only
+// inspected when a Tern launch is shown.
 export function board(project, { seen = false } = {}) {
-  const { settings, instructions, profiles } = project.read();
-  let view, ternError;
-  try { view = tern.inspect(project); }
-  catch (error) { ternError = error.message; }
-  const messages = inbox.unhandled(project);
-  if (seen) {
-    const readIds = messages.filter(({ kind }) => kind !== "thread-completion").map(({ id }) => id);
-    inbox.markSeen(project, readIds);
-  }
-  const record = project.coordinator();
-  const records = threads.list(project);
-  const assignable = [...profiles.values()].filter(({ name }) => !settings.thread_profiles.length || settings.thread_profiles.includes(name));
-  const paths = {
-    coordinatorScratch: project.agentPath("scratch", "coordinator"),
-    tasks: project.recordPath("TASKS.md"),
-    memory: project.recordPath("MEMORY.md"),
-    memoryDirectory: project.recordPath("memory"),
-  };
-  return {
-    slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
-    coordinator: { ...tern.live(project, record?.launch, view), profile: record ? record.profile ?? "codex" : settings.coordinator_profile }, ternError,
-    threads: records.map((thread) => threads.row(project, thread, view)),
-    activity: activity.list(project, records),
-    paths, tasks: tasks.compact(readText(paths.tasks)).trim(),
-    memory: readText(paths.memory).trim(), inbox: messages, routines: routines.loadAll(project),
-  };
+  const observer = launches.observer(project, undefined, { views: true });
+  const data = snapshot.board(project, { seen, observe: observer.live });
+  return frontends.active(project.root, "tern") ? { ...data, ternError: observer.error } : data;
 }
 
 export function renderBoard(data, details = false) {
@@ -143,6 +191,7 @@ export function renderBoard(data, details = false) {
     `# ${data.settings.name || data.slug} · ${data.status}`,
     ...(data.settings.goal ? [`Goal: ${data.settings.goal}`] : []),
     `Coordinator: ${data.coordinator.profile} · ${data.coordinator.state}${data.coordinator.block ? ` · block ${data.coordinator.block}` : ""}`,
+    ...(data.coordinator.interactions ?? []).map((request) => `  ${interactions.line(request)}`),
     ...(data.ternError ? [`Tern: ${data.ternError}`] : []),
   ];
   if (details) lines.push(
@@ -173,6 +222,7 @@ export function renderBoard(data, details = false) {
         const { github, baseline, last_checked } = thread.research;
         lines.push(`  GitHub: ${github} · Last checked: ${last_checked ?? baseline}`);
       }
+      for (const request of thread.live.interactions ?? []) lines.push(`  ${interactions.line(request)}`);
       if (thread.error || thread.live.error || thread.sync_error) lines.push(`  ${thread.error || thread.live.error || thread.sync_error}`);
       if (thread.cleanup?.blocked || thread.cleanup?.error) lines.push(`  Cleanup: ${thread.cleanup.blocked || thread.cleanup.error}`);
       for (const [index, next] of thread.next.entries()) lines.push(`  ${index + 1}. ${next}`);

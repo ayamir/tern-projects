@@ -2,11 +2,12 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { executable } from "./config.mjs";
+import { requireActive } from "./frontends.mjs";
 import { board } from "./coordinator.mjs";
 import { REPO, TP_LAUNCHER, now, readText, sh, writeJson } from "./lib.mjs";
 import { listSlugs, Project } from "./project.mjs";
 import { validPrUrl } from "./pr.mjs";
-import { sessionNames } from "./tern.mjs";
+import { connection, sessionNames } from "./tern.mjs";
 import { threadRole } from "./thread-role.mjs";
 import { isOpen } from "./threads.mjs";
 
@@ -53,20 +54,28 @@ export function snapshot(root, slug) {
   return { projects, updated: now() };
 }
 
+// Installs the dashboard into the Tern instance TP uses: the project's own endpoint when one is
+// given, otherwise the active Tern frontend's, falling back to the caller's environment.
 export function install(root, slug) {
+  const { settings } = requireActive(root, "tern");
   const project = slug === undefined ? undefined : Project.open(root, slug);
   const quickProject = project && { dir: project.dir, sessions: sessionNames(project) };
   const tern = executable(process.env.TP_TERN || "tern");
-  const location = sh([tern, "plugin", "dir", "--json"]);
+  const endpoint = project ? connection(project) : { socket: settings.socket, configDir: settings.config_dir };
+  const env = {
+    TERN_CONFIG_DIR: endpoint.configDir || process.env.TERN_CONFIG_DIR || undefined,
+    TERN_DAEMON_SOCKET: endpoint.socket || process.env.TERN_DAEMON_SOCKET || undefined,
+  };
+  const location = sh([tern, "plugin", "dir", "--json"], undefined, undefined, { env });
   if (!location.ok) throw new Error(location.out);
   const { dir } = JSON.parse(location.stdout);
   const source = join(REPO, "tern-plugin");
   if (readText(join(dir, `${plugin}.path`)).trim() !== source) {
-    const linked = sh([tern, "plugin", "link", source, "--json"], undefined, undefined, { timeout: 65_000 });
+    const linked = sh([tern, "plugin", "link", source, "--json"], undefined, undefined, { timeout: 65_000, env });
     if (!linked.ok) throw new Error(linked.out);
     if (linked.stderr.trim()) console.error(linked.stderr.trim());
   }
-  const state = process.platform === "linux" && !process.env.TERN_CONFIG_DIR
+  const state = process.platform === "linux" && !env.TERN_CONFIG_DIR
     ? join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "tern")
     : dirname(dir);
   const data = join(state, "plugin-data", plugin);
