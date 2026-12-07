@@ -624,9 +624,18 @@ export function organizeLibrary(project) {
   });
 }
 
-export function sync(project, thread, final = false) {
+// A managed worktree whose directory and Git registration are both confirmed absent. Anything
+// else, including a different entry at its path, still has to pass verify().
+function worktreeGone(thread) {
+  const copy = thread.working_copy;
+  return copy?.phase === "ready" && thread.cwd === copy.path && copy.owner === thread.id
+    && worktreeDisposal({ action: "check-resolved", w: copy, dependencies: [] }, { stdio: lifecycleStdio() }).gone === true;
+}
+
+// `resolving` archives from thread_dir even after the managed worktree is gone.
+export function sync(project, thread, final = false, resolving = false) {
   if (!thread.directory) return thread;
-  verify(thread);
+  if (!(resolving && worktreeGone(thread))) verify(thread);
   const location = metadata(thread);
   const report = join(location, "report.md");
   if (pathExists(report)?.isFile()) {
@@ -741,9 +750,9 @@ export function markResolved(project, id, reason = "manual") {
   return project.lock(() => {
     let thread = load(project, id);
     if (isOpen(thread)) {
-      if (thread.directory) thread = sync(project, thread);
+      if (thread.directory) thread = sync(project, thread, false, true);
       launches.close(project, thread.launch, { withAttachments: true });
-      if (thread.directory) thread = sync(project, thread, true);
+      if (thread.directory) thread = sync(project, thread, true, true);
       thread = captureReport(project, thread);
       thread = save(project, thread, { status: "resolved", archived_at: now(), resolved_reason: reason });
     }
