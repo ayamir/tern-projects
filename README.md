@@ -78,7 +78,7 @@ bin/tp thread prompt billing t-0001 --text '加上负数金额的覆盖。'
 bin/tp thread resolve billing t-0001
 ```
 
-也可用 `mise exec -- npm run tp -- help` 查看命令。CLI、ticker 和 Tern ACP 共用 `bin/tp`，从仓库的 mise 配置选择 Node，并在调用者的原工作目录执行。已有 TP 项目可继续使用原数据和 Tern 会话，旧指令中的 `bin/pp.mjs` 路径仍能运行。
+也可用 `mise exec -- npm run tp -- help` 查看命令。CLI、ticker 和 Tern ACP 共用 `bin/tp`，从仓库的 mise 配置选择 Node，并在调用者的原工作目录执行。已有 TP 项目可继续使用原数据和 Tern 会话，旧指令中的 `bin/pp.mjs` 路径仍能运行。源码为 TypeScript，由 Node 原生类型擦除直接执行，无构建步骤；迁移前写入 Tern 设置的 `bin/acp-agent.mjs`、`bin/acp-attach.mjs` 入口保留为转发到同名 `.ts` 的兼容入口。
 
 ## Tern 项目看板
 
@@ -203,7 +203,7 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 ### Tern 前端：附着视图
 
-协调员和 Worker 一律由独立执行进程承载（运行记录在 `.state/runs/<launchId>/`）。选择 Tern 前端时（`--frontend tern` 或根级偏好），`tp open`、`tp thread start` 和 `tp thread restart` 在启动确认后为它打开一个 Tern 原生聊天视图。视图窗格运行 `bin/acp-attach.mjs`：重放并跟随该启动的会话记录（保留期轮转替换文件后从新文件重读并按序号去重；视图错过、已被裁掉的事件以一行提示标明断点）。原生输入、插话、审批和 Stop 与 `tp thread prompt`、`tp interaction answer`、`tp thread stop` 走同一个项目写入：先在项目写锁内核对项目格式不高于本版 TP、该启动仍是线程或协调员当前运行中的启动，否则拒绝且不写任何文件。Agent 支持插话时视图向 Tern 声明 `_meta.steering`，轮次进行中的原生输入以插话注入同一轮，并回复 Agent 给出的结果；原生审批与 CLI 审批竞争同一个决定，Stop 只中断当前轮次。一个请求在别处被决定后，视图会撤回它；迟到的原生答复不会送达 Agent。视图里取消或关掉请求只影响该视图，请求仍等待其他连接作答。视图里切换模型或模式会被拒绝，改用 `tp`。
+协调员和 Worker 一律由独立执行进程承载（运行记录在 `.state/runs/<launchId>/`）。选择 Tern 前端时（`--frontend tern` 或根级偏好），`tp open`、`tp thread start` 和 `tp thread restart` 在启动确认后为它打开一个 Tern 原生聊天视图。视图窗格运行 `bin/acp-attach.ts`：重放并跟随该启动的会话记录（保留期轮转替换文件后从新文件重读并按序号去重；视图错过、已被裁掉的事件以一行提示标明断点）。原生输入、插话、审批和 Stop 与 `tp thread prompt`、`tp interaction answer`、`tp thread stop` 走同一个项目写入：先在项目写锁内核对项目格式不高于本版 TP、该启动仍是线程或协调员当前运行中的启动，否则拒绝且不写任何文件。Agent 支持插话时视图向 Tern 声明 `_meta.steering`，轮次进行中的原生输入以插话注入同一轮，并回复 Agent 给出的结果；原生审批与 CLI 审批竞争同一个决定，Stop 只中断当前轮次。一个请求在别处被决定后，视图会撤回它；迟到的原生答复不会送达 Agent。视图里取消或关掉请求只影响该视图，请求仍等待其他连接作答。视图里切换模型或模式会被拒绝，改用 `tp`。
 
 关闭窗格或退出 Tern 只结束视图。之后用 `tp thread attach <slug> <id> --frontend cli` 或 `tp board` 观察，用 `tp interaction answer` 审批，用 `tp thread prompt` 追问。再次打开 Tern 后运行 `tp thread attach <slug> <id> --frontend tern`：为同一个 `launchId` 打开新视图（已有视图则复用），补上期间的状态和输出，不派新 Worker。同一端点的附着按启动串行，并发附着只得到一个窗格。附着失败时启动继续运行，命令以非零退出并打印可直接重跑的完整命令（线程为 `tp thread attach <slug> <id> --frontend ID`，协调员为 `tp open <slug> --frontend ID`）。
 
@@ -275,7 +275,8 @@ Codex、Claude Code 和 Antigravity 的执行进程在 `runtime.json` 记录会�
 
 ## 验证
 
-- `mise exec -- npm test` 检查项目文件与 CLI 入口，其中 `test/active-handoff.test.mjs` 在隔离数据根演练工作中、等待审批、空闲、已结束和未确认退出五类旧启动的交接；用 `git archive c4df246` 导出的真实旧执行进程演练交接竞争（`tp open` 期间原窗格开始新一轮提问也不被打断，退出后才交接）；已有新版启动时的回滚拒绝、`legacy-writers` 开关下的对账和 c4df246 旧二进制的防覆盖（含静止 `runs/` 在内全根逐文件哈希不变）；以及留有视图记录时 ticker 零 Tern 调用。缺少 c4df246 提交时这些用例跳过，导出或解包失败则判失败。`test/legacy-migration.test.mjs` 覆盖迁移各阶段中断重跑与回滚，以及新 run、旧启动排队消息、旧窗格待决审批、进行中轮次四种回滚阻塞和早期中断后的改动保护。
-- 宿主机一键复跑真实 Tern、Safehouse 与迁移回退验收：`mise exec -- env TP_REAL_TERN=1 node --test test/workflow.test.mjs test/real-tern-attach.test.mjs test/safehouse.test.mjs test/worker-grants.test.mjs test/active-handoff.test.mjs test/legacy-migration.test.mjs`（Safehouse 用例需 macOS 上已安装 `safehouse`，其他平台自动跳过）。
+- `mise exec -- npm run typecheck` 以 `tsconfig.json` 的严格配置运行 `tsc --noEmit`（只允许可擦除的 TypeScript 语法）。
+- `mise exec -- npm test` 检查项目文件与 CLI 入口，其中 `test/active-handoff.test.ts` 在隔离数据根演练工作中、等待审批、空闲、已结束和未确认退出五类旧启动的交接；用 `git archive c4df246` 导出的真实旧执行进程演练交接竞争（`tp open` 期间原窗格开始新一轮提问也不被打断，退出后才交接）；已有新版启动时的回滚拒绝、`legacy-writers` 开关下的对账和 c4df246 旧二进制的防覆盖（含静止 `runs/` 在内全根逐文件哈希不变）；以及留有视图记录时 ticker 零 Tern 调用。缺少 c4df246 提交时这些用例跳过，导出或解包失败则判失败。`test/legacy-migration.test.ts` 覆盖迁移各阶段中断重跑与回滚，以及新 run、旧启动排队消息、旧窗格待决审批、进行中轮次四种回滚阻塞和早期中断后的改动保护。
+- 宿主机一键复跑真实 Tern、Safehouse 与迁移回退验收：`mise exec -- env TP_REAL_TERN=1 node --test test/workflow.test.ts test/real-tern-attach.test.ts test/safehouse.test.ts test/worker-grants.test.ts test/active-handoff.test.ts test/legacy-migration.test.ts`（Safehouse 用例需 macOS 上已安装 `safehouse`，其他平台自动跳过）。
 - `mise exec -- npm run test:tern` 用隔离的 Tern daemon（独立 `TERN_CONFIG_DIR`、socket 与数据根）、Tern 内置 Agent 界面和 ACP 模拟器验证：工作中和待审批时关闭窗格并退出 Tern 后 Worker 不中止，CLI 观察、追问并审批；重新附着后视图补齐输出且 `launchId` 不变，`tern new` 回复丢失时仍只记一个视图；原生输入与插话（进行中轮次内注入并完成）；原生审批与 CLI 竞争只生效一次，迟到原生答复被丢弃；四个并发附着只开一个窗格；结案关闭视图及其分屏和画中画，Tern 留下的分屏使结案失败、重试完成。另一例验证 #7 之前由 Tern 窗格承载的旧启动仍可观察、追问和结案。设 `TP_REAL_TERN_EVIDENCE=<file>` 记录各步启动 ID、审批结果与最终报告。
 - 本机 Claude Code 与 Codex 的 ACP 会话均已通过初始化验证。

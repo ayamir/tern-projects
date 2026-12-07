@@ -1,2 +1,3 @@
 #!/usr/bin/env node
-import "./tp.mjs";
+// Legacy entry: old instructions run bin/pp.mjs; the CLI is bin/tp.ts.
+import "./tp.ts";

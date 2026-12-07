@@ -1,0 +1,94 @@
+// Frontend-independent, read-only project view. Live execution state comes from an
+// optional observer; without one it is reported as unknown.
+import { readText } from "./lib.ts";
+import * as runs from "./runs.ts";
+import { prefix } from "./project.ts";
+import * as records from "./thread-records.ts";
+import * as inbox from "./inbox.ts";
+import * as tasks from "./tasks.ts";
+import * as routines from "./routines.ts";
+import * as activity from "./activity.ts";
+import type { Project, ProjectSettings } from "./project.ts";
+import type { Profile } from "./config.ts";
+import type { InboxItem } from "./inbox.ts";
+import type { ActivityCard } from "./activity.ts";
+import type { BrokenRoutine, Routine } from "./routines.ts";
+import type { TranscriptEvent } from "./acp-client.ts";
+import type { LaunchRecord, LiveState } from "./types.ts";
+
+// The public project snapshot (snapshotVersion SNAPSHOT_VERSION).
+export interface Board {
+  snapshotVersion: number;
+  slug: string;
+  settings: ProjectSettings;
+  instructions: string;
+  profiles: Profile[];
+  status: string | undefined;
+  command: string;
+  coordinator: LiveState & { profile: string };
+  threads: records.ThreadRow[];
+  activity: ActivityCard[];
+  paths: { coordinatorScratch: string; tasks: string; memory: string; memoryDirectory: string };
+  tasks: string;
+  memory: string;
+  inbox: InboxItem[];
+  routines: { routines: Routine[]; broken: BrokenRoutine[] };
+}
+
+// A launch's events after a cursor; `reset` when the cursor is from another launch or stale.
+export interface EventPage {
+  launchId: string;
+  cursor: string;
+  events: TranscriptEvent[];
+  reset?: { reason: "launch"; previousLaunchId: string; launchId: string } | { reason: "stale"; launchId: string; retainedFrom: number };
+  snapshot?: unknown;
+}
+
+// Format version of the public snapshot below; bump it when fields change meaning.
+export const SNAPSHOT_VERSION = 1;
+
+// `seen` keeps tp context's read receipt; every other caller leaves the Inbox untouched.
+export function board(project: Project, { seen = false, observe = records.unobserved }: { seen?: boolean; observe?: records.Observe } = {}): Board {
+  const { settings, instructions, profiles } = project.read();
+  const messages = inbox.unhandled(project);
+  if (seen) {
+    const readIds = messages.filter(({ kind }) => kind !== "thread-completion").map(({ id }) => id);
+    inbox.markSeen(project, readIds);
+  }
+  const record = project.coordinator();
+  const threads = records.list(project);
+  const assignable = [...profiles.values()].filter(({ name }) => !settings.thread_profiles.length || settings.thread_profiles.includes(name));
+  const paths = {
+    coordinatorScratch: project.agentPath("scratch", "coordinator"),
+    tasks: project.recordPath("TASKS.md"),
+    memory: project.recordPath("MEMORY.md"),
+    memoryDirectory: project.recordPath("memory"),
+  };
+  return {
+    snapshotVersion: SNAPSHOT_VERSION, slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
+    coordinator: { ...observe(record?.launch), profile: record ? record.profile ?? "codex" : settings.coordinator_profile },
+    threads: threads.map((thread) => records.row(project, thread, observe)),
+    activity: activity.list(project, threads),
+    paths, tasks: tasks.compact(readText(paths.tasks)).trim(),
+    memory: readText(paths.memory).trim(), inbox: messages, routines: routines.loadAll(project),
+  };
+}
+
+// events(target, cursor): the target launch's events after `cursor` (`<launchId>:<seq>`) in order,
+// with the cursor to resume from. A cursor from another launch, or older than the retained events,
+// gets a reset naming the current launch plus a full `snapshot()` (report and state are kept
+// across launches) and all retained events of the current launch, so an older launch's late
+// events never mix into the newer one. Reading creates no session.
+export function events(project: Project, launch: LaunchRecord | null | undefined, cursor: string | undefined, snapshot: () => unknown): EventPage {
+  const { first, events: list } = runs.events(project, launch);
+  const launchId = launch?.id ?? "";
+  const last = list.at(-1)?.seq ?? first - 1;
+  const result = { launchId, cursor: `${launchId}:${last}` };
+  if (cursor === undefined) return { ...result, events: list };
+  const [, from, seq] = /^(.*):(\d+)$/.exec(cursor) ?? [];
+  if (from === undefined) throw new Error("cursor must be <launchId>:<seq>");
+  const reset: EventPage["reset"] = from !== launchId ? { reason: "launch", previousLaunchId: from, launchId }
+    : Number(seq) < first - 1 || Number(seq) > last ? { reason: "stale", launchId, retainedFrom: first } : undefined;
+  if (!reset) return { ...result, events: list.filter((event) => event.seq > Number(seq)) };
+  return { reset, ...result, snapshot: snapshot(), events: list };
+}

@@ -35,6 +35,6 @@ fi
 if [ "${1:-}" = --node ]; then
     shift
 else
-    set -- "$tp_repo/bin/tp.mjs" "$@"
+    set -- "$tp_repo/bin/tp.ts" "$@"
 fi
 exec "$tp_node" "$@"
