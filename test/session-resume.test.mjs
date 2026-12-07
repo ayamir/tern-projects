@@ -846,3 +846,40 @@ test("#8 S-3 r5: an idle-only request that reaches a freshly resumed runner is a
   assert.notEqual(resumed.launch.id, launch.id);
   assert.equal(readJson(join(location, "runtime.json")).error ?? "", "");
 });
+
+// Round 6 (review t-0234).
+test("#8 M-3 r6 (unit): an invalid session configuration is not an unknown session; a session that has expired is", async () => {
+  const { unknownSession } = await import("../orchestrator/acp-client.mjs");
+  for (const error of [{ code: -32602, message: "Session has expired" }, { message: "session was expired" }, { message: "Session is missing" },
+    { message: "Session no longer exists" }, { message: "session id does not exist" }, { message: "Unknown session: abc" }, { message: "nonexistent session" }]) {
+    assert.equal(unknownSession(error), true, error.message);
+  }
+  for (const error of [{ code: -32603, message: "Invalid session configuration" }, { message: "Unknown session mode" }, { message: "missing session token" },
+    { message: "expired session parameters" }, { message: "Invalid session" }, { code: -32603, message: "Session service returned an unknown error" }]) {
+    assert.equal(unknownSession(error), false, error.message);
+  }
+});
+
+test("#8 M-3 r6: a recheck whose load fails with an invalid session configuration fails visibly and keeps the session; \"Session has expired\" falls back with its source", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, repo, runDirs } = run;
+  const source = repo("recheck-invalid-config-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "gamma", thread.id);
+  const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; })).live.session;
+  tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
+  const loadError = (error) => run.adapter("codex", { TP_FIXTURE_LOAD_ERROR: JSON.stringify(error) });
+  const failed = fail(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: loadError({ code: -32603, message: "Invalid session configuration" }) });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, new RegExp(`could not resume session ${original}: Invalid session configuration`));
+  assert.equal(runDirs("gamma").length, 2);
+  assert.deepEqual([t.show().live.state, t.show().live.resume_failed, t.show().live.session], ["error", false, original]);
+  const attempt = t.show().launch.id;
+  const rechecked = json(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: loadError({ code: -32602, message: "Session has expired" }) });
+  assert.equal(runDirs("gamma").length, 4);
+  const resumeAttempt = rechecked.launch.fresh_from.launch;
+  assert.notEqual(resumeAttempt, attempt);
+  assert.deepEqual(rechecked.launch.fresh_from, { launch: resumeAttempt, session: original });
+  assert.notEqual((await t.state("idle")).live.session, original);
+});

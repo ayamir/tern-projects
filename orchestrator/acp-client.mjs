@@ -73,10 +73,10 @@ export function headlessClient({ cwd, resume, transcript }) {
 }
 
 // ACP's resource-not-found code, or a message that the session itself is gone (unknown, missing,
-// expired, not found). Any other failure (a service error, "an unknown error", a timeout) may
-// pass, so it never replaces the session.
+// expired, not found). Anything else (a service error, "an unknown error", an invalid session
+// configuration, a timeout) may pass, so it never replaces the session.
 export const unknownSession = ({ code, message = "" } = {}) => code === -32002
-  || /\b(?:unknown|missing|expired|invalid|non[- ]?existent)\s+session\b|\bno such session\b|\bsession\s+(?:id\s+)?(?:not found|does not exist|no longer exists|expired|is unknown|was not found)\b/i.test(message);
+  || /\b(?:unknown|missing|expired|non[- ]?existent)\s+session\b(?!\s+(?:configuration|config|mode|options?|token|parameters?|params|request|state|settings?))|\bno such session\b|\bsession(?:\s+id)?\s+(?:(?:has|is|was)\s+)?(?:expired|not found|unknown|missing)\b|\bsession(?:\s+id)?\s+(?:does not|no longer)\s+exists?\b/i.test(message);
 
 // A transcript's complete lines in order. Lines written before sequence numbers count from 1.
 export function readEvents(file) {
