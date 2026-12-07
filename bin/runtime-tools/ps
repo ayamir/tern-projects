@@ -1,17 +1,63 @@
 #!/usr/bin/python3
-"""Unprivileged Darwin process queries used by IDE and Gateway development."""
+"""Unprivileged Darwin process queries used by IDE and Gateway development.
+
+Seatbelt denies the setuid /bin/ps, so -p/-o and -ax[o] queries are answered
+from libproc and KERN_PROCARGS2. Other option sets still go to /bin/ps.
+"""
 import ctypes as c
 import errno
 import os
+import re
 import sys
 import time
 
-argv = sys.argv[1:]
-formats = ("pid=,args=", "pid=,ppid=,command=", "pid=,ppid=,pgid=,uid=,stat=,lstart=,args=")
-listing = len(argv) == 2 and argv[0] == "-axo" and argv[1] in formats
-single = len(argv) == 4 and argv[0] == "-p" and argv[1].isdecimal() and argv[2:] == ["-o", "lstart="]
-if not listing and not single:
-    os.execv("/bin/ps", ["ps", *argv])
+HEADERS = {"pid": "PID", "ppid": "PPID", "pgid": "PGID", "uid": "UID", "stat": "STAT", "state": "STAT",
+           "lstart": "STARTED", "comm": "COMM", "command": "COMMAND", "args": "ARGS"}
+
+
+def parse(argv):
+    """Return (pids or None for every process, [(field, header)]), or None when unsupported."""
+    pids, fields, flags = [], [], set()
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if not arg.startswith("-") or arg == "-":
+            return None
+        for j, flag in enumerate(arg[1:], 1):
+            if flag in "axA":
+                flags.add(flag)
+                continue
+            if flag not in "op":
+                return None
+            value = arg[j + 1:]
+            if not value:
+                i += 1
+                if i == len(argv):
+                    return None
+                value = argv[i]
+            if flag == "p":
+                for pid in re.split(r"[,\s]+", value.strip()):
+                    if not pid.isdecimal():
+                        return None
+                    pids.append(int(pid))
+            else:
+                for spec in re.split(r"[,\s]+", value.strip()):
+                    name, eq, header = spec.partition("=")
+                    if name not in HEADERS:
+                        return None
+                    fields.append((name, header if eq else HEADERS[name]))
+            break
+        i += 1
+    listing = "A" in flags or {"a", "x"} <= flags
+    if not fields or (bool(pids) == listing) or (flags and not listing):
+        return None
+    return (list(dict.fromkeys(pids)) or None), fields
+
+
+query = parse(sys.argv[1:])
+if query is None:
+    os.execv("/bin/ps", ["ps", *sys.argv[1:]])
+selected, fields = query
 
 lib = c.CDLL("/usr/lib/libproc.dylib", use_errno=True)
 
@@ -37,36 +83,51 @@ def all_pids():
 
 
 buf = c.create_string_buffer(os.sysconf("SC_ARG_MAX"))
-for pid in ([int(argv[1])] if single else all_pids()):
-    if pid <= 0:
-        continue
-    info = BsdInfo()
-    if lib.proc_pidinfo(pid, 3, 0, c.byref(info), c.sizeof(info)) != c.sizeof(info):
-        continue
-    started = time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(info.start_sec))
-    if single:
-        print(started)
-        sys.exit(0)
-    # KERN_PROCARGS2 returns argc, executable path, padding, argv, then env.
+
+
+def arguments(pid):
+    """argv from KERN_PROCARGS2 (argc, executable path, padding, argv, env), or None."""
     mib = (c.c_int * 3)(1, 49, pid)
     size = c.c_size_t(len(buf))
     if lib.sysctl(mib, len(mib), buf, c.byref(size), None, 0) != 0:
         if c.get_errno() in (errno.EPERM, errno.EACCES, errno.EINVAL, errno.ESRCH):
-            continue
+            return None
         raise OSError(c.get_errno(), "cannot inspect process")
     argc = c.c_int.from_buffer(buf).value
     data = buf[:size.value]
     path_end = data.find(b"\0", c.sizeof(c.c_int))
     if argc <= 0 or path_end < 0:
+        return None
+    return data[path_end + 1:].lstrip(b"\0").split(b"\0", argc)[:argc]
+
+
+def column(name, info, args):
+    if name in ("pid", "ppid", "pgid", "uid"):
+        return str(getattr(info, name)).encode()
+    if name in ("stat", "state"):
+        return {1: b"I", 2: b"R", 3: b"S", 4: b"T", 5: b"Z"}.get(info.status, b"?")
+    if name == "lstart":
+        return time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(info.start_sec)).encode()
+    if args is None:
+        # Like BSD ps, show the accounting name when the arguments are unreadable.
+        return b"(" + info.comm + b")"
+    text = args[0] if name == "comm" else b" ".join(args)
+    return text.replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+
+
+wants_args = any(name in ("comm", "command", "args") for name, _ in fields)
+if any(header for _, header in fields):
+    sys.stdout.buffer.write(" ".join(header for _, header in fields).encode() + b"\n")
+found = False
+for pid in selected or all_pids():
+    if pid <= 0:
         continue
-    args = data[path_end + 1:].lstrip(b"\0").split(b"\0", argc)[:argc]
-    command = b" ".join(args).replace(b"\n", b"\\n").replace(b"\r", b"\\r")
-    fields = [str(pid)]
-    if argv[1] != formats[0]:
-        fields.append(str(info.ppid))
-    if argv[1] == formats[2]:
-        state = {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}.get(info.status, "?")
-        fields.extend([str(info.pgid), str(info.uid), state, started])
-    sys.stdout.buffer.write(" ".join(fields).encode() + b" " + command + b"\n")
-if single:
-    sys.exit(1)
+    info = BsdInfo()
+    if lib.proc_pidinfo(pid, 3, 0, c.byref(info), c.sizeof(info)) != c.sizeof(info):
+        continue
+    args = arguments(pid) if wants_args else None
+    if selected is None and wants_args and args is None:
+        continue
+    found = True
+    sys.stdout.buffer.write(b" ".join(column(name, info, args) for name, _ in fields) + b"\n")
+sys.exit(0 if found or selected is None else 1)

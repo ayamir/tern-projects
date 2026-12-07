@@ -76,6 +76,9 @@ export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const dir = mkdtempSync("/private/tmp/tp-run-");
   const tools = codex && join(REPO, "bin/runtime-tools/helpers");
   const codexHome = codex && join(dir, "codex-home");
+  const chiposHome = join(dir, "chipos-home");
+  // HOME of commands that tp-host-test runs outside Seatbelt.
+  const hostHome = join(dir, "host-test-home");
   const policy = join(location, "test-runtime.sb");
   const socketPath = `(path-regex #"^(/private)?${dir.slice("/private".length)}/")`;
   // ChipOS uses /tmp on Darwin regardless of TMPDIR. Its explicit instance
@@ -85,13 +88,14 @@ export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const mainSocket = `(path-regex #"^(/private)?${instanceRoot}/user/[0-9.]+-main[.]sock$")`;
   let ownsInstance = false;
   function close() {
-    for (const path of [codexHome, codex && join(dir, "codex-tmp"), dir, ownsInstance && instanceRoot].filter(Boolean)) {
+    for (const path of [codexHome, codex && join(dir, "codex-tmp"), chiposHome, hostHome, dir, ownsInstance && instanceRoot].filter(Boolean)) {
       try { rmdirSync(path); } catch (error) {
         if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error;
       }
     }
   }
   try {
+    for (const path of [chiposHome, hostHome]) mkdirSync(path, { mode: 0o700 });
     if (codex) {
       mkdirSync(codexHome, { mode: 0o700 });
     }
@@ -116,7 +120,7 @@ export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
     close();
     throw error;
   }
-  return { dir, policy, instanceId, tools, codexBin: codex?.binary, codexHome, tern, close };
+  return { dir, policy, instanceId, tools, codexBin: codex?.binary, codexHome, chiposHome, hostHome, tern, close };
 }
 
 // Accept only conventional Apple installations; never turn an ambient variable

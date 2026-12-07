@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+// Runs a test command in the launch's host test runtime, where native sandbox-exec works.
+import { once } from "node:events";
+import { request } from "node:http";
+import { constants } from "node:os";
+import { createInterface } from "node:readline";
+
+const usage = "usage: tp-host-test [--timeout SECONDS] [--env KEY=VALUE ...] [--] COMMAND [ARG ...]";
+const interrupted = new AbortController();
+for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.once(name, () => {
+    process.exitCode = 128 + constants.signals[name];
+    interrupted.abort();
+  });
+}
+
+try {
+  const args = process.argv.slice(2), env = {};
+  let timeout, separated = false;
+  for (;;) {
+    if (args[0] === "--") { args.shift(); separated = true; break; }
+    if (args[0] === "--env" && /^[A-Za-z_]\w*=/.test(args[1] ?? "")) {
+      const [assignment] = args.splice(0, 2).slice(1);
+      env[assignment.slice(0, assignment.indexOf("="))] = assignment.slice(assignment.indexOf("=") + 1);
+    } else if (args[0] === "--timeout" && /^\d+$/.test(args[1] ?? "")) {
+      timeout = Number(args.splice(0, 2)[1]);
+    } else break;
+  }
+  if (!args.length || (!separated && args[0].startsWith("--"))) throw new Error(usage);
+  const { TP_SERVICE_PORT: port, TP_SERVICE_TOKEN: token } = process.env;
+  if (!port || !token) throw new Error("TP host test service is unavailable; enable local_test_runtime");
+  const response = await new Promise((resolve, reject) => {
+    const bridge = request({
+      hostname: "127.0.0.1", port, method: "POST", agent: false, signal: interrupted.signal,
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    }, resolve);
+    bridge.once("error", reject);
+    bridge.end(JSON.stringify({ action: "host-test", args, cwd: process.cwd(), env, timeout }));
+  });
+  if (response.statusCode !== 200) {
+    const chunks = [];
+    for await (const chunk of response) chunks.push(chunk);
+    throw new Error(Buffer.concat(chunks).toString() || "host test access denied");
+  }
+  let result;
+  for await (const line of createInterface({ input: response, crlfDelay: Infinity })) {
+    const message = JSON.parse(line);
+    const stream = message.stdout !== undefined ? process.stdout : message.stderr !== undefined ? process.stderr : undefined;
+    if (!stream) { result = message; continue; }
+    if (!stream.write(Buffer.from(message.stdout ?? message.stderr, "base64"))) await once(stream, "drain");
+  }
+  if (!result) throw new Error("host test ended without an exit status");
+  process.exitCode = result.signal ? 128 + constants.signals[result.signal] : result.code;
+} catch (error) {
+  if (!interrupted.signal.aborted) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}
