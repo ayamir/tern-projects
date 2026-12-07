@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
 import { legacyWriters, prefix, Project, registrations, repoPath } from "./project.mjs";
@@ -423,7 +422,8 @@ export async function recheck(project, id, ref, fresh) {
     const commit = worktree.gitBaseline(host, thread.repo, ref);
     const status = launches.observer(project).live(thread.launch);
     if (!isDeferred(thread) && thread.recheck?.commit === commit && !fresh && liveStates.includes(status.state)) return { thread };
-    if (!isDeferred(thread) && !(thread.recheck?.commit === commit && status.ended && (fresh || ["failed", "starting"].includes(thread.status)))) {
+    // The same commit is rechecked again with --fresh, or after its launch failed (e.g. a resume error).
+    if (!isDeferred(thread) && !(thread.recheck?.commit === commit && status.ended && (fresh || ["failed", "starting"].includes(thread.status) || status.state === "error"))) {
       throw new Error("defer the thread before starting another recheck");
     }
     if (thread.launch && !status.ended) throw new Error("could not confirm the previous agent stopped; retry thread defer");
@@ -434,28 +434,18 @@ export async function recheck(project, id, ref, fresh) {
     return { thread: reopenPane(project, thread, status, fresh, true), resuming: !fresh && Boolean(status.session) };
   });
   attempt.thread = settle(project, attempt.thread);
-  if (!attempt.resuming) {
-    if (runs.owns(attempt.thread.launch)) runs.ready(project, attempt.thread.launch, readyHints(project, id));
-    return attempt.thread;
-  }
-  const deadline = Date.now() + 15_000;
-  const runtimePath = join(launches.location(project, attempt.thread.launch), "runtime.json");
-  while (Date.now() < deadline) {
-    const runtime = readJson(runtimePath);
-    if (runtime?.ended && runtime.resume_failed) {
-      const next = project.lock(() => {
-        const current = load(project, id);
-        return current.status === "open" && current.launch?.id === attempt.thread.launch.id ? restartIntent(project, id, true) : undefined;
-      });
-      return next ? launched(project, next) : load(project, id);
-    }
-    // Only an unknown session falls back to a new one; any other failure is reported, never replaced.
-    if (runtime?.ended) {
-      throw new Error(`launch ${attempt.thread.launch.id} could not resume session ${runtime.session}: ${runtime.error || "the runner exited"}. `
-        + `No other session was opened; check it, or run ${prefix(project.root)} thread recheck ${project.slug} ${id} --ref ${ref} --fresh to open a new session.`);
-    }
-    if (["idle", "working", "blocked"].includes(runtime?.state)) break;
-    await sleep(100);
+  const hints = { ...readyHints(project, id), fresh: `${prefix(project.root)} thread recheck ${project.slug} ${id} --ref ${ref} --fresh` };
+  try { runs.ready(project, attempt.thread.launch, hints); }
+  catch (error) {
+    // Only a session the client no longer knows falls back to a new one; any other failure, or a
+    // session still opening when the wait ends, is reported and never replaced.
+    const runtime = readJson(join(launches.location(project, attempt.thread.launch), "runtime.json"));
+    if (!attempt.resuming || error.pending || !(runtime?.ended && runtime.resume_failed)) throw error;
+    const next = project.lock(() => {
+      const current = load(project, id);
+      return current.status === "open" && current.launch?.id === attempt.thread.launch.id ? restartIntent(project, id, true) : undefined;
+    });
+    return next ? launched(project, next) : load(project, id);
   }
   return attempt.thread;
 }

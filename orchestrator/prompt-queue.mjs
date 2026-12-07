@@ -6,7 +6,7 @@
 //   sent/    "accepted"    the client accepted it; `completed` is added when its turn ends.
 // A claim whose runner exited is settled from the launch transcript and is never sent again.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { readEvents } from "./acp-client.mjs";
 import { now, readJson, sha256, writeJson } from "./lib.mjs";
@@ -180,7 +180,14 @@ export function requestShutdown(location, ifIdle = false) {
 }
 
 // An idle-only request nobody answered in time: withdrawn, so it cannot end a later turn.
-export const withdrawShutdown = (location) => rmSync(join(location, "shutdown.json"), { force: true });
+// The caller withdrawing an idle-only request (unlink) and the runner taking it (rename) act
+// atomically on the one file, so exactly one of them wins; each reports whether it did.
+const settleRequest = (act) => {
+  try { act(); return true; }
+  catch (error) { if (error.code === "ENOENT") return false; throw error; }
+};
+export const withdrawShutdown = (location) => settleRequest(() => unlinkSync(join(location, "shutdown.json")));
+export const acceptShutdown = (location) => settleRequest(() => renameSync(join(location, "shutdown.json"), join(location, "shutdown-accepted.json")));
 
 export const busyError = (id, reason) => Object.assign(new Error(`launch ${id} is busy: ${reason}; it keeps running`), { busy: true });
 

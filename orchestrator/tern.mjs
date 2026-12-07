@@ -294,14 +294,12 @@ export function close(project, launch, { withAttachments = false, ifIdle = false
   if (state.block && !state.ended && ["starting", "working", "blocked", "idle"].includes(state.state)) {
     const refused = requestShutdown(location, ifIdle && launch.ui === "acp");
     const delay = new Int32Array(new SharedArrayBuffer(4));
-    for (let attempt = 0; attempt < 50; attempt++) {
-      if (refused()) throw busyError(launch.id, refused());
-      if (readJson(join(location, "runtime.json"))?.ended) break;
-      if (launch.ui === "acp" && released(location)) break;
-      Atomics.wait(delay, 0, 0, 50);
-    }
+    const answered = () => refused() || readJson(join(location, "runtime.json"))?.ended || (launch.ui === "acp" && released(location));
+    const wait = () => { for (let attempt = 0; attempt < 50 && !answered(); attempt++) Atomics.wait(delay, 0, 0, 50); };
+    wait();
+    // A withdrawal that loses to the runner taking the request waits for that runner's answer.
+    if (ifIdle && launch.ui === "acp" && !answered() && !withdrawShutdown(location)) wait();
     if (refused()) throw busyError(launch.id, refused());
-    if (ifIdle && !readJson(join(location, "runtime.json"))?.ended && !(launch.ui === "acp" && released(location))) withdrawShutdown(location);
   }
   const view = inspect(project);
   const final = live(project, launch, view);

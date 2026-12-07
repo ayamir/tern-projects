@@ -91,6 +91,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       emit({ id, error: { code: -32602, message: "Fixture session expired" } });
       return;
     }
+    if (params.sessionId && process.env.TP_FIXTURE_LOAD_UNAVAILABLE) {
+      emit({ id, error: { code: -32603, message: "Session service temporarily unavailable" } });
+      return;
+    }
     const sandboxed = !process.env.TERN_CONFIG_DIR;
     if (sandboxed) {
       // A coordinator started without Tern has no thread directory; keep its state in its cwd.

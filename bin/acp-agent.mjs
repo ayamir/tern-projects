@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync, realpathSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, openSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -10,7 +10,7 @@ import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
 import { withWorkerSandbox } from "../orchestrator/safehouse.mjs";
 import { headlessClient } from "../orchestrator/acp-client.mjs";
 import {
-  acceptDelivery, beginDelivery, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles,
+  acceptDelivery, acceptShutdown, beginDelivery, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles,
 } from "../orchestrator/prompt-queue.mjs";
 import { verifyLaunch } from "../orchestrator/working-copy.mjs";
 import * as interactions from "../orchestrator/interactions.mjs";
@@ -26,6 +26,10 @@ const runtime = join(location, "runtime.json");
 // A resumed launch keeps the original session's configuration until its session opens.
 const original = config.resume ? config.original : undefined;
 const shutdown = join(location, "shutdown.json");
+// ACP's resource-not-found code, or a message that the session is gone (expired, unknown, deleted).
+// Any other failure (a service error, a timeout) may pass, so it never replaces the session.
+const unknownSession = ({ code, message = "" }) => code === -32002
+  || /\bsession\b.*\b(not found|expired|unknown|does not exist|no longer exists)\b|\b(unknown|no such) session\b/i.test(message);
 const interrupt = join(location, "interrupt.json");
 const sessionMethods = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
 const steeringMethod = "_session/steering";
@@ -266,7 +270,8 @@ async function relay(launch, claudeEnv) {
     } else if (message.error) {
       error = message.error.message ?? "Could not open ACP session";
       if (!ready && config.resume && config.recheckCommit) {
-        resumeFailed = true;
+        // Only a session the client no longer knows lets the recheck fall back to a new one.
+        resumeFailed = unknownSession(message.error);
         stop(error);
       }
     }
@@ -529,14 +534,33 @@ async function relay(launch, claudeEnv) {
     return promptFiles(join(location, "queue")).length ? "a prompt is queued" : "";
   }
 
+  // TP_RUNNER_SHUTDOWN_HOLD suspends the runner, while that file exists, between finding itself
+  // idle and taking an idle-only request, so tests can interleave a caller at that point.
+  function holdShutdown() {
+    const hold = process.env.TP_RUNNER_SHUTDOWN_HOLD;
+    if (!hold || !existsSync(hold)) return;
+    writeFileSync(`${hold}.held`, "");
+    while (existsSync(hold)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+
   function poll() {
     // Checked before anything is claimed below, so an accepted idle-only request ends an idle runner.
     const request = readJson(shutdown);
     if (request) {
-      const reason = request.ifIdle ? busy() : "";
-      if (!reason) { stop(); return; }
-      writeJson(join(location, "shutdown-refused.json"), { id: request.id, reason, at: now() }, true);
-      rmSync(shutdown, { force: true });
+      let reason = request.ifIdle ? busy() : "";
+      // An idle-only request is taken only if its caller has not withdrawn it meanwhile (then the
+      // runner goes on), and is still refused if a prompt arrived before it was taken.
+      if (request.ifIdle && !reason) {
+        holdShutdown();
+        reason = acceptShutdown(location) ? busy() : undefined;
+      }
+      if (reason === "") { stop(); return; }
+      if (reason) {
+        const { id } = readJson(join(location, "shutdown-accepted.json")) ?? request;
+        writeJson(join(location, "shutdown-refused.json"), { id, reason, at: now() }, true);
+        rmSync(shutdown, { force: true });
+        rmSync(join(location, "shutdown-accepted.json"), { force: true });
+      }
     }
     // An accepted interrupt goes first, so no answer decided meanwhile reaches its turn.
     takeInterrupt();
@@ -617,7 +641,8 @@ try {
     try {
       verifyLaunch(config);
       if (!client && !/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
-      if (readJson(shutdown)) writeState({ state: "exited", session: config.resume, session_config: original, ended: true });
+      // An idle-only request is answered once the session is open (poll()).
+      if (readJson(shutdown) && !readJson(shutdown).ifIdle) writeState({ state: "exited", session: config.resume, session_config: original, ended: true });
       else await startAgent();
     } catch (failure) {
       if (!readJson(runtime)?.ended) {

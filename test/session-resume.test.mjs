@@ -14,7 +14,9 @@ import { fileURLToPath } from "node:url";
 import { readJson, sha256, writeJson } from "../orchestrator/lib.mjs";
 import { dirIdentity } from "../orchestrator/working-copy.mjs";
 import { released } from "../orchestrator/lifecycle-lock.mjs";
-import { promptReceipt, queuePrompt } from "../orchestrator/prompt-queue.mjs";
+import { promptReceipt, queuePrompt, requestShutdown } from "../orchestrator/prompt-queue.mjs";
+// A namespace import keeps each case reporting its own gap on a baseline without these exports.
+import * as promptQueue from "../orchestrator/prompt-queue.mjs";
 import * as runs from "../orchestrator/runs.mjs";
 import { Project } from "../orchestrator/project.mjs";
 import { base, eventually, fixture, startArgs } from "./fixtures/runs.mjs";
@@ -580,4 +582,141 @@ test("#8 O-1: a recheck whose resume fails for another reason than an unknown se
   assert.match(failed.stderr, /resumed a different session/);
   assert.equal(runDirs("gamma").length, 2);
   assert.equal(t.show().live.state, "error");
+});
+
+// Round 4 (review t-0232).
+test("#8 M-1 r4: a caller withdrawing an idle-only close and the runner taking it never both win; a prompt queued after the withdrawal is delivered by the same runner", async (context) => {
+  const run = fixture(context);
+  const { root, tp, json, repo, temp } = run;
+  const source = repo("withdraw-repo");
+  tp(["new", "alpha", "--repo", source]);
+  // The runner stops, while this file exists, right after finding itself idle for a request.
+  const hold = join(temp, "shutdown-hold");
+  const started = json(startArgs("alpha", source, "first"), { input: "Fixture task.", env: { TP_RUNNER_SHUTDOWN_HOLD: hold } });
+  const t = threadTools(run, "alpha", started.id);
+  const { launch, live: { pid } } = await t.state("idle");
+  const project = Project.open(root, "alpha");
+  const location = runs.runPath(project, launch.id);
+
+  // The runner found itself idle, then is suspended past the caller's wait: the caller withdraws.
+  writeFileSync(hold, "");
+  assert.throws(() => runs.close(project, launch, { ifIdle: true }), /stop could not be confirmed/);
+  assert.equal(existsSync(`${hold}.held`), true);
+  // A prompt right after the caller gave up is queued for that runner, which then resumes.
+  t.prompt("after", "Summary");
+  assert.equal(t.delivery("after").state, "queued");
+  rmSync(hold);
+  assert.equal((await t.until("after", ({ completed }) => completed)).completed.stopReason, "end_turn");
+  await t.state("idle");
+  assert.equal(t.show().live.pid, pid);
+  assert.equal(released(location), false);
+
+  // The runner takes the request, but a prompt arrived after it found itself idle: refused, it goes on.
+  rmSync(`${hold}.held`);
+  writeFileSync(hold, "");
+  const refused = requestShutdown(location, true);
+  await eventually(() => existsSync(`${hold}.held`));
+  queuePrompt(location, "Summary", "raced");
+  rmSync(hold);
+  assert.equal(await eventually(() => refused()), "a prompt is queued");
+  assert.equal((await t.until("raced", ({ completed }) => completed)).completed.stopReason, "end_turn");
+  assert.equal(t.show().live.pid, pid);
+
+  // Exactly one side wins the same request.
+  requestShutdown(join(temp), true);
+  assert.equal(promptQueue.acceptShutdown(temp), true);
+  assert.equal(promptQueue.withdrawShutdown(temp), false);
+  requestShutdown(join(temp), true);
+  assert.equal(promptQueue.withdrawShutdown(temp), true);
+  assert.equal(promptQueue.acceptShutdown(temp), false);
+});
+
+test("#8 M-2 r4: running tp recover again while a session is still opening waits for it: still opening fails with needs_reconcile, opened is running; never a second runner", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, repo, tools, runDirs } = run;
+  const source = repo("slow-again-repo");
+  tp(["new", "alpha", "--repo", source]);
+  writeFileSync(join(tools, "acp-slower"), `#!/bin/sh\nsleep 4\nexec ${join(tools, "acp-complete")}\n`, { mode: 0o755 });
+  const slow = { TP_CODEX_ACP: join(tools, "acp-slower"), TP_READY_TIMEOUT_MS: "300" };
+  const row = (results, id) => results.find((result) => result.id === id);
+  const stillOpening = (id, launchId) => {
+    const again = row(JSON.parse(fail(["recover", "alpha", "--json"], { env: { TP_READY_TIMEOUT_MS: "300" } }).stdout), id);
+    assert.deepEqual([again.outcome, again.state, again.launchId], ["needs_reconcile", "starting", launchId]);
+    assert.match(again.reason, new RegExp(`launch ${launchId} has not opened its session`));
+  };
+  const opened = (id, launchId) => {
+    const again = row(json(["recover", "alpha", "--json"]), id);
+    assert.deepEqual([again.outcome, again.launchId], ["running", launchId]);
+    assert.ok(["idle", "working"].includes(again.state), again.state);
+  };
+
+  // After tp open timed out.
+  fail(["open", "alpha", "--frontend", "cli", "--no-ticker"], { env: slow });
+  const [coordinator] = runDirs("alpha");
+  stillOpening("coordinator", coordinator);
+  opened("coordinator", coordinator);
+  assert.deepEqual(runDirs("alpha"), [coordinator]);
+
+  // After thread restart timed out.
+  const thread = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "alpha", thread.id);
+  await t.state("idle");
+  await t.kill();
+  fail(["thread", "restart", "alpha", thread.id], { env: slow });
+  const restarted = t.show().launch.id;
+  stillOpening(thread.id, restarted);
+  opened(thread.id, restarted);
+
+  // After tp recover itself timed out.
+  await t.kill();
+  const first = row(JSON.parse(fail(["recover", "alpha", "--json"], { env: slow }).stdout), thread.id);
+  assert.equal(first.outcome, "needs_reconcile");
+  stillOpening(thread.id, first.launchId);
+  opened(thread.id, first.launchId);
+  assert.equal(runDirs("alpha").length, 4);
+});
+
+test("#8 M-3 r4: a recheck whose resume hits a temporary service error fails visibly; only a session the client no longer knows falls back to a new one", async (context) => {
+  const run = fixture(context);
+  const { temp, tp, json, fail, repo, runDirs } = run;
+  const source = repo("recheck-transient-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "gamma", thread.id);
+  const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; })).live.session;
+  tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
+
+  // -32603: the session may still exist, so it is not replaced.
+  const failed = fail(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: run.adapter("codex", { TP_FIXTURE_LOAD_UNAVAILABLE: "1" }) });
+  assert.match(failed.stderr, new RegExp(`could not resume session ${original}: Session service temporarily unavailable`));
+  assert.match(failed.stderr, /thread recheck gamma \S+ --ref \S+ --fresh/);
+  assert.equal(runDirs("gamma").length, 2);
+  assert.equal(t.show().live.state, "error");
+  assert.equal(t.show().live.resume_failed, false);
+
+  // An expired session: the controlled fallback to a new session.
+  const expired = join(temp, "expired");
+  writeFileSync(expired, "");
+  const rechecked = json(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: run.adapter("codex", { TP_FIXTURE_EXPIRED_SESSION: expired }) });
+  assert.equal(runDirs("gamma").length, 4);
+  assert.equal(rechecked.launch.fresh_from.session, original);
+  assert.notEqual((await t.state("idle")).live.session, original);
+});
+
+test("#8 S-1 r4: a recheck whose session is still opening when the wait ends fails with its launch ID and leaves it running", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, repo, tools, runDirs } = run;
+  const source = repo("recheck-stall-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "gamma", thread.id);
+  await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; });
+  tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
+  // An adapter that does not answer within the recheck's 15-second wait.
+  writeFileSync(join(tools, "acp-stall"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+  const failed = fail(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: { TP_CODEX_ACP: join(tools, "acp-stall"), TP_READY_TIMEOUT_MS: "500" } });
+  const launch = t.show().launch.id;
+  assert.match(failed.stderr, new RegExp(`launch ${launch} has not opened its session.*thread show gamma ${thread.id}`));
+  assert.equal(runDirs("gamma").length, 2);
+  assert.equal(t.show().live.state, "starting");
 });

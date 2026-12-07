@@ -179,12 +179,12 @@ export function close(project, launch, { ifIdle = false } = {}) {
   if (live(project, launch).state === "uncertain") throw new Error("cannot close an unconfirmed launch");
   const location = runPath(project, launch.id);
   const refused = requestShutdown(location, ifIdle);
-  for (let attempt = 0; attempt < 100 && !released(location); attempt++) {
-    if (refused()) break;
-    pause(50);
-  }
+  const answered = () => refused() || released(location);
+  const wait = () => { for (let attempt = 0; attempt < 100 && !answered(); attempt++) pause(50); };
+  wait();
+  // A withdrawal that loses to the runner taking the request waits for that runner's answer.
+  if (ifIdle && !answered() && !withdrawShutdown(location)) wait();
   if (refused()) throw busyError(launch.id, refused());
   if (released(location)) return;
-  if (ifIdle) withdrawShutdown(location);
   throw new Error("Agent stop could not be confirmed; retry after it exits");
 }

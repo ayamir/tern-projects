@@ -104,6 +104,8 @@ export async function recover(project) {
         if (runs.owns(launch) && !launch.confirmed && !status.ended && status.state !== "uncertain") {
           return { id, launchId, state: status.state, launch, outcome: status.pid ? "confirmed" : "started" };
         }
+        // A runner still opening its session is observed below like one recovery starts.
+        if (runs.owns(launch) && status.state === "starting") return { id, launchId, state: status.state, launch, outcome: "running", opening: true };
         if (!launch || active.includes(status.state)) return { id, launchId, state: status.state, block: status.block, outcome: launch ? "running" : "unstarted" };
         if (["uncertain", "unknown"].includes(status.state)) {
           return { id, launchId, state: status.state, outcome: "needs_reconcile", reason: status.reason ?? observer.error ?? "the launch could not be verified" };
@@ -119,9 +121,10 @@ export async function recover(project) {
   // Independent launches are started and confirmed outside the lock, then observed until their
   // session opened: one that ended first (a session not resumed as recorded, a crashed adapter) failed.
   const command = prefix(project.root);
-  for (const result of results.filter(({ launch }) => runs.owns(launch) && !launch.confirmed)) {
+  for (const result of results.filter(({ launch, opening }) => runs.owns(launch) && (opening || !launch.confirmed))) {
     try {
-      if (result.id === "coordinator") settle(project, result.launch);
+      if (result.opening) delete result.opening;
+      else if (result.id === "coordinator") settle(project, result.launch);
       else threads.settle(project, { id: result.id, launch: result.launch });
     } catch (error) {
       Object.assign(result, { state: "uncertain", outcome: "needs_reconcile", reason: error.message });
