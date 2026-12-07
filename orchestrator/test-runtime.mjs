@@ -5,7 +5,8 @@ import {
   rmdirSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { executable } from "./config.mjs";
 import { git, REPO } from "./lib.mjs";
 
 export function codexRuntimeInputs(home) {
@@ -43,8 +44,35 @@ export function codexRuntimeInputs(home) {
   ] };
 }
 
+export function ternRuntimeInputs(selected = process.env.TP_TERN, {
+  canonicalize = realpathSync.native, stat = statSync, access = accessSync,
+} = {}) {
+  if (!selected) {
+    try { selected = executable("tern"); } catch { return; }
+  }
+  if (typeof selected !== "string" || !isAbsolute(selected) || selected.includes("\0")) return;
+
+  const app = "/Applications/Tern.app";
+  const binary = join(app, "Contents/MacOS/tern");
+  try {
+    if (canonicalize(selected) !== binary || canonicalize(app) !== app || !stat(binary).isFile()) return;
+    access(binary, constants.X_OK);
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes(error.code)) return;
+    throw error;
+  }
+
+  // 只授权包内的真实路径，PATH 中原有的符号链接及其目录无需额外授权。
+  return { binary, readonly: [app], policy: [
+    `(deny file-write* (subpath ${JSON.stringify(app)}))`,
+    '(deny file-read* file-write* (home-subpath "/Library/Application Support/Tern") (home-subpath "/.config/tern"))',
+    '(deny network-outbound (remote unix-socket (path-literal (string-append HOME_DIR "/Library/Application Support/Tern/daemon.sock"))))',
+  ] };
+}
+
 export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const codex = codexRuntimeInputs(realpathSync(homedir()));
+  const tern = ternRuntimeInputs();
   const dir = mkdtempSync("/private/tmp/tp-run-");
   const tools = codex && join(REPO, "bin/runtime-tools/helpers");
   const codexHome = codex && join(dir, "codex-home");
@@ -82,12 +110,13 @@ export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
         String.raw`(allow mach-register mach-lookup (global-name-regex #"^com\.chipos\.code\.MachPortRendezvousServer\.[0-9]+$"))`,
       ] : []),
       ...extraPolicy,
+      ...(tern?.policy ?? []),
     ].join("\n"), { flag: "wx", mode: 0o600 });
   } catch (error) {
     close();
     throw error;
   }
-  return { dir, policy, instanceId, tools, codexBin: codex?.binary, codexHome, close };
+  return { dir, policy, instanceId, tools, codexBin: codex?.binary, codexHome, tern, close };
 }
 
 // Accept only conventional Apple installations; never turn an ambient variable
