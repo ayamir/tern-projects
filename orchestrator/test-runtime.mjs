@@ -97,14 +97,20 @@ export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const mainSocket = `(path-regex #"^(/private)?${instanceRoot}/user/[0-9.]+-main[.]sock$")`;
   let ownsInstance = false;
   // Called after every worker and host test process of the launch has exited. The mkdtemp
-  // directory and all private state in it belong to this launch alone.
-  function close() {
+  // directory and all private state in it belong to this launch alone. It is kept while a
+  // host test process group that survived SIGKILL may still use it.
+  function close({ leaked = [] } = {}) {
+    if (leaked.length) {
+      console.error(`test runtime ${dir} kept: host test process groups ${leaked.join(", ")} survived SIGKILL`);
+      return false;
+    }
     removeTree(dir);
     if (ownsInstance) {
       try { rmdirSync(instanceRoot); } catch (error) {
         if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error;
       }
     }
+    return true;
   }
   try {
     for (const path of [chiposHome, hostHome]) mkdirSync(path, { mode: 0o700 });

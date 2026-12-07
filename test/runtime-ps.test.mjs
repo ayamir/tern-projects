@@ -51,6 +51,13 @@ test("runtime ps exits 1 for a process that does not exist or an ID outside pid_
     assert.equal(missing.stdout, "", pid);
     assert.equal(missing.stderr, "", pid);
   }
+  // With column headers, a query that matches nothing prints no header either.
+  for (const args of [["-p", "2147483648", "-o", "pid"], ["-p", "2147483646", "-o", "pid,command"]]) {
+    const missing = run(...args);
+    assert.equal(missing.status, 1, args.join(" "));
+    assert.equal(missing.stdout, "", args.join(" "));
+    assert.equal(missing.stderr, "", args.join(" "));
+  }
   const mixed = run("-o", "pid=", "-p", `4294967297,${process.pid}`);
   assert.equal(mixed.status, 0, mixed.stderr);
   assert.equal(mixed.stdout.trim(), `${process.pid}`);

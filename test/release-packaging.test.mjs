@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync,
   rmSync, statSync, symlinkSync, writeFileSync,
@@ -179,6 +179,10 @@ test("release sandbox orders its tools and grants only its own writable packagin
   assert.throws(() => sandboxWorker(config, root, env, services, runtime, release, docker), /workspace overlaps a read-only directory/);
   const launch = sandboxWorker(config, project, env, services, runtime, release, docker);
   assert.deepEqual(launch.env.PATH.split(delimiter).slice(0, 2), [packagingTools, nodeBin]);
+  // Release packaging keeps runtime tools such as ps but never gets the host test command.
+  const found = command => spawnSync("/bin/sh", ["-c", `command -v ${command}`], { env: { PATH: launch.env.PATH } }).status === 0;
+  assert.ok(found("ps"));
+  assert.ok(!found("tp-host-test"));
   assert.deepEqual(launch.args.filter(arg => arg.startsWith("--add-dirs=")), [`--add-dirs=${thread}:${workDir}`]);
   assert.ok(launch.args.includes(`--append-profile=${docker.policy}`));
   assert.ok(!launch.args.some(arg => arg.endsWith("/sandbox/chipos-docker.sb")));

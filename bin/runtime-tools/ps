@@ -115,18 +115,18 @@ def column(name, info, args):
 
 
 wants_args = any(name in ("comm", "command", "args") for name, _ in fields)
-if any(header for _, header in fields):
-    sys.stdout.buffer.write(" ".join(header for _, header in fields).encode() + b"\n")
-found = False
+rows = []
 for pid in all_pids() if selected is None else selected:
-    if pid <= 0:
-        continue
     info = BsdInfo()
-    if lib.proc_pidinfo(pid, 3, 0, c.byref(info), c.sizeof(info)) != c.sizeof(info):
+    if pid <= 0 or lib.proc_pidinfo(pid, 3, 0, c.byref(info), c.sizeof(info)) != c.sizeof(info):
         continue
     args = arguments(pid) if wants_args else None
     if selected is None and wants_args and args is None:
         continue
-    found = True
-    sys.stdout.buffer.write(b" ".join(column(name, info, args) for name, _ in fields) + b"\n")
-sys.exit(0 if found or selected is None else 1)
+    rows.append(b" ".join(column(name, info, args) for name, _ in fields) + b"\n")
+# A -p query that matches nothing prints nothing, not even the header.
+if selected is not None and not rows:
+    sys.exit(1)
+if any(header for _, header in fields):
+    sys.stdout.buffer.write(" ".join(header for _, header in fields).encode() + b"\n")
+sys.stdout.buffer.writelines(rows)

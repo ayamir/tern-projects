@@ -3,7 +3,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -17,7 +17,7 @@ import { grantInstructions, resolveWorkerGrant, workerGrants } from "../orchestr
 import { startWorkerServices } from "../orchestrator/worker-services.mjs";
 
 const mac = process.platform === "darwin";
-const cli = fileURLToPath(new URL("../bin/runtime-tools/tp-host-test", import.meta.url));
+const cli = fileURLToPath(new URL("../bin/host-test-tools/tp-host-test", import.meta.url));
 const exec = promisify(execFile);
 const gone = pid => { try { process.kill(-pid, 0); return false; } catch (error) { return error.code === "ESRCH"; } };
 // Launch fields of an explicit local_test_runtime grant.
@@ -153,6 +153,56 @@ test("a request and the service end only after the whole process group is gone",
   await services.close();
   assert.ok(gone(group), "a grandchild outlived services.close()");
   client.kill("SIGKILL");
+});
+
+test("a process group that survives SIGKILL fails the request and keeps the launch's runtime", { skip: !mac }, async t => {
+  const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "tp-host-leak-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const runtime = prepareTestRuntime(cwd);
+  t.after(() => rmSync(runtime.dir, { recursive: true, force: true }));
+  // A probe that never sees the group empty stands in for a member this user cannot kill.
+  const kill = (pid, name) => {
+    try { process.kill(pid, name); } catch {}
+    return true;
+  };
+  const services = await startWorkerServices(HOST, { hostTestRoots: [cwd, runtime.dir], hostTestRuntime: runtime, hostTestOptions: { kill } });
+  const error = await exec(cli, ["/usr/bin/true"], { cwd, env: { ...process.env, ...services.env }, encoding: "utf8" }).catch(error => error);
+  assert.equal(error.code, 125, error.stderr);
+  assert.match(error.stderr, /process group \d+ survived SIGKILL; its runtime is kept/);
+  const closed = await services.close();
+  assert.equal(closed.leaked.length, 1);
+  assert.equal(runtime.close(closed), false);
+  assert.ok(existsSync(runtime.hostHome), "the runtime of a surviving process group was removed");
+  assert.equal(runtime.close(), true);
+  assert.equal(existsSync(runtime.dir), false);
+});
+
+test("only a launch with the explicit hostTest grant finds tp-host-test on PATH", { skip: !mac }, t => {
+  const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "tp-host-path-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, ".nvmrc"), "24.18.0\n");
+  const git = (...args) => spawnSync("/usr/bin/git", args, { cwd });
+  git("init", "-q");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
+  const runtime = { dir: cwd, policy: join(cwd, "test-runtime.sb"), chiposHome: join(cwd, "chipos-home"), instanceId: "instance" };
+  const services = { env: { TP_SERVICE_PORT: "1", TP_SERVICE_TOKEN: "t" } };
+  const env = { PATH: "/usr/bin:/bin", DEVELOPER_DIR: spawnSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf8" }).stdout.trim() };
+  const base = { cwd, profile: "claude", adapter: { command: "/usr/bin/true", args: [] } };
+  const found = (launch, command) => spawnSync("/bin/sh", ["-c", `command -v ${command}`], { env: { PATH: launch.env.PATH } }).status === 0;
+  const ideGrant = workerGrants({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" });
+  // The test runtime an IDE or release workflow implies, without the explicit grant.
+  const derived = sandboxWorker({ ...base, ...ideGrant, ideTest: false }, cwd, env, undefined, runtime);
+  assert.ok(found(derived, "ps") && !found(derived, "tp-host-test"), "derived test runtime");
+  // The IDE launch reads the host's build caches, which a Safehouse thread cannot.
+  if (spawnSync("/bin/test", ["-r", join(homedir(), "Library/Caches")]).status === 0) {
+    const ide = sandboxWorker({ ...base, ...ideGrant, gatewayRepo: cwd }, cwd, env, undefined, runtime);
+    assert.ok(found(ide, "ps") && !found(ide, "tp-host-test"), "IDE-only launch");
+  } else t.diagnostic("IDE-only launch not built: host build caches are unreadable here");
+  const local = sandboxWorker({ ...base, ...workerGrants({ local_test_runtime: true }, {}) }, cwd, env, services, runtime);
+  assert.ok(found(local, "ps") && found(local, "tp-host-test"), "local_test_runtime launch");
+  const resolved = spawnSync("/bin/sh", ["-c", "command -v tp-host-test"], { env: { PATH: local.env.PATH }, encoding: "utf8" }).stdout.trim();
+  assert.equal(resolved, cli);
+  assert.equal(spawnSync("/bin/test", ["-x", resolved]).status, 0);
 });
 
 test("a slow tp-host-test client holds back the command's output without losing bytes", { skip: !mac }, async t => {

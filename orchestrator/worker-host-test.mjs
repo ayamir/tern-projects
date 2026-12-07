@@ -73,35 +73,35 @@ export function hostTestEnv(runtime, overrides = {}, { home = realpathSync.nativ
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // Whether the group still has members; EPERM means a member exists that cannot be signalled.
-const signalGroup = (pid, name) => {
-  try { process.kill(-pid, name); return true; } catch (error) { return error.code !== "ESRCH"; }
+const signalGroup = (kill, pid, name) => {
+  try { kill(-pid, name); return true; } catch (error) { return error.code !== "ESRCH"; }
 };
 
 // Whether the process group became empty within the given time.
-async function emptied(pid, ms) {
-  for (const deadline = Date.now() + ms; signalGroup(pid, 0); await sleep(50)) if (Date.now() >= deadline) return false;
+async function emptied(kill, pid, ms) {
+  for (const deadline = Date.now() + ms; signalGroup(kill, pid, 0); await sleep(50)) if (Date.now() >= deadline) return false;
   return true;
 }
 
-// SIGTERM, then SIGKILL after a grace period; resolves once no member of the group is left
-// (or, for a member this user cannot signal, after the second grace period).
-async function reapGroup(pid) {
-  if (!signalGroup(pid, "SIGTERM") || await emptied(pid, KILL_GRACE)) return;
-  signalGroup(pid, "SIGKILL");
-  await emptied(pid, KILL_GRACE);
+// SIGTERM, then SIGKILL after a grace period. Resolves whether the group is empty, which is
+// false only if a member survives SIGKILL (for example one this user cannot signal).
+async function reapGroup(kill, pid) {
+  if (!signalGroup(kill, pid, "SIGTERM") || await emptied(kill, pid, KILL_GRACE)) return true;
+  signalGroup(kill, pid, "SIGKILL");
+  return emptied(kill, pid, KILL_GRACE);
 }
 
 // Runs one command in its own process group. Output goes to write as it arrives; when write
 // returns false, reading pauses until drain resolves. The status is resolved only after every
-// member of the group has exited or been killed, so nothing outlives the request.
-export function hostTest(request, roots, runtime, { signal, write, drain, environment } = {}) {
+// member of the group has exited or been killed; a group that survives is reported as leaked.
+export function hostTest(request, roots, runtime, { signal, write, drain, environment, kill = process.kill } = {}) {
   const { args, cwd, env, timeout } = validateHostTest(request, roots);
   const child = spawn(args[0], args.slice(1), {
     cwd, env: hostTestEnv(runtime, env, environment), detached: true, stdio: ["ignore", "pipe", "pipe"],
   });
   const limit = AbortSignal.any([AbortSignal.timeout(timeout * 1000), ...(signal ? [signal] : [])]);
   let timedOut = false, reaping;
-  const reap = () => (reaping ??= child.pid ? reapGroup(child.pid) : Promise.resolve());
+  const reap = () => (reaping ??= child.pid ? reapGroup(kill, child.pid) : Promise.resolve(true));
   const aborted = () => {
     if (limit.reason?.name === "TimeoutError") {
       timedOut = true;
@@ -127,7 +127,10 @@ export function hostTest(request, roots, runtime, { signal, write, drain, enviro
   });
   return finished.then(async ({ code, name, error }) => {
     limit.removeEventListener("abort", aborted);
-    await reap();
+    if (!await reap()) {
+      write("stderr", Buffer.from(`tp-host-test: process group ${child.pid} survived SIGKILL; its runtime is kept\n`));
+      return { code: 125, leaked: child.pid };
+    }
     if (error) {
       write("stderr", Buffer.from(`tp-host-test: ${error.message}\n`));
       return { code: 127 };

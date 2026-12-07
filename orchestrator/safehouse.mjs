@@ -104,7 +104,8 @@ export function sandboxWorker(config, projectDir, env, services, runtime, releas
   }
   if (config.browser || config.internalSsh || releasePackaging || config.hostTest) {
     if (!services) throw new Error("Worker tool service is unavailable");
-    launcherEnv.PATH = [config.browser && join(REPO, "bin/worker-tools"), config.internalSsh && join(REPO, "bin/ssh-tools"), launcherEnv.PATH].filter(Boolean).join(":");
+    launcherEnv.PATH = [config.browser && join(REPO, "bin/worker-tools"), config.internalSsh && join(REPO, "bin/ssh-tools"),
+      config.hostTest && join(REPO, "bin/host-test-tools"), launcherEnv.PATH].filter(Boolean).join(":");
     Object.assign(launcherEnv, services.env);
     pass.push(...Object.keys(services.env));
   }
@@ -195,6 +196,7 @@ export async function withWorkerSandbox(config, location, env, run, prepareRelea
     const launch = sandboxWorker(config, projectDir, env, services, runtime, release, docker);
     return await run(launch);
   } finally {
-    try { await services?.close(); } finally { runtime?.close(); }
+    let closed;
+    try { closed = await services?.close(); } finally { runtime?.close(closed); }
   }
 }

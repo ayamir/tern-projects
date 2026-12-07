@@ -9,7 +9,7 @@ import { hostTest } from "./worker-host-test.mjs";
 
 export async function startWorkerServices(config, {
   uploadRoots = [], uploadParent, runBrowserCommand,
-  hdiutilRoots = [], hdiutilOptions, hostTestRoots = [], hostTestRuntime,
+  hdiutilRoots = [], hdiutilOptions, hostTestRoots = [], hostTestRuntime, hostTestOptions,
 } = {}) {
   const token = randomBytes(32).toString("hex");
   const uploads = config.browser ? browserUploads(uploadRoots, uploadParent) : undefined;
@@ -19,6 +19,8 @@ export async function startWorkerServices(config, {
   const hdiutilCommands = new Set();
   const hostTestLifetime = config.hostTest === true && hostTestRuntime ? new AbortController() : undefined;
   const hostTests = new Set();
+  // Process groups that survived SIGKILL and may still use the launch's runtime directory.
+  const leaked = new Set();
   let browserCommand;
   const server = createServer(async (request, response) => {
     if (request.method !== "POST" || request.url !== "/" || request.headers.origin !== undefined ||
@@ -41,10 +43,13 @@ export async function startWorkerServices(config, {
         const disconnected = new AbortController();
         response.once("close", () => disconnected.abort());
         const command = hostTest({ args, cwd, env, timeout }, hostTestRoots, hostTestRuntime, {
-          signal: AbortSignal.any([hostTestLifetime.signal, disconnected.signal]),
+          ...hostTestOptions, signal: AbortSignal.any([hostTestLifetime.signal, disconnected.signal]),
           write: (stream, data) => response.write(JSON.stringify({ [stream]: data.toString("base64") }) + "\n"),
           // A slow client holds back the command's output instead of growing this process.
           drain: () => once(response, "drain", { signal: disconnected.signal }).catch(() => {}),
+        }).then(result => {
+          if (result.leaked) leaked.add(result.leaked);
+          return result;
         });
         response.writeHead(200, { "content-type": "application/x-ndjson" });
         hostTests.add(command);
@@ -97,6 +102,7 @@ export async function startWorkerServices(config, {
         await Promise.allSettled([...hdiutilCommands, ...hostTests]);
         uploads?.close();
       } finally { await ssh?.close(); }
+      return { leaked: [...leaked] };
     },
   };
 }
