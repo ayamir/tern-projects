@@ -1,7 +1,7 @@
 // Routes each launch to the executor that owns it: an independent runner (ui "run", runs.mjs)
 // or a legacy Tern pane (tern.mjs). A Tern view of an independent launch only adds where it is
-// shown. Tern is inspected at most once per observer, only for Tern launches or views and only
-// while a Tern frontend is enabled.
+// shown. Tern is inspected at most once per observer, only for Tern launches (or, for observers
+// that show where a launch is, Tern views) and only while a Tern frontend is enabled.
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import * as frontends from "./frontends.mjs";
@@ -30,7 +30,9 @@ const viewed = (project, launch) => Boolean(tern.viewRecord(project, launch));
 
 // For callers that have not inspected Tern: the first Tern launch observed triggers one inspection.
 // `probed` tells whether Tern itself was asked, so its outage can be told from its absence.
-export function observer(project, view) {
+// An independent launch's state never needs Tern: only observers with `views` (board, thread
+// show and list) ask Tern for the block that shows it; scheduling and the ticker do not.
+export function observer(project, view, { views = false } = {}) {
   let inspected = view !== undefined, probed = false, error;
   const ternView = () => {
     if (!inspected) {
@@ -44,7 +46,7 @@ export function observer(project, view) {
     return view;
   };
   return {
-    live: (launch) => live(project, launch, launch && (!runs.owns(launch) || viewed(project, launch)) ? ternView() : undefined),
+    live: (launch) => live(project, launch, launch && (!runs.owns(launch) || ((views || inspected) && viewed(project, launch))) ? ternView() : undefined),
     // The view a queue or prompt call for this launch needs; independent launches need none.
     viewFor: (launch) => (runs.owns(launch) ? undefined : ternView()),
     get view() { return ternView(); },

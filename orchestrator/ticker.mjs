@@ -201,16 +201,14 @@ function runCommand(project, name, at) {
   }
 }
 
-// Routine runs that still need attention: a recorded claim, or a lost result whose Inbox item
-// is unhandled. Includes routines since disabled or removed.
+// Routine runs that still need attention: each recorded claim, and each lost result whose Inbox
+// item is unhandled (a routine can lose several). Includes routines since disabled or removed.
 export function pendingRoutines(project) {
   const { routines: state = {} } = readJson(tickerState(project), { routines: {} });
-  const open = new Set(inbox.unhandled(project).map(({ id }) => id));
-  return Object.entries(state).flatMap(([name, prior]) => {
-    if (prior?.claim) return [{ name, state: "claimed", claimed_at: prior.claim.at }];
-    if (prior?.uncertain && open.has(prior.uncertain.item)) return [{ name, state: "uncertain", claimed_at: prior.uncertain.at, item: prior.uncertain.item }];
-    return [];
-  });
+  const claimed = Object.entries(state).filter(([, prior]) => prior?.claim).map(([name, prior]) => ({ name, state: "claimed", claimed_at: prior.claim.at }));
+  const lost = inbox.unhandled(project).filter(({ kind, event }) => kind === "routine" && event === "uncertain")
+    .map(({ id, subject, summary, created }) => ({ name: subject, state: "uncertain", claimed_at: / claimed at (\S+) may have run/.exec(summary)?.[1] ?? created, item: id }));
+  return [...claimed, ...lost];
 }
 
 function otherPrs(project, thread, ...excluded) {

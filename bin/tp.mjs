@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile } from "../orchestrator/config.mjs";
 import { REPO, readText, sh } from "../orchestrator/lib.mjs";
-import { Project, create, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.mjs";
+import { Project, create, legacyWriters, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.mjs";
 import * as coordinator from "../orchestrator/coordinator.mjs";
 import * as threads from "../orchestrator/threads.mjs";
 import * as tern from "../orchestrator/tern.mjs";
@@ -100,7 +100,26 @@ Each Worker and coordinator runs in its own local process that keeps running
 after the command exits. With the tern frontend, open, thread start and thread
 attach also show the launch in a native Tern chat; closing it or quitting Tern
 only detaches that view. open and thread start --frontend default to the
-root's defaults.frontend (cli for new roots).`;
+root's defaults.frontend (cli for new roots); without Tern, use --frontend cli.
+
+Legacy launches that older TP versions started in a Tern pane stay there while
+working or waiting for an answer. thread restart (or open for the coordinator)
+hands one over to an independent run, resuming the same session: TP waits until
+its runner has exited and starts nothing when the exit cannot be confirmed. A
+compatible runner is asked to end once idle. A runner of an older release
+(c4df246) would stop on any request, even mid-turn, so this automatic handoff
+never asks it: finish or answer its turn in its Tern pane, exit that Agent, then
+hand over. Explicit actions still end it: thread restart --revoke (a permission
+change or --fresh) and thread resolve stop it at once, mid-turn too; thread stop
+only interrupts the current turn. It kept
+no session configuration and answered approvals only in its pane, so neither
+is carried over. migrate preview lists these launches under handoff.
+Run legacy-writers on before an older TP writes the same root and off once
+every older TP is upgraded or stopped. migrate rollback restores the registration
+only while no new launch, prompt, receipt or approval was recorded since the
+migration, no turn is running and the registration files hold no other edits;
+otherwise stay on this version and reconcile with thread delivery, interaction
+show|answer and recover. tp doctor reports both.`;
 
 const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }) =>
   `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
@@ -176,8 +195,9 @@ function threadCommand(project, action, id, args) {
     case "attach": {
       // Attaching reads the thread's current state; it never dispatches or restarts.
       const selected = frontends.select(project.root, args.frontend, projectProbes(project));
-      // A Tern view of a launch that still runs; an ended launch only has its record to show.
-      const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(threads.observedRow(project, thread).live.state)
+      // A Tern view of a launch that still runs; an ended launch only has its record to show. Its
+      // state needs no Tern view; the row below asks for the view's block once.
+      const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(launches.observer(project).live(thread.launch).state)
         ? attachView(selected, project, thread.launch, threadRetry(project, id)) : {};
       const row = threads.observedRow(project, thread);
       const report = threads.reportText(project, thread);
@@ -243,10 +263,10 @@ function threadCommand(project, action, id, args) {
       console.log(`${id} interrupt requested`);
       break;
     case "restart": {
-      const restarted = threads.restart(project, id, args.fresh, args);
       // The new launch is shown in the requested frontend, else where the root prefers; an
-      // unavailable preference needs no view.
+      // unavailable preference needs no view. An unavailable --frontend fails before any launch.
       const selected = frontends.select(project.root, args.frontend, projectProbes(project));
+      const restarted = threads.restart(project, id, args.fresh, args);
       showThread({ ...restarted, ...attachView(selected, project, restarted.launch, threadRetry(project, id)) }, args.json);
       break;
     }
@@ -357,7 +377,7 @@ function migrationPreview({ ticker, legacyWriters, frontend, foreign, projects }
       if (ended && !unknown.length && !receipts.queued && !receipts.delivering && !receipts.uncertain && !receipts.failed) continue;
       console.log(`  launch ${id} · ${executor} · ${owner ?? "history"} · ${ended ? "ended" : "not ended"}${counts(receipts) ? ` · ${counts(receipts)}` : ""}${unknown.length ? ` · unknown ${unknown.join(", ")}` : ""}`);
     }
-    for (const { target, launchId, state, approval } of project.handoff) console.log(`  handoff · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""}`);
+    for (const { target, launchId, state, approval, executor } of project.handoff) console.log(`  handoff · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · ${executor} executor`);
   }
 }
 
@@ -478,6 +498,16 @@ async function main() {
         agentAdapter(agent, program, mode);
         return program;
       });
+    }
+    // Migration state: the legacy writers protocol and, for a project, legacy launches awaiting handoff.
+    console.log("\n## Data root");
+    console.log(`legacy writers · ${legacyWriters(root) ? "on; worktree removal waits until tp legacy-writers off" : "off"}`);
+    for (const { target, launchId, state, approval, executor } of project ? migrate.preview(root, [project.slug]).projects[0]?.handoff ?? [] : []) {
+      const how = target === "coordinator" ? `tp open ${project.slug}` : `tp thread restart ${project.slug} ${target}`;
+      // An older runner stops on any shutdown request, so only its own pane may end it.
+      const next = executor === "older" ? `older executor · finish${approval ? " or answer" : ""} its turn in its Tern pane, exit that Agent, then hand over with ${how}`
+        : `hand over with ${how} once idle`;
+      console.log(`legacy launch · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · ${next}`);
     }
     console.log("\n## Frontends");
     const observed = frontends.active(root, "tern")?.id;

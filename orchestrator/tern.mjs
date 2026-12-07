@@ -104,7 +104,9 @@ export function live(project, launch, view) {
   // Read in the reverse order a prompt advances, as runs.live() does.
   const queued = promptFiles(join(location, "queue")).length;
   const claimed = delivering(location);
-  const state = readJson(join(location, "runtime.json"), {});
+  // A runtime that is not an object (JSON null) says nothing: the pane and launch lock decide.
+  const recorded = readJson(join(location, "runtime.json"), {});
+  const state = recorded && typeof recorded === "object" ? recorded : {};
   if (!pane && !state.ended && !launch.confirmed) return { ...state, state: "uncertain" };
   if (!pane || pane.exited != null) {
     const ended = Boolean(state.ended || released(location));
@@ -287,6 +289,10 @@ function closeAttachments(project, launch, owner, layout, view, endpoint) {
   return view;
 }
 
+export const olderExecutorError = (id) => Object.assign(new Error(`launch ${id} runs an older executor that cannot be ended only when idle, `
+  + "so it keeps running on its Tern channel and nothing was started. Finish or answer its turn there and exit that Agent "
+  + "(or close its Tern pane)"), { older: true });
+
 // `ifIdle` ends an ACP launch only if its runner finds nothing queued, claimed or running (runs.close()).
 export function close(project, launch, { withAttachments = false, ifIdle = false } = {}) {
   if (!launch) return;
@@ -295,6 +301,8 @@ export function close(project, launch, { withAttachments = false, ifIdle = false
   if (state.state === "uncertain") throw new Error("cannot close an unconfirmed launch");
   const location = panePath(project, launch.id);
   if (state.block && !state.ended && ["starting", "working", "blocked", "idle"].includes(state.state)) {
+    // An older runner (c4df246) stops on any request: an idle-only one could end a turn it just began.
+    if (ifIdle && launch.ui === "acp" && !state.close_if_idle) throw olderExecutorError(launch.id);
     const refused = requestShutdown(location, ifIdle && launch.ui === "acp");
     const delay = new Int32Array(new SharedArrayBuffer(4));
     const answered = () => refused() || readJson(join(location, "runtime.json"))?.ended || (launch.ui === "acp" && released(location));

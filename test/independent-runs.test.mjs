@@ -241,3 +241,18 @@ test("#9: an independent CLI launch records the normalized grant and its declare
   assert.match(readFileSync(sandboxLog, "utf8"), /--append-profile=\S+\/sandbox\/lark\.sb/);
   assert.match(readFileSync(join(location, "docker.sb"), "utf8"), /"\/\.colima\/team-a\/docker\.sock"/);
 });
+
+// #15 (review of #7 r2 S1): restart checks an explicit frontend before it rebuilds anything, like open and thread start.
+test("#15 S1: thread restart with an unavailable --frontend fails before any new launch exists", async (context) => {
+  const { tp, json, fail, repo, runDirs } = fixture(context);
+  const source = repo("restart-frontend-repo");
+  tp(["new", "alpha", "--repo", source]);
+  const thread = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
+  const idle = await eventually(() => { const row = json(["thread", "show", "alpha", thread.id]); return row.live.state === "idle" && row; });
+  const before = runDirs("alpha");
+  const refused = fail(["thread", "restart", "alpha", thread.id, "--fresh", "--frontend", "tern"]);
+  assert.match(refused.stderr, /frontend tern is unavailable/);
+  assert.deepEqual(runDirs("alpha"), before);
+  const after = json(["thread", "show", "alpha", thread.id]);
+  assert.deepEqual([after.launch.id, after.live.state, after.live.session], [idle.launch.id, "idle", idle.live.session]);
+});

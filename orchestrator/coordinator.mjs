@@ -41,7 +41,8 @@ function openIntent(project, fresh, requested) {
   const resume = !fresh && profile === previousProfile;
   const observer = launches.observer(project);
   const status = observer.live(record?.launch);
-  const migrate = !["acp", "run"].includes(record?.launch?.ui) && status.state === "idle";
+  // An idle legacy launch hands over to an independent run once its runner confirms it exited.
+  const migrate = !runs.owns(record?.launch) && status.state === "idle";
   if (active.includes(status.state) && !migrate && resume) return { record, status };
   if (status.state === "uncertain") throw new Error(`coordinator launch is unconfirmed${status.reason ? ` (${status.reason})` : ""}; check it before retrying`);
   if (status.state === "unknown") throw new Error(`coordinator launch cannot be observed${observer.error ? ` (${observer.error})` : ""}; check it before retrying`);
@@ -62,7 +63,10 @@ function openIntent(project, fresh, requested) {
   // An idle launch is ended only if its runner still finds itself idle.
   if (record) {
     try { launches.close(project, record.launch, { ifIdle: status.state === "idle" }); }
-    catch (error) { throw error.busy ? new Error(`${error.message}. Wait for its turn to finish, then retry`) : error; }
+    catch (error) {
+      if (error.older) throw new Error(`${error.message}, then run ${prefix(project.root)} open ${project.slug} once it has exited`);
+      throw error.busy ? new Error(`${error.message}. Wait for its turn to finish, then retry`) : error;
+    }
   }
   const command = prefix(project.root);
   const save = (next) => project.setCoordinator({ launch: next, profile, agent_settings: agentSettings });
@@ -177,7 +181,7 @@ export function prompt(project, text, key, options) {
 // when a frontend uses the Tern adapter, Tern live states plus ternError. Tern is only
 // inspected when a Tern launch is shown.
 export function board(project, { seen = false } = {}) {
-  const observer = launches.observer(project);
+  const observer = launches.observer(project, undefined, { views: true });
   const data = snapshot.board(project, { seen, observe: observer.live });
   return frontends.active(project.root, "tern") ? { ...data, ternError: observer.error } : data;
 }

@@ -200,7 +200,14 @@ export function legacyDeclarations(settings) {
     if (problem) (settings[setting] === true ? blockers : notes).push(`${setting}: ${problem}`);
     else return found;
   };
-  const ide = plan("ide-test", "ide_test_runtime", () => [find(LEGACY["ide-test"]), find("chipos-gateway")]);
+  // The declared input binds the Gateway's canonical path (bindWorkflow); the legacy rule used the
+  // registered one. They only grant the same when the registered path is canonical and exists.
+  const canonical = (found) => {
+    if (found.problem) return found;
+    try { return realpathSync.native(found.path) === found.path ? found : { problem: `${found.path} is not its canonical path` }; }
+    catch (error) { return { problem: `${found.path}: ${error.message}` }; }
+  };
+  const ide = plan("ide-test", "ide_test_runtime", () => [find(LEGACY["ide-test"]), canonical(find("chipos-gateway"))]);
   if (ide) {
     idFor.push(...ide);
     plannedResources.push({ id: "chipos-gateway", kind: "git-objects-read", repo: "chipos-gateway" });

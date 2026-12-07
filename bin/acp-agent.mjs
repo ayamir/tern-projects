@@ -52,8 +52,10 @@ function useNativeClaude(params, env) {
   };
 }
 
+// close_if_idle: this runner refuses an idle-only shutdown request while busy. Runners released
+// before it (c4df246) stop on any request, so TP never sends them one it means to be conditional.
 function writeState(state) {
-  writeJson(runtime, { ...state, ui: "acp", pid: process.pid, at: now() }, true);
+  writeJson(runtime, { ...state, ui: "acp", pid: process.pid, close_if_idle: true, at: now() }, true);
 }
 
 function send(...input) {
