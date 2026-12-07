@@ -53,14 +53,14 @@ function verify(thread) {
   return thread.cwd;
 }
 
-function prepare(project, thread) {
+function prepare(project, thread, repos) {
   let copy = thread.working_copy;
   if (copy?.phase === "planned") {
     if (!pathExists(copy.path) && !worktree.hasGitBranch(copy.source, copy.branch)) {
       const result = worktree.create(host, copy);
       if (!result.ok && !pathExists(copy.path)) throw new Error(`could not create Git worktree: ${result.out}`);
     }
-    const identity = worktree.recover(host, copy);
+    const identity = worktree.recover(host, copy, repos);
     copy = { ...copy, phase: "ready", identity };
     thread = save(project, thread, { working_copy: copy, directory: worktree.dirIdentity(copy.path) });
   }
@@ -265,7 +265,7 @@ export function start(project, options) {
       writeAtomic(file(project, id, "task.md"), `${task}\n`, true);
       thread = save(project, thread);
     }
-    try { return startPane(project, prepare(project, thread), { program, agentSettings }); }
+    try { return startPane(project, prepare(project, thread, settings.repos), { program, agentSettings }); }
     catch (error) {
       save(project, load(project, thread.id), { status: "failed", error: error.message });
       throw new Error(`${thread.id}: ${error.message}`, { cause: error });
@@ -345,7 +345,8 @@ function launchSettings(project, thread, fresh) {
 function reopenPane(project, thread, status, fresh, newRound = false, revoke = false) {
   let launching = false;
   try {
-    requireAllowedProfile(project.read().settings, "thread", thread.profile ?? "codex");
+    const { settings } = project.read();
+    requireAllowedProfile(settings, "thread", thread.profile ?? "codex");
     const agentSettings = launchSettings(project, thread, fresh);
     safehouseExecutable();
     const program = agentExecutable(agentSettings.agent);
@@ -361,7 +362,7 @@ function reopenPane(project, thread, status, fresh, newRound = false, revoke = f
       }
     }
     launching = true;
-    return startPane(project, prepare(project, thread), {
+    return startPane(project, prepare(project, thread, settings.repos), {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
       original: fresh ? undefined : status.session_config,
       // A new session replacing an earlier one keeps where it came from.

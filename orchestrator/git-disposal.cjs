@@ -134,6 +134,7 @@ function worktreeDisposal({ action, w, expected, dependencies }, { remote = fals
       const current = verify(checked);
       if (current.directory !== original.directory || current.registration !== original.registration || sourceIdentity() !== repository) fail("worktree identity changed during disposal");
       attempted = true;
+      // One --force permits removal with initialized submodules and keeps Git's lock check.
       git(["worktree", "remove", "--force", "--", path], "backend worktree removal failed");
       if (sourceIdentity() !== repository || !absent(registry(git))) fail("backend removal could not be verified");
       return { gone: true, repository };

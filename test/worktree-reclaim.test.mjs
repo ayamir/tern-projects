@@ -3,7 +3,7 @@
 // registered project has dropped it, the launch has ended and archival is complete.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
@@ -15,6 +15,8 @@ import { Project, SCHEMA_VERSION, set } from "../orchestrator/project.mjs";
 import * as runs from "../orchestrator/runs.mjs";
 import * as threads from "../orchestrator/threads.mjs";
 import * as worktree from "../orchestrator/working-copy.mjs";
+import { prefillSubmodules } from "../orchestrator/working-copy/submodules.mjs";
+import { commitGitlinks, fixtureGit, moduleContents, moduleFile, modulePath, moduleURL, submoduleRepo } from "./fixtures/submodules.mjs";
 
 const base = fileURLToPath(new URL("..", import.meta.url));
 const command = join(base, "bin", "tp.mjs");
@@ -120,6 +122,140 @@ const edit = (project, id, change) => {
   const file = project.path("threads", `${id}.json`);
   writeJson(file, { ...readJson(file), ...change });
 };
+
+test("thread start checks out a registered submodule's exact pin offline and resolve reclaims it", (context) => {
+  const { root, temp, tp, repo } = fixture(context);
+  const source = repo("superproject"), registered = join(temp, "submodule-source");
+  const pin = submoduleRepo(registered, "ssh://git@EXAMPLE.INVALID/org/sub/");
+  commitGitlinks(source, pin);
+  tp(["new", "alpha", "--repo", source, "--repo", registered]);
+  const { id } = JSON.parse(tp(["thread", "start", "alpha", "--title", "Submodule", "--repo", source, "--task-file", "-", "--json"], { input: "Task." }));
+  const { working_copy: copy } = threads.load(Project.open(root, "alpha"), id);
+  const checkout = join(copy.path, modulePath);
+  assert.deepEqual(readdirSync(checkout).sort(), [".git", moduleFile]);
+  assert.equal(readFileSync(join(checkout, moduleFile), "utf8"), moduleContents);
+  assert.equal(fixtureGit(checkout, "rev-parse", "HEAD"), pin);
+  assert.equal(fixtureGit(checkout, "config", "--local", "remote.origin.url"), moduleURL);
+  const gitDir = fixtureGit(checkout, "rev-parse", "--absolute-git-dir");
+  assert.equal(gitDir, join(checkout, ".git"));
+  assert.equal(existsSync(join(gitDir, "objects/info/alternates")), false);
+  assert.equal(existsSync(join(gitDir, "FETCH_HEAD")), false);
+  assert.equal(fixtureGit(copy.path, "status", "--porcelain"), "");
+
+  const resolved = JSON.parse(tp(["thread", "resolve", "alpha", id, "--json"]));
+  assertReclaimed(resolved.cleanup, copy.path);
+  if (mountsReadable) {
+    assert.equal(existsSync(copy.identity.git_dir), false);
+    assert.ok(!fixtureGit(source, "worktree", "list", "--porcelain").includes(`worktree ${copy.path}\n`));
+  }
+});
+
+test("submodule prefilling skips unregistered, missing, ambiguous and unsafe entries", (context) => {
+  const { root, temp, tp, repo } = fixture(context);
+  const source = repo("superproject"), duplicate = join(temp, "duplicate"), available = join(temp, "available");
+  const pin = submoduleRepo(available);
+  cpSync(available, duplicate, { recursive: true });
+  fixtureGit(duplicate, "remote", "set-url", "origin", "git@example.invalid:org/sub/");
+  const behind = repo("behind");
+  const missingURL = "https://example.invalid/org/behind.git";
+  fixtureGit(behind, "remote", "add", "origin", missingURL);
+  const otherProject = join(temp, "other-project-submodule");
+  const unregisteredURL = "https://example.invalid/org/other.git";
+  cpSync(available, otherProject, { recursive: true });
+  fixtureGit(otherProject, "remote", "set-url", "origin", unregisteredURL);
+  tp(["new", "beta", "--repo", otherProject]);
+
+  const absolute = join(temp, "local-submodule"), absoluteURL = join(temp, "declared origin.git");
+  cpSync(available, absolute, { recursive: true });
+  fixtureGit(absolute, "remote", "set-url", "origin", absoluteURL);
+  const ssh = join(temp, "ssh-submodule"), scpURL = "git@example.invalid:org/ssh.git/";
+  cpSync(available, ssh, { recursive: true });
+  fixtureGit(ssh, "remote", "set-url", "origin", "ssh://git@Example.Invalid:22/org/ssh");
+  const outside = join(temp, "outside");
+  mkdirSync(join(outside, "empty"), { recursive: true });
+  symlinkSync(outside, join(source, "redirect"));
+  fixtureGit(source, "add", "redirect");
+  commitGitlinks(source, pin, [
+    { name: "other", path: "vendor/other", url: unregisteredURL },
+    { name: "behind", path: "vendor/behind", url: missingURL },
+    { name: "ambiguous", path: "vendor/ambiguous", url: moduleURL },
+    { name: "exact", path: "vendor/exact", url: absoluteURL },
+    { name: "different", path: "vendor/different", url: absoluteURL + "/" },
+    { name: "ssh", path: "vendor/[ssh]", url: scpURL },
+    { name: "escape", path: "../outside/empty", gitlink: null, url: absoluteURL },
+    { name: "absolute-path", path: join(outside, "empty"), gitlink: null, url: absoluteURL },
+    { name: "symlink", path: "redirect/empty", gitlink: null, url: absoluteURL },
+  ]);
+  tp(["new", "alpha", ...[source, available, duplicate, behind, absolute, ssh].flatMap(path => ["--repo", path])]);
+  const { id } = JSON.parse(tp(["thread", "start", "alpha", "--title", "Submodule boundaries", "--repo", source, "--task-file", "-", "--json"], { input: "Task." }));
+  const { cwd } = threads.load(Project.open(root, "alpha"), id);
+  for (const path of ["other", "behind", "ambiguous", "different"]) {
+    assert.deepEqual(readdirSync(join(cwd, "vendor", path)), [], path);
+  }
+  for (const [path, url] of [["exact", absoluteURL], ["[ssh]", scpURL]]) {
+    const checkout = join(cwd, "vendor", path);
+    assert.equal(fixtureGit(checkout, "rev-parse", "HEAD"), pin);
+    assert.equal(fixtureGit(checkout, "config", "--local", "remote.origin.url"), url);
+  }
+  assert.ok(lstatSync(join(cwd, "redirect")).isSymbolicLink());
+  assert.deepEqual(readdirSync(join(outside, "empty")), []);
+  assert.equal(fixtureGit(cwd, "status", "--porcelain"), "");
+  assertReclaimed(JSON.parse(tp(["thread", "resolve", "alpha", id, "--json"])).cleanup, cwd);
+});
+
+test("submodule prefilling does not follow a symlinked .gitmodules file or gitlink ancestor", (context) => {
+  const { temp, tp, repo, managed } = fixture(context);
+  const source = repo("superproject"), registered = join(temp, "submodule-source");
+  commitGitlinks(source, submoduleRepo(registered));
+  tp(["new", "alpha", "--repo", source, "--repo", registered]);
+  const { copy } = managed("alpha", "t-0001", source);
+  const modules = join(copy.path, ".gitmodules");
+  const config = join(temp, "submodule-settings");
+
+  // Native Git already rejects a committed .gitmodules symlink during checkout. Change
+  // the fixture after checkout to exercise the prefill guard with a valid pinned gitlink.
+  renameSync(modules, config);
+  symlinkSync(config, modules);
+  prefillSubmodules(copy.path, copy.identity.git_dir, [{ path: registered }]);
+  assert.deepEqual(readdirSync(join(copy.path, modulePath)), []);
+  rmSync(modules);
+  renameSync(config, modules);
+
+  const outside = join(temp, "outside"), parent = join(copy.path, "vendor");
+  renameSync(parent, outside);
+  symlinkSync(outside, parent);
+  prefillSubmodules(copy.path, copy.identity.git_dir, [{ path: registered }]);
+  assert.deepEqual(readdirSync(join(outside, "pinned module")), []);
+});
+
+test("thread cleanup respects a Git worktree lock and reclaims a previously initialized submodule after unlock", (context) => {
+  const { temp, tp, repo, managed } = fixture(context);
+  const source = repo("superproject"), registered = join(temp, "submodule-source");
+  const pin = submoduleRepo(registered);
+  commitGitlinks(source, pin);
+  tp(["new", "alpha", "--repo", source]);
+  const { copy } = managed("alpha", "t-0001", source);
+  const checkout = join(copy.path, modulePath);
+  cpSync(registered, checkout, { recursive: true });
+  fixtureGit(checkout, "checkout", "--quiet", "--detach", pin);
+  fixtureGit(copy.path, "submodule", "absorbgitdirs");
+
+  const nativeRemove = (...flags) => spawnSync("git", ["-C", source, "worktree", "remove", ...flags, "--", copy.path], {
+    encoding: "utf8", env: { ...process.env, LC_ALL: "C" },
+  });
+  const native = nativeRemove();
+  assert.notEqual(native.status, 0);
+  assert.match(native.stderr, /working trees containing submodules cannot be moved or removed/);
+  fixtureGit(source, "worktree", "lock", "--", copy.path);
+  const locked = nativeRemove("--force");
+  assert.notEqual(locked.status, 0);
+  assert.match(locked.stderr, /cannot remove a locked working tree/);
+  assert.match(JSON.parse(tp(["thread", "cleanup", "alpha", "t-0001"])).blocked, /locked/);
+  assert.equal(readFileSync(join(checkout, moduleFile), "utf8"), moduleContents);
+  fixtureGit(source, "worktree", "unlock", "--", copy.path);
+  assertReclaimed(JSON.parse(tp(["thread", "cleanup", "alpha", "t-0001"])), copy.path);
+  if (mountsReadable) assert.equal(existsSync(copy.identity.git_dir), false);
+});
 
 test("A8: an unrelated project writes ordinary records while another project holds its lock", async (context) => {
   const { root, tp, background, hold } = fixture(context);

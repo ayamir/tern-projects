@@ -12,10 +12,13 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { host } from "../orchestrator/lib.mjs";
 import { prepareReleasePackaging } from "../orchestrator/release-runtime.mjs";
 import { codexRuntimeInputs, prepareTestRuntime, ternRuntimeInputs } from "../orchestrator/test-runtime.mjs";
 import { sandboxWorker, withWorkerSandbox, workerDocker } from "../orchestrator/safehouse.mjs";
 import { workerGrants } from "../orchestrator/worker-permissions.mjs";
+import * as worktree from "../orchestrator/working-copy.mjs";
+import { commitGitlinks, fixtureGit, moduleContents, moduleFile, modulePath, submoduleRepo } from "./fixtures/submodules.mjs";
 
 const profiles = ["claude", "codex", "antigravity"];
 const ternApp = "/Applications/Tern.app";
@@ -461,6 +464,46 @@ test("Safehouse release packaging creates and verifies DMGs within the thread's 
     assert.match(stdout, /created and verified DMG; attach, outside paths and read-only writes denied/);
   }, (cfg, _home, env, _host, outside) => prepareReleasePackaging(cfg, fakeHome, env,
     () => "unix://" + join(fakeHome, ".colima/chipos-release-x64/docker.sock"), outside));
+});
+
+test("Safehouse can use the prefilled submodule while its registered source stays unreadable", {
+  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
+}, t => {
+  // Safehouse grants access to system temp roots. Keep the private source outside them.
+  const root = realpathSync(mkdtempSync(join(homedir(), ".tp-safehouse-submodule-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, "superproject"), registered = join(root, "registered"), projectDir = join(root, "project");
+  mkdirSync(source);
+  mkdirSync(projectDir);
+  fixtureGit(source, "init", "-q", "-b", "main");
+  const pin = submoduleRepo(registered);
+  commitGitlinks(source, pin);
+  const planned = worktree.plan({ id: "t-0001", repo: source, branch: "tp-fixture" }, fixtureGit(source, "rev-parse", "HEAD"));
+  const created = worktree.create(host, planned);
+  assert.ok(created.ok, created.out);
+  const identity = worktree.recover(host, planned, [{ path: source }, { path: registered }]);
+  worktree.unlockCreation(host, { ...planned, phase: "ready", identity });
+
+  const probe = `
+    import assert from "node:assert/strict";
+    import { execFileSync } from "node:child_process";
+    import { existsSync, readFileSync } from "node:fs";
+    import { join } from "node:path";
+    const [submodule, file, contents, pin, source] = process.argv.slice(1);
+    const git = (...args) => execFileSync("/usr/bin/git", ["-C", submodule, ...args], {
+      encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    assert.equal(readFileSync(join(submodule, file), "utf8"), contents);
+    assert.equal(git("rev-parse", "HEAD"), pin + "\\n");
+    assert.equal(git("status", "--porcelain"), "");
+    assert.equal(existsSync(join(submodule, ".git/objects/info/alternates")), false);
+    assert.throws(() => readFileSync(join(source, file), "utf8"), { code: /^(EPERM|EACCES)$/ });
+  `;
+  const config = { cwd: planned.path, profile: "claude", adapter: { command: process.execPath,
+    args: ["--input-type=module", "-e", probe, modulePath, moduleFile, moduleContents, pin, registered] } };
+  const launch = sandboxWorker(config, projectDir, process.env);
+  const result = spawnSync(launch.command, launch.args, { cwd: planned.path, env: launch.env, encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
 test("Safehouse worker shell can write its workspace but cannot overwrite or unlink a home file", {

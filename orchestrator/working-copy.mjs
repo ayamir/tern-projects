@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { closeSync, constants, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { git, host, sh } from "./lib.mjs";
 import { sameCreatedIdentity } from "./git-disposal.cjs";
+import { prefillSubmodules } from "./working-copy/submodules.mjs";
 
 export const commitOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 export const preserveUnmanagedGit = "preserve the work independently and leave this Git resource unmanaged";
@@ -197,9 +198,11 @@ if [ -f "$gd/pp-working-copy" ] && [ ! -L "$gd/pp-working-copy" ]; then cat "$gd
   return { git_dir, directory, registration };
 }
 
-export function recover(h, w) {
+export function recover(h, w, repos = []) {
   if (w.seed) requireCleanCheckout(h, w.path, w.seed.oid);
-  return inspect(h, w, true);
+  const identity = inspect(h, w, true);
+  if (!h.remote) prefillSubmodules(w.path, identity.git_dir, repos);
+  return identity;
 }
 
 export function verifiedIdentity(h, w) {
