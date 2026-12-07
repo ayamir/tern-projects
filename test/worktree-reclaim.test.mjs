@@ -3,7 +3,7 @@
 // registered project has dropped it, the launch has ended and archival is complete.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
@@ -448,4 +448,81 @@ test("#15 O1: tp legacy-writers on creates a data root that does not exist yet",
   const result = spawnSync(process.execPath, [command, "--root", root, "legacy-writers", "on"], { env, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   assert.ok(existsSync(join(root, ".legacy-writers")));
+});
+
+test("resolve archives a thread whose managed worktree is gone but whose thread_dir is intact, and nothing looser", (context) => {
+  const { tp, exec, repo, managed } = fixture(context);
+  const source = repo("alpha-repo");
+  tp(["new", "alpha"]);
+  const prune = (path) => {
+    rmSync(path, { recursive: true });
+    assert.equal(spawnSync("git", ["-C", source, "worktree", "prune"]).status, 0);
+  };
+  const deferred = (id) => {
+    const made = managed("alpha", id, source, { status: "deferred", archived_at: undefined });
+    writeFileSync(join(made.threadDir, "report.md"), "## Report\n\nKept.\n");
+    writeFileSync(join(made.threadDir, "library", "note.md"), "note\n");
+    return made;
+  };
+  const refused = (project, id, pattern) => {
+    const result = exec(["thread", "resolve", "alpha", id]);
+    assert.notEqual(result.status, 0, result.stdout);
+    assert.match(result.stderr, pattern);
+    const record = threads.load(project, id);
+    assert.deepEqual([record.status, record.archived_at], ["deferred", undefined]);
+  };
+
+  const { project: alpha, copy } = deferred("t-0001");
+  prune(copy.path);
+  tp(["thread", "resolve", "alpha", "t-0001"]);
+  const record = threads.load(alpha, "t-0001");
+  assert.equal(record.status, "resolved");
+  assert.ok(record.archived_at);
+  assert.equal(record.cleanup.gone, true);
+  assert.equal(readFileSync(alpha.path("threads", "t-0001.md"), "utf8"), "## Report\n\nKept.\n");
+  assert.equal(readFileSync(alpha.path("library", "Work", "t-0001", "note.md"), "utf8"), "note\n");
+
+  // Something else now sits at the worktree path.
+  const replaced = deferred("t-0002");
+  prune(replaced.copy.path);
+  mkdirSync(replaced.copy.path);
+  context.after(() => rmSync(replaced.copy.path, { recursive: true, force: true }));
+  writeFileSync(join(replaced.copy.path, "mine"), "keep");
+  refused(alpha, "t-0002", /worktree/);
+  assert.equal(readFileSync(join(replaced.copy.path, "mine"), "utf8"), "keep");
+  rmSync(replaced.copy.path, { recursive: true });
+  symlinkSync(join(replaced.threadDir, "nowhere"), replaced.copy.path);
+  refused(alpha, "t-0002", /worktree/);
+
+  // The worktree is gone and thread_dir or its content is unsafe.
+  const unsafe = deferred("t-0003");
+  prune(unsafe.copy.path);
+  symlinkSync(join(unsafe.threadDir, "report.md"), join(unsafe.threadDir, "library", "link"));
+  refused(alpha, "t-0003", /symlink/);
+  const moved = `${unsafe.threadDir}-moved`;
+  renameSync(unsafe.threadDir, moved);
+  refused(alpha, "t-0003", /missing or replaced/);
+  symlinkSync(moved, unsafe.threadDir);
+  refused(alpha, "t-0003", /missing or replaced/);
+
+  // A legacy record kept its metadata inside the worktree: nothing is left to archive.
+  const legacy = deferred("t-0004");
+  edit(alpha, "t-0004", { thread_dir: join(legacy.copy.path, ".paseo-project", "t-0004") });
+  prune(legacy.copy.path);
+  refused(alpha, "t-0004", /missing or replaced/);
+});
+
+test("resolve closes the launch of an open thread whose worktree is already gone", (context) => {
+  const { root, tp, exec, repo } = fixture(context);
+  const source = repo("gamma-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const crashed = exec(["thread", "start", "gamma", "--title", "Gone", "--repo", source, "--task-file", "-"], { input: "Task.", env: { TP_FAULT_POINT: "after-intent" } });
+  assert.equal(crashed.status, 86, crashed.stderr);
+  const gamma = Project.open(root, "gamma");
+  const { launch, working_copy: copy } = threads.load(gamma, "t-0001");
+  rmSync(copy.path, { recursive: true });
+  assert.equal(spawnSync("git", ["-C", source, "worktree", "prune"]).status, 0);
+  const resolved = JSON.parse(tp(["thread", "resolve", "gamma", "t-0001", "--json"]));
+  assert.deepEqual([resolved.status, resolved.cleanup.gone], ["resolved", true]);
+  assert.deepEqual(runs.live(gamma, launch), { state: "exited", ended: true });
 });
