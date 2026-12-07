@@ -143,7 +143,7 @@ test("#11-1 each project's release workflow binds only its own inputs, instance 
   // A launch recorded before grant records matches the legacy inputs and instance; only the script
   // identity it never recorded differs, so it is rebuilt once.
   const old = {
-    profile: "codex", testRuntime: true, testRuntimeVersion: 1, releasePackaging: true, releasePackagingVersion: 1,
+    profile: "codex", testRuntime: true, testRuntimeVersion: 2, releasePackaging: true, releasePackagingVersion: 1,
     releaseRepos: { ide: chipos.ide, cliTui: chipos.cliTui, harness: chipos.harness },
   };
   assert.deepEqual(permissions.grantDrift(legacy, permissions.effectiveGrant(old)), [`resource release-packaging/script none -> global_script:${chipos.script}`]);

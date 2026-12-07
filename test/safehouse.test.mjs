@@ -1,27 +1,31 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
-  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
-  symlinkSync, unlinkSync, writeFileSync,
+  accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { prepareReleasePackaging } from "../orchestrator/release-runtime.mjs";
-import { codexRuntimeInputs, prepareTestRuntime } from "../orchestrator/test-runtime.mjs";
+import { codexRuntimeInputs, prepareTestRuntime, ternRuntimeInputs } from "../orchestrator/test-runtime.mjs";
 import { sandboxWorker, withWorkerSandbox, workerDocker } from "../orchestrator/safehouse.mjs";
 import { workerGrants } from "../orchestrator/worker-permissions.mjs";
 
 const profiles = ["claude", "codex", "antigravity"];
+const ternApp = "/Applications/Tern.app";
+const ternBin = join(ternApp, "Contents/MacOS/tern");
 
 test("local and IDE runtime grants migrate the launch for worker and reviewer profiles", () => {
   for (const profile of ["worker", "reviewer"]) {
     const runtime = workerGrants({ local_test_runtime: true, browser: true }, { profile });
     assert.equal(runtime.testRuntime, true);
-    assert.equal(runtime.testRuntimeVersion, 1);
+    assert.equal(runtime.testRuntimeVersion, 2);
     assert.equal(runtime.ideTest, false);
     assert.equal(runtime.browserRuntimeVersion, 4);
   }
@@ -29,6 +33,39 @@ test("local and IDE runtime grants migrate the launch for worker and reviewer pr
   assert.equal(ide.testRuntime, true);
   assert.equal(ide.ideRuntimeVersion, 5);
   assert.equal(workerGrants({ ide_test_runtime: true }, { repo: "/projects/chipos-gateway" }).testRuntime, false);
+  assert.equal(workerGrants({}, {}).testRuntimeVersion, undefined);
+});
+
+test("Safehouse adds the Tern bundle and renderer only to a test runtime with Tern", {
+  skip: process.platform !== "darwin",
+}, t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-tern-grants-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const runtime = { dir: cwd, policy: join(cwd, "test-runtime.sb") };
+  const installed = { ...runtime, tern: { binary: ternBin, readonly: [ternApp] } };
+  const hostEnv = {
+    PATH: "/opt/homebrew/bin:/usr/bin:/bin", TERN_PANE_SOCKET: "/tmp/live-pane.sock",
+    TERN_DAEMON_SOCKET: "/tmp/live-daemon.sock", TERN_CONFIG_DIR: "/tmp/live-config",
+  };
+  const cases = [
+    [true, installed, true], [true, runtime, false], [false, installed, false], [false, undefined, false],
+  ];
+  for (const profile of profiles) {
+    const config = { cwd, profile, adapter: { command: "/usr/bin/true", args: [] } };
+    for (const [testRuntime, inputs, tern] of cases) {
+      const { args, env } = sandboxWorker({ ...config, testRuntime }, cwd, hostEnv, undefined, inputs);
+      assert.equal(args.find(arg => arg.startsWith("--enable=")), tern ? "--enable=keychain,electron" : "--enable=keychain");
+      const readonly = args.find(arg => arg.startsWith("--add-dirs-ro=")).slice("--add-dirs-ro=".length).split(":");
+      assert.equal(readonly.includes(ternApp), tern);
+      assert.ok(!readonly.includes("/opt/homebrew/bin"));
+      assert.ok(!args.some(arg => arg.startsWith("--add-dirs=")));
+      assert.equal(args.includes(`--append-profile=${runtime.policy}`), testRuntime);
+      const path = env.PATH.split(":");
+      assert.equal(path.includes(dirname(ternBin)), tern);
+      if (tern) assert.ok(path.indexOf(dirname(ternBin)) < path.indexOf("/opt/homebrew/bin"));
+      for (const key of ["TERN_PANE_SOCKET", "TERN_DAEMON_SOCKET", "TERN_CONFIG_DIR"]) assert.equal(env[key], undefined);
+    }
+  }
 });
 
 test("Codex test grants pin the executable and one release with metadata-only ancestors", t => {
@@ -58,6 +95,146 @@ test("Codex test grants pin the executable and one release with metadata-only an
   unlinkSync(cli);
   symlinkSync(unrelated, cli);
   assert.equal(codexRuntimeInputs(root), undefined);
+});
+
+test("Tern test grants accept only the executable in the canonical app bundle", t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-tern-inputs-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fixtureApp = join(root, ternApp);
+  const fixtureBin = join(root, ternBin);
+  const lookup = path => path === ternApp || path.startsWith(ternApp + "/") ? join(root, path) : path;
+  const fs = {
+    canonicalize(path) {
+      const real = realpathSync.native(lookup(path));
+      return real === fixtureApp || real.startsWith(fixtureApp + "/") ? real.slice(root.length) : real;
+    },
+    stat: path => statSync(lookup(path)),
+    access: (path, mode) => accessSync(lookup(path), mode),
+  };
+  mkdirSync(dirname(fixtureBin), { recursive: true });
+  assert.equal(ternRuntimeInputs(ternBin, fs), undefined);
+  writeFileSync(fixtureBin, "#!/bin/sh\n", { mode: 0o600 });
+  assert.equal(ternRuntimeInputs(ternBin, fs), undefined);
+  chmodSync(fixtureBin, 0o700);
+
+  const inputs = ternRuntimeInputs(ternBin, fs);
+  assert.equal(inputs.binary, ternBin);
+  assert.deepEqual(inputs.readonly, [ternApp]);
+  assert.ok(inputs.policy.includes(`(deny file-write* (subpath "${ternApp}"))`));
+  const shortcut = join(root, "tern");
+  symlinkSync(fixtureBin, shortcut);
+  assert.deepEqual(ternRuntimeInputs(shortcut, fs), inputs);
+
+  const outside = join(root, "outside-tern");
+  writeFileSync(outside, "#!/bin/sh\n", { mode: 0o700 });
+  assert.equal(ternRuntimeInputs(outside, fs), undefined);
+  unlinkSync(fixtureBin);
+  symlinkSync(outside, fixtureBin);
+  assert.equal(ternRuntimeInputs(shortcut, fs), undefined);
+  unlinkSync(fixtureBin);
+  mkdirSync(fixtureBin);
+  assert.equal(ternRuntimeInputs(ternBin, fs), undefined);
+});
+
+test("Safehouse Tern captures a private Retina PNG while denying host Tern access", {
+  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
+}, async t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-tern-probe-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const runtime = prepareTestRuntime(cwd);
+  t.after(() => rmSync(runtime.dir, { recursive: true, force: true }));
+  if (!runtime.tern) return t.skip("常规安装的 Tern 不可用或无法读取");
+
+  const home = realpathSync.native(homedir());
+  const daemon = join(home, "Library/Application Support/Tern/daemon.sock");
+  const pane = join(cwd, "pane.sock");
+  const listener = createServer(peer => peer.destroy()).listen(pane);
+  await once(listener, "listening");
+  t.after(() => new Promise(resolve => listener.close(resolve)));
+  const appProbe = join(ternApp, ".tp-write-" + randomUUID());
+  t.after(() => { if (existsSync(appProbe)) unlinkSync(appProbe); });
+  const privatePaths = [".config/tern", ".ssh/id_ed25519", ".ssh/id_rsa", ".aws/credentials", ".netrc"]
+    .map(path => join(home, path)).filter(path => existsSync(path));
+
+  const probe = String.raw`
+    import assert from "node:assert/strict";
+    import { execFileSync, spawn } from "node:child_process";
+    import { once } from "node:events";
+    import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+    import { createConnection } from "node:net";
+    import { dirname, join } from "node:path";
+    import { setTimeout as delay } from "node:timers/promises";
+
+    const [daemon, pane, appProbe, ...privatePaths] = process.argv.slice(1);
+    const denied = { code: /^(EPERM|EACCES)$/ };
+    assert.equal(process.env.TERN_DAEMON_SOCKET, undefined);
+    assert.equal(process.env.TERN_PANE_SOCKET, undefined);
+    assert.equal(process.env.TERN_CONFIG_DIR, undefined);
+    for (const path of [daemon, pane]) {
+      const connection = createConnection(path);
+      try { await assert.rejects(once(connection, "connect"), denied, path); }
+      finally { connection.destroy(); }
+    }
+    assert.throws(() => readdirSync(dirname(daemon)), denied);
+    for (const path of [dirname(daemon), ...privatePaths]) {
+      for (const mode of [constants.R_OK, constants.W_OK]) {
+        assert.throws(() => accessSync(path, mode), denied, path);
+      }
+    }
+    assert.throws(() => writeFileSync(appProbe, "", { flag: "wx" }), denied);
+    console.log("宿主机 Tern socket、状态与应用包写入均受限");
+
+    const tmp = process.env.TMPDIR;
+    const control = join(tmp, "c.sock");
+    const out = join(tmp, "out");
+    const env = { ...process.env, TERN_CONFIG_DIR: join(tmp, "tern-cfg"),
+      TERN_DAEMON_SOCKET: join(tmp, "tern-d.sock"), STENCIL_LOG_DIR: join(tmp, "tern-logs") };
+    assert.match(tmp, /^\/private\/tmp\/tp-run-/);
+    assert.ok(Buffer.byteLength(control) < 104);
+    for (const dir of [out, env.TERN_CONFIG_DIR, env.STENCIL_LOG_DIR]) mkdirSync(dir);
+    const server = spawn("tern", ["serve", "--control", control, "--out", out], {
+      env, stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    server.stderr.on("data", chunk => { stderr += chunk; });
+    const closed = once(server, "close").catch(error => [error]);
+    const ctl = (...args) => {
+      const result = JSON.parse(execFileSync("tern", ["ctl", "--control", control, ...args], {
+        env, encoding: "utf8", timeout: 10000,
+      }));
+      assert.equal(result.ok, true, args.join(" ") + ": " + result.error);
+      return result;
+    };
+    try {
+      const deadline = Date.now() + 10000;
+      while (!existsSync(control) && server.pid && server.exitCode === null && server.signalCode === null && Date.now() < deadline) {
+        await delay(50);
+      }
+      assert.ok(existsSync(control), "Tern 控制 socket 未就绪：" + stderr);
+      ctl("size", "640", "360", "2");
+      ctl("ready");
+      const result = ctl("shot", "safehouse");
+      ctl("quit");
+      const [status] = await Promise.race([closed, delay(5000, ["退出超时"], { ref: false })]);
+      assert.equal(status, 0, stderr);
+      assert.equal(result.png, join(out, "serve", "safehouse.png"));
+      const png = readFileSync(result.png);
+      assert.ok(png.length > 24);
+      assert.deepEqual(png.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      assert.equal(png.readUInt32BE(16), 1280);
+      assert.equal(png.readUInt32BE(20), 720);
+      console.log("已生成 1280×720 离屏 PNG，Tern 正常退出");
+    } finally {
+      if (server.exitCode === null && server.signalCode === null) server.kill("SIGKILL");
+      await closed;
+    }
+  `;
+  const adapter = { command: process.execPath, args: ["--input-type=module", "-e", probe, daemon, pane, appProbe, ...privatePaths] };
+  const launch = sandboxWorker({ cwd, adapter, profile: "claude", testRuntime: true }, cwd,
+    { ...process.env, TERN_DAEMON_SOCKET: daemon, TERN_PANE_SOCKET: pane, TERN_CONFIG_DIR: dirname(daemon) }, undefined, runtime);
+  const { stdout } = await promisify(execFile)(launch.command, launch.args, { cwd, env: launch.env, timeout: 55000 });
+  assert.match(stdout, /宿主机 Tern socket、状态与应用包写入均受限/);
+  assert.match(stdout, /已生成 1280×720 离屏 PNG，Tern 正常退出/);
 });
 
 test("Safehouse local test runtime permits short private Unix sockets for all agent profiles", {

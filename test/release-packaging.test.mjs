@@ -64,7 +64,7 @@ test("release packaging is scoped to global_script and requires each registered 
   }
   assert.deepEqual(workerLaunchGrants(settings, thread), {
     lark: false, browser: false, internalSsh: false, ideTest: false,
-    testRuntime: true, testRuntimeVersion: 1, releasePackaging: true, releasePackagingVersion: 1,
+    testRuntime: true, testRuntimeVersion: 2, releasePackaging: true, releasePackagingVersion: 1,
     releaseInputs: { ide: releaseRepos.ide, "cli-tui": releaseRepos.cliTui, harness: releaseRepos.harness },
     releaseNode: releaseRepos.ide, releaseInstance: "chipos-release-x64", releaseWorkspace: join(root, ".tp-release-work"),
   });

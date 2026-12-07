@@ -7,7 +7,7 @@ import { repoIds, repoPath } from "./project.mjs";
 // cannot add host commands or raw Safehouse rules. Bump a revision when its launch changes.
 export const GRANT_POLICY = 1;
 const CAPABILITIES = ["lark", "browser", "internalSsh", "testRuntime", "docker", "ideTest", "releasePackaging"];
-const REVISIONS = { browser: 4, testRuntime: 1, ideTest: 5, releasePackaging: 1 };
+const REVISIONS = { browser: 4, testRuntime: 2, ideTest: 5, releasePackaging: 1 };
 const VERSION_FLAGS = { browser: "browserRuntimeVersion", testRuntime: "testRuntimeVersion", ideTest: "ideRuntimeVersion", releasePackaging: "releasePackagingVersion" };
 const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read", "colima-docker", "colima-release"];
 const FIELDS = {
@@ -405,7 +405,10 @@ export function grantInstructions(grant) {
     ...(has("docker") ? [`- Docker uses the Colima instance ${grant.resources.find((resource) => resource.kind === "colima-docker")?.instance}. Send files via the build context or docker cp. Host directories are not mounted.`] : []),
     ...(has("lark") ? ["- Lark CLI has access to the configured identity. Use lark-cli docs with --as user for the assigned documents."] : []),
     ...(has("browser") ? ["- Run ego-browser skill for browser commands. Use ego-browser viewport WIDTH HEIGHT [DPR], ego-browser select CSS_SELECTOR VALUE and ego-browser screenshot FILE. To attach files, use ego-browser setFiles SELECTOR FILE [FILE ...] with absolute paths inside your worktree, library, scratch or private test runtime; it works for a file input or a button that opens a file chooser. Use ego-browser chooseFiles SELECTOR FILE [FILE ...] to click a button and attach to the chooser it opens. Wait for an app selector before capturing a local service."] : []),
-    ...(has("testRuntime") ? ["- Keep the launch-specific short $TMPDIR for tsx and other Unix sockets. Create Gateway test roots under it and use ps from PATH for the writer check. If the host standalone Codex CLI is installed, codex --version is available through PATH with a read-only release and private Codex state."] : []),
+    ...(has("testRuntime") ? [
+      "- Keep the launch-specific short $TMPDIR for tsx and other Unix sockets. Create Gateway test roots under it and use ps from PATH for the writer check. If the host standalone Codex CLI is installed, codex --version is available through PATH with a read-only release and private Codex state.",
+      '- 若宿主机已安装受支持的 Tern，可后台运行 `TERN_CONFIG_DIR="$TMPDIR/tern-cfg" TERN_DAEMON_SOCKET="$TMPDIR/tern-d.sock" tern serve --control "$TMPDIR/tern-ctl.sock" --out "$TMPDIR/tern-out"` 进行无焦点离屏截图。控制 socket 就绪后，依次用 `tern ctl --control "$TMPDIR/tern-ctl.sock"` 发送 `size 800 450 2`、`ready`、`shot NAME` 和 `quit`。PNG 保存在 `$TMPDIR/tern-out/serve/<NAME>.png`，也可从 `tern ctl shot` 返回的 JSON `png` 字段读取路径。受 `SUN_LEN` 限制，请把控制 socket 直接放在本次启动的短 `$TMPDIR` 下。窗格内的交互式 shell 会重置 `PATH` 和 `PS1`，需要自定义环境时可在窗格中显式 `source`。',
+    ] : []),
     ...(has("ideTest") ? ["- Run IDE build, startup and teardown through tp-ide-test in the same launch, e.g. tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE. It supplies a private HOME and Codex state, pinned Node/Corepack, a read-only Apple C/C++ toolchain with validated DEVELOPER_DIR, build caches and a Gateway checkout with two private loopback ports. To choose ports, set GW_DEV_DATA_PORT and GW_DEV_MGMT_PORT on the first tp-ide-test invocation."] : []),
     ...(has("releasePackaging") ? [`- With release_packaging, run this repository's packaging command through tp-release-pack, e.g. tp-release-pack ./build-offline.sh all. Use $TP_RELEASE_WORKSPACE for Docker bind mounts and writable packaging copies. ${releaseEnv(grant).join(", ")} are read-only inputs. The wrapper supplies a private HOME and caches, the Node version pinned by the first input, the Apple toolchain, Docker on the Colima instance ${grant.resources.find((resource) => resource.kind === "colima-release")?.instance}, and hdiutil create/verify.`] : []),
   ];

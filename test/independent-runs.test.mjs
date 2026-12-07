@@ -237,7 +237,7 @@ test("#9: an independent CLI launch records the normalized grant and its declare
   assert.equal(shown.grant_status.effective.fingerprint, launch.grant.fingerprint);
   assert.deepEqual(shown.grant_status.changes, []);
   // Safehouse received the per-launch policy for that instance only.
-  await eventually(() => readFileSync(sandboxLog, "utf8").includes(`--append-profile=${join(location, "docker.sb")}`));
+  await eventually(() => existsSync(sandboxLog) && readFileSync(sandboxLog, "utf8").includes(`--append-profile=${join(location, "docker.sb")}`));
   assert.match(readFileSync(sandboxLog, "utf8"), /--append-profile=\S+\/sandbox\/lark\.sb/);
   assert.match(readFileSync(join(location, "docker.sb"), "utf8"), /"\/\.colima\/team-a\/docker\.sock"/);
 });
