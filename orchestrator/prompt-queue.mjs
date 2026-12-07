@@ -188,6 +188,10 @@ const settleRequest = (act) => {
 };
 export const withdrawShutdown = (location) => settleRequest(() => unlinkSync(join(location, "shutdown.json")));
 export const acceptShutdown = (location) => settleRequest(() => renameSync(join(location, "shutdown.json"), join(location, "shutdown-accepted.json")));
+// The runner took a close and is ending (it removes the file again if it refuses): nothing new
+// may be queued for it, or the prompt would be left behind.
+export const shutdownAccepted = (location) => existsSync(join(location, "shutdown-accepted.json"));
+export const stoppingError = (id) => new Error(`launch ${id} is stopping after it accepted a close; wait for it to exit, then retry or run tp recover`);
 
 export const busyError = (id, reason) => Object.assign(new Error(`launch ${id} is busy: ${reason}; it keeps running`), { busy: true });
 

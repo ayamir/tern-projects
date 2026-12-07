@@ -4,7 +4,9 @@ import { join, resolve } from "node:path";
 import { agentNames, executable } from "./config.mjs";
 import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
 import { released, withLifecycleLock } from "./lifecycle-lock.mjs";
-import { busyError, delivering, interruptTurn, promptFiles, queuePrompt, requestShutdown, withdrawShutdown } from "./prompt-queue.mjs";
+import {
+  busyError, delivering, interruptTurn, promptFiles, queuePrompt, requestShutdown, shutdownAccepted, stoppingError, withdrawShutdown,
+} from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { assertCurrent, runPath } from "./runs.mjs";
 import * as frontends from "./frontends.mjs";
@@ -109,7 +111,7 @@ export function live(project, launch, view) {
     return { ...state, ended, state: state.state === "error" ? "error" : ended ? "exited" : "gone", block: pane?.pane };
   }
   return {
-    ...state, queued, block: pane.pane,
+    ...state, queued, block: pane.pane, ...(shutdownAccepted(location) && { stopping: true }),
     state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && (queued || claimed) ? "working" : state.state ?? "starting",
   };
 }
@@ -228,6 +230,7 @@ export function detach(project, launch, { withAttachments = false } = {}) {
 export function queue(project, launch, text, key = randomUUID(), view = inspect(project), { steer = false } = {}) {
   const status = live(project, launch, view);
   if (!["starting", "idle", "working", "blocked"].includes(status.state)) throw new Error(`pane is ${status.state}; restart it before prompting`);
+  if (status.stopping) throw stoppingError(launch.id);
   queuePrompt(panePath(project, launch.id), text, key, { steer });
 }
 

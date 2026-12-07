@@ -6,9 +6,9 @@ import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.mjs";
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.mjs";
-import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
+import { now, readJson, readText, sh, writeJson } from "../orchestrator/lib.mjs";
 import { withWorkerSandbox } from "../orchestrator/safehouse.mjs";
-import { headlessClient } from "../orchestrator/acp-client.mjs";
+import { headlessClient, unknownSession } from "../orchestrator/acp-client.mjs";
 import {
   acceptDelivery, acceptShutdown, beginDelivery, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles,
 } from "../orchestrator/prompt-queue.mjs";
@@ -26,10 +26,6 @@ const runtime = join(location, "runtime.json");
 // A resumed launch keeps the original session's configuration until its session opens.
 const original = config.resume ? config.original : undefined;
 const shutdown = join(location, "shutdown.json");
-// ACP's resource-not-found code, or a message that the session is gone (expired, unknown, deleted).
-// Any other failure (a service error, a timeout) may pass, so it never replaces the session.
-const unknownSession = ({ code, message = "" }) => code === -32002
-  || /\bsession\b.*\b(not found|expired|unknown|does not exist|no longer exists)\b|\b(unknown|no such) session\b/i.test(message);
 const interrupt = join(location, "interrupt.json");
 const sessionMethods = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
 const steeringMethod = "_session/steering";
@@ -534,11 +530,12 @@ async function relay(launch, claudeEnv) {
     return promptFiles(join(location, "queue")).length ? "a prompt is queued" : "";
   }
 
-  // TP_RUNNER_SHUTDOWN_HOLD suspends the runner, while that file exists, between finding itself
-  // idle and taking an idle-only request, so tests can interleave a caller at that point.
-  function holdShutdown() {
+  // TP_RUNNER_SHUTDOWN_HOLD suspends the runner, while that file exists, at an idle-only request:
+  // between finding itself idle and taking it (the file is empty), or after taking it and checking
+  // again (the file says "accepted"), so tests can interleave a caller at that point.
+  function holdShutdown(point) {
     const hold = process.env.TP_RUNNER_SHUTDOWN_HOLD;
-    if (!hold || !existsSync(hold)) return;
+    if (!hold || !existsSync(hold) || readText(hold).trim() !== point) return;
     writeFileSync(`${hold}.held`, "");
     while (existsSync(hold)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   }
@@ -551,15 +548,17 @@ async function relay(launch, claudeEnv) {
       // An idle-only request is taken only if its caller has not withdrawn it meanwhile (then the
       // runner goes on), and is still refused if a prompt arrived before it was taken.
       if (request.ifIdle && !reason) {
-        holdShutdown();
+        holdShutdown("");
         reason = acceptShutdown(location) ? busy() : undefined;
+        if (reason === "") holdShutdown("accepted");
       }
       if (reason === "") { stop(); return; }
       if (reason) {
         const { id } = readJson(join(location, "shutdown-accepted.json")) ?? request;
-        writeJson(join(location, "shutdown-refused.json"), { id, reason, at: now() }, true);
-        rmSync(shutdown, { force: true });
+        // Prompts may be queued again once the accepted request is gone, before its caller hears why.
         rmSync(join(location, "shutdown-accepted.json"), { force: true });
+        rmSync(shutdown, { force: true });
+        writeJson(join(location, "shutdown-refused.json"), { id, reason, at: now() }, true);
       }
     }
     // An accepted interrupt goes first, so no answer decided meanwhile reaches its turn.
@@ -642,7 +641,8 @@ try {
       verifyLaunch(config);
       if (!client && !/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
       // An idle-only request is answered once the session is open (poll()).
-      if (readJson(shutdown) && !readJson(shutdown).ifIdle) writeState({ state: "exited", session: config.resume, session_config: original, ended: true });
+      const pendingShutdown = readJson(shutdown);
+      if (pendingShutdown && !pendingShutdown.ifIdle) writeState({ state: "exited", session: config.resume, session_config: original, ended: true });
       else await startAgent();
     } catch (failure) {
       if (!readJson(runtime)?.ended) {

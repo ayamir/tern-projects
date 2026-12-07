@@ -360,7 +360,10 @@ function reopenPane(project, thread, status, fresh, newRound = false) {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
       original: fresh ? undefined : status.session_config,
       // A new session replacing an earlier one keeps where it came from.
-      fresh_from: fresh && thread.launch ? { launch: thread.launch.id, session: status.session } : undefined,
+      // A launch that never opened a session passes on the source it was opened from.
+      fresh_from: !thread.launch || (!fresh && status.session) ? undefined
+        : status.session || !thread.launch.fresh_from ? (fresh ? { launch: thread.launch.id, session: status.session } : undefined)
+          : thread.launch.fresh_from,
       previous: fresh || newRound ? undefined : thread.launch,
     });
   } catch (error) {
@@ -460,8 +463,9 @@ export function prompt(project, id, text, key = randomUUID(), { view, steer = fa
     const prior = location && queue.delivery(location, key, text);
     if (prior) return prior;
     const observer = launches.observer(project, view);
-    const { state, turn, steering } = observer.live(thread.launch);
+    const { state, turn, steering, stopping } = observer.live(thread.launch);
     if (!liveStates.includes(state)) throw new Error(`pane is ${state}; restart the thread`);
+    if (stopping) throw queue.stoppingError(thread.launch.id);
     if (steer && turn && steering === undefined) throw new Error("run thread restart after the active turn to enable steering");
     if (steer && turn && !steering) throw new Error("the ACP adapter does not support steering");
     if (!text.trim() || Buffer.byteLength(text) > 128 * 1024 || text.includes("\0")) throw new Error("invalid prompt");

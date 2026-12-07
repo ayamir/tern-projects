@@ -11,7 +11,7 @@ import { readEvents } from "./acp-client.mjs";
 import { REPO, now, readJson, readText, writeJson } from "./lib.mjs";
 import { released } from "./lifecycle-lock.mjs";
 import {
-  busyError, carryPrompts, delivering, interruptTurn, promptFiles, queuePrompt, requestShutdown, withdrawShutdown,
+  busyError, carryPrompts, delivering, shutdownAccepted, interruptTurn, promptFiles, queuePrompt, requestShutdown, withdrawShutdown,
 } from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { dirIdentity } from "./working-copy.mjs";
@@ -130,7 +130,7 @@ export function live(project, launch) {
   if (running) {
     const current = state.ended ? (state.state === "error" ? "error" : "exited")
       : state.state === "idle" && (queued || claimed) ? "working" : state.state ?? "starting";
-    return { ...state, pid, queued, state: current };
+    return { ...state, pid, queued, state: current, ...(shutdownAccepted(location) && { stopping: true }) };
   }
   if (state.ended) return { ...state, pid, ended: true, state: state.state === "error" ? "error" : "exited" };
   // Intent recorded but no runner has started: ensure() may still start this same launch,

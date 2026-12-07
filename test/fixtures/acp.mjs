@@ -91,6 +91,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       emit({ id, error: { code: -32602, message: "Fixture session expired" } });
       return;
     }
+    // TP_FIXTURE_LOAD_ERROR: the JSON-RPC error a load answers with.
+    if (params.sessionId && process.env.TP_FIXTURE_LOAD_ERROR) {
+      emit({ id, error: JSON.parse(process.env.TP_FIXTURE_LOAD_ERROR) });
+      return;
+    }
+    if (!params.sessionId && process.env.TP_FIXTURE_NEW_ERROR) {
+      emit({ id, error: { code: -32603, message: "Fixture cannot open sessions" } });
+      return;
+    }
     if (params.sessionId && process.env.TP_FIXTURE_LOAD_UNAVAILABLE) {
       emit({ id, error: { code: -32603, message: "Session service temporarily unavailable" } });
       return;

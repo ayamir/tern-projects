@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -719,4 +719,130 @@ test("#8 S-1 r4: a recheck whose session is still opening when the wait ends fai
   assert.match(failed.stderr, new RegExp(`launch ${launch} has not opened its session.*thread show gamma ${thread.id}`));
   assert.equal(runDirs("gamma").length, 2);
   assert.equal(t.show().live.state, "starting");
+});
+
+// Round 5 (review t-0233).
+test("#8 M-1 r5: once the runner accepted a close, nothing more is queued for it, even after the caller stopped waiting; a refusal reopens it", async (context) => {
+  const run = fixture(context);
+  const { root, tp, json, fail, repo, temp } = run;
+  const source = repo("accepted-repo");
+  tp(["new", "alpha", "--repo", source]);
+  const hold = join(temp, "shutdown-hold");
+  const started = json(startArgs("alpha", source, "first"), { input: "Fixture task.", env: { TP_RUNNER_SHUTDOWN_HOLD: hold } });
+  const t = threadTools(run, "alpha", started.id);
+  const { launch, live: { pid } } = await t.state("idle");
+  const project = Project.open(root, "alpha");
+  const location = runs.runPath(project, launch.id);
+  const queued = () => readdirSync(join(location, "queue")).length;
+
+  // The test takes the request in the runner's place while the runner is held before taking it:
+  // with the request accepted, a prompt is refused and nothing is queued.
+  writeFileSync(hold, "");
+  requestShutdown(location, true);
+  await eventually(() => existsSync(`${hold}.held`));
+  assert.equal(promptQueue.acceptShutdown(location), true);
+  assert.match(fail(["thread", "prompt", "alpha", started.id, "--request-id", "early", "--text", "Summary"]).stderr, new RegExp(`launch ${launch.id} is stopping`));
+  assert.equal(queued(), 0);
+  // Without the accepted request the runner takes prompts again.
+  rmSync(join(location, "shutdown-accepted.json"));
+  rmSync(hold);
+  rmSync(`${hold}.held`);
+  t.prompt("again", "Summary");
+  assert.equal((await t.until("again", ({ completed }) => completed)).completed.stopReason, "end_turn");
+  await t.state("idle");
+
+  // The runner took the request, then is suspended past both of the caller's waits.
+  writeFileSync(hold, "accepted");
+  assert.throws(() => runs.close(project, launch, { ifIdle: true }), /stop could not be confirmed/);
+  assert.equal(existsSync(join(location, "shutdown-accepted.json")), true);
+  assert.equal(t.show().live.stopping, true);
+  assert.match(fail(["thread", "prompt", "alpha", started.id, "--request-id", "late", "--text", "Summary"]).stderr, new RegExp(`launch ${launch.id} is stopping`));
+  assert.equal(queued(), 0);
+  assert.equal(t.delivery("late"), null);
+  // Released, it exits as accepted; nothing was left behind.
+  rmSync(hold);
+  await t.state("exited");
+  assert.equal(released(location), true);
+  assert.equal(queued(), 0);
+  assert.equal(pid, t.show().live.pid);
+
+});
+
+test("#8 M-3 r5 (unit): only an error about the session itself is an unknown session; \"an unknown error\" from the session service is not", async () => {
+  const { unknownSession } = await import("../orchestrator/acp-client.mjs");
+  for (const error of [{ code: -32002, message: "Resource not found" }, { code: -32602, message: "Unknown session" }, { code: -32602, message: "Fixture session expired" },
+    { message: "Session not found" }, { message: "session id was not found" }, { message: "No such session: abc" }, { message: "Session does not exist" }]) {
+    assert.equal(unknownSession(error), true, error.message);
+  }
+  for (const error of [{ code: -32603, message: "Session service returned an unknown error" }, { code: -32603, message: "Session service temporarily unavailable" },
+    { message: "unknown error while loading the session" }, { message: "Internal error" }, {}]) {
+    assert.equal(unknownSession(error), false, error.message);
+  }
+
+});
+
+test("#8 M-3 r5: a recheck whose load fails with \"an unknown error\" from the session service fails visibly; \"Unknown session\" (-32002) falls back", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, repo, runDirs } = run;
+  const source = repo("recheck-unknown-error-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "gamma", thread.id);
+  const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; })).live.session;
+  tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
+  const loadError = (error) => run.adapter("codex", { TP_FIXTURE_LOAD_ERROR: JSON.stringify(error) });
+  const failed = fail(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: loadError({ code: -32603, message: "Session service returned an unknown error" }) });
+  assert.match(failed.stderr, new RegExp(`could not resume session ${original}: Session service returned an unknown error`));
+  assert.equal(runDirs("gamma").length, 2);
+  assert.deepEqual([t.show().live.state, t.show().live.resume_failed, t.show().live.session], ["error", false, original]);
+  // "Unknown session" with ACP's resource-not-found code: the controlled fallback.
+  const rechecked = json(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: loadError({ code: -32002, message: "Unknown session" }) });
+  assert.equal(runDirs("gamma").length, 4);
+  assert.equal(rechecked.launch.fresh_from.session, original);
+});
+
+test("#8 S-2 r5: retrying a recheck whose fallback session failed to open keeps the original session as its source", async (context) => {
+  const run = fixture(context);
+  const { temp, tp, json, fail, repo, runDirs } = run;
+  const source = repo("recheck-retry-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "gamma", thread.id);
+  const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; })).live.session;
+  tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
+  const expired = join(temp, "expired");
+  writeFileSync(expired, "");
+  // The session expired, and the fallback's new session cannot be opened either.
+  fail(["thread", "recheck", "gamma", thread.id, "--ref", thread.base], { env: run.adapter("codex", { TP_FIXTURE_EXPIRED_SESSION: expired, TP_FIXTURE_NEW_ERROR: "1" }) });
+  assert.equal(runDirs("gamma").length, 3);
+  const fallback = t.show().launch;
+  assert.equal(fallback.fresh_from.session, original);
+  assert.equal(t.show().live.state, "error");
+  // The retry opens a new session that still records the original one as its source.
+  const retried = json(["thread", "recheck", "gamma", thread.id, "--ref", thread.base]);
+  assert.equal(runDirs("gamma").length, 4);
+  assert.notEqual(retried.launch.id, fallback.id);
+  assert.deepEqual(retried.launch.fresh_from, fallback.fresh_from);
+  assert.deepEqual(t.launchFile().fresh_from, fallback.fresh_from);
+  assert.notEqual((await t.state("idle")).live.session, original);
+});
+
+// The preflight read itself has no point a test can stop at (and ensure() starts no runner while a
+// request is waiting), so this covers the request reaching a freshly resumed runner, not that race.
+test("#8 S-3 r5: an idle-only request that reaches a freshly resumed runner is answered by its poll without a runner error", async (context) => {
+  const run = fixture(context);
+  const { root, tp, json, repo } = run;
+  const source = repo("early-request-repo");
+  tp(["new", "alpha", "--repo", source]);
+  const started = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "alpha", started.id);
+  const { launch } = await t.state("idle");
+  await t.kill();
+  const resumed = json(["thread", "restart", "alpha", started.id], { env: { TP_RUNNER_POLL_MS: "1000" } });
+  const project = Project.open(root, "alpha");
+  const location = runs.runPath(project, resumed.launch.id);
+  const refused = requestShutdown(location, true);
+  await eventually(() => refused() || released(location));
+  assert.notEqual(resumed.launch.id, launch.id);
+  assert.equal(readJson(join(location, "runtime.json")).error ?? "", "");
 });
