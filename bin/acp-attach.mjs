@@ -184,7 +184,10 @@ function steer(id, params) {
   const rpc = `tp-steer-${sha256(key).slice(0, 16)}`;
   follow(id, key, (record) => {
     if (record.state !== "accepted") return false;
-    const reply = readEvents(transcript).find(({ direction, message }) => direction === "in" && message.id === rpc && !message.method);
+    const events = readEvents(transcript);
+    const reply = events.find(({ direction, message }) => direction === "in" && message.id === rpc && !message.method);
+    // The runner records the delivery before the client logs the agent's reply to the steer it sent.
+    if (!reply && events.some(({ direction, message }) => direction === "out" && message.id === rpc)) return false;
     write({ id, result: reply?.message.result?.outcome === "injected" ? reply.message.result : { outcome: "startedNewTurn" } });
     return true;
   });

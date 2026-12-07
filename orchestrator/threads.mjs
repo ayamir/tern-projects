@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.mjs";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.mjs";
 import { legacyWriters, prefix, Project, registrations, repoPath } from "./project.mjs";
@@ -157,7 +156,7 @@ const pendingGrant = (desired, changes) => (changes.length ? { fingerprint: desi
 
 // Records an independent launch intent that settle() starts outside the lock. Frontends attach
 // their own views afterwards.
-function startPane(project, thread, { program, agentSettings, resume, previous, restart = false }) {
+function startPane(project, thread, { program, agentSettings, resume, original, fresh_from, previous, restart = false }) {
   const desired = resolveGrant(project, thread, agentSettings.agent);
   const record = (launch) => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
   if (!restart && thread.launch && !runs.owns(thread.launch)) {
@@ -177,7 +176,7 @@ function startPane(project, thread, { program, agentSettings, resume, previous, 
     docker: thread.docker === true,
     ...launchGrants(grant), grant,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
-    cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, previous, profile: agent, program,
+    cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, original, fresh_from, previous, profile: agent, program,
     previousLocation: previous && launches.location(project, previous),
     recheckCommit: thread.recheck?.commit,
     additionalDirectories: [thread.thread_dir, scratchPath(project, thread.id)].filter((directory) => directory !== thread.cwd),
@@ -274,7 +273,20 @@ export function start(project, options) {
   }, { root: true }));
 }
 
-export const restart = (project, id, fresh, grants) => settle(project, project.lock(() => restartIntent(project, id, fresh, grants)));
+export const restart = (project, id, fresh, grants) => launched(project, project.lock(() => restartIntent(project, id, fresh, grants)));
+
+// Starts a restarted launch outside the lock and waits for its session, so a session that could
+// not be resumed (or an adapter that crashed) fails the restart with its reason.
+function launched(project, thread) {
+  thread = settle(project, thread);
+  if (runs.owns(thread.launch)) runs.ready(project, thread.launch, readyHints(project, thread.id));
+  return thread;
+}
+
+const readyHints = (project, id) => ({
+  fresh: `${prefix(project.root)} thread restart ${project.slug} ${id} --fresh`,
+  check: `${prefix(project.root)} thread show ${project.slug} ${id}`,
+});
 
 // The locked part of a restart. An independent launch it records still needs settle().
 export function restartIntent(project, id, fresh, grants = {}) {
@@ -283,7 +295,8 @@ export function restartIntent(project, id, fresh, grants = {}) {
   if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
   const status = launches.observer(project).live(thread.launch);
   const updated = { ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser) };
-  const desired = resolveGrant(project, updated);
+  // --fresh rebuilds with the profile's current client, as reopenPane() does.
+  const desired = resolveGrant(project, updated, fresh ? launchSettings(project, thread, fresh).agent : undefined);
   const changes = thread.launch ? grantDrift(desired, launchGrant(project, thread.launch)) : [];
   const grantChange = changes.length > 0;
   if (grantChange && ["starting", "working", "blocked"].includes(status.state)) {
@@ -293,33 +306,64 @@ export function restartIntent(project, id, fresh, grants = {}) {
     if (grants.revoke === true) return reopenPane(project, waiting, status, fresh);
     throw new Error(`wait for the current turn to finish before changing thread permissions, or use --revoke to stop it now; pending: ${changes.join("; ")}`);
   }
+  if (fresh && ["starting", "working", "blocked"].includes(status.state)) {
+    // --revoke ends the launch now: reopenPane rebuilds only after close() confirms it exited.
+    if (grants.revoke === true) return reopenPane(project, updated, status, fresh);
+    throw new Error(`launch ${thread.launch.id} is ${status.state}; wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${id}, `
+      + "then retry --fresh, or add --revoke to end the launch now");
+  }
   const mode = thread.agent_settings?.mode;
-  const migrate = status.state === "idle" && (grantChange || !["acp", "run"].includes(thread.launch?.ui) || status.steering === undefined
+  const migrate = status.state === "idle" && (fresh || grantChange || !["acp", "run"].includes(thread.launch?.ui) || status.steering === undefined
     || (mode !== undefined && status.startup_mode !== mode));
   if (liveStates.includes(status.state) && !migrate) {
     return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant
       ? save(project, updated, { pending_grant: undefined }) : thread;
   }
-  if (status.state === "uncertain") throw new Error("original launch is unconfirmed; verify its pane before retrying");
-  if (thread.launch && !status.ended && !migrate) throw new Error("could not confirm the previous agent stopped");
+  if (["uncertain", "unknown"].includes(status.state) || (thread.launch && !status.ended && !migrate)) {
+    // It may still be running: starting another session now could leave two Workers on one thread.
+    throw new Error(`could not confirm launch ${thread.launch.id} stopped (${status.state}${status.reason ? `: ${status.reason}` : ""}); `
+      + `no new session was started. Check it, then run ${prefix(project.root)} recover ${project.slug}`);
+  }
+  if (!fresh && status.ended && !status.session) {
+    throw new Error(`launch ${thread.launch.id} has no saved session to resume; run ${prefix(project.root)} thread restart ${project.slug} ${id} --fresh to open a new one`);
+  }
   return reopenPane(project, updated, status, fresh);
+}
+
+// The agent settings a restart launches with: --fresh takes the profile's current ones.
+function launchSettings(project, thread, fresh) {
+  const profile = thread.profile ?? "codex";
+  const { profiles } = project.read();
+  const stored = fresh && !thread.recheck && profiles.has(profile) ? undefined : thread.agent_settings;
+  return profileSettings(profiles, profile, stored);
 }
 
 function reopenPane(project, thread, status, fresh, newRound = false) {
   let launching = false;
   try {
-    const profile = thread.profile ?? "codex";
-    const { settings, profiles } = project.read();
-    requireAllowedProfile(settings, "thread", profile);
-    const stored = fresh && !thread.recheck && profiles.has(profile) ? undefined : thread.agent_settings;
-    const agentSettings = profileSettings(profiles, profile, stored);
+    requireAllowedProfile(project.read().settings, "thread", thread.profile ?? "codex");
+    const agentSettings = launchSettings(project, thread, fresh);
     safehouseExecutable();
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
-    if (status.block || runs.owns(thread.launch)) launches.close(project, thread.launch);
+    if (status.block || runs.owns(thread.launch)) {
+      // An idle launch is ended only if its runner still finds itself idle; --revoke ends a busy one.
+      try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" }); }
+      catch (error) {
+        if (!error.busy) throw error;
+        throw new Error(`${error.message}. Wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${thread.id}, `
+          + "then retry, or add --revoke to end the launch now");
+      }
+    }
     launching = true;
     return startPane(project, prepare(project, thread), {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
+      original: fresh ? undefined : status.session_config,
+      // A new session replacing an earlier one keeps where it came from.
+      // A launch that never opened a session passes on the source it was opened from.
+      fresh_from: !thread.launch || (!fresh && status.session) ? undefined
+        : status.session || !thread.launch.fresh_from ? (fresh ? { launch: thread.launch.id, session: status.session } : undefined)
+          : thread.launch.fresh_from,
       previous: fresh || newRound ? undefined : thread.launch,
     });
   } catch (error) {
@@ -381,7 +425,8 @@ export async function recheck(project, id, ref, fresh) {
     const commit = worktree.gitBaseline(host, thread.repo, ref);
     const status = launches.observer(project).live(thread.launch);
     if (!isDeferred(thread) && thread.recheck?.commit === commit && !fresh && liveStates.includes(status.state)) return { thread };
-    if (!isDeferred(thread) && !(thread.recheck?.commit === commit && status.ended && (fresh || ["failed", "starting"].includes(thread.status)))) {
+    // The same commit is rechecked again with --fresh, or after its launch failed (e.g. a resume error).
+    if (!isDeferred(thread) && !(thread.recheck?.commit === commit && status.ended && (fresh || ["failed", "starting"].includes(thread.status) || status.state === "error"))) {
       throw new Error("defer the thread before starting another recheck");
     }
     if (thread.launch && !status.ended) throw new Error("could not confirm the previous agent stopped; retry thread defer");
@@ -392,20 +437,18 @@ export async function recheck(project, id, ref, fresh) {
     return { thread: reopenPane(project, thread, status, fresh, true), resuming: !fresh && Boolean(status.session) };
   });
   attempt.thread = settle(project, attempt.thread);
-  if (!attempt.resuming) return attempt.thread;
-  const deadline = Date.now() + 15_000;
-  const runtimePath = join(launches.location(project, attempt.thread.launch), "runtime.json");
-  while (Date.now() < deadline) {
-    const runtime = readJson(runtimePath);
-    if (runtime?.ended && runtime.resume_failed) {
-      return project.lock(() => {
-        const current = load(project, id);
-        return current.status === "open" && current.launch?.id === attempt.thread.launch.id
-          ? restart(project, id, true) : current;
-      });
-    }
-    if (runtime?.ended || ["idle", "working", "blocked"].includes(runtime?.state)) break;
-    await sleep(100);
+  const hints = { ...readyHints(project, id), fresh: `${prefix(project.root)} thread recheck ${project.slug} ${id} --ref ${ref} --fresh` };
+  try { runs.ready(project, attempt.thread.launch, hints); }
+  catch (error) {
+    // Only a session the client no longer knows falls back to a new one; any other failure, or a
+    // session still opening when the wait ends, is reported and never replaced.
+    const runtime = readJson(join(launches.location(project, attempt.thread.launch), "runtime.json"));
+    if (!attempt.resuming || error.pending || !(runtime?.ended && runtime.resume_failed)) throw error;
+    const next = project.lock(() => {
+      const current = load(project, id);
+      return current.status === "open" && current.launch?.id === attempt.thread.launch.id ? restartIntent(project, id, true) : undefined;
+    });
+    return next ? launched(project, next) : load(project, id);
   }
   return attempt.thread;
 }
@@ -420,8 +463,9 @@ export function prompt(project, id, text, key = randomUUID(), { view, steer = fa
     const prior = location && queue.delivery(location, key, text);
     if (prior) return prior;
     const observer = launches.observer(project, view);
-    const { state, turn, steering } = observer.live(thread.launch);
+    const { state, turn, steering, stopping } = observer.live(thread.launch);
     if (!liveStates.includes(state)) throw new Error(`pane is ${state}; restart the thread`);
+    if (stopping) throw queue.stoppingError(thread.launch.id);
     if (steer && turn && steering === undefined) throw new Error("run thread restart after the active turn to enable steering");
     if (steer && turn && !steering) throw new Error("the ACP adapter does not support steering");
     if (!text.trim() || Buffer.byteLength(text) > 128 * 1024 || text.includes("\0")) throw new Error("invalid prompt");

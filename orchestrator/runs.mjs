@@ -10,7 +10,9 @@ import { agentAdapter, agentProfile } from "./config.mjs";
 import { readEvents } from "./acp-client.mjs";
 import { REPO, now, readJson, readText, writeJson } from "./lib.mjs";
 import { released } from "./lifecycle-lock.mjs";
-import { carryPrompts, interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
+import {
+  busyError, carryPrompts, delivering, shutdownAccepted, interruptTurn, promptFiles, queuePrompt, requestShutdown, withdrawShutdown,
+} from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { dirIdentity } from "./working-copy.mjs";
 import { isOpen, load } from "./thread-records.mjs";
@@ -40,7 +42,7 @@ export function dispatch(project, record, options) {
   if (previousLocation) carryPrompts(previousLocation, location);
   writeJson(join(location, "launch.json"), { ...config, identity: dirIdentity(options.cwd), id, adapter, executor: "run" }, true);
   if (options.prompt) queuePrompt(location, options.prompt, "launch");
-  const launch = { id, at: now(), confirmed: false, ui: "run" };
+  const launch = { id, at: now(), confirmed: false, ui: "run", ...(config.fresh_from && { fresh_from: config.fresh_from }) };
   record(launch);
   return launch;
 }
@@ -92,20 +94,43 @@ export function settle(project, launch, read, write, label) {
   fault("after-ack");
 }
 
+// Waits until a started runner opened its session or ended. A runner that ended meanwhile (its
+// adapter crashed, or the session could not be resumed as recorded) is an error with its reason;
+// `fresh` names the command that opens a new session instead. One still opening when the wait ends
+// is left running and reported as unconfirmed (`pending`); `check` names the command to look again.
+// TP_READY_TIMEOUT_MS shortens the wait for tests.
+export function ready(project, launch, { fresh, check }, timeout = Number(process.env.TP_READY_TIMEOUT_MS) || 15_000) {
+  let status;
+  for (const deadline = Date.now() + timeout; (status = live(project, launch)).state === "starting" && Date.now() < deadline;) pause(100);
+  if (status.state === "starting") {
+    throw Object.assign(new Error(`launch ${launch.id} has not opened its session after ${timeout / 1000}s; `
+      + `it is still starting and no other session was opened. Check it with ${check}`), { pending: true });
+  }
+  if (!status.ended) return status;
+  const { resume } = readJson(runPath(project, launch.id, "launch.json"), {});
+  const reason = status.error || status.reason || `the runner ${status.state}; see ${runPath(project, launch.id, "runner.log")}`;
+  throw new Error(resume
+    ? `launch ${launch.id} could not resume session ${resume}: ${reason}. No other session was opened; check it, or run ${fresh} to open a new session.`
+    : `launch ${launch.id} ended before its session opened: ${reason}`);
+}
+
 export function live(project, launch) {
   if (!launch) return { state: "unstarted" };
   const location = runPath(project, launch.id);
   if (!existsSync(join(location, "launch.json"))) return { state: "uncertain", reason: "the launch record is missing" };
+  // Read in the reverse order a prompt advances (queue/ → claimed/ → runtime.json working), so a
+  // prompt moving through meanwhile is seen in at least one of them.
+  const queued = promptFiles(join(location, "queue")).length;
+  const claimed = delivering(location);
   const state = readJson(join(location, "runtime.json"), {});
   const pid = Number(readText(join(location, "started"))) || undefined;
   let running;
   try { running = !released(location); }
   catch (error) { return { ...state, state: "uncertain", ended: false, reason: `runner liveness could not be checked: ${error.message}` }; }
   if (running) {
-    const queued = promptFiles(join(location, "queue")).length;
     const current = state.ended ? (state.state === "error" ? "error" : "exited")
-      : state.state === "idle" && queued ? "working" : state.state ?? "starting";
-    return { ...state, pid, queued, state: current };
+      : state.state === "idle" && (queued || claimed) ? "working" : state.state ?? "starting";
+    return { ...state, pid, queued, state: current, ...(shutdownAccepted(location) && { stopping: true }) };
   }
   if (state.ended) return { ...state, pid, ended: true, state: state.state === "error" ? "error" : "exited" };
   // Intent recorded but no runner has started: ensure() may still start this same launch,
@@ -147,12 +172,19 @@ export function assertCurrent(project, id) {
 }
 
 // Ends the runner and waits until its agent lock is free. An intent that never started is
-// marked so a later ensure() cannot bring it up.
-export function close(project, launch) {
+// marked so a later ensure() cannot bring it up. `ifIdle` ends it only if the runner itself
+// finds nothing queued, claimed or running; otherwise this throws a busy error and it keeps going.
+export function close(project, launch, { ifIdle = false } = {}) {
   if (!launch) return;
   if (live(project, launch).state === "uncertain") throw new Error("cannot close an unconfirmed launch");
   const location = runPath(project, launch.id);
-  writeJson(join(location, "shutdown.json"), { at: now() }, true);
-  for (let attempt = 0; attempt < 100 && !released(location); attempt++) pause(50);
-  if (!released(location)) throw new Error("Agent stop could not be confirmed; retry after it exits");
+  const refused = requestShutdown(location, ifIdle);
+  const answered = () => refused() || released(location);
+  const wait = () => { for (let attempt = 0; attempt < 100 && !answered(); attempt++) pause(50); };
+  wait();
+  // A withdrawal that loses to the runner taking the request waits for that runner's answer.
+  if (ifIdle && !answered() && !withdrawShutdown(location)) wait();
+  if (refused()) throw busyError(launch.id, refused());
+  if (released(location)) return;
+  throw new Error("Agent stop could not be confirmed; retry after it exits");
 }

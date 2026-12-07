@@ -4,7 +4,9 @@ import { join, resolve } from "node:path";
 import { agentNames, executable } from "./config.mjs";
 import { REPO, TP_LAUNCHER, now, readJson, sha256, sh, writeJson } from "./lib.mjs";
 import { released, withLifecycleLock } from "./lifecycle-lock.mjs";
-import { interruptTurn, promptFiles, queuePrompt } from "./prompt-queue.mjs";
+import {
+  busyError, delivering, interruptTurn, promptFiles, queuePrompt, requestShutdown, shutdownAccepted, stoppingError, withdrawShutdown,
+} from "./prompt-queue.mjs";
 import { cancelTurn } from "./interactions.mjs";
 import { assertCurrent, runPath } from "./runs.mjs";
 import * as frontends from "./frontends.mjs";
@@ -99,16 +101,18 @@ export function live(project, launch, view) {
   if (!view) return { state: "unknown" };
   const pane = matching(view, launch.id);
   const location = panePath(project, launch.id);
+  // Read in the reverse order a prompt advances, as runs.live() does.
+  const queued = promptFiles(join(location, "queue")).length;
+  const claimed = delivering(location);
   const state = readJson(join(location, "runtime.json"), {});
   if (!pane && !state.ended && !launch.confirmed) return { ...state, state: "uncertain" };
   if (!pane || pane.exited != null) {
     const ended = Boolean(state.ended || released(location));
     return { ...state, ended, state: state.state === "error" ? "error" : ended ? "exited" : "gone", block: pane?.pane };
   }
-  const queued = promptFiles(join(location, "queue")).length;
   return {
-    ...state, queued, block: pane.pane,
-    state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && queued ? "working" : state.state ?? "starting",
+    ...state, queued, block: pane.pane, ...(shutdownAccepted(location) && { stopping: true }),
+    state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && (queued || claimed) ? "working" : state.state ?? "starting",
   };
 }
 
@@ -226,6 +230,7 @@ export function detach(project, launch, { withAttachments = false } = {}) {
 export function queue(project, launch, text, key = randomUUID(), view = inspect(project), { steer = false } = {}) {
   const status = live(project, launch, view);
   if (!["starting", "idle", "working", "blocked"].includes(status.state)) throw new Error(`pane is ${status.state}; restart it before prompting`);
+  if (status.stopping) throw stoppingError(launch.id);
   queuePrompt(panePath(project, launch.id), text, key, { steer });
 }
 
@@ -282,20 +287,22 @@ function closeAttachments(project, launch, owner, layout, view, endpoint) {
   return view;
 }
 
-export function close(project, launch, { withAttachments = false } = {}) {
+// `ifIdle` ends an ACP launch only if its runner finds nothing queued, claimed or running (runs.close()).
+export function close(project, launch, { withAttachments = false, ifIdle = false } = {}) {
   if (!launch) return;
   const before = inspect(project);
   const state = live(project, launch, before);
   if (state.state === "uncertain") throw new Error("cannot close an unconfirmed launch");
   const location = panePath(project, launch.id);
   if (state.block && !state.ended && ["starting", "working", "blocked", "idle"].includes(state.state)) {
-    writeJson(join(location, "shutdown.json"), { at: now() }, true);
+    const refused = requestShutdown(location, ifIdle && launch.ui === "acp");
     const delay = new Int32Array(new SharedArrayBuffer(4));
-    for (let attempt = 0; attempt < 50; attempt++) {
-      if (readJson(join(location, "runtime.json"))?.ended) break;
-      if (launch.ui === "acp" && released(location)) break;
-      Atomics.wait(delay, 0, 0, 50);
-    }
+    const answered = () => refused() || readJson(join(location, "runtime.json"))?.ended || (launch.ui === "acp" && released(location));
+    const wait = () => { for (let attempt = 0; attempt < 50 && !answered(); attempt++) Atomics.wait(delay, 0, 0, 50); };
+    wait();
+    // A withdrawal that loses to the runner taking the request waits for that runner's answer.
+    if (ifIdle && launch.ui === "acp" && !answered() && !withdrawShutdown(location)) wait();
+    if (refused()) throw busyError(launch.id, refused());
   }
   const view = inspect(project);
   const final = live(project, launch, view);

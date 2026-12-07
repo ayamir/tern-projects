@@ -1,15 +1,17 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync, realpathSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, openSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.mjs";
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.mjs";
-import { now, readJson, sh, writeJson } from "../orchestrator/lib.mjs";
+import { now, readJson, readText, sh, writeJson } from "../orchestrator/lib.mjs";
 import { withWorkerSandbox } from "../orchestrator/safehouse.mjs";
-import { headlessClient } from "../orchestrator/acp-client.mjs";
-import { acceptDelivery, beginDelivery, completeDelivery, deliveryRpc, endDelivery, nextPrompt } from "../orchestrator/prompt-queue.mjs";
+import { headlessClient, unknownSession } from "../orchestrator/acp-client.mjs";
+import {
+  acceptDelivery, acceptShutdown, beginDelivery, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles,
+} from "../orchestrator/prompt-queue.mjs";
 import { verifyLaunch } from "../orchestrator/working-copy.mjs";
 import * as interactions from "../orchestrator/interactions.mjs";
 
@@ -21,6 +23,8 @@ const location = dirname(process.argv[2]);
 const client = config.executor === "run"
   ? headlessClient({ cwd: config.cwd, resume: config.resume, transcript: join(location, "events.jsonl") }) : undefined;
 const runtime = join(location, "runtime.json");
+// A resumed launch keeps the original session's configuration until its session opens.
+const original = config.resume ? config.original : undefined;
 const shutdown = join(location, "shutdown.json");
 const interrupt = join(location, "interrupt.json");
 const sessionMethods = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
@@ -104,7 +108,9 @@ async function relay(launch, claudeEnv) {
   let cancelledTurn;
   const exited = Promise.withResolvers();
   let session = config.resume, ready = false, ending = false, ended = false, error = "";
-  let startupMode, resumeFailed;
+  // The session's model, mode and thinking setting as the client reported them. Until a resumed
+  // session opens, the original session's are kept, as `session` keeps its ID.
+  let startupMode, resumeFailed, sessionConfig = original, pipeFailed = false;
   let initializeId, steering = false, delivery, deliveryError = "", killTimer, interval, crashed = false;
   // Deliveries accepted into each turn, recorded as completed when that turn ends.
   const turnDeliveries = new Map();
@@ -114,7 +120,7 @@ async function relay(launch, claudeEnv) {
     const state = ended ? (error ? "error" : "exited") : dialogs.size ? "blocked"
       : prompts.size || delivery ? "working" : ready ? "idle" : "starting";
     writeState({
-      state, session, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode,
+      state, session, session_config: sessionConfig, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode,
       ended, error: error || deliveryError, resume_failed: resumeFailed,
     });
   }
@@ -243,6 +249,16 @@ async function relay(launch, claudeEnv) {
       const options = message.result.configOptions ?? [];
       const refused = expected.find(({ configId, value }) => options.find(({ id }) => id === configId)?.currentValue !== value);
       if (refused) return refuseSetup(message.id, `ACP did not apply ${refused.configId} ${JSON.stringify(refused.value)}`);
+      const actual = readConfig(options);
+      // A resumed session keeps the original session's configuration, except what this launch sets.
+      const requested = new Set(expected.map(({ configId }) => (configId === thinkingOption ? "thinking" : configId)));
+      const changed = !ready && config.resume && Object.entries(config.original ?? {})
+        .find(([key, value]) => value !== undefined && !requested.has(key) && actual[key] !== value);
+      if (changed) {
+        const [key, value] = changed;
+        return refuseSetup(message.id, `ACP resumed session ${opened} with ${key} ${JSON.stringify(actual[key] ?? null)}, not the original ${JSON.stringify(value)}`);
+      }
+      sessionConfig = actual;
       session = opened;
       startupMode = fullAccess ? antigravityFullAccess : options.find(({ id }) => id === "mode")?.currentValue;
       ready = true;
@@ -250,12 +266,29 @@ async function relay(launch, claudeEnv) {
     } else if (message.error) {
       error = message.error.message ?? "Could not open ACP session";
       if (!ready && config.resume && config.recheckCommit) {
-        resumeFailed = true;
+        // Only a session the client no longer knows lets the recheck fall back to a new one.
+        resumeFailed = unknownSession(message.error);
         stop(error);
       }
     }
     status();
     return message;
+  }
+
+  function readConfig(options) {
+    const current = (id) => options.find((option) => option.id === id)?.currentValue;
+    return { model: current("model"), mode: current("mode"), thinking: current(thinkingOption) };
+  }
+
+  // Keeps the recorded configuration current when a frontend changes it during the session.
+  function trackConfig(message) {
+    if (!ready || setups.has(message.id)) return;
+    const update = message.params?.sessionId === session ? message.params.update : undefined;
+    const options = message.result?.configOptions ?? update?.configOptions;
+    if (Array.isArray(options)) sessionConfig = readConfig(options);
+    else if (update?.sessionUpdate === "current_mode_update") sessionConfig = { ...sessionConfig, mode: update.currentModeId };
+    else return;
+    status();
   }
 
   function setOption(sessionId, option) {
@@ -341,7 +374,9 @@ async function relay(launch, claudeEnv) {
       if (!antigravity) {
         const options = (message.params.configOptions ?? []).filter(({ configId }) => !expected.some((entry) => entry.configId === configId));
         options.push(...expected);
-        if (claude && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")) {
+        // Claude's default mode, unless a resumed session has its own to keep.
+        if (claude && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")
+          && (fresh || config.original?.mode === undefined)) {
           options.push({ configId: "mode", value: "default" });
         }
         if (options.length) message.params.configOptions = options;
@@ -386,6 +421,7 @@ async function relay(launch, claudeEnv) {
       return false;
     }
     if (message.method) {
+      trackConfig(message);
       // A new request reusing an ID: only replies to the earlier, resolved request are dropped.
       if (message.id !== undefined) settled.delete(message.id);
       if (interactions.methods.has(message.method) && message.id !== undefined) {
@@ -411,6 +447,7 @@ async function relay(launch, claudeEnv) {
       else optionRequest.reject(new Error(message.error?.message ?? "Could not set ACP configuration"));
       return false;
     }
+    trackConfig(message);
     let rewritten = false;
     if (initializeId !== undefined && message.id === initializeId) {
       initializeId = undefined;
@@ -442,7 +479,9 @@ async function relay(launch, claudeEnv) {
     const setup = setups.get(message.id);
     if (setup) {
       const opened = message.result?.sessionId ?? (message.result && setup.resumed);
-      if (opened && !ready && config.resume && opened !== config.resume) throw new Error("ACP resumed a different session");
+      if (opened && !ready && config.resume && opened !== config.resume) {
+        throw new Error(`ACP resumed a different session (${opened}, not the original ${config.resume})`);
+      }
       if (antigravity && opened && setup.expected.length) {
         void configureSession(message, opened, setup);
         return false;
@@ -482,8 +521,46 @@ async function relay(launch, claudeEnv) {
     client[delivery.attempt](session, delivery.text, deliveryRpc(delivery.file, delivery.attempt));
   }
 
+  // What keeps an idle-only shutdown from being accepted, or "" when idle.
+  function busy() {
+    if (!ready || setups.size) return "its session is opening";
+    if (dialogs.size) return "a request waits for an answer";
+    if (prompts.size) return "a turn is running";
+    if (delivery || delivering(location)) return "a prompt is claimed";
+    return promptFiles(join(location, "queue")).length ? "a prompt is queued" : "";
+  }
+
+  // TP_RUNNER_SHUTDOWN_HOLD suspends the runner, while that file exists, at an idle-only request:
+  // between finding itself idle and taking it (the file is empty), or after taking it and checking
+  // again (the file says "accepted"), so tests can interleave a caller at that point.
+  function holdShutdown(point) {
+    const hold = process.env.TP_RUNNER_SHUTDOWN_HOLD;
+    if (!hold || !existsSync(hold) || readText(hold).trim() !== point) return;
+    writeFileSync(`${hold}.held`, "");
+    while (existsSync(hold)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+
   function poll() {
-    if (readJson(shutdown)) { stop(); return; }
+    // Checked before anything is claimed below, so an accepted idle-only request ends an idle runner.
+    const request = readJson(shutdown);
+    if (request) {
+      let reason = request.ifIdle ? busy() : "";
+      // An idle-only request is taken only if its caller has not withdrawn it meanwhile (then the
+      // runner goes on), and is still refused if a prompt arrived before it was taken.
+      if (request.ifIdle && !reason) {
+        holdShutdown("");
+        reason = acceptShutdown(location) ? busy() : undefined;
+        if (reason === "") holdShutdown("accepted");
+      }
+      if (reason === "") { stop(); return; }
+      if (reason) {
+        const { id } = readJson(join(location, "shutdown-accepted.json")) ?? request;
+        // Prompts may be queued again once the accepted request is gone, before its caller hears why.
+        rmSync(join(location, "shutdown-accepted.json"), { force: true });
+        rmSync(shutdown, { force: true });
+        writeJson(join(location, "shutdown-refused.json"), { id, reason, at: now() }, true);
+      }
+    }
     // An accepted interrupt goes first, so no answer decided meanwhile reaches its turn.
     takeInterrupt();
     // Answers another connection recorded for a pending request.
@@ -517,11 +594,17 @@ async function relay(launch, claudeEnv) {
   const agentInput = connect(child.stdout, toClient, fromAgent);
   child.stderr.pipe(process.stderr, { end: false });
   clientInput.on("close", () => stop());
-  child.stdin.on("error", (failure) => stop(failure.message));
+  child.stdin.on("error", (failure) => {
+    pipeFailed = !ending && failure.code === "EPIPE";
+    stop(failure.message);
+  });
   process.stdout.on("error", () => stop());
   child.on("error", (failure) => stop(failure.message));
   child.once("close", (code, signal) => {
-    stop(code === 0 ? "" : `ACP adapter exited (${signal ?? code})`);
+    const exit = code === 0 ? "" : `ACP adapter exited (${signal ?? code})`;
+    // An adapter that exited on its own: its exit status explains the failed write to it.
+    if (exit && pipeFailed) error = exit;
+    stop(exit);
     clearTimeout(killTimer);
     ended = true;
     // The relay never forwarded a pending prompt; a steer it forwarded may have been applied.
@@ -557,11 +640,13 @@ try {
     try {
       verifyLaunch(config);
       if (!client && !/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
-      if (readJson(shutdown)) writeState({ state: "exited", session: config.resume, ended: true });
+      // An idle-only request is answered once the session is open (poll()).
+      const pendingShutdown = readJson(shutdown);
+      if (pendingShutdown && !pendingShutdown.ifIdle) writeState({ state: "exited", session: config.resume, session_config: original, ended: true });
       else await startAgent();
     } catch (failure) {
       if (!readJson(runtime)?.ended) {
-        writeState({ state: "error", session: config.resume, ended: true, error: failure.message });
+        writeState({ state: "error", session: config.resume, session_config: original, ended: true, error: failure.message });
       }
       throw failure;
     }

@@ -5,7 +5,8 @@
 //                          handing it to ACP; "uncertain" or "failed" once that runner is gone
 //   sent/    "accepted"    the client accepted it; `completed` is added when its turn ends.
 // A claim whose runner exited is settled from the launch transcript and is never sent again.
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { readEvents } from "./acp-client.mjs";
 import { now, readJson, sha256, writeJson } from "./lib.mjs";
@@ -17,6 +18,10 @@ export const bootstrapFile = `${sha256("launch")}.json`;
 export const deliveryRpc = (file, kind) => `tp-${kind}-${file.slice(0, 16)}`;
 const fileOf = (key) => `${sha256(key)}.json`;
 export const stateOf = (folder, record) => folder === "queue" ? "queued" : folder === "sent" ? "accepted" : record.state ?? "delivering";
+// Whether a live runner holds a claim it has not settled. It claims a prompt (queue/ → claimed/)
+// before it records itself working, so an idle state with such a claim is still work in flight.
+export const delivering = (location) => promptFiles(join(location, "claimed"))
+  .some((file) => stateOf("claimed", readJson(join(location, "claimed", file), {})) === "delivering");
 
 // Carries undelivered and delivered prompts (except the launch prompt) into a new launch.
 export function carryPrompts(from, to) {
@@ -161,6 +166,34 @@ export function nextPrompt(location, { steerOnly = false } = {}) {
     .sort((first, second) => Number(second.file === bootstrapFile) - Number(first.file === bootstrapFile)
       || first.at - second.at || first.file.localeCompare(second.file))[0];
 }
+
+// Asks the launch's runner to end. With `ifIdle` it ends only while nothing is queued, claimed or
+// running: otherwise it withdraws the request and records why, and it never claims a prompt
+// between checking and accepting. Returns a check giving that reason once the runner refused.
+export function requestShutdown(location, ifIdle = false) {
+  const id = randomUUID();
+  writeJson(join(location, "shutdown.json"), { at: now(), ...(ifIdle && { ifIdle, id }) }, true);
+  return () => {
+    const refused = readJson(join(location, "shutdown-refused.json"));
+    return refused?.id === id ? refused.reason : undefined;
+  };
+}
+
+// An idle-only request nobody answered in time: withdrawn, so it cannot end a later turn.
+// The caller withdrawing an idle-only request (unlink) and the runner taking it (rename) act
+// atomically on the one file, so exactly one of them wins; each reports whether it did.
+const settleRequest = (act) => {
+  try { act(); return true; }
+  catch (error) { if (error.code === "ENOENT") return false; throw error; }
+};
+export const withdrawShutdown = (location) => settleRequest(() => unlinkSync(join(location, "shutdown.json")));
+export const acceptShutdown = (location) => settleRequest(() => renameSync(join(location, "shutdown.json"), join(location, "shutdown-accepted.json")));
+// The runner took a close and is ending (it removes the file again if it refuses): nothing new
+// may be queued for it, or the prompt would be left behind.
+export const shutdownAccepted = (location) => existsSync(join(location, "shutdown-accepted.json"));
+export const stoppingError = (id) => new Error(`launch ${id} is stopping after it accepted a close; wait for it to exit, then retry or run tp recover`);
+
+export const busyError = (id, reason) => Object.assign(new Error(`launch ${id} is busy: ${reason}; it keeps running`), { busy: true });
 
 export function interruptTurn(location, turn) {
   writeJson(join(location, "interrupt.json"), { turn, at: now() });

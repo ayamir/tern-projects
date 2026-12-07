@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import * as frontends from "./frontends.mjs";
 import * as interactions from "./interactions.mjs";
-import { queuePrompt } from "./prompt-queue.mjs";
+import { queuePrompt, stoppingError } from "./prompt-queue.mjs";
 import * as runs from "./runs.mjs";
 import * as tern from "./tern.mjs";
 
@@ -57,6 +57,7 @@ export function queue(project, launch, text, key = randomUUID(), view, options) 
   if (!runs.owns(launch)) return tern.queue(project, launch, text, key, view, options);
   const status = runs.live(project, launch);
   if (!["starting", "idle", "working", "blocked"].includes(status.state)) throw new Error(`launch is ${status.state}; restart it before prompting`);
+  if (status.stopping) throw stoppingError(launch.id);
   queuePrompt(runs.runPath(project, launch.id), text, key, options);
 }
 
@@ -64,10 +65,10 @@ export const interrupt = (project, launch, turn) => runs.owns(launch) ? runs.int
 
 // Ends the launch, then closes the Tern view that showed it while Tern is enabled. With
 // attachments the view's tab splits and PiPs close too, and a view that stays open is an error;
-// otherwise closing the view is best effort.
+// otherwise closing the view is best effort. With ifIdle a busy launch keeps running and throws.
 export function close(project, launch, options = {}) {
   if (!runs.owns(launch)) return tern.close(project, launch, options);
-  runs.close(project, launch);
+  runs.close(project, launch, options);
   if (!tern.viewRecords(project, launch).length || !frontends.active(project.root, "tern")) return;
   try { tern.detach(project, launch, options); }
   catch (error) { if (options.withAttachments) throw error; }
