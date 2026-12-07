@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile } from "../orchestrator/config.mjs";
 import { REPO, readText, sh } from "../orchestrator/lib.mjs";
-import { Project, create, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.mjs";
+import { Project, create, legacyWriters, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.mjs";
 import * as coordinator from "../orchestrator/coordinator.mjs";
 import * as threads from "../orchestrator/threads.mjs";
 import * as tern from "../orchestrator/tern.mjs";
@@ -100,7 +100,17 @@ Each Worker and coordinator runs in its own local process that keeps running
 after the command exits. With the tern frontend, open, thread start and thread
 attach also show the launch in a native Tern chat; closing it or quitting Tern
 only detaches that view. open and thread start --frontend default to the
-root's defaults.frontend (cli for new roots).`;
+root's defaults.frontend (cli for new roots); without Tern, use --frontend cli.
+
+Legacy launches that older TP versions started in a Tern pane stay there while
+working or waiting for an answer. Once one is idle, thread restart (or open for
+the coordinator) hands it over to an independent run: TP waits until its runner
+has exited, then resumes the same session and configuration; it starts nothing
+when the exit cannot be confirmed. migrate preview lists them under handoff.
+Run legacy-writers on before an older TP writes the same root and off once
+every older TP is upgraded or stopped. Roll back with migrate rollback only
+while no new launch exists; otherwise stay on this version and reconcile with
+thread delivery, interaction show|answer and recover. tp doctor reports both.`;
 
 const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }) =>
   `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
@@ -243,10 +253,10 @@ function threadCommand(project, action, id, args) {
       console.log(`${id} interrupt requested`);
       break;
     case "restart": {
-      const restarted = threads.restart(project, id, args.fresh, args);
       // The new launch is shown in the requested frontend, else where the root prefers; an
-      // unavailable preference needs no view.
+      // unavailable preference needs no view. An unavailable --frontend fails before any launch.
       const selected = frontends.select(project.root, args.frontend, projectProbes(project));
+      const restarted = threads.restart(project, id, args.fresh, args);
       showThread({ ...restarted, ...attachView(selected, project, restarted.launch, threadRetry(project, id)) }, args.json);
       break;
     }
@@ -478,6 +488,13 @@ async function main() {
         agentAdapter(agent, program, mode);
         return program;
       });
+    }
+    // Migration state: the legacy writers protocol and, for a project, legacy launches awaiting handoff.
+    console.log("\n## Data root");
+    console.log(`legacy writers · ${legacyWriters(root) ? "on; worktree removal waits until tp legacy-writers off" : "off"}`);
+    for (const { target, launchId, state, approval } of project ? migrate.preview(root, [project.slug]).projects[0]?.handoff ?? [] : []) {
+      const how = target === "coordinator" ? `tp open ${project.slug}` : `tp thread restart ${project.slug} ${target}`;
+      console.log(`legacy launch · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · hand over with ${how} once idle`);
     }
     console.log("\n## Frontends");
     const observed = frontends.active(root, "tern")?.id;

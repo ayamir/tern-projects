@@ -346,3 +346,25 @@ test("M2: with both sent/ and claimed/ on disk the delivery is accepted, in sche
   check();
   assert.deepEqual(files(), [before[0], false], "reconciliation keeps sent/ and drops the stale claim");
 });
+
+// #15 (review of #12 r2 S2): every lost result of a routine stays listed until its own Inbox item is handled.
+test("#15 S2: routine list shows each unhandled uncertain claim of a routine; handling one removes only that one", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, temp } = run;
+  tp(["new", "theta"]);
+  const { add, due, notDue, items } = routineTools(run, "theta");
+  add("sync", `printf x >> ${quote(join(temp, "sync.txt"))}`);
+  for (let crash = 0; crash < 2; crash++) {
+    due("sync");
+    assert.equal(fail(["ticker", "tick", "theta"], { env: { TP_FAULT_POINT: "routine-before-record" } }).status, 86);
+  }
+  notDue("sync");
+  tp(["ticker", "tick", "theta"]);
+  const reported = items("sync", "uncertain").map(({ id }) => id).sort();
+  assert.equal(reported.length, 2);
+  const pending = () => json(["routine", "list", "theta"]).pending.filter(({ state }) => state === "uncertain");
+  assert.deepEqual(pending().map(({ name, item }) => [name, item]).sort(), reported.map((id) => ["sync", id]));
+  assert.ok(pending().every(({ claimed_at }) => claimed_at));
+  tp(["inbox", "done", "theta", reported[0]]);
+  assert.deepEqual(pending().map(({ item }) => item), [reported[1]]);
+});

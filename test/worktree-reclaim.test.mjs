@@ -427,3 +427,25 @@ test("#4 S-1: an intent that never started is reclaimed after resolve and is nev
   assert.equal(readFileSync(gamma.path("threads", "t-0001.json"), "utf8"), record);
   assert.deepEqual(readdirSync(gamma.path(".state", "runs")), [launch.id]);
 });
+
+// #15 (review of #13 r2 S1/O1).
+test("#15 S1: a nested project write after tp legacy-writers on keeps the project lock it holds instead of failing on lock order", (context) => {
+  const { root, tp } = fixture(context);
+  tp(["new", "alpha"]);
+  const alpha = Project.open(root, "alpha");
+  const settings = alpha.lock(() => {
+    // The marker lands while this writer is inside its project lock (the drain window).
+    writeFileSync(join(root, ".legacy-writers"), "");
+    return set(alpha, "goal", "nested");
+  });
+  assert.equal(settings.goal, "nested");
+  assert.equal(JSON.parse(tp(["board", "alpha", "--json"])).settings.goal, "nested");
+});
+
+test("#15 O1: tp legacy-writers on creates a data root that does not exist yet", (context) => {
+  const { temp, env } = fixture(context);
+  const root = join(temp, "fresh", "projects");
+  const result = spawnSync(process.execPath, [command, "--root", root, "legacy-writers", "on"], { env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(existsSync(join(root, ".legacy-writers")));
+});

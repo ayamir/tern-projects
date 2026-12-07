@@ -276,6 +276,25 @@ test("project registration and read-only snapshot modules do not depend on Tern 
   for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos/i, file);
 });
 
+// #15: after the legacy launches are handed over, the independent run, delivery, interaction,
+// ticker routine/Inbox and worktree reclamation modules need neither Tern nor a project name.
+// Routing to the legacy Tern bridge stays in launches.mjs until every legacy launch has handed over.
+test("#15 run, delivery, routine and reclamation modules do not depend on Tern or project names", () => {
+  const seen = new Set();
+  const visit = (file) => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    const text = readFileSync(file, "utf8");
+    for (const [, spec] of [...text.matchAll(/^(?:import|export)[^"'\n]*from\s+["'](\.[^"']+)["']/gm), ...text.matchAll(/require\(["'](\.[^"']+)["']\)/g)]) {
+      visit(join(dirname(file), spec));
+    }
+  };
+  const modules = ["runs.mjs", "prompt-queue.mjs", "interactions.mjs", "inbox.mjs", "routines.mjs", "working-copy.mjs", "git-disposal.cjs", "lifecycle-lock.mjs", "frontends.mjs"];
+  for (const name of modules) visit(join(base, "orchestrator", name));
+  assert.deepEqual([...seen].filter((file) => /tern\.mjs$/.test(file)), []);
+  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos|ide-dsh|global_script|dock\.composer/i, file);
+});
+
 // A stand-in Tern that logs every call and answers inspect only on the expected socket.
 function ternStub(temp, socket) {
   const log = join(temp, "tern-calls.log"), program = join(temp, "tern-stub");

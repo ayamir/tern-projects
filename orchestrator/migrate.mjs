@@ -47,7 +47,7 @@ function launchHistory(location) {
     }
   }
   let runtime = {};
-  try { runtime = readJson(join(location, "runtime.json"), {}); } catch { unknown.push("runtime.json"); }
+  try { runtime = readJson(join(location, "runtime.json")) ?? {}; } catch { unknown.push("runtime.json"); }
   return { ended: runtime.ended === true, state: runtime.state ?? "unknown", session: runtime.session, receipts, bootstrap, unknown };
 }
 
@@ -97,6 +97,12 @@ function endpoints(project, state) {
   return { legacy, own, frontend, differs: values("socket").size > 1 || values("tern_config").size > 1, write: changed ? merged : null };
 }
 
+// Where the thread's Library is: its archive by category, else an open thread's own directory.
+function library(project, thread) {
+  const archived = ["Work", "Review", "Research"].map((category) => project.path("library", category, thread.id)).find((path) => existsSync(path));
+  return archived ?? (records.isOpen(thread) && thread.thread_dir ? join(thread.thread_dir, "library") : null);
+}
+
 function inspectProject(project) {
   const state = project.state();
   const threads = records.list(project);
@@ -104,7 +110,7 @@ function inspectProject(project) {
   const launches = [["tern", "panes"], ["run", "runs"]].flatMap(([executor, folder]) => dirs(project.path(".state", folder))
     .map((id) => ({ id, executor, owner: owners.get(id) ?? null, ...launchHistory(project.path(".state", folder, id)) })));
   // Legacy panes still running a turn or waiting stay on the original bridge until the active handoff.
-  const handoff = [["coordinator", project.coordinator()?.launch], ...threads.filter(records.isOpen).map((thread) => [thread.id, thread.launch])]
+  const handoff = [["coordinator", project.coordinator()?.launch], ...threads.filter((thread) => records.isOpen(thread) && !records.isDeferred(thread)).map((thread) => [thread.id, thread.launch])]
     .filter(([, launch]) => launch?.id && launch.ui !== "run")
     .map(([target, launch]) => ({ target, launchId: launch.id, ...launchHistory(project.path(".state", "panes", launch.id)) }))
     .filter(({ ended }) => !ended).map(({ target, launchId, state: current }) => ({ target, launchId, state: current, approval: current === "blocked" }));
@@ -112,7 +118,7 @@ function inspectProject(project) {
     slug: project.slug, endpoints: endpoints(project, state), launches, handoff,
     threads: threads.map((thread) => ({
       id: thread.id, title: thread.title, status: thread.status, repo: thread.repo, worktree: thread.cwd, branch: thread.branch, pr: thread.pr,
-      report: records.homeReportPath(project, thread.id), threadDir: thread.thread_dir, library: project.path("library", thread.id), launch: thread.launch?.id ?? null,
+      report: records.homeReportPath(project, thread.id), threadDir: thread.thread_dir, library: library(project, thread), launch: thread.launch?.id ?? null,
     })),
   };
 }
@@ -168,8 +174,9 @@ export function preview(root, slugs = []) {
   };
 }
 
+// The result is what the migration wrote (expected), not what a newer writer may have added since.
 function finish(project, record) {
-  writeJson(ledger(project, "record.json"), { ...record, steps: [...new Set([...record.steps, "registration"])], result: hashes(project), completed: now() }, true);
+  writeJson(ledger(project, "record.json"), { ...record, steps: [...new Set([...record.steps, "registration"])], result: record.expected ?? hashes(project), completed: now() }, true);
 }
 
 function verifySnapshot(project, record) {
@@ -211,22 +218,32 @@ function migrateProject(project) {
   if (write) writeJson(project.path(...FILES["tern.json"]), write, true);
   step("endpoint");
   const rest = Object.fromEntries(Object.entries(state).filter(([key]) => !LEGACY_FIELDS.includes(key)));
-  writeJson(project.path(...FILES["project.json"]), { owner: PROJECT_OWNER, schemaVersion: SCHEMA_VERSION, ...rest, migrated: now() }, true);
+  const registration = `${JSON.stringify({ owner: PROJECT_OWNER, schemaVersion: SCHEMA_VERSION, ...rest, migrated: now() }, null, 2)}\n`;
+  // Recorded before the registration exists, so a write after a crash here is never mistaken for the migration's.
+  record = { ...record, expected: { ...hashes(project), "project.json": sha256(registration) } };
+  step("expected");
+  writeAtomic(project.path(...FILES["project.json"]), registration, true);
   fault("migrate-after-registration");
   finish(project, record);
   return { outcome: "migrated" };
 }
 
-// Migrates the named projects, or every registered one, under the root lock.
-export function apply(root, slugs = []) {
+function assertNoLegacyWriters(root) {
   if (legacyWriters(root)) {
     throw new Error(`older TP versions still write this root (${LEGACY_WRITERS}); upgrade them, run tp legacy-writers off, then migrate`);
   }
+}
+
+// Migrates the named projects, or every registered one, under the root lock.
+export function apply(root, slugs = []) {
+  assertNoLegacyWriters(root);
   const running = ticker.status(root);
   if (running && running.schemaVersion !== SCHEMA_VERSION) {
     throw new Error(`the running ticker (pid ${running.pid}) writes an older project format; run tp ticker stop, then start the ticker with this TP before migrating`);
   }
   return withLifecycleLock({ root }, () => {
+    // tp legacy-writers on may have landed while this waited for the root lock.
+    assertNoLegacyWriters(root);
     const { projects, frontend } = preview(root, slugs);
     const missing = slugs.find((slug) => !projects.some((project) => project.slug === slug));
     if (missing) throw new Error(`${missing} is not a registered TP project`);
@@ -250,9 +267,11 @@ export function rollback(project) {
     const record = readJson(ledger(project, "record.json"));
     if (!record) throw new Error(`${project.slug} has no migration record to restore`);
     verifySnapshot(project, record);
-    if (record.completed) {
+    // Each file holds what the migration wrote or, after an interrupted rollback, its snapshot.
+    const wrote = record.result ?? record.expected;
+    if (wrote) {
       const current = hashes(project);
-      const changed = Object.keys(FILES).find((name) => current[name] !== record.result[name]);
+      const changed = Object.keys(FILES).find((name) => current[name] !== wrote[name] && current[name] !== record.snapshot[name]);
       if (changed) throw new Error(`${project.slug}: ${changed} changed after the migration, so it holds schemaVersion ${SCHEMA_VERSION} data; nothing was restored`);
     }
     const started = runIds(project).filter((id) => !record.runs.includes(id));
@@ -262,6 +281,7 @@ export function rollback(project) {
       const target = project.path(...FILES[name]);
       if (record.snapshot[name]) writeAtomic(target, readFileSync(ledger(project, "snapshot", name)), true);
       else rmSync(target, { force: true });
+      if (name === "project.json") fault("rollback-after-registration");
     }
     const restored = hashes(project);
     const wrong = Object.keys(FILES).find((name) => restored[name] !== record.snapshot[name]);

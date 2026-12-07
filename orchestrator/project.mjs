@@ -54,6 +54,7 @@ export const legacyWriters = (root) => Boolean(lstatSync(join(root, LEGACY_WRITE
 // its project lock and has finished when this returns; every later writer takes the root lock.
 // Off removes the marker; run it only after every older TP has been upgraded or stopped.
 export function setLegacyWriters(root, enabled) {
+  mkdirSync(root, { recursive: true });
   const marker = join(root, LEGACY_WRITERS);
   return withLifecycleLock({ root }, () => {
     if (!enabled) return rmSync(marker, { force: true });
@@ -99,8 +100,10 @@ export class Project {
     this.assertWritable();
     const wait = { wait: 15_000 }, state = this.path(".state");
     const records = () => withLifecycleLock({ root: state }, () => { this.assertWritable(); return fn(); }, ".project.lock", wait);
+    // A nested write keeps the lock its caller holds, even if tp legacy-writers on landed meanwhile:
+    // the root lock cannot be taken after a project lock.
+    if (!root && holds(state, ".project.lock")) return records();
     if (root || legacyWriters(this.root)) return withLifecycleLock(this, records, undefined, wait);
-    if (holds(state, ".project.lock")) return records();
     // setLegacyWriters drains project locks after writing its marker. A writer that checked
     // before the marker and locked after the drain sees it here and joins the root protocol.
     const result = withLifecycleLock({ root: state }, () => legacyWriters(this.root) ? JOIN_ROOT : records(), ".project.lock", wait);

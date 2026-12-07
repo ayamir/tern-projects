@@ -313,7 +313,9 @@ export function restartIntent(project, id, fresh, grants = {}) {
       + "then retry --fresh, or add --revoke to end the launch now");
   }
   const mode = thread.agent_settings?.mode;
-  const migrate = status.state === "idle" && (fresh || grantChange || !["acp", "run"].includes(thread.launch?.ui) || status.steering === undefined
+  // An idle legacy launch (a Tern pane, ui "acp") hands over to an independent run: reopenPane ends
+  // it only once its runner confirms it is idle and has exited, then resumes the same session.
+  const migrate = status.state === "idle" && (fresh || grantChange || !runs.owns(thread.launch) || status.steering === undefined
     || (mode !== undefined && status.startup_mode !== mode));
   if (liveStates.includes(status.state) && !migrate) {
     return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant

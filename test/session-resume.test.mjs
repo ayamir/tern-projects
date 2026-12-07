@@ -883,3 +883,35 @@ test("#8 M-3 r6: a recheck whose load fails with an invalid session configuratio
   assert.deepEqual(rechecked.launch.fresh_from, { launch: resumeAttempt, session: original });
   assert.notEqual((await t.state("idle")).live.session, original);
 });
+
+// #15 (review t-0234 r6 M-3): "missing" with an object names a missing argument, not a missing session.
+test("#15 M-3 (unit): \"Session is missing a required token\" is not an unknown session; the session-gone messages still are", async () => {
+  const { unknownSession } = await import("../orchestrator/acp-client.mjs");
+  for (const error of [{ code: -32002, message: "Resource not found" }, { message: "Unknown session" }, { message: "Session has expired" },
+    { message: "Session not found" }, { message: "Session does not exist" }, { message: "Session no longer exists" }, { message: "no such session" },
+    { message: "Session is missing" }, { message: "session was missing." }]) {
+    assert.equal(unknownSession(error), true, error.message);
+  }
+  for (const error of [{ code: -32602, message: "Session is missing a required token" }, { message: "session was missing its credentials" },
+    { message: "Session missing required parameter cwd" }]) {
+    assert.equal(unknownSession(error), false, error.message);
+  }
+});
+
+test("#15 M-3: a recheck whose load fails with \"Session is missing a required token\" fails visibly and keeps the original session", async (context) => {
+  const run = fixture(context);
+  const { tp, json, fail, repo, runDirs } = run;
+  const source = repo("recheck-missing-token-repo");
+  tp(["new", "gamma", "--repo", source]);
+  const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
+  const t = threadTools(run, "gamma", thread.id);
+  const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; })).live.session;
+  tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
+  const failed = fail(["thread", "recheck", "gamma", thread.id, "--ref", thread.base],
+    { env: run.adapter("codex", { TP_FIXTURE_LOAD_ERROR: JSON.stringify({ code: -32602, message: "Session is missing a required token" }) }) });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, new RegExp(`could not resume session ${original}: Session is missing a required token`));
+  // The resume attempt is the only new launch: no fallback session was opened.
+  assert.equal(runDirs("gamma").length, 2);
+  assert.deepEqual([t.show().live.state, t.show().live.resume_failed, t.show().live.session], ["error", false, original]);
+});

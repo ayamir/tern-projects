@@ -41,7 +41,8 @@ function openIntent(project, fresh, requested) {
   const resume = !fresh && profile === previousProfile;
   const observer = launches.observer(project);
   const status = observer.live(record?.launch);
-  const migrate = !["acp", "run"].includes(record?.launch?.ui) && status.state === "idle";
+  // An idle legacy launch hands over to an independent run once its runner confirms it exited.
+  const migrate = !runs.owns(record?.launch) && status.state === "idle";
   if (active.includes(status.state) && !migrate && resume) return { record, status };
   if (status.state === "uncertain") throw new Error(`coordinator launch is unconfirmed${status.reason ? ` (${status.reason})` : ""}; check it before retrying`);
   if (status.state === "unknown") throw new Error(`coordinator launch cannot be observed${observer.error ? ` (${observer.error})` : ""}; check it before retrying`);
