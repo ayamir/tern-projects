@@ -7,7 +7,7 @@ import { repoIds, repoPath } from "./project.mjs";
 // cannot add host commands or raw Safehouse rules. Bump a revision when its launch changes.
 export const GRANT_POLICY = 1;
 const CAPABILITIES = ["lark", "browser", "internalSsh", "testRuntime", "hostTest", "docker", "ideTest", "releasePackaging"];
-const REVISIONS = { browser: 4, testRuntime: 3, ideTest: 5, releasePackaging: 1 };
+const REVISIONS = { browser: 4, testRuntime: 4, ideTest: 5, releasePackaging: 1 };
 const VERSION_FLAGS = { browser: "browserRuntimeVersion", testRuntime: "testRuntimeVersion", ideTest: "ideRuntimeVersion", releasePackaging: "releasePackagingVersion" };
 const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read", "colima-docker", "colima-release"];
 const FIELDS = {

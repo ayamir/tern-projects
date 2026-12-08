@@ -7,9 +7,30 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 // The synthesized HOME keeps host credentials out of reach of tools that look in HOME.
 const invalid = message => new Error(`tp-host-test: ${message}`);
 const DEFAULT_TIMEOUT = 600, MAX_TIMEOUT = 3600, KILL_GRACE = 2000;
-const PATH_VARIABLES = new Set(["CHIPOS_HOME", "CODEX_HOME", "NATIVE_CODEX_BINARY"]);
+const PATH_VARIABLES = new Set(["CHIPOS_HOME", "CODEX_HOME", "NATIVE_CODEX_BINARY",
+  "GATEWAY_RUNTIME_BUNDLE", "GATEWAY_RUNTIME_ARCHIVE", "GOCACHE", "GOMODCACHE", "GOTMPDIR"]);
 const ALLOWED_VARIABLES = new Set([...PATH_VARIABLES, "NODE_OPTIONS", "NODE_ENV", "CI", "DEBUG", "FORCE_COLOR", "NO_COLOR",
+  "CHIPOS_GATEWAY_VERSION", "CGO_ENABLED", "GOOS", "GOARCH", "GOTOOLCHAIN", "GOPROXY",
   "TZ", "LANG", "LC_ALL", ...["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"].flatMap(key => [key, key.toLowerCase()])]);
+
+// Go selectors are scalar names, never filesystem paths. Proxy URLs must not carry credentials.
+const GO_SCALARS = {
+  CHIPOS_GATEWAY_VERSION: /^[A-Za-z0-9][A-Za-z0-9._+-]*$/,
+  CGO_ENABLED: /^[01]$/,
+  GOOS: /^[a-z0-9]+$/,
+  GOARCH: /^[a-z0-9]+$/,
+  GOTOOLCHAIN: /^(?:auto|local|go[0-9][A-Za-z0-9._-]*(?:\+(?:auto|path))?)$/,
+};
+function safeProxy(value) {
+  return value.split(/[,|]/).every(proxy => {
+    if (proxy === "direct" || proxy === "off") return true;
+    try {
+      const url = new URL(proxy);
+      return ["https:", "http:"].includes(url.protocol) && !!url.hostname &&
+        !url.username && !url.password && !url.search && !url.hash;
+    } catch { return false; }
+  });
+}
 
 function within(path, roots) {
   if (!roots.some(root => path === root || path.startsWith(root + sep))) {
@@ -41,6 +62,7 @@ export function validateHostTest({ args, cwd, env = {}, timeout = DEFAULT_TIMEOU
   for (const [key, value] of Object.entries(env)) {
     if (!ALLOWED_VARIABLES.has(key)) throw invalid(`environment variable ${key} is not allowed`);
     if (typeof value !== "string" || value.includes("\0")) throw invalid(`invalid value for ${key}`);
+    if ((GO_SCALARS[key] && !GO_SCALARS[key].test(value)) || (key === "GOPROXY" && !safeProxy(value))) throw invalid(`invalid value for ${key}`);
     if (PATH_VARIABLES.has(key) && (!isAbsolute(value) || !within(canonical(value), roots))) throw invalid(`${key} must be an absolute path`);
   }
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > MAX_TIMEOUT) throw invalid(`timeout must be 1 to ${MAX_TIMEOUT} seconds`);

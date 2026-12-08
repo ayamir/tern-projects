@@ -63,6 +63,43 @@ test("host test requests stay inside the launch's writable directories and envir
   ]) assert.throws(() => validateHostTest(request, roots), /^Error: tp-host-test:/, JSON.stringify(request));
 });
 
+const goPaths = ["GATEWAY_RUNTIME_BUNDLE", "GATEWAY_RUNTIME_ARCHIVE", "GOCACHE", "GOMODCACHE", "GOTMPDIR"];
+const goScalars = { CHIPOS_GATEWAY_VERSION: "v1.2.3-test", CGO_ENABLED: "0", GOOS: "darwin", GOARCH: "arm64", GOTOOLCHAIN: "go1.27.4+auto", GOPROXY: "https://proxy.golang.org,direct" };
+
+test("Gateway and Go environment reaches the host child unchanged", async t => {
+  const { work, runtime, roots } = fixture(t);
+  const env = { ...Object.fromEntries(goPaths.map(key => [key, join(work, key, "new")])), ...goScalars };
+  const services = await startWorkerServices(HOST, { hostTestRoots: roots, hostTestRuntime: runtime });
+  t.after(() => services.close());
+  const { stdout } = await exec(cli, [...Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]),
+    process.execPath, "-e", "console.log(JSON.stringify(process.env))"], { cwd: work, env: { ...process.env, ...services.env } });
+  const seen = JSON.parse(stdout);
+  for (const [key, value] of Object.entries(env)) assert.equal(seen[key], value, key);
+  assert.equal(seen.HOME, runtime.hostHome);
+});
+
+test("Gateway and Go overrides retain path and credential boundaries", t => {
+  const { work, roots } = fixture(t);
+  symlinkSync(homedir(), join(work, "escape"));
+  symlinkSync(join(work, "missing"), join(work, "dangling"));
+  const request = { args: ["true"], cwd: work };
+  for (const key of goPaths) {
+    for (const value of ["/etc", homedir(), "relative", join(work, "escape/cache"), join(work, "dangling/cache"), "x\0y"]) {
+      assert.throws(() => validateHostTest({ ...request, env: { [key]: value } }, roots), /tp-host-test:/, `${key}: ${value}`);
+    }
+  }
+  for (const key of Object.keys(goScalars)) {
+    assert.throws(() => validateHostTest({ ...request, env: { [key]: "/etc/escape" } }, roots), /invalid value/);
+    assert.throws(() => validateHostTest({ ...request, env: { [key]: "x\0y" } }, roots), /invalid value/);
+  }
+  for (const value of ["https://user:secret@proxy.example", "file:///etc", "https://proxy.example?token=secret"]) {
+    assert.throws(() => validateHostTest({ ...request, env: { GOPROXY: value } }, roots), /invalid value/);
+  }
+  for (const key of ["GH_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HOME", "SSH_AUTH_SOCK", "TP_SERVICE_TOKEN"]) {
+    assert.throws(() => validateHostTest({ ...request, env: { [key]: "secret" } }, roots), /is not allowed/);
+  }
+});
+
 test("tp-host-test streams output and status from a private host HOME without host credentials", { skip: !mac }, async t => {
   const { work, runtime, roots } = fixture(t);
   const secrets = { GH_TOKEN: "gh-secret", ANTHROPIC_API_KEY: "a-secret", OPENAI_API_KEY: "o-secret", SSH_AUTH_SOCK: "/tmp/agent.sock" };
@@ -347,10 +384,21 @@ test("a local test runtime launch gets a private CHIPOS_HOME and its host test s
 });
 
 test("the local test runtime grant revision and brief introduce tp-host-test", () => {
-  assert.equal(workerGrants({ local_test_runtime: true }, {}).testRuntimeVersion, 3);
+  assert.equal(workerGrants({ local_test_runtime: true }, {}).testRuntimeVersion, 4);
   const instructions = grantInstructions(resolveWorkerGrant({ local_test_runtime: true }, {})).join("\n");
   assert.match(instructions, /tp-host-test/);
   assert.match(instructions, /sandbox-exec/);
   const ide = grantInstructions(resolveWorkerGrant({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" }, { legacy: true, bind: false })).join("\n");
   assert.doesNotMatch(ide, /tp-host-test/);
+});
+
+test("private host environment finds the installed Go toolchain", { skip: !mac }, async t => {
+  const { work, runtime, roots } = fixture(t);
+  let stdout = "", stderr = "";
+  const result = await hostTest({ args: ["go", "version"], cwd: work }, roots, runtime, {
+    write: (name, data) => { name === "stdout" ? stdout += data : stderr += data; },
+  });
+  assert.deepEqual(result, { code: 0 }, stderr);
+  assert.match(stdout, /go version go\d+\./);
+  t.diagnostic(stdout.trim());
 });
