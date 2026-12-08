@@ -78,7 +78,7 @@ bin/tp thread prompt billing t-0001 --text '加上负数金额的覆盖。'
 bin/tp thread resolve billing t-0001
 ```
 
-也可用 `mise exec -- npm run tp -- help` 查看命令。CLI、ticker 和 Tern ACP 共用 `bin/tp`，从仓库的 mise 配置选择 Node，并在调用者的原工作目录执行。已有 TP 项目可继续使用原数据和 Tern 会话，旧指令中的 `bin/pp.mjs` 路径仍能运行。源码为 TypeScript，由 Node 原生类型擦除直接执行，无构建步骤；迁移前写入 Tern 设置的 `bin/acp-agent.mjs`、`bin/acp-attach.mjs` 入口保留为转发到同名 `.ts` 的兼容入口。
+也可用 `mise exec -- npm run tp -- help` 查看命令。CLI、ticker 和 Tern ACP 共用 `bin/tp`，从仓库的 mise 配置选择 Node，并在调用者的原工作目录执行。已有 TP 项目可继续使用原数据和 Tern 会话。源码为 TypeScript，由 Node 原生类型擦除直接执行，无构建步骤；迁移前写入 Tern 设置的 `bin/acp-agent.mjs`、`bin/acp-attach.mjs` 入口保留为转发到同名 `.ts` 的兼容入口。
 
 ## Tern 项目看板
 
