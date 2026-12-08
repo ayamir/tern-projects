@@ -165,6 +165,7 @@ test("#9-2 browser, SSH, Lark, Docker and the private test runtime follow each p
   declare(open, `browser = true\nlark = true\ninternal_server_ssh = true\nlocal_test_runtime = true\n\n${colima("builder", "open-builder")}`);
   const closed = create(data, "closed");
 
+  assert.equal(permissions.launchGrants(resolve(open, {})).testRuntimeVersion, 4);
   assert.deepEqual(capabilities(resolve(open, {})), ["browser", "hostTest", "internalSsh", "lark", "testRuntime"]);
   assert.deepEqual(capabilities(resolve(closed, {})), []);
   assert.deepEqual(capabilities(resolve(closed, { lark: true, browser: true })), ["browser", "lark"]);
