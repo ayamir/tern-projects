@@ -88,7 +88,7 @@ local function request(build_args, done)
 		local config = snapshot.config()
 		local args = { "--root", config.root, table.unpack(build_args(config)) }
 		local argv = if config.tp then { config.tp, table.unpack(args) }
-			else { node_executable(config.node), tern.plugin.dir .. "/../bin/tp.mjs", table.unpack(args) }
+			else { node_executable(config.node), tern.plugin.dir .. "/../bin/tp.ts", table.unpack(args) }
 		tern.process.run(argv, { timeout_ms = 30000, env = { TP_TERN = config.tern } }, function(result, cx)
 			if result.status == 0 then
 				local decoded, data = pcall(tern.json.decode, result.stdout)

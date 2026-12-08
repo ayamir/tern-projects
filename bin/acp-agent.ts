@@ -1,0 +1,727 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { closeSync, existsSync, openSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { randomUUID } from "node:crypto";
+import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.ts";
+import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
+import { now, readJson, readText, sh, writeJson } from "../orchestrator/lib.ts";
+import { withWorkerSandbox, type SandboxLaunch } from "../orchestrator/safehouse.ts";
+import { headlessClient, unknownSession, type AcpMessage, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
+import {
+  acceptDelivery, acceptShutdown, beginDelivery, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles, type PromptRecord,
+} from "../orchestrator/prompt-queue.ts";
+import { verifyLaunch, type LaunchPlacement } from "../orchestrator/working-copy.ts";
+import * as interactions from "../orchestrator/interactions.ts";
+import type { Decision, InteractionParams } from "../orchestrator/interactions.ts";
+import type { LaunchConfig, RuntimeRecord, SessionConfig } from "../orchestrator/types.ts";
+
+type Rpc = AcpMessage["id"];
+type Env = Record<string, string | undefined>;
+// What `done(error)` gets once a frame was written.
+type Written = (error?: Error | null) => void;
+// A session configuration option this launch sets: model, thinking setting or mode.
+interface ConfigOption { configId: string; value: unknown }
+interface SelectOption { id: string; currentValue?: unknown; [key: string]: unknown }
+interface ClaudeSettings { env?: Env; [key: string]: unknown }
+interface ClaudeOptions { env?: Env; settings?: string | ClaudeSettings; [key: string]: unknown }
+interface SessionParams { _meta?: { claudeCode?: { options?: ClaudeOptions; [key: string]: unknown }; [key: string]: unknown }; [key: string]: unknown }
+// session/new, load, resume and fork params from the frontend.
+interface SessionOpenParams extends SessionParams { cwd: string; sessionId?: string; additionalDirectories?: string[]; configOptions?: ConfigOption[] }
+
+// Why a session/new, load, resume or fork request from the frontend cannot be relayed, or "" when
+// it can. Load, resume and fork name an existing session; a config option sets an ID to a value ID
+// (a string) or, marked `type: "boolean"`, to a boolean, as the pinned ACP SDK schema types it.
+function invalidSessionParams(method: string, params: unknown): string {
+  if (!params || typeof params !== "object") return "params must be an object";
+  const { cwd, sessionId, additionalDirectories, configOptions } = params as Record<string, unknown>;
+  if (typeof cwd !== "string") return "cwd must be a path";
+  if ((["session/load", "session/resume", "session/fork"].includes(method) || sessionId != null) && (typeof sessionId !== "string" || !sessionId)) {
+    return "sessionId must be a nonempty string";
+  }
+  if (additionalDirectories !== undefined && !(Array.isArray(additionalDirectories) && additionalDirectories.every((path) => typeof path === "string"))) {
+    return "additionalDirectories must be an array of paths";
+  }
+  if (configOptions !== undefined && !(Array.isArray(configOptions) && configOptions.every((option) => {
+    const { configId, type, value } = (option ?? {}) as Partial<ConfigOption> & { type?: unknown };
+    return typeof option === "object" && typeof configId === "string" && configId !== "" && typeof value === (type === "boolean" ? "boolean" : "string");
+  }))) {
+    return 'configOptions must be an array of { configId, value } with a string ID and a string value, or a boolean one marked type: "boolean"';
+  }
+  return "";
+}
+interface InitializeParams { clientCapabilities?: Record<string, unknown>; [key: string]: unknown }
+interface CancelParams { requestId?: Rpc; [key: string]: unknown }
+// A request sent to the agent, by its JSON-RPC ID, until the agent answers it.
+interface PromptEntry { turn: string; session?: string; replaces?: Rpc; replyTo?: Rpc }
+// A request for a person, by the agent's JSON-RPC ID.
+interface Dialog {
+  session?: string;
+  id: string;
+  record: { launchId?: string; turn?: string; method: string; params: InteractionParams };
+}
+// The queued prompt being handed to the agent.
+interface RunnerDelivery extends PromptRecord {
+  file: string;
+  deadline: number;
+  steerId?: Rpc;
+  attempt?: "steer" | "prompt";
+}
+interface ShutdownRequest { id?: string; ifIdle?: boolean }
+
+// The runner starts only for a launch record; without one it fails at once, as before.
+const config = readJson<LaunchConfig>(process.argv[2])!;
+// Older thread launch records carry the brief but predate the sandbox field.
+const sandboxed = config.sandbox === "safehouse" || Boolean(config.brief);
+const location = dirname(process.argv[2]);
+// An independent launch has no frontend on stdin/stdout; its runner is the ACP client.
+const client = config.executor === "run"
+  ? headlessClient({ cwd: config.cwd, resume: config.resume, transcript: join(location, "events.jsonl") }) : undefined;
+const runtime = join(location, "runtime.json");
+// A resumed launch keeps the original session's configuration until its session opens.
+const original = config.resume ? config.original : undefined;
+const shutdown = join(location, "shutdown.json");
+const interrupt = join(location, "interrupt.json");
+const sessionMethods = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
+const steeringMethod = "_session/steering";
+const inputTimeout = 15_000;
+// `done(error)` runs once the frame is written to the stream, or with the error if it could not be.
+const writeFrame = (stream: Writable | NodeJS.WritableStream, frame: unknown, done?: Written): boolean => stream.write(`${JSON.stringify(frame)}\n`, done);
+const toClient = client?.output ?? process.stdout;
+
+const nativeClaudeEnv: Record<string, string> = {
+  ANTHROPIC_BASE_URL: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "",
+  ANTHROPIC_CUSTOM_HEADERS: "", ANTHROPIC_MODEL: "", CLAUDE_CODE_MODEL_CAPABILITIES: "",
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "", ANTHROPIC_DEFAULT_SONNET_MODEL: "", ANTHROPIC_DEFAULT_HAIKU_MODEL: "", ANTHROPIC_SMALL_FAST_MODEL: "",
+  CLAUDE_CODE_USE_BEDROCK: "0", CLAUDE_CODE_USE_VERTEX: "0", CLAUDE_CODE_USE_FOUNDRY: "0",
+};
+
+function useNativeClaude(params: SessionParams, env: Env): void {
+  const meta = params._meta ??= {};
+  const claude = meta.claudeCode ??= {};
+  const options = claude.options ?? {};
+  const settings = typeof options.settings === "string" ? readJson<ClaudeSettings>(resolve(config.cwd, options.settings), {}) : options.settings;
+  claude.options = {
+    ...options, env: { ...options.env, ...env },
+    settings: { ...settings, ...(config.model && { model: config.model }), apiKeyHelper: "", env: { ...settings?.env, ...env } },
+  };
+}
+
+// close_if_idle: this runner refuses an idle-only shutdown request while busy. Runners released
+// before it (c4df246) stop on any request, so TP never sends them one it means to be conditional.
+function writeState(state: RuntimeRecord): void {
+  writeJson(runtime, { ...state, ui: "acp", pid: process.pid, close_if_idle: true, at: now() }, true);
+}
+
+function send(...input: string[]): void {
+  const { command, socket, configDir } = config.tern!;
+  const result = sh([command, "send", process.env.TERN_PANE as string, ...input], undefined, undefined, {
+    timeout: 4000,
+    env: { TERN_DAEMON_SOCKET: socket || process.env.TERN_DAEMON_SOCKET, TERN_CONFIG_DIR: configDir || undefined },
+  });
+  if (!result.ok) throw new Error(`Tern ACP input: ${result.out}`);
+}
+
+async function startAgent(): Promise<void> {
+  const { env } = config.adapter;
+  const claude = config.profile === "claude";
+  const inheritedEnv: Env = { ...process.env, ...env };
+  const localBin = join(homedir(), ".local", "bin");
+  const searchPath = (inheritedEnv.PATH ?? "/usr/bin:/bin").split(delimiter);
+  if (!searchPath.includes(localBin)) inheritedEnv.PATH = [...searchPath, localBin].join(delimiter);
+  const agentEnv = config.native && config.profile === "codex" ? nativeCodexEnv(inheritedEnv) : inheritedEnv;
+  const claudeEnv = claude && config.native
+    ? { ...nativeClaudeEnv, ANTHROPIC_CUSTOM_MODEL_OPTION: config.model ?? "" } : undefined;
+  if (claude) {
+    delete agentEnv.CLAUDECODE;
+    if (claudeEnv) Object.assign(agentEnv, claudeEnv);
+    else if (config.model?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = config.model;
+  }
+  const run = (launch: SandboxLaunch) => relay(launch, claudeEnv);
+  if (sandboxed) return withWorkerSandbox(config, location, agentEnv, run);
+  return run({ ...config.adapter, env: agentEnv });
+}
+
+async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
+  const claude = config.profile === "claude";
+  const antigravity = config.profile === "antigravity";
+  const fullAccess = antigravity && config.mode === antigravityFullAccess;
+  const thinkingOption = antigravity ? "thought_level" : claude ? "effort" : "reasoning_effort";
+  const initialOptions: ConfigOption[] = [
+    ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
+  ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId: configId as string, value }));
+  const resumedOptions = config.native ? initialOptions : initialOptions.filter(({ configId }) => configId === "mode");
+  // stdin, stdout and stderr are always pipes; lifecycleStdio() only adds lock descriptors after them.
+  const child = spawn(launch.command, launch.args, { cwd: config.cwd, env: launch.env, stdio: lifecycleStdio() }) as ChildProcessWithoutNullStreams;
+  const optionRequests = new Map<Rpc, { timer: NodeJS.Timeout; resolve: (result: { configOptions?: SelectOption[] }) => void; reject: (error: Error) => void }>();
+  const setups = new Map<Rpc, { resumed?: string; expected: ConfigOption[] }>();
+  const prompts = new Map<Rpc, PromptEntry>();
+  // Pending requests for a person, by the agent's JSON-RPC ID: { session, id (interaction ID), record }.
+  const dialogs = new Map<Rpc, Dialog>();
+  // Requests already resolved: a late reply from a frontend to one of these never reaches the agent.
+  const settled = new Set<Rpc>();
+  // The runner's own replies passing through the headless client, by JSON-RPC ID: run once written.
+  const ownReplies = new Map<Rpc, Written | undefined>();
+  // The turn an accepted interrupt cancelled: its requests are only ever answered as cancelled.
+  let cancelledTurn: string | undefined;
+  const exited = Promise.withResolvers<void>();
+  let session: string | undefined = config.resume, ready = false, ending = false, ended = false, error = "";
+  // The session's model, mode and thinking setting as the client reported them. Until a resumed
+  // session opens, the original session's are kept, as `session` keeps its ID.
+  let startupMode: string | undefined, resumeFailed: boolean | undefined, sessionConfig: SessionConfig | null | undefined = original, pipeFailed = false;
+  let initializeId: Rpc, steering = false, delivery: RunnerDelivery | undefined, deliveryError = "", killTimer: NodeJS.Timeout | undefined,
+    interval: NodeJS.Timeout | undefined, crashed = false;
+  // Deliveries accepted into each turn, recorded as completed when that turn ends.
+  const turnDeliveries = new Map<string, string[]>();
+  const currentTurn = () => prompts.values().next().value?.turn;
+
+  function status(): void {
+    const state = ended ? (error ? "error" : "exited") : dialogs.size ? "blocked"
+      : prompts.size || delivery ? "working" : ready ? "idle" : "starting";
+    writeState({
+      state, session, session_config: sessionConfig, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode,
+      ended, error: error || deliveryError, resume_failed: resumeFailed,
+    });
+  }
+
+  // Test hook (TP_RUNNER_FAULT=after-send:<request ID>): the runner dies after handing that
+  // delivery to ACP but before recording it, optionally TP_RUNNER_FAULT_DELAY ms later.
+  function crashAfterSend(): boolean {
+    if (process.env.TP_RUNNER_FAULT !== `after-send:${delivery!.key}`) return false;
+    crashed = true;
+    setTimeout(() => process.exit(87), Number(process.env.TP_RUNNER_FAULT_DELAY) || 0);
+    return true;
+  }
+
+  function confirmDelivery(turn: string | undefined): void {
+    if (!crashAfterSend()) {
+      acceptDelivery(location, delivery!.file);
+      if (turn) turnDeliveries.set(turn, [...turnDeliveries.get(turn) ?? [], delivery!.file]);
+    }
+    delivery = undefined;
+    deliveryError = "";
+  }
+
+  function completeTurn(turn: string, message: AcpMessage): void {
+    const files = turnDeliveries.get(turn) ?? [];
+    turnDeliveries.delete(turn);
+    if (crashed) return;
+    for (const file of files) completeDelivery(location, file, { stopReason: (message.result as TurnResult | undefined)?.stopReason, error: message.error?.message });
+  }
+
+  function recordSteeringDelivery(message: AcpMessage): void {
+    if (delivery?.steerId === undefined || delivery.steerId !== message.id) return;
+    const outcome = (message.result as TurnResult | undefined)?.outcome;
+    if (outcome === "injected" || outcome === "startedNewTurn") confirmDelivery(currentTurn());
+    else {
+      // Not steered: the text waits to go out as an ordinary prompt once the turn ends.
+      delete delivery.steerId;
+      delete delivery.attempt;
+      if (outcome !== "promptRequired") deliveryError = message.error?.message ?? "ACP could not steer the active turn";
+    }
+    status();
+  }
+
+  // Writes a reply to the agent; `done(error)` runs when the write completed or failed.
+  function reply(rpc: Rpc, result: unknown, done: Written): void {
+    const frame = { jsonrpc: "2.0", id: rpc, result };
+    if (client) {
+      ownReplies.set(rpc, done);
+      client.respond(frame);
+    } else writeFrame(child.stdin, frame, done);
+  }
+
+  // Applies an accepted interrupt of the current turn before anything else reaches that turn: the
+  // poll, a frontend's reply and a new request from the agent all take it first.
+  function takeInterrupt(): void {
+    const request = readJson<{ turn?: string }>(interrupt);
+    if (!request) return;
+    rmSync(interrupt, { force: true });
+    if (request.turn !== currentTurn()) return;
+    cancelledTurn = request.turn;
+    if (client) {
+      // ACP: after session/cancel the client answers the turn's pending requests as cancelled.
+      client.cancel(session as string);
+      for (const [rpc, dialog] of dialogs) {
+        if (dialog.session === session) settleDialog(rpc, { outcome: "cancelled", reason: "its turn was interrupted" });
+      }
+    } else send("keys", "Escape");
+  }
+
+  // Sends the decision in force (this one unless another came first) to the agent, once. A request
+  // of an interrupted turn is answered as cancelled whatever was decided.
+  function settleDialog(rpc: Rpc, decision: Decision): void {
+    const dialog = dialogs.get(rpc)!;
+    dialogs.delete(rpc);
+    settled.add(rpc);
+    const final = interactions.decide(location, dialog.id, decision);
+    let checked: Decision;
+    try { checked = interactions.check(dialog.record, final!); } catch { checked = { outcome: "cancelled" }; }
+    const interrupted = !checked.outcome && dialog.record.turn !== undefined && dialog.record.turn === cancelledTurn;
+    // Delivery is recorded only once the write to the agent completed; a failed write is recorded
+    // as failed, and a runner gone before either leaves it unconfirmed.
+    reply(rpc, interactions.reply(dialog.record, interrupted ? { outcome: "cancelled" } : checked), (error) => {
+      if (checked.outcome) return;
+      if (interrupted) interactions.delivered(location, dialog.id, "withdrawn", "its turn was interrupted before the answer was sent");
+      else if (error) interactions.delivered(location, dialog.id, "failed", `the reply could not be written to the agent: ${error.message}`);
+      else interactions.delivered(location, dialog.id, "delivered");
+    });
+    status();
+  }
+
+  // The agent no longer waits for this request: an undecided one is closed, an answer not yet
+  // sent is recorded as withdrawn.
+  function endDialog(rpc: Rpc, outcome: string, reason: string): void {
+    const dialog = dialogs.get(rpc)!;
+    dialogs.delete(rpc);
+    settled.add(rpc);
+    if (!interactions.decide(location, dialog.id, { outcome, reason })!.outcome) interactions.delivered(location, dialog.id, "withdrawn", reason);
+    status();
+  }
+
+  function stop(reason = ""): void {
+    if (ending) return;
+    ending = true;
+    error = reason;
+    clearInterval(interval);
+    for (const { timer, reject } of optionRequests.values()) {
+      clearTimeout(timer);
+      reject(new Error(reason || "ACP adapter closed during setup"));
+    }
+    optionRequests.clear();
+    child.stdin.end();
+    if (child.pid) {
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 1500);
+      killTimer.unref();
+    }
+  }
+
+  function refuseSetup(id: Rpc, reason: string): AcpMessage {
+    stop(reason);
+    return { jsonrpc: "2.0", id, error: { code: -32602, message: reason } };
+  }
+
+  function finishSetup(message: AcpMessage, opened: unknown, expected: ConfigOption[]): AcpMessage {
+    setups.delete(message.id);
+    if (typeof opened === "string" && opened) {
+      const options: SelectOption[] = (message.result as SessionResult).configOptions ?? [];
+      const refused = expected.find(({ configId, value }) => options.find(({ id }) => id === configId)?.currentValue !== value);
+      if (refused) return refuseSetup(message.id, `ACP did not apply ${refused.configId} ${JSON.stringify(refused.value)}`);
+      const actual = readConfig(options);
+      // A resumed session keeps the original session's configuration, except what this launch sets.
+      const requested = new Set(expected.map(({ configId }) => (configId === thinkingOption ? "thinking" : configId)));
+      const changed = !ready && config.resume && Object.entries(config.original ?? {})
+        .find(([key, value]) => value !== undefined && !requested.has(key) && actual[key as keyof SessionConfig] !== value);
+      if (changed) {
+        const [key, value] = changed;
+        return refuseSetup(message.id, `ACP resumed session ${opened} with ${key} ${JSON.stringify(actual[key as keyof SessionConfig] ?? null)}, not the original ${JSON.stringify(value)}`);
+      }
+      sessionConfig = actual;
+      session = opened;
+      startupMode = fullAccess ? antigravityFullAccess : options.find(({ id }) => id === "mode")?.currentValue as string | undefined;
+      ready = true;
+      error = "";
+    } else if (message.error) {
+      error = message.error.message ?? "Could not open ACP session";
+      if (!ready && config.resume && config.recheckCommit) {
+        // Only a session the client no longer knows lets the recheck fall back to a new one.
+        resumeFailed = unknownSession(message.error);
+        stop(error);
+      }
+    }
+    status();
+    return message;
+  }
+
+  function readConfig(options: SelectOption[]): SessionConfig {
+    const current = (id: string) => options.find((option) => option.id === id)?.currentValue;
+    return { model: current("model"), mode: current("mode"), thinking: current(thinkingOption) } as SessionConfig;
+  }
+
+  // Keeps the recorded configuration current when a frontend changes it during the session.
+  function trackConfig(message: AcpMessage): void {
+    if (!ready || setups.has(message.id)) return;
+    const update = (message.params as SessionUpdate | undefined)?.sessionId === session ? (message.params as SessionUpdate).update : undefined;
+    const options = (message.result as SessionResult | undefined)?.configOptions ?? update?.configOptions;
+    if (Array.isArray(options)) sessionConfig = readConfig(options);
+    else if (update?.sessionUpdate === "current_mode_update") sessionConfig = { ...sessionConfig, mode: update.currentModeId };
+    else return;
+    status();
+  }
+
+  function setOption(sessionId: string, option: ConfigOption): Promise<{ configOptions?: SelectOption[] }> {
+    const id = `tp-option-${randomUUID()}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        optionRequests.delete(id);
+        reject(new Error(`Antigravity ACP did not respond to ${option.configId} setup`));
+      }, inputTimeout);
+      optionRequests.set(id, { timer, resolve, reject });
+      writeFrame(child.stdin, { jsonrpc: "2.0", id, method: "session/set_config_option", params: { sessionId, ...option } });
+    });
+  }
+
+  async function configureSession(message: AcpMessage, opened: string, setup: { expected: ConfigOption[] }): Promise<void> {
+    try {
+      for (const option of setup.expected) {
+        if ((message.result as SessionResult).configOptions?.find(({ id }: SelectOption) => id === option.configId)?.currentValue === option.value) continue;
+        const result = await setOption(opened, option);
+        if (ending || !setups.has(message.id)) return;
+        (message.result as SessionResult).configOptions = result.configOptions;
+      }
+      writeFrame(toClient, finishSetup(message, opened, setup.expected));
+    } catch (failure) {
+      if (ending || !setups.has(message.id)) return;
+      writeFrame(toClient, refuseSetup(message.id, `Antigravity ACP setup: ${(failure as Error).message}`));
+    }
+  }
+
+  // What goes on to the agent: false drops the frame, a string replaces it, undefined forwards it.
+  function fromTern(message: AcpMessage): string | false | undefined {
+    let accepted: RunnerDelivery | undefined;
+    if (!message.method) {
+      const sent = ownReplies.get(message.id);
+      if (sent) {
+        ownReplies.delete(message.id);
+        writeFrame(child.stdin, message, sent);
+        return false;
+      }
+      takeInterrupt();
+      const dialog = dialogs.get(message.id);
+      // A late frontend reply to a request already resolved stays here; other replies pass.
+      if (!dialog) return settled.has(message.id) ? false : undefined;
+      // A frontend answered natively; it competes with every other connection for the one decision.
+      let decision: Decision;
+      try { decision = interactions.check(dialog.record, interactions.fromReply(dialog.record, message as { result?: interactions.ReplyResult; error?: AcpMessage["error"] })); }
+      catch { return false; }
+      settleDialog(message.id, decision);
+      return false;
+    }
+    if (message.method === "initialize") {
+      initializeId = message.id;
+      if (sandboxed) {
+        (message.params as InitializeParams).clientCapabilities = { ...(message.params as InitializeParams).clientCapabilities, fs: {}, terminal: false };
+        return JSON.stringify(message);
+      }
+    }
+    if (message.method === "$/cancel_request") {
+      const requestId = (message.params as CancelParams | undefined)?.requestId;
+      if (setups.delete(requestId)) status();
+      if (antigravity && requestId !== undefined) {
+        const continuation = [...prompts].find(([, entry]) => entry.replyTo === requestId && entry.replaces === undefined);
+        if (continuation) return JSON.stringify({ ...message, params: { ...(message.params as CancelParams), requestId: continuation[0] } });
+      }
+    }
+    if (sessionMethods.has(message.method)) {
+      const invalid = invalidSessionParams(message.method, message.params);
+      if (invalid) {
+        writeFrame(toClient, refuseSetup(message.id, `${message.method}: ${invalid}`));
+        return false;
+      }
+      const params = message.params as SessionOpenParams;
+      if (realpathSync(params.cwd) !== config.cwd) throw new Error("ACP requested an unexpected working directory");
+      if (!ready && config.resume && message.method === "session/new") {
+        if (config.recheckCommit) {
+          resumeFailed = true;
+          writeFrame(toClient, refuseSetup(message.id, "Tern ACP could not resume the original session"));
+          return false;
+        }
+        throw new Error("Tern ACP could not resume the original session");
+      }
+      if (config.additionalDirectories?.length) {
+        params.additionalDirectories = [...new Set([
+          ...(params.additionalDirectories ?? []), ...config.additionalDirectories,
+        ])];
+      }
+      if (claudeEnv) useNativeClaude(params, claudeEnv);
+      const fresh = message.method === "session/new" && !config.resume;
+      const expected = message.method === "session/fork" && !config.native ? [] : fresh || antigravity ? initialOptions : resumedOptions;
+      if (!antigravity) {
+        const options: ConfigOption[] = (params.configOptions ?? []).filter(({ configId }: ConfigOption) => !expected.some((entry) => entry.configId === configId));
+        options.push(...expected);
+        // Claude's default mode, unless a resumed session has its own to keep.
+        if (claude && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")
+          && (fresh || config.original?.mode === undefined)) {
+          options.push({ configId: "mode", value: "default" });
+        }
+        if (options.length) params.configOptions = options;
+      }
+      setups.set(message.id, { resumed: params.sessionId, expected });
+      status();
+      return JSON.stringify(message);
+    }
+    if ((message.method === "session/prompt" || message.method === steeringMethod)
+      && delivery && delivery.steerId === undefined && (message.params as PromptParams | undefined)?.sessionId === session
+      && Array.isArray((message.params as PromptParams).prompt) && (message.params as PromptParams).prompt.some(({ type, text }: { type: string; text?: string }) => type === "text" && text === delivery!.text)) {
+      if (message.method === steeringMethod) delivery!.steerId = message.id;
+      else accepted = delivery;
+    }
+    if (antigravity && message.method === steeringMethod) {
+      const { sessionId, prompt } = message.params as PromptParams;
+      const active = [...prompts].find(([, entry]) => entry.session === sessionId && entry.replaces === undefined);
+      if (active && ![...prompts.values()].some(({ replaces }) => replaces === active[0])) {
+        prompts.set(message.id, { ...active[1], replaces: active[0] });
+        status();
+        return JSON.stringify({ ...message, method: "session/prompt", params: { sessionId, prompt } });
+      }
+      const response = active
+        ? { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Antigravity is applying another steer" } }
+        : { jsonrpc: "2.0", id: message.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } };
+      recordSteeringDelivery(response);
+      writeFrame(toClient, response);
+      return false;
+    }
+    if (message.method === "session/prompt") {
+      const turn = randomUUID();
+      prompts.set(message.id, { turn, session: (message.params as PromptParams).sessionId });
+      if (accepted) confirmDelivery(turn);
+      status();
+    }
+  }
+
+  // What goes on to the client: false drops the frame, a string replaces it, undefined forwards it.
+  function fromAgent(message: AcpMessage): string | false | undefined {
+    if (sandboxed && /^(fs|terminal)\//.test(message.method as string)) {
+      if (message.id !== undefined) writeFrame(child.stdin, { jsonrpc: "2.0", id: message.id,
+        error: { code: -32601, message: "Worker filesystem and terminal tools must run inside Safehouse" } });
+      return false;
+    }
+    if (message.method) {
+      trackConfig(message);
+      // A new request reusing an ID: only replies to the earlier, resolved request are dropped.
+      if (message.id !== undefined) settled.delete(message.id);
+      if (interactions.methods.has(message.method) && message.id !== undefined) {
+        takeInterrupt();
+        const record: Dialog["record"] = { launchId: config.id, turn: currentTurn(), method: message.method, params: (message.params ?? {}) as InteractionParams };
+        dialogs.set(message.id, { session: (message.params as { sessionId?: string } | undefined)?.sessionId, id: interactions.open(location, record), record });
+        // A request of a turn already interrupted is answered as cancelled at once, never left pending.
+        if (record.turn !== undefined && record.turn === cancelledTurn) {
+          settleDialog(message.id, { outcome: "cancelled", reason: "its turn was interrupted" });
+          return client ? undefined : false;
+        }
+        status();
+      } else if (message.method === "$/cancel_request" && dialogs.has((message.params as CancelParams | undefined)?.requestId)) {
+        endDialog((message.params as CancelParams).requestId, "cancelled", "the agent withdrew it");
+      }
+      return;
+    }
+    const optionRequest = optionRequests.get(message.id);
+    if (optionRequest) {
+      optionRequests.delete(message.id);
+      clearTimeout(optionRequest.timer);
+      if (message.result) optionRequest.resolve(message.result);
+      else optionRequest.reject(new Error(message.error?.message ?? "Could not set ACP configuration"));
+      return false;
+    }
+    trackConfig(message);
+    let rewritten = false;
+    if (initializeId !== undefined && message.id === initializeId) {
+      initializeId = undefined;
+      if (antigravity && message.result) {
+        (message.result as SessionResult)._meta = { ...(message.result as SessionResult)._meta, steering: { supported: true } };
+        rewritten = true;
+      }
+      steering = (message.result as SessionResult | undefined)?._meta?.steering?.supported === true;
+      status();
+    }
+    const prompt = prompts.get(message.id);
+    if (antigravity && prompt && (message.result as TurnResult | undefined)?.stopReason === "end_turn") {
+      const continuation = [...prompts].find(([, entry]) => entry.replaces === message.id);
+      if (continuation) {
+        const [id, entry] = continuation;
+        prompts.delete(message.id);
+        delete entry.replaces;
+        entry.replyTo = prompt.replyTo ?? message.id;
+        const response: AcpMessage = { jsonrpc: "2.0", id, result: { outcome: "injected" } };
+        recordSteeringDelivery(response);
+        return JSON.stringify(response);
+      }
+    }
+    if (prompt?.replaces !== undefined && message.result) {
+      message.result = { outcome: "injected" };
+      rewritten = true;
+    }
+    recordSteeringDelivery(message);
+    const setup = setups.get(message.id);
+    if (setup) {
+      const opened = (message.result as SessionResult | undefined)?.sessionId ?? (message.result && setup.resumed);
+      if (opened && !ready && config.resume && opened !== config.resume) {
+        throw new Error(`ACP resumed a different session (${opened}, not the original ${config.resume})`);
+      }
+      if (antigravity && opened && setup.expected.length) {
+        void configureSession(message, opened as string, setup);
+        return false;
+      }
+      return JSON.stringify(finishSetup(message, opened, setup.expected));
+    }
+    if (prompt) {
+      prompts.delete(message.id);
+      if (![...prompts.values()].some((entry) => entry.turn === prompt.turn)) completeTurn(prompt.turn, message);
+      if (![...prompts.values()].some((entry) => entry.session === prompt.session)) {
+        for (const [id, { session: owner }] of dialogs) if (owner === prompt.session) endDialog(id, "expired", "its turn ended");
+      }
+      if (prompt.replaces === undefined && prompt.replyTo !== undefined) {
+        message.id = prompt.replyTo;
+        rewritten = true;
+      }
+      status();
+    }
+    if (rewritten) return JSON.stringify(message);
+  }
+
+  function connect(input: Readable | NodeJS.ReadableStream, output: Writable | NodeJS.WritableStream, observe: (message: AcpMessage) => string | false | undefined) {
+    const reader = createInterface({ input, crlfDelay: Infinity });
+    reader.on("line", (line) => {
+      if (ending || !line.trim()) return;
+      try {
+        const forwarded = observe(JSON.parse(line));
+        if (forwarded !== false) output.write(`${forwarded ?? line}\n`);
+      } catch (failure) { stop((failure as Error).message); }
+    });
+    return reader;
+  }
+
+  // Headless: steer into the active turn, otherwise send an ordinary prompt.
+  function handOver(): void {
+    delivery!.attempt = prompts.size ? "steer" : "prompt";
+    client![delivery!.attempt](session as string, delivery!.text, deliveryRpc(delivery!.file, delivery!.attempt));
+  }
+
+  // What keeps an idle-only shutdown from being accepted, or "" when idle.
+  function busy(): string {
+    if (!ready || setups.size) return "its session is opening";
+    if (dialogs.size) return "a request waits for an answer";
+    if (prompts.size) return "a turn is running";
+    if (delivery || delivering(location)) return "a prompt is claimed";
+    return promptFiles(join(location, "queue")).length ? "a prompt is queued" : "";
+  }
+
+  // TP_RUNNER_SHUTDOWN_HOLD suspends the runner, while that file exists, at an idle-only request:
+  // between finding itself idle and taking it (the file is empty), or after taking it and checking
+  // again (the file says "accepted"), so tests can interleave a caller at that point.
+  function holdShutdown(point: string): void {
+    const hold = process.env.TP_RUNNER_SHUTDOWN_HOLD;
+    if (!hold || !existsSync(hold) || readText(hold).trim() !== point) return;
+    writeFileSync(`${hold}.held`, "");
+    while (existsSync(hold)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+
+  function poll(): void {
+    // Checked before anything is claimed below, so an accepted idle-only request ends an idle runner.
+    const request = readJson<ShutdownRequest>(shutdown);
+    if (request) {
+      let reason: string | undefined = request.ifIdle ? busy() : "";
+      // An idle-only request is taken only if its caller has not withdrawn it meanwhile (then the
+      // runner goes on), and is still refused if a prompt arrived before it was taken.
+      if (request.ifIdle && !reason) {
+        holdShutdown("");
+        reason = acceptShutdown(location) ? busy() : undefined;
+        if (reason === "") holdShutdown("accepted");
+      }
+      if (reason === "") { stop(); return; }
+      if (reason) {
+        const { id } = readJson<ShutdownRequest>(join(location, "shutdown-accepted.json")) ?? request;
+        // Prompts may be queued again once the accepted request is gone, before its caller hears why.
+        rmSync(join(location, "shutdown-accepted.json"), { force: true });
+        rmSync(shutdown, { force: true });
+        writeJson(join(location, "shutdown-refused.json"), { id, reason, at: now() }, true);
+      }
+    }
+    // An accepted interrupt goes first, so no answer decided meanwhile reaches its turn.
+    takeInterrupt();
+    // Answers another connection recorded for a pending request.
+    for (const [rpc, { id, record }] of dialogs) {
+      if (record.turn !== undefined && record.turn === cancelledTurn) continue;
+      const decision = interactions.read(location, id)?.decision;
+      if (decision) settleDialog(rpc, decision);
+    }
+    if (delivery) {
+      // The headless client may confirm synchronously, clearing `delivery`.
+      if (client && !delivery.attempt && !prompts.size) return handOver();
+      if (prompts.size) delivery.deadline = Date.now() + inputTimeout;
+      else if (Date.now() >= delivery.deadline) throw new Error("Tern ACP did not accept the queued prompt");
+      return;
+    }
+    if (crashed || !ready || setups.size || (prompts.size ? !steering : dialogs.size)) return;
+    const queued = nextPrompt(location, { steerOnly: prompts.size > 0 });
+    if (!queued || !beginDelivery(location, queued.file)) return;
+    delivery = { ...queued, deadline: Date.now() + inputTimeout };
+    status();
+    if (client) {
+      handOver();
+      return;
+    }
+    const event = { ev: "send", sf: "acp", id: "dock.composer.line.input", text: queued.text };
+    send("text", `\x1b_tsp;e;${JSON.stringify(event)}\x1b\\`);
+  }
+
+  status();
+  const clientInput = connect(client?.input ?? process.stdin, child.stdin, fromTern);
+  const agentInput = connect(child.stdout, toClient, fromAgent);
+  child.stderr.pipe(process.stderr, { end: false });
+  clientInput.on("close", () => stop());
+  child.stdin.on("error", (failure: NodeJS.ErrnoException) => {
+    pipeFailed = !ending && failure.code === "EPIPE";
+    stop(failure.message);
+  });
+  process.stdout.on("error", () => stop());
+  child.on("error", (failure) => stop(failure.message));
+  child.once("close", (code, signal) => {
+    const exit = code === 0 ? "" : `ACP adapter exited (${signal ?? code})`;
+    // An adapter that exited on its own: its exit status explains the failed write to it.
+    if (exit && pipeFailed) error = exit;
+    stop(exit);
+    clearTimeout(killTimer);
+    ended = true;
+    // The relay never forwarded a pending prompt; a steer it forwarded may have been applied.
+    if (delivery && !crashed) {
+      endDelivery(location, delivery.file, delivery.steerId === undefined ? "failed" : "uncertain", error || "the runner stopped");
+    }
+    for (const id of dialogs.keys()) endDialog(id, "expired", "the runner stopped");
+    prompts.clear();
+    status();
+    exited.resolve();
+  });
+  const signals = ["SIGHUP", "SIGTERM", "SIGINT"];
+  const handleSignal = () => stop();
+  for (const signal of signals) process.on(signal, handleSignal);
+  // TP_RUNNER_POLL_MS lets tests hold a recorded decision before the runner delivers it.
+  interval = setInterval(() => {
+    try { poll(); } catch (failure) { stop((failure as Error).message); }
+  }, Number(process.env.TP_RUNNER_POLL_MS) || 250);
+  client?.open().catch((failure) => stop(`ACP session: ${failure.message}`));
+  await exited.promise;
+  clientInput.close();
+  agentInput.close();
+  if (!client) process.stdin.pause();
+  for (const signal of signals) process.off(signal, handleSignal);
+  if (error) throw new Error(error);
+}
+
+try {
+  await withLifecycleLock({ root: location }, async () => {
+    if (process.argv[3] !== `tp-launch-${config.id}`) throw new Error("invalid launch marker");
+    const marker = openSync(join(location, "started"), "wx", 0o600);
+    try { writeSync(marker, String(process.pid)); } finally { closeSync(marker); }
+    try {
+      // Every recorded launch carries the identity of its working directory.
+      verifyLaunch(config as LaunchPlacement);
+      if (!client && !/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
+      // An idle-only request is answered once the session is open (poll()).
+      const pendingShutdown = readJson<ShutdownRequest>(shutdown);
+      if (pendingShutdown && !pendingShutdown.ifIdle) writeState({ state: "exited", session: config.resume, session_config: original, ended: true });
+      else await startAgent();
+    } catch (failure) {
+      if (!readJson<RuntimeRecord>(runtime)?.ended) {
+        writeState({ state: "error", session: config.resume, session_config: original, ended: true, error: (failure as Error).message });
+      }
+      throw failure;
+    }
+  }, ".agent.lock", { wait: client ? 2000 : 0 });
+} catch (failure) {
+  console.error((failure as Error).message);
+  process.exitCode = 1;
+}

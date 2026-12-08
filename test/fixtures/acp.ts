@@ -1,0 +1,249 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import type { AcpMessage, PromptBlock } from "../../orchestrator/acp-client.ts";
+
+type Env = Record<string, string | undefined>;
+// Every request field this stand-in reads; each test drives it with the requests it expects.
+interface FixtureParams {
+  clientCapabilities?: { elicitation?: { form?: unknown } };
+  cwd: string;
+  sessionId?: string;
+  additionalDirectories?: string[];
+  configOptions?: { configId: string; value: string }[];
+  _meta: { claudeCode: { options: { env: Env; settings: Env & { env: Env } } }; steering: { idleBehavior?: string } };
+  prompt: PromptBlock[];
+  configId: string;
+  value: string;
+  modeId?: string;
+}
+// A frontend's reply to a permission request or elicitation.
+interface FixtureReply { action?: string; content: { format?: string }; outcome?: { optionId?: string } }
+
+const profile = process.argv[2];
+const antigravity = profile === "antigravity";
+const autoComplete = process.argv.includes("--auto-complete");
+// Set once a session opens; every use comes after that.
+let state = (process.env.TERN_CONFIG_DIR && dirname(process.env.TERN_CONFIG_DIR)) as string;
+const initialMode = antigravity ? "plan" : profile === "claude" ? "default" : "workspace-write";
+const output = profile === "claude" ? "Claude fixture output\n" : "fixture output\n";
+const initialLabel = profile === "claude" ? "Manual" : "Workspace access";
+type Choice = [value: string, name: string];
+const modes: Choice[] = [[initialMode, initialLabel], ["plan", "Plan"]];
+if (antigravity) modes.splice(0, 1, ["default", "Default"]);
+else if (profile === "claude") modes.push(["bypassPermissions", "Bypass permissions"]);
+else modes.push(["agent-full-access", "Full access"]);
+const models: Choice[] = [["fixture-model", "Fixture model"], ["another-model", "Another model"]];
+const orchestrator = "gemini-pro-orchestrator";
+if (antigravity) models.push([orchestrator, "Orchestrator"]);
+const customModel = process.env.ANTHROPIC_CUSTOM_MODEL_OPTION;
+if (profile === "claude" && customModel) models.push([customModel, customModel]);
+const thinkingId = antigravity ? "thought_level" : profile === "claude" ? "effort" : "reasoning_effort";
+type Id = AcpMessage["id"];
+let sessionId: string | undefined, promptId: Id, pending: { id: string; toolCall?: object; elicitation?: boolean } | undefined, detail: string,
+  capabilities: { elicitation?: { form?: unknown } } | undefined, counter = 0, mode = initialMode, model = "fixture-model", effort = "default";
+// Like a real adapter, a loaded session comes back with the configuration it was saved with.
+// TP_FIXTURE_RESUME_DRIFT loses it; TP_FIXTURE_RESUME_OTHER answers a load with another session.
+let sessions: string | undefined;
+const saveSession = () => sessions && writeFileSync(sessions, JSON.stringify({ ...JSON.parse(existsSync(sessions) ? readFileSync(sessions, "utf8") : "{}"), [sessionId as string]: { mode, model, effort } }));
+
+const emit = (message: AcpMessage): void => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+const reply = (id: Id, result: unknown): void => emit({ id, result });
+const update = (fields: Record<string, unknown>): void => emit({ method: "session/update", params: { sessionId, update: fields } });
+const chunk = (text: string): void => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const select = (id: string, name: string, currentValue: string, options: Choice[]) => ({
+  id, name, category: id, type: "select", currentValue,
+  options: options.map(([value, name]) => ({ value, name })),
+});
+const configOptions = () => [
+  select("mode", "Mode", mode, modes),
+  select("model", "Model", model, models),
+  ...(model === orchestrator ? [] : [select(thinkingId, "Effort", effort, [["default", "Default"], ["high", "High"]])]),
+];
+
+function complete(stopReason = "end_turn") {
+  chunk(stopReason === "cancelled" ? "Fixture interrupted" : "Fixture done");
+  reply(promptId, { stopReason });
+  promptId = undefined;
+  pending = undefined;
+}
+
+function askPermission() {
+  const id = `permission-${++counter}`;
+  const toolCall = { toolCallId: id, title: "Write fixture output", kind: "execute", status: "pending" };
+  pending = { id, toolCall };
+  update({ sessionUpdate: "tool_call", ...toolCall });
+  emit({ id, method: "session/request_permission", params: { sessionId, toolCall, options: [
+    { optionId: "allow", kind: "allow_once", name: "Allow once" },
+    { optionId: "reject", kind: "reject_once", name: "Deny" },
+  ] } });
+}
+
+// A structured question (form elicitation), asked only of a client that declares form support.
+function askFormat() {
+  if (!capabilities?.elicitation?.form) return complete("refusal");
+  const id = `elicit-${++counter}`;
+  pending = { id, elicitation: true };
+  emit({ id, method: "elicitation/create", params: { sessionId, mode: "form", message: "Which format?", requestedSchema: {
+    type: "object", required: ["format"],
+    properties: { format: { type: "string", title: "Format", oneOf: [{ const: "json", title: "JSON" }, { const: "yaml", title: "YAML" }] } },
+  } } });
+}
+
+function report(allowed: boolean): void {
+  if (allowed) writeFileSync(join(detail, "library", "result.txt"), output);
+  writeFileSync(join(detail, "report.md"), `## Report\n\n${allowed ? "Approved" : "Denied"} in fixture.\n\n## Next\n\n- Review the result\n\n## Remember\n\nKeep this lesson.\n`);
+}
+
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { method, params, id, result }: AcpMessage & { params: FixtureParams; result?: FixtureReply } = JSON.parse(line);
+  if (method === "initialize") {
+    capabilities = params.clientCapabilities;
+    const _meta = antigravity ? { antigravity: { tier: true } }
+      : process.env.TP_FIXTURE_NO_STEERING ? {} : { steering: { supported: true } };
+    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta });
+  } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
+    assert.equal(params.cwd, process.cwd());
+    const expiredSession = process.env.TP_FIXTURE_EXPIRED_SESSION;
+    if (params.sessionId && expiredSession && existsSync(expiredSession)) {
+      emit({ id, error: { code: -32602, message: "Fixture session expired" } });
+      return;
+    }
+    // TP_FIXTURE_LOAD_ERROR: the JSON-RPC error a load answers with.
+    if (params.sessionId && process.env.TP_FIXTURE_LOAD_ERROR) {
+      emit({ id, error: JSON.parse(process.env.TP_FIXTURE_LOAD_ERROR) });
+      return;
+    }
+    if (!params.sessionId && process.env.TP_FIXTURE_NEW_ERROR) {
+      emit({ id, error: { code: -32603, message: "Fixture cannot open sessions" } });
+      return;
+    }
+    if (params.sessionId && process.env.TP_FIXTURE_LOAD_UNAVAILABLE) {
+      emit({ id, error: { code: -32603, message: "Session service temporarily unavailable" } });
+      return;
+    }
+    const sandboxed = !process.env.TERN_CONFIG_DIR;
+    if (sandboxed) {
+      // A coordinator started without Tern has no thread directory; keep its state in its cwd.
+      const threadDir = params.additionalDirectories?.[0];
+      state = mkdtempSync(join(threadDir ?? process.cwd(), "fixture-acp-"));
+      if (threadDir) writeFileSync(join(threadDir, "fixture-transcript"), state);
+    }
+    sessions = join(params.additionalDirectories?.[0] ?? (sandboxed ? process.cwd() : state), "fixture-sessions.json");
+    const saved = params.sessionId && !process.env.TP_FIXTURE_RESUME_DRIFT && existsSync(sessions)
+      ? JSON.parse(readFileSync(sessions, "utf8"))[params.sessionId] : undefined;
+    if (saved) ({ mode, model, effort } = saved);
+    const { additionalDirectories, native } = sandboxed ? {} : JSON.parse(readFileSync(join(state, "launch.json"), "utf8"));
+    if (additionalDirectories) assert.deepEqual(params.additionalDirectories, additionalDirectories);
+    if (native) assert.ok(process.env.PATH!.split(delimiter).includes(join(homedir(), ".local", "bin")));
+    if (native && profile === "codex") {
+      assert.equal(process.env.MODEL_PROVIDER, "openai");
+      assert.equal(process.env.OPENAI_BASE_URL, undefined);
+      assert.equal(process.env.OPENAI_API_KEY, undefined);
+      assert.equal(JSON.parse(process.env.CODEX_CONFIG!).model_provider, "openai");
+    }
+    if (profile === "claude") {
+      const requestedMode = params.configOptions?.find(({ configId }: { configId: string }) => configId === "mode")?.value;
+      // A resumed session without a configured mode keeps its own.
+      if (requestedMode !== undefined || !params.sessionId) {
+        assert.equal(requestedMode, native || customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);
+      }
+      if (native) {
+        const { env, settings } = params._meta.claudeCode.options;
+        for (const variables of [process.env, env, settings.env]) {
+          assert.equal(variables.ANTHROPIC_BASE_URL, "");
+          assert.equal(variables.ANTHROPIC_AUTH_TOKEN, "");
+          assert.equal(variables.ANTHROPIC_CUSTOM_MODEL_OPTION, settings.model);
+        }
+        assert.equal(settings.apiKeyHelper, "");
+      }
+      if (requestedMode !== undefined) mode = requestedMode;
+    } else if (!antigravity) assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
+    for (const { configId, value } of antigravity ? [] : params.configOptions ?? []) {
+      if (configId === "mode" && modes.some(([option]) => option === value)) mode = value;
+      if (configId === "model" && models.some(([option]) => option === value)) model = value;
+      if (configId === thinkingId && value === "high") effort = value;
+    }
+    sessionId = params.sessionId && !process.env.TP_FIXTURE_RESUME_OTHER ? params.sessionId : randomUUID();
+    saveSession();
+    if (params.sessionId) chunk("Replayed fixture history");
+    reply(id, { sessionId, configOptions: configOptions() });
+  } else if (method === "session/prompt") {
+    assert.equal(params.sessionId, sessionId);
+    const text: string = params.prompt.find(({ type }: { type: string }) => type === "text")!.text!;
+    if (antigravity && promptId !== undefined) {
+      appendFileSync(join(state, "steers.jsonl"), `${JSON.stringify(text)}\n`);
+      if (text === "decline steering") emit({ id, error: { code: -32602, message: "Fixture declined steering" } });
+      else {
+        reply(promptId, { stopReason: "end_turn" });
+        promptId = id;
+      }
+      return;
+    }
+    assert.equal(promptId, undefined);
+    promptId = id;
+    appendFileSync(join(state, "prompts.jsonl"), `${JSON.stringify(text)}\n`);
+    const attachments = params.prompt.filter(({ type }: { type: string }) => type !== "text");
+    if (attachments.length) appendFileSync(join(state, "attachments.jsonl"), `${JSON.stringify(attachments.map(({ type, mimeType }: { type: string; mimeType?: string }) => ({ type, mimeType })))}\n`);
+    const brief = /^Read ("(?:[^"\\]|\\.)+") and (perform|continue) the task/.exec(text);
+    if (brief) detail = dirname(JSON.parse(brief[1]));
+    if (brief?.[2] === "perform" && autoComplete) {
+      if (!process.env.TERN_CONFIG_DIR) {
+        // Exercise the same progress entry point the generated brief gives a sandboxed worker.
+        const projectDir = dirname(dirname(dirname(detail)));
+        const tp = process.env.TP_FIXTURE_CLI as string;
+        execFileSync(tp, ["--root", dirname(projectDir), "report", "--thread",
+          `${basename(projectDir)}/${basename(detail)}`, "--percent", "90", "--activity", "Checking"]);
+      }
+      report(true);
+      complete();
+    } else if (brief?.[2] === "perform" || text === "wait for permission") askPermission();
+    else if (text === "ask structured") askFormat();
+    else if (text !== "wait for interrupt" && text !== "hold for steering") {
+      if (text === "ask a question") chunk("Which format?");
+      if (text === "Summary") chunk("Question answered");
+      complete();
+    }
+  } else if (method === "_session/steering") {
+    assert.equal(antigravity, false);
+    assert.equal(params.sessionId, sessionId);
+    assert.equal(params._meta.steering.idleBehavior, "promptRequired");
+    const text: string = params.prompt.find(({ type }: { type: string }) => type === "text")!.text!;
+    appendFileSync(join(state, "steers.jsonl"), `${JSON.stringify(text)}\n`);
+    if (text === "decline steering") {
+      emit({ id, error: { code: -32602, message: "Fixture declined steering" } });
+    } else if (promptId === undefined || text === "steer as turn ends") {
+      reply(id, { outcome: "promptRequired", reason: "noRunningTurn" });
+      if (promptId !== undefined) complete();
+    } else reply(id, { outcome: "injected" });
+  } else if (method === "session/set_config_option" || method === "session/set_mode") {
+    if (antigravity) {
+      const { configId, value } = params;
+      const option = configOptions().find(({ id }) => id === configId);
+      if (!option?.options.some((item) => item.value === value)) {
+        emit({ id, error: { code: -32602, message: `Fixture does not offer ${configId} ${value}` } });
+        return;
+      }
+    }
+    if (params.configId === "model") model = params.value;
+    else if (["effort", "reasoning_effort", "thought_level"].includes(params.configId)) effort = params.value;
+    else mode = params.modeId ?? params.value;
+    saveSession();
+    reply(id, { configOptions: configOptions() });
+  } else if (method === "session/cancel" && promptId !== undefined) {
+    if (pending) emit({ method: "$/cancel_request", params: { requestId: pending.id } });
+    complete("cancelled");
+  } else if (!method && pending?.elicitation && id === pending.id) {
+    chunk(`Format ${result?.action === "accept" ? result.content.format : result?.action}`);
+    complete();
+  } else if (!method && pending && id === pending.id) {
+    const allowed = result?.outcome?.optionId === "allow";
+    report(allowed);
+    update({ sessionUpdate: "tool_call_update", toolCallId: pending.id, status: allowed ? "completed" : "failed" });
+    complete();
+  }
+});
