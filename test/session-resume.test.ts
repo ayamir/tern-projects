@@ -500,17 +500,23 @@ test("#8 S-3: a resumed launch that fails before its session opens keeps the ori
 test("a session open request from the frontend without a usable cwd, sessionId or configOptions is refused with the reason, not a TypeError", async (context) => {
   const cwd = relayWorkspace(context);
   const adapter = { command: process.execPath, args: [acpFixture, "codex"], env: {} };
-  const options = "configOptions must be an array of { configId, value } with a string ID and a string or boolean value";
+  const options = 'configOptions must be an array of { configId, value } with a string ID and a string value, or a boolean one marked type: "boolean"';
   for (const [id, method, params, reason] of [
     ["no-cwd", "session/new", {}, "session/new: cwd must be a path"],
     ["load-no-session", "session/load", { cwd }, "session/load: sessionId must be a nonempty string"],
     ["load-empty-session", "session/load", { cwd, sessionId: "" }, "session/load: sessionId must be a nonempty string"],
     ["resume-no-session", "session/resume", { cwd }, "session/resume: sessionId must be a nonempty string"],
+    ["fork-no-session", "session/fork", { cwd }, "session/fork: sessionId must be a nonempty string"],
+    ["fork-null-session", "session/fork", { cwd, sessionId: null }, "session/fork: sessionId must be a nonempty string"],
+    ["fork-empty-session", "session/fork", { cwd, sessionId: "" }, "session/fork: sessionId must be a nonempty string"],
     ["options-not-array", "session/new", { cwd, configOptions: "plan" }, `session/new: ${options}`],
     ["option-empty", "session/new", { cwd, configOptions: [{}] }, `session/new: ${options}`],
     ["option-null", "session/new", { cwd, configOptions: [null] }, `session/new: ${options}`],
     ["option-bad-id", "session/new", { cwd, configOptions: [{ configId: 7, value: "plan" }] }, `session/new: ${options}`],
     ["option-bad-value", "session/new", { cwd, configOptions: [{ configId: "mode", value: { id: "plan" } }] }, `session/new: ${options}`],
+    // A boolean value is marked `type: "boolean"`; an unmarked value is a value ID.
+    ["option-boolean-string", "session/new", { cwd, configOptions: [{ configId: "flag", type: "boolean", value: "false" }] }, `session/new: ${options}`],
+    ["option-unmarked-boolean", "session/new", { cwd, configOptions: [{ configId: "flag", value: true }] }, `session/new: ${options}`],
   ] as const) {
     const runner = relay(context, cwd, { id, profile: "codex", adapter });
     runner.request(1, method, params);
@@ -518,6 +524,13 @@ test("a session open request from the frontend without a usable cwd, sessionId o
     await runner.exited;
     assert.equal(runner.runtime()!.error, reason);
   }
+  // Both shapes the pinned ACP SDK schema allows pass the check.
+  const recording = { command: process.execPath, args: [join(base, "test", "fixtures", "recording-acp.ts")], env: {} };
+  const runner = relay(context, cwd, { id: "options-valid", profile: "codex", adapter: recording });
+  runner.request(1, "session/new", { cwd, configOptions: [{ configId: "mode", value: "plan" }, { configId: "flag", type: "boolean", value: false }] });
+  const opened = await runner.reply(1);
+  assert.equal(opened.error, undefined, JSON.stringify(opened.error));
+  assert.equal(await runner.end(), 0);
 });
 
 // Round 3 (review t-0230).

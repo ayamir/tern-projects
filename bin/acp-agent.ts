@@ -32,23 +32,23 @@ interface SessionParams { _meta?: { claudeCode?: { options?: ClaudeOptions; [key
 interface SessionOpenParams extends SessionParams { cwd: string; sessionId?: string; additionalDirectories?: string[]; configOptions?: ConfigOption[] }
 
 // Why a session/new, load, resume or fork request from the frontend cannot be relayed, or "" when
-// it can. Load and resume name an existing session; a config option sets an ID to a value, which
-// ACP types as a value ID (string) or a boolean.
+// it can. Load, resume and fork name an existing session; a config option sets an ID to a value ID
+// (a string) or, marked `type: "boolean"`, to a boolean, as the pinned ACP SDK schema types it.
 function invalidSessionParams(method: string, params: unknown): string {
   if (!params || typeof params !== "object") return "params must be an object";
   const { cwd, sessionId, additionalDirectories, configOptions } = params as Record<string, unknown>;
   if (typeof cwd !== "string") return "cwd must be a path";
-  if ((method === "session/load" || method === "session/resume" || sessionId != null) && (typeof sessionId !== "string" || !sessionId)) {
+  if ((["session/load", "session/resume", "session/fork"].includes(method) || sessionId != null) && (typeof sessionId !== "string" || !sessionId)) {
     return "sessionId must be a nonempty string";
   }
   if (additionalDirectories !== undefined && !(Array.isArray(additionalDirectories) && additionalDirectories.every((path) => typeof path === "string"))) {
     return "additionalDirectories must be an array of paths";
   }
   if (configOptions !== undefined && !(Array.isArray(configOptions) && configOptions.every((option) => {
-    const { configId, value } = (option ?? {}) as Partial<ConfigOption>;
-    return typeof option === "object" && typeof configId === "string" && configId !== "" && ["string", "boolean"].includes(typeof value);
+    const { configId, type, value } = (option ?? {}) as Partial<ConfigOption> & { type?: unknown };
+    return typeof option === "object" && typeof configId === "string" && configId !== "" && typeof value === (type === "boolean" ? "boolean" : "string");
   }))) {
-    return "configOptions must be an array of { configId, value } with a string ID and a string or boolean value";
+    return 'configOptions must be an array of { configId, value } with a string ID and a string value, or a boolean one marked type: "boolean"';
   }
   return "";
 }

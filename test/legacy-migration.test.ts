@@ -358,6 +358,64 @@ test("#14-3 a ticker start that times out stops the process it started, which ne
   if (listing.status === 0) assert.deepEqual(listing.stdout.split("\n").filter((line) => line.includes(`--root ${root} `) && line.includes("ticker run")), []);
 });
 
+test("#14-3 a ticker start that times out stops every process in the group it started, even after the group leader exits", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, async (t) => {
+  const { temp, root } = fixture(t);
+  const helperPid = join(temp, "helper.pid"), preload = join(temp, "helper.mjs");
+  const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  // Loaded by the ticker process, which leads its group: a helper in the same group ignores SIGTERM,
+  // while the slow ticker itself dies on it.
+  writeFileSync(preload, `import { spawn } from "node:child_process";
+if (process.argv.includes("--ticker-token")) {
+  const env = { ...process.env };
+  delete env.NODE_OPTIONS;
+  spawn(process.execPath, ["-e", ${JSON.stringify(`process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(helperPid)}, String(process.pid)); setTimeout(() => {}, 30000);`)}], { stdio: "ignore", env }).unref();
+}
+`);
+  let helper: number | undefined;
+  try {
+    const result = spawnSync(process.execPath, [command, "--root", root, "ticker", "start"], {
+      env: { ...env, TP_TICKER_START_DELAY_MS: "4000", NODE_OPTIONS: `--import=${preload}` }, encoding: "utf8",
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /ticker could not start; see /);
+    assert.doesNotMatch(result.stderr, /did not exit/);
+    helper = Number(readFileSync(helperPid, "utf8"));
+    assert.equal(isAlive(helper), false, `helper ${helper} in the ticker's group survived the timeout`);
+  } finally {
+    if (helper && isAlive(helper)) process.kill(helper, "SIGKILL");
+  }
+});
+
+test("#14-3 a ticker start that times out leaves the record of a ticker started meanwhile, which status and stop still find", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, async (t) => {
+  const { temp, root, tp } = fixture(t);
+  // Start A sees no ticker at all, so it times out while start B comes up.
+  const blind = join(temp, "blind-ps");
+  mkdirSync(blind);
+  writeFileSync(join(blind, "ps"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const a = spawn(process.execPath, [command, "--root", root, "ticker", "start"], {
+    env: { ...env, PATH: `${blind}${delimiter}${env.PATH}`, TP_TICKER_START_DELAY_MS: "3000" }, stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  a.stderr!.on("data", (chunk) => { stderr += chunk; });
+  const aExited = new Promise<number | null>((resolve) => a.on("exit", resolve));
+  let pid: number | undefined;
+  const alive = () => { try { process.kill(pid!, 0); return true; } catch { return false; } };
+  try {
+    ({ pid } = JSON.parse(tp(["ticker", "start"])) as { pid: number });
+    assert.notEqual(await aExited, 0);
+    assert.match(stderr, /ticker could not start; see /);
+    assert.equal(JSON.parse(tp(["ticker", "status"])).pid, pid);
+  } finally {
+    spawnSync(process.execPath, [command, "--root", root, "ticker", "stop"], { env });
+    if (pid) {
+      for (let tries = 0; tries < 100 && alive(); tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+      const leaked = alive();
+      if (leaked) process.kill(pid, "SIGKILL");
+      assert.equal(leaked, false, `ticker ${pid} did not exit after ticker stop`);
+    }
+  }
+});
+
 // #15: review of #14 r1 (S-1, S-2, S-3, O-1).
 test("#15 S-1/O-1: preview gives each thread's real Library and leaves deferred or record-less launches out of the handoff", (t) => {
   const { root, chipos, json } = fixture(t);

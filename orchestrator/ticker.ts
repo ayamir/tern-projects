@@ -5,7 +5,7 @@ import { join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { executable } from "./config.ts";
 import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, validateSlug, writeJson } from "./lib.ts";
-import { lifecycleStdio, released, withLifecycleLock } from "./lifecycle-lock.ts";
+import { LifecycleBusy, lifecycleStdio, released, withLifecycleLock } from "./lifecycle-lock.ts";
 import { Project, SCHEMA_VERSION, listSlugs, prefix, type ProjectSettings } from "./project.ts";
 import { promptReceipt } from "./prompt-queue.ts";
 import { fault, owns } from "./runs.ts";
@@ -115,15 +115,22 @@ export async function start(root: string): Promise<TickerRecord> {
     await sleep(50);
   }
   // Not up in time: stop the process group this call started so it cannot come up later, and
-  // confirm it exited before reporting the failure. It runs `bin/tp`, which execs Node in place.
-  const alive = () => { try { process.kill(child.pid!, 0); return true; } catch { return false; } };
+  // confirm the whole group exited before reporting the failure. It runs `bin/tp`, which execs
+  // Node in place, so the child leads the group; a member can outlive it.
+  const alive = () => { try { process.kill(-child.pid!, 0); return true; } catch { return false; } };
   const signal = (name: NodeJS.Signals) => { try { process.kill(-child.pid!, name); } catch {} };
   signal("SIGTERM");
   for (let tries = 0; tries < 20 && alive(); tries++) await sleep(100);
   if (alive()) signal("SIGKILL");
   for (let tries = 0; tries < 20 && alive(); tries++) await sleep(50);
-  if (readJson<TickerRecord>(tickerPath(root, "json"))?.token === token) rmSync(tickerPath(root, "json"), { force: true });
-  throw new Error(`ticker could not start${alive() ? ` and its process ${child.pid} did not exit` : ""}; see ${tickerPath(root, "log")}`);
+  // Every ticker writes its record holding .ticker.lock, so check and remove under it: a busy lock
+  // means a ticker runs and the record is its own.
+  try {
+    withLifecycleLock({ root }, () => {
+      if (readJson<TickerRecord>(tickerPath(root, "json"))?.token === token) rmSync(tickerPath(root, "json"), { force: true });
+    }, ".ticker.lock");
+  } catch (error) { if (!(error instanceof LifecycleBusy)) throw error; }
+  throw new Error(`ticker could not start${alive() ? ` and its process group ${child.pid} did not exit` : ""}; see ${tickerPath(root, "log")}`);
 }
 
 export async function stop(root: string): Promise<boolean> {
@@ -160,7 +167,7 @@ export async function run(root: string, token: string): Promise<void> {
       process.off("SIGTERM", onSignal);
       process.off("SIGINT", onSignal);
     }
-  }, ".ticker.lock");
+  }, ".ticker.lock", { wait: 2_000 }); // outlasts a timed-out start() checking its record under the lock
 }
 
 export function approveRoutine(project: Project, name: string, command: string): void {

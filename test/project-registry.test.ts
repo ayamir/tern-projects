@@ -280,22 +280,27 @@ function relativeImports(text: string): { specs: string[]; dynamic: number } {
   const beforeExpression = new Set([SyntaxKind.ReturnKeyword, SyntaxKind.TypeOfKeyword, SyntaxKind.InstanceOfKeyword, SyntaxKind.InKeyword,
     SyntaxKind.OfKeyword, SyntaxKind.NewKeyword, SyntaxKind.DeleteKeyword, SyntaxKind.VoidKeyword, SyntaxKind.ThrowKeyword,
     SyntaxKind.CaseKeyword, SyntaxKind.DoKeyword, SyntaxKind.ElseKeyword, SyntaxKind.YieldKeyword, SyntaxKind.AwaitKeyword]);
+  // Keywords whose parenthesized head a statement follows, so a slash after its `)` starts a regular expression.
+  const controlHeads = new Set([SyntaxKind.IfKeyword, SyntaxKind.WhileKeyword, SyntaxKind.ForKeyword, SyntaxKind.WithKeyword]);
   const endsOperand = (kind: SyntaxKind) => kind === SyntaxKind.CloseParenToken || kind === SyntaxKind.CloseBracketToken
     || kind === SyntaxKind.CloseBraceToken || kind === SyntaxKind.StringLiteral || kind === SyntaxKind.NumericLiteral
     || kind === SyntaxKind.BigIntLiteral || kind === SyntaxKind.RegularExpressionLiteral || kind === SyntaxKind.NoSubstitutionTemplateLiteral
     || kind === SyntaxKind.TemplateTail || kind === SyntaxKind.PlusPlusToken || kind === SyntaxKind.MinusMinusToken
     || (tokenIsIdentifierOrKeyword(kind) && !beforeExpression.has(kind));
-  const tokens: { kind: SyntaxKind; value: string }[] = [];
+  const tokens: { kind: SyntaxKind; value: string; closesHead?: boolean }[] = [];
   const braces: boolean[] = []; // true where a template substitution opened
+  const parens: boolean[] = []; // true where a control statement's head opened
   for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
-    const previous = tokens.at(-1)?.kind;
-    if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) && !(previous !== undefined && endsOperand(previous))) kind = scanner.reScanSlashToken();
+    const previous = tokens.at(-1);
+    if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) && !(previous && endsOperand(previous.kind) && !previous.closesHead)) kind = scanner.reScanSlashToken();
+    if (kind === SyntaxKind.OpenParenToken) parens.push(previous !== undefined && controlHeads.has(previous.kind));
+    const closesHead = kind === SyntaxKind.CloseParenToken && parens.pop() === true;
     if (kind === SyntaxKind.TemplateHead || kind === SyntaxKind.OpenBraceToken) braces.push(kind === SyntaxKind.TemplateHead);
     else if (kind === SyntaxKind.CloseBraceToken && braces.pop()) {
       kind = scanner.reScanTemplateToken(false);
       if (kind === SyntaxKind.TemplateMiddle) braces.push(true);
     }
-    tokens.push({ kind, value: scanner.getTokenValue() });
+    tokens.push({ kind, value: scanner.getTokenValue(), closesHead });
   }
   const specs: string[] = [];
   let dynamic = 0;
@@ -313,7 +318,7 @@ function relativeImports(text: string): { specs: string[]; dynamic: number } {
   };
   tokens.forEach(({ kind, value }, i) => {
     const next = tokens[i + 1]?.kind, previous = tokens[i - 1]?.kind;
-    if (previous === SyntaxKind.DotToken) return;
+    if (previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken) return;
     if (kind === SyntaxKind.ImportKeyword) {
       if (next === SyntaxKind.OpenParenToken) dynamic++;
       else if (next === SyntaxKind.StringLiteral) relative(tokens[i + 1]);
@@ -374,6 +379,11 @@ test("the static import scan reads declarations from tokens, not from strings, c
     'const c = /["\']require\\("\\.\\/in-regex"\\)/.test(a) ? 1 : 2 / 3;',
     'const d = { from: "./object-value" };',
     'obj.require("./member");',
+    // A slash after a control statement's head starts a regular expression; `?.import(` is a member call.
+    'if (ok) /import("\.\/in-if-regex")/.test(text);',
+    'while (more) /require\("\.\/in-while-regex"\)/.test(text);',
+    'api?.import("config");',
+    'const e = (a) / 2 / (b);',
   ), { specs: ["./in-substitution"], dynamic: 0 });
   assert.deepEqual(scan('const m = await import("./dynamic.ts");', "const n = import.meta.url;"), { specs: [], dynamic: 1 });
 });
