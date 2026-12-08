@@ -6,8 +6,8 @@ import { repoIds, repoPath } from "./project.mjs";
 // Host policy. Projects select from these capability, resource and workflow types only; they
 // cannot add host commands or raw Safehouse rules. Bump a revision when its launch changes.
 export const GRANT_POLICY = 1;
-const CAPABILITIES = ["lark", "browser", "internalSsh", "testRuntime", "docker", "ideTest", "releasePackaging"];
-const REVISIONS = { browser: 4, testRuntime: 2, ideTest: 5, releasePackaging: 1 };
+const CAPABILITIES = ["lark", "browser", "internalSsh", "testRuntime", "hostTest", "docker", "ideTest", "releasePackaging"];
+const REVISIONS = { browser: 4, testRuntime: 3, ideTest: 5, releasePackaging: 1 };
 const VERSION_FLAGS = { browser: "browserRuntimeVersion", testRuntime: "testRuntimeVersion", ideTest: "ideRuntimeVersion", releasePackaging: "releasePackagingVersion" };
 const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read", "colima-docker", "colima-release"];
 const FIELDS = {
@@ -296,6 +296,9 @@ export function resolveWorkerGrant(settings, thread, { legacy = false, client = 
   if (settings.browser === true || thread.browser === true) capabilities.browser = REVISIONS.browser;
   if (settings.internal_server_ssh === true) capabilities.internalSsh = 1;
   if (settings.local_test_runtime === true || capabilities.ideTest || capabilities.releasePackaging) capabilities.testRuntime = REVISIONS.testRuntime;
+  // Running commands outside Seatbelt needs the project's own local_test_runtime approval,
+  // never one implied by an IDE or release workflow.
+  if (settings.local_test_runtime === true) capabilities.hostTest = 1;
   // Release packaging replaces the shared Docker daemon with its own profile.
   if (thread.docker === true && !capabilities.releasePackaging) {
     capabilities.docker = 1;
@@ -408,6 +411,9 @@ export function grantInstructions(grant) {
     ...(has("testRuntime") ? [
       "- Keep the launch-specific short $TMPDIR for tsx and other Unix sockets. Create Gateway test roots under it and use ps from PATH for the writer check. If the host standalone Codex CLI is installed, codex --version is available through PATH with a read-only release and private Codex state.",
       '- 若宿主机已安装受支持的 Tern，可后台运行 `TERN_CONFIG_DIR="$TMPDIR/tern-cfg" TERN_DAEMON_SOCKET="$TMPDIR/tern-d.sock" tern serve --control "$TMPDIR/tern-ctl.sock" --out "$TMPDIR/tern-out"` 进行无焦点离屏截图。控制 socket 就绪后，依次用 `tern ctl --control "$TMPDIR/tern-ctl.sock"` 发送 `size 800 450 2`、`ready`、`shot NAME` 和 `quit`。PNG 保存在 `$TMPDIR/tern-out/serve/<NAME>.png`，也可从 `tern ctl shot` 返回的 JSON `png` 字段读取路径。受 `SUN_LEN` 限制，请把控制 socket 直接放在本次启动的短 `$TMPDIR` 下。窗格内的交互式 shell 会重置 `PATH` 和 `PS1`，需要自定义环境时可在窗格中显式 `source`。',
+    ] : []),
+    ...(has("hostTest") ? [
+      "- 需要 macOS 原生 `sandbox-exec` 的测试（如受管 Codex 真机测试）在本沙箱内会以 exit 71 失败。在工作树内把命令前置 `tp-host-test` 运行，例如 `tp-host-test pnpm --filter <包> exec node --import tsx --test tests/<文件>`：它在宿主测试运行时执行，沿用本次启动的 $TMPDIR 与私有工具状态，HOME 为合成的私有目录，可用 `--env KEY=VALUE` 传入 NODE_OPTIONS 等非凭据变量。",
     ] : []),
     ...(has("ideTest") ? ["- Run IDE build, startup and teardown through tp-ide-test in the same launch, e.g. tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE. It supplies a private HOME and Codex state, pinned Node/Corepack, a read-only Apple C/C++ toolchain with validated DEVELOPER_DIR, build caches and a Gateway checkout with two private loopback ports. To choose ports, set GW_DEV_DATA_PORT and GW_DEV_MGMT_PORT on the first tp-ide-test invocation."] : []),
     ...(has("releasePackaging") ? [`- With release_packaging, run this repository's packaging command through tp-release-pack, e.g. tp-release-pack ./build-offline.sh all. Use $TP_RELEASE_WORKSPACE for Docker bind mounts and writable packaging copies. ${releaseEnv(grant).join(", ")} are read-only inputs. The wrapper supplies a private HOME and caches, the Node version pinned by the first input, the Apple toolchain, Docker on the Colima instance ${grant.resources.find((resource) => resource.kind === "colima-release")?.instance}, and hdiutil create/verify.`] : []),

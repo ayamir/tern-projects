@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
-  rmdirSync, statSync, writeFileSync,
+  rmdirSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -70,12 +70,24 @@ export function ternRuntimeInputs(selected = process.env.TP_TERN, {
   ] };
 }
 
+// Removes a directory this launch created, including read-only trees left by tool caches.
+function removeTree(path) {
+  try { rmSync(path, { recursive: true, force: true }); } catch (error) {
+    if (!["EACCES", "EPERM", "ENOTEMPTY"].includes(error.code)) throw error;
+    execFileSync("/bin/chmod", ["-RP", "u+rwx", path]);
+    rmSync(path, { recursive: true, force: true });
+  }
+}
+
 export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const codex = codexRuntimeInputs(realpathSync(homedir()));
   const tern = ternRuntimeInputs();
   const dir = mkdtempSync("/private/tmp/tp-run-");
   const tools = codex && join(REPO, "bin/runtime-tools/helpers");
   const codexHome = codex && join(dir, "codex-home");
+  const chiposHome = join(dir, "chipos-home");
+  // HOME of commands that tp-host-test runs outside Seatbelt.
+  const hostHome = join(dir, "host-test-home");
   const policy = join(location, "test-runtime.sb");
   const socketPath = `(path-regex #"^(/private)?${dir.slice("/private".length)}/")`;
   // ChipOS uses /tmp on Darwin regardless of TMPDIR. Its explicit instance
@@ -84,14 +96,24 @@ export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
   const instanceRoot = instanceId && `/tmp/chipos-dev-${instanceId}`;
   const mainSocket = `(path-regex #"^(/private)?${instanceRoot}/user/[0-9.]+-main[.]sock$")`;
   let ownsInstance = false;
-  function close() {
-    for (const path of [codexHome, codex && join(dir, "codex-tmp"), dir, ownsInstance && instanceRoot].filter(Boolean)) {
-      try { rmdirSync(path); } catch (error) {
+  // Called after every worker and host test process of the launch has exited. The mkdtemp
+  // directory and all private state in it belong to this launch alone. It is kept while a
+  // host test process group that survived SIGKILL may still use it.
+  function close({ leaked = [] } = {}) {
+    if (leaked.length) {
+      console.error(`test runtime ${dir} kept: host test process groups ${leaked.join(", ")} survived SIGKILL`);
+      return false;
+    }
+    removeTree(dir);
+    if (ownsInstance) {
+      try { rmdirSync(instanceRoot); } catch (error) {
         if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error;
       }
     }
+    return true;
   }
   try {
+    for (const path of [chiposHome, hostHome]) mkdirSync(path, { mode: 0o700 });
     if (codex) {
       mkdirSync(codexHome, { mode: 0o700 });
     }
@@ -116,7 +138,7 @@ export function prepareTestRuntime(location, ideRoot, extraPolicy = []) {
     close();
     throw error;
   }
-  return { dir, policy, instanceId, tools, codexBin: codex?.binary, codexHome, tern, close };
+  return { dir, policy, instanceId, tools, codexBin: codex?.binary, codexHome, chiposHome, hostHome, tern, close };
 }
 
 // Accept only conventional Apple installations; never turn an ambient variable

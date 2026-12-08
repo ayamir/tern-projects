@@ -28,7 +28,7 @@ test("local and IDE runtime grants migrate the launch for worker and reviewer pr
   for (const profile of ["worker", "reviewer"]) {
     const runtime = workerGrants({ local_test_runtime: true, browser: true }, { profile });
     assert.equal(runtime.testRuntime, true);
-    assert.equal(runtime.testRuntimeVersion, 2);
+    assert.equal(runtime.testRuntimeVersion, 3);
     assert.equal(runtime.ideTest, false);
     assert.equal(runtime.browserRuntimeVersion, 4);
   }
@@ -331,6 +331,29 @@ test("Safehouse test Codex is executable while its host credentials and package 
     const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 20000 });
     assert.equal(result.status, 0, result.stdout + result.stderr);
   });
+});
+
+test("Safehouse worker runs native sandbox-exec through tp-host-test with a private HOME and CHIPOS_HOME", {
+  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
+}, async t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-host-test-e2e-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const script = [
+    // Seatbelt forbids nested sandbox_apply and the setuid /bin/ps inside the worker.
+    "set +e; /usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/echo nested 2>/dev/null; test $? = 71 || exit 11; set -e",
+    'test "$(ps -o pgid= -p $$)" -gt 0',
+    'test "$CHIPOS_HOME" = "$TMPDIR/chipos-home" && test -d "$CHIPOS_HOME"',
+    "test \"$(tp-host-test /usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/echo ok)\" = ok",
+    'test "$(tp-host-test /bin/sh -c \'printf %s "$HOME"\')" = "$TMPDIR/host-test-home"',
+    'test "$(tp-host-test /bin/ps -o pgid= -p $$ | tr -d " ")" -gt 0',
+    "if (cd / && tp-host-test /usr/bin/true 2>\"$TMPDIR/outside.err\"); then exit 12; fi",
+    'grep -q "outside this thread\'s writable directories" "$TMPDIR/outside.err"',
+    "echo host test verified",
+  ].join("\n");
+  const config = { cwd, profile: "claude", testRuntime: true, hostTest: true, adapter: { command: "/bin/sh", args: ["-ec", script] } };
+  const { stdout } = await withWorkerSandbox(config, cwd, process.env, launch =>
+    promisify(execFile)(launch.command, launch.args, { cwd, env: launch.env, timeout: 60000 }));
+  assert.match(stdout, /host test verified/);
 });
 
 test("an adapter failure releases the worker's test directory and tool service", {
