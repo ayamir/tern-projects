@@ -267,17 +267,53 @@ test("compatible writers keep newer project formats byte-for-byte", (context) =>
   }
 });
 
-test("project registration and read-only snapshot modules do not depend on Tern or project names", () => {
-  const seen = new Set<string>();
+// Relative modules a source file loads statically: imports and re-exports (single or multiline,
+// type-only included), bare side-effect imports and require() calls.
+function relativeImports(text: string): string[] {
+  return [...text.matchAll(/^\s*(?:import|export)\b(?:[^;]*?\bfrom)?\s*["'](\.[^"']+)["']/gm), ...text.matchAll(/\brequire\(\s*["'](\.[^"']+)["']\s*\)/g)]
+    .map(([, spec]) => spec);
+}
+
+// Every file the given orchestrator modules reach through relative imports, and the edges taken.
+function reach(modules: string[]): { seen: Set<string>; edges: Set<string> } {
+  const seen = new Set<string>(), edges = new Set<string>();
   const visit = (file: string) => {
     if (seen.has(file)) return;
     seen.add(file);
-    for (const [, spec] of readFileSync(file, "utf8").matchAll(/^(?:import|export)[^"'\n]*from\s+["'](\.[^"']+)["']/gm)) {
+    const text = readFileSync(file, "utf8");
+    assert.doesNotMatch(text, /\bimport\s*\(/, `${file} has a dynamic import the scan cannot follow`);
+    for (const spec of relativeImports(text)) {
+      edges.add(`${basename(file)} -> ${basename(spec)}`);
       visit(join(dirname(file), spec));
     }
   };
-  const modules = ["project.ts", "config.ts", "snapshot.ts", "thread-records.ts"].map((name) => join(base, "orchestrator", name));
-  for (const file of modules) visit(file);
+  for (const name of modules) visit(join(base, "orchestrator", name));
+  return { seen, edges };
+}
+
+test("the static import scan finds single-line, multiline, type-only and bare imports, re-exports and require()", () => {
+  assert.deepEqual(relativeImports([
+    'import { a } from "./single.ts";',
+    "import {",
+    "  b,",
+    "  c,",
+    '} from "./multi.ts";',
+    'import type { D } from "./types.ts";',
+    'import "./tern.ts";',
+    "  import './indented.ts';",
+    'export { e } from "./reexport.ts";',
+    'export * from "./all.ts";',
+    'const f = require("./required.cjs");',
+    'import { readFileSync } from "node:fs";',
+    'export const label = "./not-a-module";',
+    'const g = "import x from \'./quoted\'";',
+  ].join("\n")), ["./single.ts", "./multi.ts", "./types.ts", "./tern.ts", "./indented.ts", "./reexport.ts", "./all.ts", "./required.cjs"]);
+});
+
+test("project registration and read-only snapshot modules do not depend on Tern or project names", () => {
+  const { seen, edges } = reach(["project.ts", "config.ts", "snapshot.ts", "thread-records.ts"]);
+  // snapshot.ts imports runs.ts, which imports prompt-queue.ts over several lines.
+  assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
   assert.deepEqual([...seen].filter((file) => /tern\.ts$/.test(file)), []);
   for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos/i, file);
 });
@@ -290,19 +326,7 @@ test("project registration and read-only snapshot modules do not depend on Tern 
 // through launches.ts until every legacy launch has handed over, and that they then make no
 // Tern call is checked at run time (active-handoff.test.ts).
 test("#15 r1 O-1: the core run, delivery, routine, reclamation and frontend modules and everything they import leave out tern.ts and project names", () => {
-  const seen = new Set<string>(), edges = new Set<string>();
-  const visit = (file: string) => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    const text = readFileSync(file, "utf8");
-    assert.doesNotMatch(text, /\bimport\s*\(/, `${file} has a dynamic import the scan cannot follow`);
-    for (const [, spec] of [...text.matchAll(/^(?:import|export)\b[^;]*?\bfrom\s+["'](\.[^"']+)["']/gms), ...text.matchAll(/require\(["'](\.[^"']+)["']\)/g)]) {
-      edges.add(`${basename(file)} -> ${basename(spec)}`);
-      visit(join(dirname(file), spec));
-    }
-  };
-  const modules = ["runs.ts", "prompt-queue.ts", "interactions.ts", "inbox.ts", "routines.ts", "working-copy.ts", "git-disposal.ts", "lifecycle-lock.ts", "frontends.ts"];
-  for (const name of modules) visit(join(base, "orchestrator", name));
+  const { seen, edges } = reach(["runs.ts", "prompt-queue.ts", "interactions.ts", "inbox.ts", "routines.ts", "working-copy.ts", "git-disposal.ts", "lifecycle-lock.ts", "frontends.ts"]);
   // runs.ts imports prompt-queue.ts over several lines.
   assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
   assert.deepEqual([...seen].filter((file) => /tern\.ts$/.test(file)), []);

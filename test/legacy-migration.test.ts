@@ -323,11 +323,20 @@ test("#14-3 apply waits until the running ticker writes the current format", { s
   assert.equal(exec(["migrate", "apply"]).status, 0);
 });
 
-test("#14-3 the ticker records the project format it writes", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, (t) => {
+test("#14-3 the ticker records the project format it writes", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, async (t) => {
   const { root, tp } = fixture(t);
-  tp(["ticker", "start"]);
-  t.after(() => spawnSync(process.execPath, [command, "--root", root, "ticker", "stop"], { env }));
-  assert.equal(JSON.parse(tp(["ticker", "status"])).schemaVersion, 2);
+  const { pid } = JSON.parse(tp(["ticker", "start"])) as { pid: number };
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  try {
+    assert.equal(JSON.parse(tp(["ticker", "status"])).schemaVersion, 2);
+  } finally {
+    // Stop it before the fixture removes the root: stop finds the ticker through the root's record.
+    spawnSync(process.execPath, [command, "--root", root, "ticker", "stop"], { env });
+    for (let tries = 0; tries < 100 && alive(); tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+    const leaked = alive();
+    if (leaked) process.kill(pid, "SIGKILL");
+    assert.equal(leaked, false, `ticker ${pid} did not exit after ticker stop`);
+  }
 });
 
 // #15: review of #14 r1 (S-1, S-2, S-3, O-1).

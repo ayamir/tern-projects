@@ -185,5 +185,5 @@ if (process.argv[1] === "pp-git-disposal") {
   let size = 0, count: number;
   while (size < input.length && (count = fs.readSync(0, input, size, input.length - size, null))) size += count;
   if (size === input.length) fail("SSH cleanup request exceeded its budget");
-  process.stdout.write(JSON.stringify(worktreeDisposal(JSON.parse(input.subarray(0, size) as unknown as string) as DisposalRequest, { remote: true })));
+  process.stdout.write(JSON.stringify(worktreeDisposal(JSON.parse(input.subarray(0, size).toString()) as DisposalRequest, { remote: true })));
 }

@@ -119,6 +119,11 @@ export function ready(project: Project, launch: LaunchRecord, { fresh, check }: 
     throw Object.assign(new Error(`launch ${launch.id} has not opened its session after ${timeout / 1000}s; `
       + `it is still starting and no other session was opened. Check it with ${check}`), { pending: true });
   }
+  // An unverifiable launch is neither opened nor failed: report it like one still opening.
+  if (status.state === "uncertain") {
+    throw Object.assign(new Error(`launch ${launch.id} could not be verified: ${status.reason ?? "its state is unknown"}. `
+      + `No other session was opened. Check it with ${check}`), { pending: true, state: status.state });
+  }
   if (!status.ended) return status;
   const { resume } = readJson<Partial<LaunchConfig>>(runPath(project, launch.id, "launch.json"), {});
   const reason = status.error || status.reason || `the runner ${status.state}; see ${runPath(project, launch.id, "runner.log")}`;
@@ -145,12 +150,16 @@ export function live(project: Project, launch: LaunchRecord | null | undefined):
       : state.state === "idle" && (queued || claimed) ? "working" : state.state ?? "starting";
     return { ...state, pid, queued, state: current, ...(shutdownAccepted(location) && { stopping: true }) };
   }
-  if (state.ended) return { ...state, pid, ended: true, state: state.state === "error" ? "error" : "exited" };
+  // The runner may have written its final state and exited after the reads above; once it
+  // released its lock that state no longer changes, so read it again.
+  const final = readJson<RuntimeRecord>(join(location, "runtime.json"), {});
+  const finalPid = Number(readText(join(location, "started"))) || undefined;
+  if (final.ended) return { ...final, pid: finalPid, ended: true, state: final.state === "error" ? "error" : "exited" };
   // Intent recorded but no runner has started: ensure() may still start this same launch,
   // unless close() ended it first. A runner that starts anyway sees shutdown.json and exits.
-  if (!pid) return existsSync(join(location, "shutdown.json")) ? { state: "exited", ended: true } : { state: "starting", pending: true };
-  if (!launch.confirmed) return { ...state, pid, state: "uncertain", reason: "the runner exited before its launch was confirmed" };
-  return { ...state, pid, ended: true, state: "gone" };
+  if (!finalPid) return existsSync(join(location, "shutdown.json")) ? { state: "exited", ended: true } : { state: "starting", pending: true };
+  if (!launch.confirmed) return { ...final, pid: finalPid, state: "uncertain", reason: "the runner exited before its launch was confirmed" };
+  return { ...final, pid: finalPid, ended: true, state: "gone" };
 }
 
 // The launch's retained event stream in sequence order; `first` is the oldest retained sequence.

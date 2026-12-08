@@ -34,7 +34,7 @@ export interface RecoverResult {
 // The legacy board JSON: the snapshot plus Tern's error while a Tern frontend is enabled.
 export type LegacyBoard = Board & { ternError?: string };
 
-type LaunchError = Error & { older?: boolean; busy?: boolean; pending?: boolean };
+type LaunchError = Error & { older?: boolean; busy?: boolean; pending?: boolean; state?: string };
 
 const active: string[] = ["starting", "working", "blocked", "idle"];
 
@@ -164,8 +164,8 @@ export async function recover(project: Project): Promise<Omit<RecoverResult, "la
       const fresh = result.id === "coordinator" ? `${command} open ${project.slug} --fresh` : `${command} thread restart ${project.slug} ${result.id} --fresh`;
       Object.assign(result, { state: runs.ready(project, result.launch!, { fresh, check: `${command} recover ${project.slug}` }).state });
     } catch (error) {
-      // Still opening: unconfirmed, left running; ended: failed.
-      Object.assign(result, (error as LaunchError).pending ? { state: "starting", outcome: "needs_reconcile", reason: (error as LaunchError).message }
+      // Still opening or unverifiable: unconfirmed, left running; ended: failed.
+      Object.assign(result, (error as LaunchError).pending ? { state: (error as LaunchError).state ?? "starting", outcome: "needs_reconcile", reason: (error as LaunchError).message }
         : { state: "error", outcome: "error", error: (error as LaunchError).message });
     }
   }

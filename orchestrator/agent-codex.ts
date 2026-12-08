@@ -6,7 +6,7 @@ interface CodexParams {
   permissions?: unknown;
   questions?: unknown;
   threadId?: unknown;
-  turn?: { id: string; status: string; error?: { message?: string } };
+  turn?: unknown;
   delta?: string;
   item?: { type?: string; command?: string };
   requestId?: unknown;
@@ -14,6 +14,16 @@ interface CodexParams {
 }
 interface CodexMessage { id?: string | number | null; method?: string; params?: CodexParams; result?: unknown; error?: { message?: string } }
 type Answer = (allow: boolean, params: CodexParams, content?: unknown) => unknown;
+interface Turn { id: string; status: string; error?: { message?: string } }
+
+// The turn a turn notification names; one without an ID (or, once completed, a status) is a protocol error.
+function turnOf(method: string, params: CodexParams): Turn {
+  const turn = params.turn as Partial<Turn> | null | undefined;
+  if (typeof turn?.id !== "string" || (method === "turn/completed" && typeof turn.status !== "string")) {
+    throw new Error(`Codex sent ${method} without a turn ${typeof turn?.id === "string" ? "status" : "ID"}`);
+  }
+  return turn as Turn;
+}
 
 const answers = new Map<string, Answer>([
   ["item/commandExecution/requestApproval", (allow) => ({ decision: allow ? "accept" : "decline" })],
@@ -66,8 +76,12 @@ export function codex(config: { resume?: string; cwd: string }, client: LegacyAg
     }
     if (params.threadId && session && params.threadId !== session) return;
     switch (method) {
-      case "turn/started": client.turnStarted(params.turn!.id); break;
-      case "turn/completed": client.turnEnded(params.turn!.id, params.turn!.status, params.turn!.error?.message); break;
+      case "turn/started": client.turnStarted(turnOf(method, params).id); break;
+      case "turn/completed": {
+        const turn = turnOf(method, params);
+        client.turnEnded(turn.id, turn.status, turn.error?.message);
+        break;
+      }
       case "item/agentMessage/delta": client.output(params.delta); break;
       case "item/started":
         if (params.item?.type === "commandExecution") client.command(params.item.command as string);

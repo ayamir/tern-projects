@@ -186,19 +186,28 @@ export class Project {
     const front = parseToml(split.front, this.path("PROJECT.md"));
     const { profiles, defaults } = readProfiles(this.root);
     const { coordinator_profile, thread_profile } = defaults;
-    const settings = {
+    const fields: Record<string, unknown> = {
       ...DEFAULTS, coordinator_profile: coordinator_profile ?? DEFAULTS.coordinator_profile,
       thread_profile: thread_profile ?? DEFAULTS.thread_profile, ...front, repos: front.repos ?? [],
-    } as unknown as ProjectSettings;
-    if (!dispatchModes.includes(settings.start_threads)) throw new Error(`${this.slug}: start_threads takes propose or auto`);
-    try { repoIds(settings.repos); } catch (error) { throw new Error(`${this.slug}: ${(error as Error).message}`, { cause: error }); }
+    };
+    if (!dispatchModes.includes(fields.start_threads as string)) throw new Error(`${this.slug}: start_threads takes propose or auto`);
+    const { repos } = fields;
+    if (!Array.isArray(repos) || repos.some((repo) => typeof repo !== "object" || typeof (repo as Partial<RepoEntry>).path !== "string")) {
+      throw new Error(`${this.slug}: repos must be [[repos]] tables with a path`);
+    }
+    try { repoIds(repos as RepoEntry[]); } catch (error) { throw new Error(`${this.slug}: ${(error as Error).message}`, { cause: error }); }
     for (const key of profileLists) {
-      if (!Array.isArray(settings[key]) || settings[key].some((name: unknown) => typeof name !== "string")) {
+      const names = fields[key];
+      if (!Array.isArray(names) || names.some((name: unknown) => typeof name !== "string")) {
         throw new Error(`${this.slug}: ${key} must be an array of profile names`);
       }
-      settings[key].forEach(validateProfileName);
+      names.forEach(validateProfileName);
     }
-    return { settings, instructions: split.body.trim(), profiles };
+    // Every other setting TP knows keeps the type of its default, so a hand-edited value cannot break its callers.
+    for (const [key, fallback] of Object.entries(DEFAULTS)) {
+      if (typeof fields[key] !== typeof fallback) throw new Error(`${this.slug}: ${key} must be a ${typeof fallback}`);
+    }
+    return { settings: fields as ProjectSettings, instructions: split.body.trim(), profiles };
   }
 
   displayName(settings: { name?: string } = this.read().settings): string { return settings.name || humanize(this.slug); }

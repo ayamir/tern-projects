@@ -423,25 +423,35 @@ function relay(context: TestContext, cwd: string, launch: Partial<LaunchConfig> 
   });
   const replies = new Map<unknown, AcpMessage>();
   createInterface({ input: runner.stdout }).on("line", (line) => { const message = JSON.parse(line); if (message.id !== undefined) replies.set(message.id, message); });
-  const exited = once(runner, "exit");
-  context.after(async () => {
+  const exited = once(runner, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
+  // Stopped before relayWorkspace removes the directory the runner still writes to.
+  relayStops.get(context)!.push(async () => {
     if (runner.exitCode === null && runner.signalCode === null) { runner.stdin.end(); await exited; }
   });
   return {
     request: (id: number, method: string, params: unknown) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`),
     reply: (id: number) => eventually(() => replies.get(id)),
     runtime: () => readJson<RuntimeRecord>(join(location, "runtime.json")),
-    end: async () => { runner.stdin.end(); await exited; },
+    // Ends the runner and returns its exit code.
+    end: async () => { runner.stdin.end(); return (await exited)[0]; },
     exited,
   };
 }
+
+// Runners of a test's relay workspace, stopped before the workspace is removed.
+const relayStops = new WeakMap<TestContext, (() => Promise<void>)[]>();
 
 function relayWorkspace(context: TestContext) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-relay-")));
   mkdirSync(join(cwd, "tern"));
   // The fixture agent reads its Tern-path settings from here.
   writeJson(join(cwd, "launch.json"), {});
-  context.after(() => rmSync(cwd, { force: true, recursive: true }));
+  const stops: (() => Promise<void>)[] = [];
+  relayStops.set(context, stops);
+  context.after(async () => {
+    for (const stop of stops) await stop();
+    rmSync(cwd, { force: true, recursive: true });
+  });
   return cwd;
 }
 
@@ -454,7 +464,7 @@ test("#8 S-1: a Claude session without a configured mode that switched to plan r
   first.request(2, "session/set_config_option", { sessionId, configId: "mode", value: "plan" });
   await eventually(() => first.runtime()?.session_config?.mode === "plan");
   const original = first.runtime()!.session_config!;
-  await first.end();
+  assert.equal(await first.end(), 0);
 
   const second = relay(context, cwd, { id: "second", profile: "claude", adapter, resume: sessionId, original });
   second.request(1, "session/load", { cwd, sessionId });
@@ -463,6 +473,8 @@ test("#8 S-1: a Claude session without a configured mode that switched to plan r
   assert.equal((loaded.result as SessionResult).configOptions!.find(({ id }: { id: string }) => id === "mode")!.currentValue, "plan");
   await eventually(() => second.runtime()?.state === "idle");
   assert.deepEqual(second.runtime()!.session_config, original);
+  assert.equal(await second.end(), 0);
+  assert.equal(second.runtime()!.state, "exited");
 });
 
 test("#8 S-3: a resumed launch that fails before its session opens keeps the original configuration for the next attempt", async (context) => {
@@ -483,6 +495,21 @@ test("#8 S-3: a resumed launch that fails before its session opens keeps the ori
   await closed.exited;
   assert.equal(closed.runtime()!.state, "exited");
   assert.deepEqual(closed.runtime()!.session_config, original);
+});
+
+test("a session/new from the frontend without a usable cwd or configOptions is refused with the reason, not a TypeError", async (context) => {
+  const cwd = relayWorkspace(context);
+  const adapter = { command: process.execPath, args: [acpFixture, "codex"], env: {} };
+  for (const [id, params, reason] of [
+    ["no-cwd", {}, "session/new: cwd must be a path"],
+    ["bad-options", { cwd, configOptions: "plan" }, "session/new: configOptions must be an array of options"],
+  ] as const) {
+    const runner = relay(context, cwd, { id, profile: "codex", adapter });
+    runner.request(1, "session/new", params);
+    assert.deepEqual((await runner.reply(1)).error, { code: -32602, message: reason });
+    await runner.exited;
+    assert.equal(runner.runtime()!.error, reason);
+  }
 });
 
 // Round 3 (review t-0230).

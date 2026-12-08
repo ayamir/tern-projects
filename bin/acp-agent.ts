@@ -30,6 +30,21 @@ interface ClaudeOptions { env?: Env; settings?: string | ClaudeSettings; [key: s
 interface SessionParams { _meta?: { claudeCode?: { options?: ClaudeOptions; [key: string]: unknown }; [key: string]: unknown }; [key: string]: unknown }
 // session/new, load, resume and fork params from the frontend.
 interface SessionOpenParams extends SessionParams { cwd: string; sessionId?: string; additionalDirectories?: string[]; configOptions?: ConfigOption[] }
+
+// Why session-open params from the frontend cannot be relayed, or "" when they can.
+function invalidSessionParams(params: unknown): string {
+  if (!params || typeof params !== "object") return "params must be an object";
+  const { cwd, additionalDirectories, configOptions } = params as Record<string, unknown>;
+  if (typeof cwd !== "string") return "cwd must be a path";
+  if (additionalDirectories !== undefined && !(Array.isArray(additionalDirectories) && additionalDirectories.every((path) => typeof path === "string"))) {
+    return "additionalDirectories must be an array of paths";
+  }
+  if (configOptions !== undefined && !(Array.isArray(configOptions)
+    && configOptions.every((option) => option && typeof option === "object"))) {
+    return "configOptions must be an array of options";
+  }
+  return "";
+}
 interface InitializeParams { clientCapabilities?: Record<string, unknown>; [key: string]: unknown }
 interface CancelParams { requestId?: Rpc; [key: string]: unknown }
 // A request sent to the agent, by its JSON-RPC ID, until the agent answers it.
@@ -394,7 +409,13 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       }
     }
     if (sessionMethods.has(message.method)) {
-      if (realpathSync((message.params as SessionOpenParams).cwd) !== config.cwd) throw new Error("ACP requested an unexpected working directory");
+      const invalid = invalidSessionParams(message.params);
+      if (invalid) {
+        writeFrame(toClient, refuseSetup(message.id, `${message.method}: ${invalid}`));
+        return false;
+      }
+      const params = message.params as SessionOpenParams;
+      if (realpathSync(params.cwd) !== config.cwd) throw new Error("ACP requested an unexpected working directory");
       if (!ready && config.resume && message.method === "session/new") {
         if (config.recheckCommit) {
           resumeFailed = true;
@@ -404,30 +425,30 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         throw new Error("Tern ACP could not resume the original session");
       }
       if (config.additionalDirectories?.length) {
-        (message.params as SessionOpenParams).additionalDirectories = [...new Set([
-          ...((message.params as SessionOpenParams).additionalDirectories ?? []), ...config.additionalDirectories,
+        params.additionalDirectories = [...new Set([
+          ...(params.additionalDirectories ?? []), ...config.additionalDirectories,
         ])];
       }
-      if (claudeEnv) useNativeClaude(message.params as SessionOpenParams, claudeEnv);
+      if (claudeEnv) useNativeClaude(params, claudeEnv);
       const fresh = message.method === "session/new" && !config.resume;
       const expected = message.method === "session/fork" && !config.native ? [] : fresh || antigravity ? initialOptions : resumedOptions;
       if (!antigravity) {
-        const options: ConfigOption[] = ((message.params as SessionOpenParams).configOptions ?? []).filter(({ configId }: ConfigOption) => !expected.some((entry) => entry.configId === configId));
+        const options: ConfigOption[] = (params.configOptions ?? []).filter(({ configId }: ConfigOption) => !expected.some((entry) => entry.configId === configId));
         options.push(...expected);
         // Claude's default mode, unless a resumed session has its own to keep.
         if (claude && message.method !== "session/fork" && !options.some(({ configId }) => configId === "mode")
           && (fresh || config.original?.mode === undefined)) {
           options.push({ configId: "mode", value: "default" });
         }
-        if (options.length) (message.params as SessionOpenParams).configOptions = options;
+        if (options.length) params.configOptions = options;
       }
-      setups.set(message.id, { resumed: (message.params as SessionOpenParams).sessionId, expected });
+      setups.set(message.id, { resumed: params.sessionId, expected });
       status();
       return JSON.stringify(message);
     }
     if ((message.method === "session/prompt" || message.method === steeringMethod)
-      && delivery && delivery.steerId === undefined && (message.params as PromptParams).sessionId === session
-      && (message.params as PromptParams).prompt.some(({ type, text }: { type: string; text?: string }) => type === "text" && text === delivery!.text)) {
+      && delivery && delivery.steerId === undefined && (message.params as PromptParams | undefined)?.sessionId === session
+      && Array.isArray((message.params as PromptParams).prompt) && (message.params as PromptParams).prompt.some(({ type, text }: { type: string; text?: string }) => type === "text" && text === delivery!.text)) {
       if (message.method === steeringMethod) delivery!.steerId = message.id;
       else accepted = delivery;
     }

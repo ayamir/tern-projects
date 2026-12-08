@@ -77,7 +77,7 @@ export function readProfiles(root: string): { profiles: Map<string, Profile>; de
         throw new Error(`${file}: ${name}.${key} must be a nonempty string`);
       }
     }
-    const [, agent, model] = match as unknown as [string, AgentName, string | undefined];
+    const agent = match[1] as AgentName, model: string | undefined = match[2];
     if (native && /[/\\]/.test(model ?? "")) throw new Error(`${file}: ${name}.provider must specify a native model ID`);
     profiles.set(name, {
       name, agent, provider: provider as string, model, description, thinking, mode: mode ?? modes[agent], quota_provider: quota_provider ?? agent, quota_model, ...routing,

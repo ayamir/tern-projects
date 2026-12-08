@@ -59,7 +59,7 @@ export function parseSchedule(text: unknown): Schedule {
 
 /** Due when the interval passed, or the most recent local HH:MM is after the last run. */
 export function isDue(schedule: Schedule, lastRun: Date, at: Date = new Date()): boolean {
-  if (schedule.every) return ((at as unknown as number) - (lastRun as unknown as number)) / 1000 >= schedule.every;
+  if (schedule.every) return (Number(at) - Number(lastRun)) / 1000 >= schedule.every;
   const latest = new Date(at);
   latest.setHours(schedule.daily![0], schedule.daily![1], 0, 0);
   if (latest > at) latest.setDate(latest.getDate() - 1);

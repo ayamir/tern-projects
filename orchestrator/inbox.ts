@@ -18,10 +18,17 @@ export interface InboxItem {
 
 const dir = (project: Project): string => project.path("inbox");
 
+// The fields write() records; an item missing one is skipped like one that does not parse.
+const fields = ["id", "kind", "subject", "created", "summary", "event"] as const;
+const isFront = (front: Record<string, unknown>): front is Omit<InboxItem, "body"> =>
+  fields.every((key) => typeof front[key] === "string") && (front.silent === undefined || typeof front.silent === "boolean");
+
 function parse(text: string): InboxItem | null {
   const split = splitFront(text);
   if (!split) return null;
-  try { return { ...(parseToml(split.front, "inbox item") as unknown as Omit<InboxItem, "body">), body: split.body.replace(/^\n+|\n+$/g, "") }; } catch { return null; }
+  let front: Record<string, unknown>;
+  try { front = parseToml(split.front, "inbox item"); } catch { return null; }
+  return isFront(front) ? { ...front, body: split.body.replace(/^\n+|\n+$/g, "") } : null;
 }
 
 /** File-name-safe form of a subject (a thread id, routine name, machine label). */
