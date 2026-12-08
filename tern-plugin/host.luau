@@ -24,6 +24,19 @@ local function state_label(state)
 	return translate("state." .. state, { default = state })
 end
 
+local function cancel_timer(state, field)
+	local handle = state[field]
+	if handle then
+		handle:cancel()
+		state[field] = nil
+	end
+end
+
+local function stop_state(state)
+	cancel_timer(state, "timer")
+	cancel_timer(state, "follow_timer")
+end
+
 local function live(state)
 	if board_runs[state.cx.pane] ~= state then
 		return false
@@ -33,25 +46,172 @@ local function live(state)
 			return true
 		end
 	end
+	stop_state(state)
 	board_runs[state.cx.pane] = nil
 	return false
 end
 
-local function refresh(state)
+local function read_config_quiet()
+	local ok, config = pcall(snapshot.config)
+	if ok and type(config) == "table" then
+		return config
+	end
+end
+
+local function parse_args(args)
+	local follow = false
+	local followed_seq = nil
+	if type(args) == "table" then
+		local index = 1
+		while index <= #args do
+			local arg = args[index]
+			if arg == "--follow" then
+				follow = true
+			elseif arg == "--seq" then
+				local parsed = tonumber(args[index + 1])
+				if parsed then
+					followed_seq = parsed
+				end
+				index += 1
+			end
+			index += 1
+		end
+	end
+	return follow, followed_seq
+end
+
+local function is_quick_board_pane(pane)
+	local panes = snapshot.kv_get(snapshot.quick_board_panes_key)
+	return type(panes) == "table" and panes[tostring(pane)] == true
+end
+
+local refresh
+local sync_follow
+
+local function switch_project(state, slug, cwd, opts)
+	opts = opts or {}
+	local changed = state.cwd ~= cwd or state.slug ~= slug
+	if opts.followed_seq ~= nil then
+		state.followed_seq = opts.followed_seq
+	end
+	if opts.target_seq ~= nil then
+		state.target_seq = opts.target_seq
+	end
+	if not changed then
+		if opts.save then
+			state.cx:save()
+		end
+		return false
+	end
+	cancel_timer(state, "timer")
+	repositories.blur(state, state.cx)
+	state.project_version = (state.project_version or 0) + 1
+	state.request_id = (state.request_id or 0) + 1
+	state.cwd = cwd
+	state.slug = slug
+	state.data = nil
+	state.error = nil
+	state.updated = nil
+	state.loading = false
+	state.activity_selection = nil
+	state.activity_query = nil
+	state.activity_page = nil
+	state.activity_filter_focused = false
+	state.repo_editor = nil
+	state.cx:save()
+	if opts.refresh ~= false then
+		refresh(state, true)
+		state.cx:render()
+	end
+	return true
+end
+
+sync_follow = function(state, do_refresh)
+	local config = read_config_quiet()
+	if not config then
+		return false
+	end
+	if not state.follow and is_quick_board_pane(state.cx.pane) then
+		state.follow = true
+		state.cx:save()
+	end
+	if not state.follow then
+		return false
+	end
+
+	local pane_key = tostring(state.cx.pane)
+	local target = snapshot.kv_get(snapshot.quick_board_target_key)
+	if type(target) == "table"
+		and tostring(target.pane) == pane_key
+		and type(target.seq) == "number"
+		and target.seq ~= state.target_seq
+	then
+		local expected_root = snapshot.normalize_dir(config.root)
+		local target_root = snapshot.normalize_dir(target.root)
+		local target_cwd = (not target_root or not expected_root or target_root == expected_root)
+			and snapshot.project_dir(config, target.slug)
+		if target_cwd then
+			local follow_seq = type(target.follow_seq) == "number" and target.follow_seq or state.followed_seq
+			return switch_project(state, target.slug, target_cwd, {
+				followed_seq = follow_seq,
+				target_seq = target.seq,
+				refresh = do_refresh,
+				save = true,
+			})
+		end
+	end
+
+	local active_slug, active_cwd, active_seq = snapshot.active_project(config)
+	if active_slug and active_cwd then
+		if state.followed_seq == nil or active_seq ~= state.followed_seq then
+			if active_cwd ~= state.cwd or active_slug ~= state.slug then
+				return switch_project(state, active_slug, active_cwd, {
+					followed_seq = active_seq,
+					refresh = do_refresh,
+					save = true,
+				})
+			elseif state.followed_seq ~= active_seq then
+				state.followed_seq = active_seq
+				state.cx:save()
+			end
+		end
+	end
+	return false
+end
+
+local function schedule_follow(state)
+	cancel_timer(state, "follow_timer")
+	state.follow_timer = tern.timer(snapshot.follow_ms, function()
+		state.follow_timer = nil
+		if not live(state) then
+			return
+		end
+		sync_follow(state, true)
+		if live(state) then
+			schedule_follow(state)
+		end
+	end)
+end
+
+refresh = function(state, force)
+	if not force and sync_follow(state, true) then
+		return
+	end
 	if state.page == "quota" then
 		quota.load(state, live)
 	end
-	if state.loading then
+	if state.loading and not force then
 		return
 	end
-	if state.timer then
-		state.timer:cancel()
-		state.timer = nil
-	end
+	cancel_timer(state, "timer")
+	state.request_id = (state.request_id or 0) + 1
+	local req_id = state.request_id
+	local req_cwd = state.cwd
+	local req_version = state.project_version
 	state.loading = true
 	local repos = state.data and state.data.repos
-	snapshot.load_project(state.cwd, function(data, err, updated)
-		if not live(state) then
+	snapshot.load_project(req_cwd, function(data, err, updated)
+		if not live(state) or state.request_id ~= req_id or state.cwd ~= req_cwd or state.project_version ~= req_version then
 			return
 		end
 		state.loading = false
@@ -60,6 +220,7 @@ local function refresh(state)
 				data.repos = state.data.repos
 			end
 			state.data = data
+			state.slug = data.slug or state.slug
 			state.error = nil
 			state.updated = updated
 			if state.page == "activity" then
@@ -69,6 +230,7 @@ local function refresh(state)
 			state.error = err and err ~= "" and err or translate("error.invalid_board")
 		end
 		state.cx:render()
+		cancel_timer(state, "timer")
 		state.timer = tern.timer(snapshot.poll_ms, function()
 			state.timer = nil
 			if live(state) then
@@ -90,20 +252,23 @@ local function section(heading, count)
 	return ui.text({ ui.span(heading, "strong"), ui.span("  " .. count, "num muted") })
 end
 
-local function focus_action(block)
+local function focus_action(block, slug)
+	if slug then
+		return string.format("focus:%s:%.0f", slug, block)
+	end
 	return string.format("focus:%.0f", block)
 end
 
-local function session_cell(label, block)
+local function session_cell(label, block, slug)
 	if block then
-		return { button = { text = label, act = focus_action(block), variant = "quiet" } }
+		return { button = { text = label, act = focus_action(block, slug), variant = "quiet" } }
 	end
 	return ""
 end
 
-local function thread_cell(thread, block)
+local function thread_cell(thread, block, slug)
 	if block then
-		return session_cell(thread.id .. "  " .. thread.title, block)
+		return session_cell(thread.id .. "  " .. thread.title, block, slug)
 	end
 	return {
 		text = { ui.span(thread.id .. "  ", thread.pinned and "accent" or "num muted"), ui.span(thread.title) },
@@ -153,6 +318,7 @@ local function thread_progress(thread)
 end
 
 local function board_view(project, nodes)
+	local slug = project.slug
 	local coordinator = project.coordinator
 	local coordinator_badge = snapshot.role_badge("coordinator")
 	coordinator_badge.key = "coordinator"
@@ -161,7 +327,7 @@ local function board_view(project, nodes)
 		coordinator_widget = "button"
 		coordinator_badge.variant = "quiet"
 		coordinator_badge.size = "sm"
-		coordinator_badge.actions = { click = focus_action(coordinator.block) }
+		coordinator_badge.actions = { click = focus_action(coordinator.block, slug) }
 	end
 	local project_status = translate("state." .. project.status, { default = translate("state.unknown") })
 	table.insert(nodes, ui.row({
@@ -179,11 +345,11 @@ local function board_view(project, nodes)
 		local group = groups[rank]
 		totals[rank] = (totals[rank] or 0) + 1
 		table.insert(threads, { id = thread.id, rank = rank, cells = {
-			thread_cell(thread, thread.block),
+			thread_cell(thread, thread.block, slug),
 			{ badge = snapshot.role_badge(thread.role) },
 			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
-			thread.block and session_cell(translate("board.session"), thread.block)
+			thread.block and session_cell(translate("board.session"), thread.block, slug)
 				or thread.research and { ui.link("GitHub", thread.research.github) } or "",
 		} })
 	end
@@ -225,24 +391,69 @@ end
 
 tern.block.define("board", {
 	font = "sans",
-	title = function()
-		return translate("manifest.blocks.board.title")
+	title = function(state)
+		local base = translate("manifest.blocks.board.title")
+		local label = (state and state.data and state.data.name) or (state and state.slug)
+		return label and (base .. " · " .. label) or base
 	end,
-	init = function(cx, _, saved)
+	init = function(cx, args, saved)
 		local previous = board_runs[cx.pane]
-		if previous and previous.timer then
-			previous.timer:cancel()
+		if previous then
+			stop_state(previous)
 		end
 		local page = saved and table.find(pages, saved.page) and saved.page
 			or (saved and saved.activity == true and "activity" or "overview")
-		local state = { cx = cx, cwd = cx.cwd, loading = false, page = page }
+		local config = read_config_quiet()
+		local args_follow, args_seq = parse_args(args)
+		local follow = args_follow or (saved and saved.follow == true) or is_quick_board_pane(cx.pane)
+		local cwd = cx.cwd
+		if saved and type(saved.cwd) == "string" and saved.cwd ~= "" then
+			if not config or snapshot.project_slug(config, saved.cwd) then
+				cwd = saved.cwd
+			end
+		end
+		local slug = (config and snapshot.project_slug(config, cwd))
+			or (saved and type(saved.slug) == "string" and saved.slug)
+			or nil
+		local followed_seq = args_seq
+		if followed_seq == nil and saved and type(saved.followed_seq) == "number" then
+			followed_seq = saved.followed_seq
+		end
+		local target_seq = saved and type(saved.target_seq) == "number" and saved.target_seq or nil
+		if not saved then
+			local existing_target = snapshot.kv_get(snapshot.quick_board_target_key)
+			if type(existing_target) == "table"
+				and tostring(existing_target.pane) == tostring(cx.pane)
+				and type(existing_target.seq) == "number"
+			then
+				target_seq = existing_target.seq
+			end
+		end
+		local state = {
+			cx = cx,
+			cwd = cwd,
+			slug = slug,
+			follow = follow,
+			followed_seq = followed_seq,
+			target_seq = target_seq,
+			project_version = 1,
+			request_id = 0,
+			loading = false,
+			page = page,
+		}
 		board_runs[cx.pane] = state
-		refresh(state)
+		sync_follow(state, false)
+		refresh(state, true)
+		schedule_follow(state)
 		return state
 	end,
 	view = function(state)
 		local heading = { ui.span(translate("manifest.blocks.board.title"), "title") }
 		local on_quota = state.page == "quota"
+		local project_label = (state.data and state.data.name) or state.slug
+		if project_label and not on_quota then
+			table.insert(heading, ui.span(" · " .. project_label, "muted"))
+		end
 		local stamp, loading = state.updated, state.loading
 		if on_quota then
 			stamp = state.quota_data and state.quota_data.updated
@@ -272,7 +483,10 @@ tern.block.define("board", {
 				table.insert(nodes, ui.text({ ui.span(translate("board.refresh_failed", { detail = state.error }), "error") }))
 			end
 			if state.page == "activity" then
-				activity.view(state, nodes, thread_cell)
+				local active_slug = state.data.slug or state.slug
+				activity.view(state, nodes, function(card, target_block)
+					return thread_cell(card, target_block, active_slug)
+				end)
 			elseif state.page == "repositories" then
 				repositories.view(state, nodes)
 			else
@@ -286,7 +500,14 @@ tern.block.define("board", {
 		return { main = ui.col({ ui.node("col", { key = "page", gap = "md", max = { w = "150ch" } }, nodes) }) }
 	end,
 	save = function(state)
-		return { page = state.page }
+		return {
+			page = state.page,
+			cwd = state.cwd,
+			slug = state.slug,
+			follow = state.follow or nil,
+			followed_seq = state.followed_seq,
+			target_seq = state.target_seq,
+		}
 	end,
 	key = function(state, key, cx)
 		if state.page == "activity" and activity.key(state, key, cx) then
@@ -310,6 +531,10 @@ tern.block.define("board", {
 		if ev.ev ~= "action" then
 			return
 		end
+		if ev.act == "sync-project" then
+			sync_follow(state, true)
+			return
+		end
 		if ev.act == "refresh" then
 			refresh_page(state)
 			return
@@ -323,9 +548,24 @@ tern.block.define("board", {
 			end
 			return
 		end
-		local block = string.match(ev.act or "", "^focus:(%d+)$")
-		if block then
-			cx:open("tern://tp-dashboard/focus/" .. block)
+		local link_slug, focus_block = string.match(ev.act or "", "^focus:([a-z0-9][a-z0-9-]*):(%d+)$")
+		if not focus_block then
+			focus_block = string.match(ev.act or "", "^focus:(%d+)$")
+			link_slug = (state.data and state.data.slug) or state.slug
+		end
+		if focus_block then
+			local url = "tern://tp-dashboard/focus/" .. focus_block
+			if link_slug then
+				url = url .. "?project=" .. link_slug
+			end
+			cx:open(url)
 		end
 	end,
 })
+
+tern.on("unload", function()
+	for pane, state in board_runs do
+		stop_state(state)
+		board_runs[pane] = nil
+	end
+end)

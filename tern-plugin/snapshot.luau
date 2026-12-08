@@ -1,4 +1,14 @@
-local snapshot = { poll_ms = 30000 }
+local snapshot = {
+	poll_ms = 30000,
+	follow_ms = 500,
+	window_sync_ms = 1000,
+	active_project_key = "active_project",
+	active_project_root_key = "active_project_root",
+	active_project_seq_key = "active_project_seq",
+	board_window_prefix = "board_window:",
+	quick_board_panes_key = "quick_board_panes",
+	quick_board_target_key = "quick_board_target",
+}
 local config_path = tern.plugin.data .. "/tp.json"
 local i18n = tern.i18n
 local translate = i18n.t
@@ -10,17 +20,78 @@ function snapshot.config()
 	return tern.json.decode(tern.fs.read(config_path))
 end
 
+function snapshot.normalize_dir(path)
+	if type(path) == "string" and path ~= "" then
+		local trimmed = path:gsub("/+$", "")
+		return trimmed ~= "" and trimmed or "/"
+	end
+end
+
+function snapshot.kv_get(key)
+	local ok, value = pcall(tern.kv.get, key)
+	if ok then
+		return value
+	end
+end
+
+function snapshot.kv_set(key, value)
+	local ok = pcall(tern.kv.set, key, value)
+	return ok
+end
+
 function snapshot.project_dir(config, slug)
-	if type(slug) == "string" and #slug <= 40 and slug:match("^[a-z0-9][a-z0-9-]*$") then
-		return config.root:gsub("/+$", "") .. "/" .. slug
+	local root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	if root and type(slug) == "string" and #slug <= 40 and slug:match("^[a-z0-9][a-z0-9-]*$") then
+		return (root == "/" and "" or root) .. "/" .. slug
 	end
 end
 
 function snapshot.project_slug(config, cwd)
-	local slug = cwd and cwd:match("/([^/]+)$")
-	if slug and snapshot.project_dir(config, slug) == cwd then
+	local normalized = snapshot.normalize_dir(cwd)
+	local slug = normalized and normalized:match("/([^/]+)$")
+	if slug and snapshot.project_dir(config, slug) == normalized then
 		return slug
 	end
+end
+
+function snapshot.parse_session_project(session_name)
+	if type(session_name) ~= "string" then
+		return nil
+	end
+	local slug, hash = session_name:match("^[tp]p%-([a-z0-9][a-z0-9-]*)%-([a-f0-9]+)$")
+	if slug and #hash == 10 then
+		return slug, hash
+	end
+end
+
+function snapshot.session_project(config, session_name)
+	local slug, hash = snapshot.parse_session_project(session_name)
+	if not slug then
+		return nil, nil, false
+	end
+	local cwd = snapshot.project_dir(config, slug)
+	if cwd and tern.sha256(cwd):sub(1, 10) == hash then
+		return slug, cwd, true
+	end
+	return nil, nil, true
+end
+
+function snapshot.active_project(config)
+	local slug = snapshot.kv_get(snapshot.active_project_key)
+	if type(slug) ~= "string" then
+		return nil
+	end
+	local expected_root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	local saved_root = snapshot.normalize_dir(snapshot.kv_get(snapshot.active_project_root_key))
+	if saved_root and expected_root and saved_root ~= expected_root then
+		return nil
+	end
+	local cwd = snapshot.project_dir(config, slug)
+	if not cwd then
+		return nil
+	end
+	local seq = snapshot.kv_get(snapshot.active_project_seq_key)
+	return slug, cwd, type(seq) == "number" and seq or 0
 end
 
 local days_before_month = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 }
