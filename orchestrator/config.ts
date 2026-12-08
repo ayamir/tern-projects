@@ -160,3 +160,8 @@ export function executable(name: string): string {
   if (!lookup.ok || !path.startsWith("/") || /[\r\n\0]/.test(path)) throw new Error(`executable not found: ${name}`);
   return path;
 }
+
+export function safehouseExecutable(): string {
+  if (process.platform !== "darwin") throw new Error("TP worker threads require Agent Safehouse on macOS");
+  return executable("safehouse");
+}

@@ -9,9 +9,9 @@ import { codex } from "../orchestrator/agent-codex.ts";
 import { agentProfile } from "../orchestrator/config.ts";
 import { now, readJson, writeJson } from "../orchestrator/lib.ts";
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
-import { claimPrompt, interruptTurn, nextPrompt, queuePrompt, verifyLaunch } from "../orchestrator/tern.ts";
+import { claimPrompt, interruptTurn, nextPrompt, queuePrompt } from "../orchestrator/prompt-queue.ts";
+import { verifyLaunch, type LaunchPlacement } from "../orchestrator/working-copy.ts";
 import type { AgentRequest, LaunchConfig, LegacyAgent, LegacyAgentClient } from "../orchestrator/types.ts";
-import type { LaunchPlacement } from "../orchestrator/working-copy.ts";
 
 // The pane agent starts only for a launch record; without one it fails at once, as before.
 const config = readJson<LaunchConfig>(process.argv[2])!;

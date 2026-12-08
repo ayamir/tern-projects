@@ -2,18 +2,15 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.ts";
-import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile, type ProfileSettings } from "./config.ts";
+import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile, safehouseExecutable, type ProfileSettings } from "./config.ts";
 import { prefix, Project, repoPath, type RepoEntry } from "./project.ts";
 import { reviewedPrLine, validPrUrl } from "./pr.ts";
 import * as tasks from "./tasks.ts";
-import * as tern from "./tern.ts";
 import * as launches from "./launches.ts";
 import * as runs from "./runs.ts";
 import * as queue from "./prompt-queue.ts";
 import * as interactions from "./interactions.ts";
-import * as snapshot from "./snapshot.ts";
 import * as worktree from "./working-copy.ts";
-import * as records from "./thread-records.ts";
 import { assertDirectory, file, homeReportPath, isDeferred, isOpen, list, load, metadata, nextLines, pathExists } from "./thread-records.ts";
 import * as inbox from "./inbox.ts";
 import * as activity from "./activity.ts";
@@ -23,17 +20,14 @@ import { assertNoLegacyWriters, checkRetention, reclaimScratch, reclamation, scr
 import { problem } from "./reclamation/directory.ts";
 import { assertAgentExited } from "./reclamation/launch.ts";
 import { effectiveGrant, grantDrift, grantInstructions, launchGrants, resolveWorkerGrant, type GrantRequest } from "./worker-permissions.ts";
-import { safehouseExecutable } from "./safehouse.ts";
 import { ROLES, threadRole } from "./thread-role.ts";
 import type { Interaction } from "./interactions.ts";
+import type { AfterRunClose, ExecutionObservation, Observer } from "./launches.ts";
 import type { Delivery } from "./prompt-queue.ts";
-import type { CleanupOutcome, FreshFrom, Grant, LaunchConfig, LaunchRecord, LiveState, PendingGrant, RuntimeRecord, SessionConfig, ThreadKind, ThreadRecord, ThreadRole } from "./types.ts";
+import type { CleanupOutcome, FreshFrom, Grant, LaunchConfig, LaunchRecord, PendingGrant, RuntimeRecord, SessionConfig, ThreadKind, ThreadRecord, ThreadRole } from "./types.ts";
 
 // launches.close() errors: a busy launch, or an older runner that cannot end only when idle.
 type CloseError = Error & { older?: boolean; busy?: boolean };
-
-// A Tern view an observer already inspected (launches.ts).
-type TernView = Parameters<typeof launches.live>[2];
 
 // tp thread start: what a new thread is asked to do. A replayed request ID returns its thread.
 export interface StartOptions {
@@ -81,7 +75,7 @@ export interface AnswerFlags {
   reply?: Parameters<typeof interactions.fromReply>[1];
 }
 
-interface PaneOptions {
+interface LaunchOptions {
   program?: string;
   agentSettings: ProfileSettings;
   resume?: string;
@@ -89,6 +83,13 @@ interface PaneOptions {
   fresh_from?: FreshFrom;
   previous?: LaunchRecord | null;
   restart?: boolean;
+}
+
+interface ReopenOptions {
+  fresh?: boolean;
+  newRound?: boolean;
+  revoke?: boolean;
+  afterRunClose?: AfterRunClose;
 }
 
 // A request found among the project's launches; `earlier` ones can no longer be answered.
@@ -102,9 +103,6 @@ interface FoundInteraction {
 }
 
 export { GROUPS, homeReportPath, isDeferred, isOpen, list, load, nextLines } from "./thread-records.ts";
-export const row = (project: Project, thread: ThreadRecord, view?: TernView) => records.row(project, thread, (launch) => launches.live(project, launch, view));
-// A row for a caller that has not inspected Tern; Tern is only consulted for a Tern launch.
-export const observedRow = (project: Project, thread: ThreadRecord) => records.row(project, thread, launches.observer(project, undefined, { views: true }).live);
 
 // The Worker's current report while the thread is open, otherwise the archived copy.
 export function reportText(project: Project, thread: ThreadRecord): string {
@@ -233,14 +231,14 @@ const pendingGrant = (desired: Grant, changes: string[]): PendingGrant | undefin
 
 // Records an independent launch intent that settle() starts outside the lock. Frontends attach
 // their own views afterwards.
-function startPane(project: Project, thread: ThreadRecord, { program, agentSettings, resume, original, fresh_from, previous, restart = false }: PaneOptions): ThreadRecord {
+function startLaunch(project: Project, thread: ThreadRecord, { program, agentSettings, resume, original, fresh_from, previous, restart = false }: LaunchOptions): ThreadRecord {
   const desired = resolveGrant(project, thread, agentSettings.agent);
   const record = (launch: LaunchRecord): void => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
   if (!restart && thread.launch && !runs.owns(thread.launch)) {
     // Confirming an earlier Tern launch keeps the brief and grant it started with; changes wait for a
     // restart. An unconfirmed independent launch keeps its recorded intent through settle().
     const grant = launchGrant(project, thread.launch);
-    tern.dispatch(project, thread.launch, record);
+    launches.confirmLegacy(project, thread.launch, record);
     return save(project, thread, { status: "open", error: "", grant, pending_grant: pendingGrant(desired, grantDrift(desired, grant)) });
   }
   const grant = desired;
@@ -342,7 +340,7 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
       writeAtomic(file(project, id, "task.md"), `${task}\n`, true);
       thread = save(project, thread);
     }
-    try { return startPane(project, prepare(project, thread, settings.repos), { program, agentSettings }); }
+    try { return startLaunch(project, prepare(project, thread, settings.repos), { program, agentSettings }); }
     catch (error) {
       save(project, load(project, thread.id), { status: "failed", error: (error as Error).message });
       throw new Error(`${thread.id}: ${(error as Error).message}`, { cause: error });
@@ -350,7 +348,9 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
   }, { root: true }));
 }
 
-export const restart = (project: Project, id: string, fresh?: boolean, grants?: RestartGrants): ThreadRecord => launched(project, project.lock(() => restartIntent(project, id, fresh, grants)));
+export function restart(project: Project, id: string, fresh?: boolean, grants?: RestartGrants, afterRunClose?: AfterRunClose): ThreadRecord {
+  return launched(project, project.lock(() => restartIntent(project, id, fresh, grants, afterRunClose)));
+}
 
 // Starts a restarted launch outside the lock and waits for its session, so a session that could
 // not be resumed (or an adapter that crashed) fails the restart with its reason.
@@ -366,31 +366,31 @@ const readyHints = (project: Project, id: string): { fresh: string; check: strin
 });
 
 // The locked part of a restart. An independent launch it records still needs settle().
-export function restartIntent(project: Project, id: string, fresh?: boolean, grants: RestartGrants = {}): ThreadRecord {
+export function restartIntent(project: Project, id: string, fresh?: boolean, grants: RestartGrants = {}, afterRunClose?: AfterRunClose): ThreadRecord {
   const thread = load(project, id);
   if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
   if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
-  const status = launches.observer(project).live(thread.launch);
+  const observation = launches.observer(project).observe(thread.launch);
+  const { live: status } = observation;
   const updated = { ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser) };
-  // --fresh rebuilds with the profile's current client, as reopenPane() does.
+  // --fresh rebuilds with the profile's current client, as reopenLaunch() does.
   const desired = resolveGrant(project, updated, fresh ? launchSettings(project, thread, fresh).agent : undefined);
   const changes = thread.launch ? grantDrift(desired, launchGrant(project, thread.launch)) : [];
   const grantChange = changes.length > 0;
   if (grantChange && ["starting", "working", "blocked"].includes(status.state)) {
     // The running launch keeps its grant until it exits; the difference stays visible meanwhile.
     const waiting = save(project, updated, { pending_grant: pendingGrant(desired, changes) });
-    // --revoke ends the launch now: reopenPane rebuilds only after close() confirms it exited.
-    if (grants.revoke === true) return reopenPane(project, waiting, status, fresh, false, true);
+    // --revoke ends the launch now: reopenLaunch rebuilds only after close() confirms it exited.
+    if (grants.revoke === true) return reopenLaunch(project, waiting, observation, { fresh, revoke: true, afterRunClose });
     throw new Error(`wait for the current turn to finish before changing thread permissions, or use --revoke to stop it now; pending: ${changes.join("; ")}`);
   }
   if (fresh && ["starting", "working", "blocked"].includes(status.state)) {
-    // --revoke ends the launch now: reopenPane rebuilds only after close() confirms it exited.
-    if (grants.revoke === true) return reopenPane(project, updated, status, fresh, false, true);
+    if (grants.revoke === true) return reopenLaunch(project, updated, observation, { fresh, revoke: true, afterRunClose });
     throw new Error(`launch ${thread.launch!.id} is ${status.state}; wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${id}, `
       + "then retry --fresh, or add --revoke to end the launch now");
   }
   const mode = thread.agent_settings?.mode;
-  // An idle legacy launch (a Tern pane, ui "acp") hands over to an independent run: reopenPane ends
+  // An idle legacy launch (a Tern pane, ui "acp") hands over to an independent run: reopenLaunch ends
   // it only once its runner confirms it is idle and has exited, then resumes the same session.
   const migrate = status.state === "idle" && (fresh || grantChange || !runs.owns(thread.launch) || status.steering === undefined
     || (mode !== undefined && status.startup_mode !== mode));
@@ -408,7 +408,7 @@ export function restartIntent(project: Project, id: string, fresh?: boolean, gra
   }
   // An explicit --revoke for a permission change or --fresh ends an idle launch too, even one whose
   // runner cannot end only when idle (c4df246); a plain restart keeps the idle-only handoff.
-  return reopenPane(project, updated, status, fresh, false, grants.revoke === true && (grantChange || fresh));
+  return reopenLaunch(project, updated, observation, { fresh, revoke: grants.revoke === true && (grantChange || fresh), afterRunClose });
 }
 
 // The agent settings a restart launches with: --fresh takes the profile's current ones.
@@ -419,7 +419,7 @@ function launchSettings(project: Project, thread: ThreadRecord, fresh?: boolean)
   return profileSettings(profiles, profile, stored);
 }
 
-function reopenPane(project: Project, thread: ThreadRecord, status: LiveState, fresh?: boolean, newRound = false, revoke = false): ThreadRecord {
+function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pane }: ExecutionObservation, { fresh, newRound = false, revoke = false, afterRunClose }: ReopenOptions): ThreadRecord {
   let launching = false;
   try {
     const { settings } = project.read();
@@ -428,9 +428,9 @@ function reopenPane(project: Project, thread: ThreadRecord, status: LiveState, f
     safehouseExecutable();
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
-    if (status.block || runs.owns(thread.launch)) {
+    if (pane || runs.owns(thread.launch)) {
       // An idle launch is ended only if its runner still finds itself idle; --revoke ends it regardless.
-      try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" && !revoke }); }
+      try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" && !revoke }, afterRunClose); }
       catch (error) {
         if ((error as CloseError).older) throw new Error(`${(error as Error).message}, then run ${prefix(project.root)} thread restart ${project.slug} ${thread.id} once it has exited`);
         if (!(error as CloseError).busy) throw error;
@@ -439,7 +439,7 @@ function reopenPane(project: Project, thread: ThreadRecord, status: LiveState, f
       }
     }
     launching = true;
-    return startPane(project, prepare(project, thread, settings.repos), {
+    return startLaunch(project, prepare(project, thread, settings.repos), {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
       original: fresh ? undefined : status.session_config,
       // A new session replacing an earlier one keeps where it came from.
@@ -457,7 +457,7 @@ function reopenPane(project: Project, thread: ThreadRecord, status: LiveState, f
   }
 }
 
-export function defer(project: Project, id: string, { github, base, reproduction }: DeferOptions = {}): ThreadRecord {
+export function defer(project: Project, id: string, { github, base, reproduction }: DeferOptions = {}, afterRunClose?: AfterRunClose): ThreadRecord {
   return project.lock(() => {
     let thread = load(project, id);
     if (!isOpen(thread) || !thread.repo || thread.kind === "tab") throw new Error("defer needs an open thread with a Git worktree or checkout");
@@ -474,7 +474,7 @@ export function defer(project: Project, id: string, { github, base, reproduction
     if (!readText(homeReportPath(project, id)).trim()) throw new Error("write the research report before deferring the thread");
     thread = save(project, thread, { status: "deferred", research: { ...prior, github: link, baseline, reproduction: steps } });
     try {
-      launches.close(project, thread.launch, { withAttachments: true });
+      launches.close(project, thread.launch, { withAttachments: true }, afterRunClose);
       thread = captureReport(project, sync(project, thread));
       const result = save(project, thread, { recheck: undefined, acked_report_hash: thread.report_hash, error: "", sync_error: "" });
       const completions = inbox.unhandled(project).filter((item) => item.kind === "thread-completion" && item.subject === id);
@@ -501,12 +501,13 @@ function checkoutRecheck(thread: ThreadRecord, commit: string): void {
   git(thread.cwd, "--no-replace-objects", "switch", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", commit);
 }
 
-export async function recheck(project: Project, id: string, ref: string, fresh?: boolean): Promise<ThreadRecord> {
+export async function recheck(project: Project, id: string, ref: string, fresh?: boolean, afterRunClose?: AfterRunClose): Promise<ThreadRecord> {
   const attempt = project.lock((): { thread: ThreadRecord; resuming?: boolean } => {
     let thread = load(project, id);
     if (!isOpen(thread) || !thread.research || project.status !== "active") throw new Error("recheck needs a deferred thread in an active project");
     const commit = worktree.gitBaseline(host, thread.repo, ref);
-    const status = launches.observer(project).live(thread.launch);
+    const observation = launches.observer(project).observe(thread.launch);
+    const { live: status } = observation;
     if (!isDeferred(thread) && thread.recheck?.commit === commit && !fresh && liveStates.includes(status.state)) return { thread };
     // The same commit is rechecked again with --fresh, or after its launch failed (e.g. a resume error).
     if (!isDeferred(thread) && !(thread.recheck?.commit === commit && status.ended && (fresh || ["failed", "starting"].includes(thread.status) || status.state === "error"))) {
@@ -517,7 +518,7 @@ export async function recheck(project: Project, id: string, ref: string, fresh?:
     checkoutRecheck(thread, commit);
     writeJson(join(metadata(thread), "progress.json"), { percent: 0, activity: "Rechecking", at: now() });
     thread = save(project, thread, { status: "starting", recheck: { commit }, acked_report_hash: thread.report_hash });
-    return { thread: reopenPane(project, thread, status, fresh, true), resuming: !fresh && Boolean(status.session) };
+    return { thread: reopenLaunch(project, thread, observation, { fresh, newRound: true, afterRunClose }), resuming: !fresh && Boolean(status.session) };
   });
   attempt.thread = settle(project, attempt.thread);
   const hints = { ...readyHints(project, id), fresh: `${prefix(project.root)} thread recheck ${project.slug} ${id} --ref ${ref} --fresh` };
@@ -529,14 +530,14 @@ export async function recheck(project: Project, id: string, ref: string, fresh?:
     if (!attempt.resuming || (error as { pending?: unknown }).pending || !(runtime?.ended && runtime.resume_failed)) throw error;
     const next = project.lock(() => {
       const current = load(project, id);
-      return current.status === "open" && current.launch?.id === attempt.thread.launch!.id ? restartIntent(project, id, true) : undefined;
+      return current.status === "open" && current.launch?.id === attempt.thread.launch!.id ? restartIntent(project, id, true, {}, afterRunClose) : undefined;
     });
     return next ? launched(project, next) : load(project, id);
   }
   return attempt.thread;
 }
 
-export function prompt(project: Project, id: string, text: string, key: string = randomUUID(), { view, steer = false }: { view?: TernView; steer?: boolean } = {}): Delivery | null {
+export function prompt(project: Project, id: string, text: string, key: string = randomUUID(), { observer = launches.observer(project), steer = false }: { observer?: Observer; steer?: boolean } = {}): Delivery | null {
   return project.lock(() => {
     const thread = load(project, id);
     if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
@@ -545,7 +546,6 @@ export function prompt(project: Project, id: string, text: string, key: string =
     const location = thread.launch && launches.location(project, thread.launch);
     const prior = location && queue.delivery(location, key, text);
     if (prior) return prior;
-    const observer = launches.observer(project, view);
     const { state, turn, steering, stopping } = observer.live(thread.launch);
     if (!liveStates.includes(state)) throw new Error(`pane is ${state}; restart the thread`);
     if (stopping) throw queue.stoppingError(thread.launch!.id);
@@ -558,7 +558,7 @@ export function prompt(project: Project, id: string, text: string, key: string =
     if (!task.split("\n").includes(marker)) {
       writeAtomic(taskFile, `${task.trimEnd()}${task.includes("\n## Follow-ups\n") ? "" : "\n\n## Follow-ups"}\n\n${marker}\n\n${text.trim()}\n`, true);
     }
-    launches.queue(project, thread.launch!, text, key, observer.viewFor(thread.launch), { steer });
+    observer.queue(thread.launch!, text, key, { steer });
     return queue.delivery(location!, key);
   });
 }
@@ -582,7 +582,6 @@ function findInteraction(project: Project, id: string): FoundInteraction {
   for (const owner of owners) {
     const location = launches.location(project, owner.launch);
     const record = interactions.read(location, id);
-    // An independent launch's state needs no frontend.
     if (record) return { ...owner, location, record, launchState: () => (runs.owns(owner.launch) ? runs.live(project, owner.launch) : launches.observer(project).live(owner.launch)).state };
   }
   for (const kind of ["runs", "panes"]) {
@@ -631,9 +630,6 @@ export function answer(project: Project, id: string, flags: AnswerFlags) {
     return { ...record, thread };
   });
 }
-
-export const events = (project: Project, thread: ThreadRecord, cursor?: Parameters<typeof snapshot.events>[2]) => snapshot.events(project, thread.launch, cursor,
-  () => ({ thread: observedRow(project, thread), report: reportText(project, thread) }));
 
 export function progress(project: Project, id: string, percent: string | undefined, activity: string | undefined): void {
   if (!/^\d{1,3}$/.test(percent ?? "") || Number(percent) > 100 || !activity?.trim() || activity.length > 160) {
@@ -752,10 +748,10 @@ export function captureReport(project: Project, thread: ThreadRecord): ThreadRec
   });
 }
 
-function checkClosed(project: Project, thread: ThreadRecord, view?: TernView): void {
+function checkClosed(project: Project, thread: ThreadRecord, observer: Observer): void {
   if (isOpen(thread)) throw new Error("the thread is open; resolve the thread before cleanup");
   if (!thread.archived_at) throw new Error("report and library archival is unconfirmed");
-  if (thread.launch) assertAgentExited(project, thread.launch, view);
+  if (thread.launch) assertAgentExited(project, thread.launch, observer);
 }
 
 // All resources share the closure and retention gates; each reports failures independently.
@@ -775,13 +771,13 @@ interface CleanupOptions {
   inventory?: ReturnType<typeof reclamation>;
 }
 
-export function cleanup(project: Project, id: string, preview = false, view?: TernView, { ignoreKeep, inventory }: CleanupOptions = {}): CleanupOutcome {
+export function cleanup(project: Project, id: string, preview = false, observer = launches.observer(project), { ignoreKeep, inventory }: CleanupOptions = {}): CleanupOutcome {
   return project.lock(() => {
     const thread = load(project, id);
     if (isOpen(thread) && !preview) throw new Error("resolve the thread before cleanup");
     const safety = inventory ?? reclamation(project);
     const present = inventory && worktreeResidue(thread);
-    const closed = once(() => checkClosed(project, thread, view));
+    const closed = once(() => checkClosed(project, thread, observer));
     const authorize = once(() => {
       closed();
       checkRetention(thread, ignoreKeep);
@@ -823,15 +819,18 @@ export function cleanup(project: Project, id: string, preview = false, view?: Te
 }
 
 // The locked part of resolve. Callers that hold the project lock clean up after releasing it.
-export function markResolved(project: Project, id: string, reason = "manual"): ThreadRecord {
+export function markResolved(project: Project, id: string, reason = "manual", afterRunClose?: AfterRunClose): ThreadRecord {
   return project.lock(() => {
     let thread = load(project, id);
     if (isOpen(thread)) {
       if (thread.directory) thread = sync(project, thread, false, true);
-      launches.close(project, thread.launch, { withAttachments: true });
+      launches.close(project, thread.launch, { withAttachments: true }, afterRunClose);
       if (thread.directory) thread = sync(project, thread, true, true);
       thread = captureReport(project, thread);
       thread = save(project, thread, { status: "resolved", archived_at: now(), resolved_reason: reason });
+    } else if (runs.owns(thread.launch)) {
+      // Explicit resolve can retry view cleanup after archival, including when an endpoint was offline.
+      afterRunClose?.(project, thread.launch, { withAttachments: true });
     }
     inbox.write(project, "thread-state", id, "resolved", `${id} ${thread.title} was resolved (${thread.resolved_reason})`,
       "", `resolved:${id}`, { silent: thread.resolved_reason === "manual" });
@@ -839,8 +838,8 @@ export function markResolved(project: Project, id: string, reason = "manual"): T
   });
 }
 
-export function resolveThread(project: Project, id: string, reason = "manual"): ThreadRecord {
-  markResolved(project, id, reason);
+export function resolveThread(project: Project, id: string, reason = "manual", afterRunClose?: AfterRunClose): ThreadRecord {
+  markResolved(project, id, reason, afterRunClose);
   cleanup(project, id);
   return load(project, id);
 }

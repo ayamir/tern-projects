@@ -4,15 +4,16 @@ import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
-import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile } from "../orchestrator/config.ts";
+import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile, safehouseExecutable } from "../orchestrator/config.ts";
 import { REPO, readText, sh } from "../orchestrator/lib.ts";
 import { Project, create, legacyWriters, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.ts";
 import * as coordinator from "../orchestrator/coordinator.ts";
 import * as threads from "../orchestrator/threads.ts";
 import * as tern from "../orchestrator/tern.ts";
+import * as ternHost from "../orchestrator/frontends/tern-host.ts";
+import * as presentation from "../orchestrator/frontends/presentation.ts";
 import * as launches from "../orchestrator/launches.ts";
 import * as runs from "../orchestrator/runs.ts";
-import { safehouseExecutable } from "../orchestrator/safehouse.ts";
 import * as ticker from "../orchestrator/ticker.ts";
 import * as inbox from "../orchestrator/inbox.ts";
 import * as routines from "../orchestrator/routines.ts";
@@ -137,11 +138,11 @@ show|answer and recover. tp doctor reports both.`;
 const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }: FrontendListing) =>
   `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
 // Each adapter's availability probe; the CLI adapter is always available.
-const probes = { tern: tern.unavailable };
+const probes = { tern: ternHost.unavailable };
 // For one project, probe the Tern endpoint that project would use with each frontend.
 const projectProbes = (project: Project) => ({ tern: (settings: FrontendSettings) => {
-  const { socket, configDir } = tern.connection(project, settings);
-  return tern.unavailable({ socket, config_dir: configDir });
+  const { socket, configDir } = ternHost.connection(project, settings);
+  return ternHost.unavailable({ socket, config_dir: configDir });
 } });
 // Every launch runs on its own; a Tern frontend shows a running one in a native view it attaches
 // (the CLI needs none). Closing that view or quitting Tern never ends the launch.
@@ -198,9 +199,9 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
     return showThread(threads.isOpen(started) && !threads.isDeferred(started) ? { ...started, ...attachView(selected, project, started.launch, threadRetry(project, started.id)) } : started, args.json);
   }
   if (action === "list") {
-    const data = coordinator.board(project);
+    const data = presentation.board(project);
     if (args.json) nice(data.threads);
-    else console.log(coordinator.renderBoard({ ...data, inbox: [] }));
+    else console.log(presentation.renderBoard({ ...data, inbox: [] }));
     return;
   }
   const thread = threads.load(project, id);
@@ -212,10 +213,10 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       // state needs no Tern view; the row below asks for the view's block once.
       const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(launches.observer(project).live(thread.launch).state)
         ? attachView(selected, project, thread.launch, threadRetry(project, id)) : {};
-      const row = threads.observedRow(project, thread);
+      const row = presentation.threadRow(project, thread);
       const report = threads.reportText(project, thread);
       // With --cursor, attaching also replays the events this view missed.
-      const events = args.cursor === undefined ? undefined : threads.events(project, thread, args.cursor);
+      const events = args.cursor === undefined ? undefined : presentation.events(project, thread, args.cursor);
       if (args.json) nice({ project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), thread: row, report, ...(events && { events }), ...(view && { view }), ...(viewError && { viewError }) });
       else {
         showThread({ ...row, view, viewError }, false);
@@ -227,7 +228,7 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       break;
     }
     case "events": {
-      const events = threads.events(project, thread, args.cursor);
+      const events = presentation.events(project, thread, args.cursor);
       if (args.json) nice(events);
       else showEvents(events);
       break;
@@ -239,7 +240,7 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       break;
     }
     case "show": {
-      const row = { ...threads.observedRow(project, thread), grant_status: threads.grantStatus(project, thread) };
+      const row = { ...presentation.threadRow(project, thread), grant_status: threads.grantStatus(project, thread) };
       const report = threads.reportText(project, thread);
       if (args.json) nice({ ...row, report });
       else {
@@ -272,14 +273,14 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       break;
     }
     case "stop":
-      project.lock(() => launches.interrupt(project, threads.load(project, id).launch!, args.turn));
+      project.lock(() => launches.interrupt(project, threads.load(project, id).launch, args.turn));
       console.log(`${id} interrupt requested`);
       break;
     case "restart": {
       // The new launch is shown in the requested frontend, else where the root prefers; an
       // unavailable preference needs no view. An unavailable --frontend fails before any launch.
       const selected = frontends.select(project.root, args.frontend, projectProbes(project));
-      const restarted = threads.restart(project, id, args.fresh, args);
+      const restarted = threads.restart(project, id, args.fresh, args, tern.detach);
       showThread({ ...restarted, ...attachView(selected, project, restarted.launch, threadRetry(project, id)) }, args.json);
       break;
     }
@@ -287,10 +288,10 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       showThread(threads.defer(project, id, {
         github: args.github, base: args.base,
         reproduction: args["text-file"] ? contents(args["text-file"]) : args.text,
-      }), args.json);
+      }, tern.detach), args.json);
       break;
     case "recheck":
-      return threads.recheck(project, id, requireOne(args.ref, "--ref"), args.fresh).then((result) => showThread(result, args.json));
+      return threads.recheck(project, id, requireOne(args.ref, "--ref"), args.fresh, tern.detach).then((result) => showThread(result, args.json));
     case "ack":
       project.lock(() => {
         const current = threads.load(project, id);
@@ -300,7 +301,7 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       break;
     case "resolve": {
       if (args["dry-run"]) throw new Error("use thread cleanup --dry-run to preview thread resource removal");
-      const result = threads.resolveThread(project, id);
+      const result = threads.resolveThread(project, id, "manual", tern.detach);
       showThread(result, args.json);
       if (!args.json && result.cleanup) nice(result.cleanup);
       break;
@@ -349,7 +350,7 @@ function activityCommand(project: Project, action: string, id: string, args: Arg
 function archive(project: Project) {
   return project.lock(() => {
     for (const launch of [project.coordinator()?.launch, ...threads.list(project).filter(threads.isOpen).map((item) => item.launch)]) {
-      launches.close(project, launch);
+      launches.close(project, launch, {}, tern.detach);
     }
     project.setState({ status: "archived" });
   });
@@ -405,7 +406,7 @@ async function main() {
     const created = create(root, requireOne(rest[0], "project slug"), {
       name: args.name, goal: args.goal, repos: args.repo, coordinatorProfile: args["coordinator-profile"], threadProfile: args["thread-profile"],
     });
-    tern.rememberConnection(created);
+    ternHost.rememberConnection(created);
     console.log(realpathSync(created.dir));
     return;
   }
@@ -531,7 +532,7 @@ async function main() {
       if (entry.id !== observed || !entry.available) continue;
       console.log(sh([process.env.TP_TERN || "tern", "--version"]).stdout.trim());
       if (project) {
-        try { console.log(`${tern.inspect(project).panes.length} Tern panes visible`); }
+        try { console.log(`${ternHost.inspect(project).panes.length} Tern panes visible`); }
         catch (error) { console.log(`Tern panes unavailable · ${(error as Error).message}`); }
       }
     }
@@ -590,16 +591,16 @@ async function main() {
     case "open": {
       // An explicit frontend that cannot be used fails here, before any launch exists.
       const selected = frontends.select(root, args.frontend, projectProbes(project));
-      const opened = coordinator.open(project, args.fresh, args.profile);
+      const opened = coordinator.open(project, args.fresh, args.profile, tern.detach);
       // open() returns once the coordinator record holds its launch.
       const { launch, profile } = opened.record as CoordinatorRecord & { launch: LaunchRecord };
       const { view, viewError } = attachView(selected, project, launch, `open ${project.slug}`);
       if (!args["no-ticker"]) await ticker.start(root);
-      const block = view?.block || opened.status.block || launch.block;
+      const block = view?.block || opened.pane?.block || launch.block;
       if (args.json) {
         nice({
           project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }),
-          coordinator: { launchId: launch.id, profile, state: opened.status.state, confirmed: launch.confirmed, ...(block && { block }) },
+          coordinator: { launchId: launch.id, profile, state: opened.live.state, confirmed: launch.confirmed, ...(block && { block }) },
           ...(view && { view }), ...(viewError && { viewError }),
         });
         break;
@@ -608,11 +609,11 @@ async function main() {
       if (viewError) console.error(viewError);
       console.log(block
         ? `${project.slug} coordinator · Tern block ${block} · launch ${launch.id}`
-        : `${project.slug} coordinator · ${selected.id} · launch ${launch.id} · ${opened.status.state}`);
+        : `${project.slug} coordinator · ${selected.id} · launch ${launch.id} · ${opened.live.state}`);
       break;
     }
     case "recover": {
-      const results = await coordinator.recover(project);
+      const results = coordinator.recover(project, tern.detach);
       if (args.json) nice(results);
       else for (const { id, launchId, outcome, state, resumed, block, error, reason } of results) {
         console.log(`${id} · ${resumed ? "resumed · " : ""}${state}${block ? ` · Tern block ${block}` : ""}${launchId ? ` · launch ${launchId} · ${outcome}` : ""}${error || reason ? ` · ${error || reason}` : ""}`);
@@ -622,9 +623,9 @@ async function main() {
     }
     case "context":
     case "board": {
-      const data = coordinator.board(project, { seen: command === "context" });
+      const data = presentation.board(project, { seen: command === "context" });
       if (args.json) nice(data);
-      else console.log(coordinator.renderBoard(data, command === "context"));
+      else console.log(presentation.renderBoard(data, command === "context"));
       break;
     }
     case "set": {

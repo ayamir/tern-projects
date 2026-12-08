@@ -20,6 +20,7 @@ import type { FrontendListing } from "../orchestrator/frontends.ts";
 import type { ProjectState } from "../orchestrator/project.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { ViewRecord } from "../orchestrator/tern.ts";
+import type { ThreadRecord } from "../orchestrator/types.ts";
 
 // The stand-in's state file: its panes, session layout and the blocks it was asked to focus.
 interface FakeTernState {
@@ -535,4 +536,24 @@ test("#7 S2: a lost pane reply still records the one view; a view that stays ope
   ternd.keepBlock();
   assert.equal(json(["thread", "resolve", "s2", thread.id]).status, "resolved");
   assert.equal(ternd.read().panes.some(({ args }) => args.includes(marker)), false);
+});
+
+test("manual resolve retries a view left at an offline endpoint after the thread was archived", async (context) => {
+  const { tp, json, repo, ternd, show } = setup(context);
+  const source = repo("offline-resolve-repo");
+  tp(["new", "offline-resolve", "--repo", source]);
+  const thread = json<ThreadRecord & { view: ViewRecord }>([...startArgs("offline-resolve", source, "resolve"), "--frontend", "tern"], { input: "Fixture task." });
+  await eventually(() => show("offline-resolve", thread.id).live.state === "idle");
+  const resolve = ["thread", "resolve", "offline-resolve", thread.id];
+  ternd.quit();
+  const resolved = json<ThreadRecord>(resolve);
+  assert.equal(resolved.status, "resolved");
+  assert.equal(resolved.resolved_reason, "manual");
+  assert.ok(ternd.read().panes.some(({ pane }) => pane === thread.view.block));
+
+  ternd.start();
+  assert.equal(json<ThreadRecord>(resolve).archived_at, resolved.archived_at);
+  assert.equal(ternd.read().panes.some(({ pane }) => pane === thread.view.block), false);
+  tp(resolve);
+  assert.deepEqual(ternd.read().closed, [thread.view.block]);
 });

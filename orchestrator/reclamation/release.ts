@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { canonicalPrefix, inside } from "../git-disposal.ts";
-import { pathsOverlap, protectedReleasePath } from "../release-runtime.ts";
+import { pathsOverlap, protectedReleasePath } from "../release-paths.ts";
 import { runIdPattern } from "../runs.ts";
 import { idPattern } from "../thread-records.ts";
 import { configuredReleaseWorkspaces, effectiveGrant } from "../worker-permissions.ts";

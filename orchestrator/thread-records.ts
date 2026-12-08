@@ -3,6 +3,7 @@
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { readJson, readText } from "./lib.ts";
+import type { Owner } from "./frontends/contract.ts";
 import type { Project } from "./project.ts";
 import type { LaunchRecord, LiveState, ThreadRecord } from "./types.ts";
 
@@ -23,7 +24,7 @@ export interface ThreadRow extends ThreadRecord {
   next: string[];
 }
 
-export type Observe = (launch: LaunchRecord | null | undefined) => LiveState;
+export type Observe = (launch: LaunchRecord | null | undefined, owner: Owner) => LiveState;
 
 export const idPattern = /^t-\d{4,}$/;
 export const pathExists = (path: string) => lstatSync(path, { throwIfNoEntry: false });
@@ -72,7 +73,7 @@ export const unobserved = (launch: LaunchRecord | null | undefined): LiveState =
 
 export function row(project: Project, thread: ThreadRecord, observe: Observe = unobserved): ThreadRow {
   if (isDeferred(thread)) return { ...thread, live: { state: "deferred" }, group: "deferred", next: [] };
-  const live: LiveState = thread.status === "resolved" ? { state: "resolved" } : observe(thread.launch);
+  const live: LiveState = thread.status === "resolved" ? { state: "resolved" } : observe(thread.launch, { kind: "thread", id: thread.id });
   let progress: Progress | null | undefined;
   try { if (thread.directory && isOpen(thread)) progress = readJson<Progress>(join(metadata(thread), "progress.json")); } catch {}
   const current = live.state;
