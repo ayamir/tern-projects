@@ -10,6 +10,7 @@ export interface DisposalRequest {
   w: WorkingCopyRecord;
   expected?: string;
   dependencies: string[];
+  estimate?: boolean;
 }
 
 // `gone` with the repository identity on success; `blocked` before any removal was tried,
@@ -19,13 +20,14 @@ export interface DisposalOutcome {
   repository?: string;
   blocked?: string;
   error?: string;
+  bytes?: number;
 }
 
 interface RegistryRow { path: string; fields: string[] }
 type GitRun = (args: string[], reason: string) => string;
 
 const stat = (path: string): fs.BigIntStats | undefined => fs.lstatSync(path, { throwIfNoEntry: false, bigint: true });
-const inside = (path: string, root: string): boolean => path === root || path.startsWith(root + "/");
+export const inside = (path: string, root: string): boolean => path === root || path.startsWith(root === "/" ? root : root + "/");
 const realpath = fs.realpathSync.native;
 const canonical = (path: string): boolean => realpath(path) === path;
 const fileId = (st: fs.BigIntStats): string => `${st.dev}:${st.ino}`;
@@ -64,7 +66,7 @@ function link(path: string): string {
   } finally { fs.closeSync(fd); }
 }
 
-function canonicalPrefix(path: string): string {
+export function canonicalPrefix(path: string): string {
   if (!isAbsolute(path)) fail(`dependency path is not absolute: ${path}`);
   return stat(path) ? realpath(path) : join(canonicalPrefix(dirname(path)), basename(path));
 }
@@ -81,22 +83,22 @@ function registry(git: GitRun): RegistryRow[] {
   });
 }
 
-function checkMounts(roots: string[]): void {
+export function checkMounts(roots: string[], kind = "worktree"): void {
   const linux = process.platform === "linux";
-  if (!linux && process.platform !== "darwin") fail("worktree mount inspection is unavailable on this platform");
+  if (!linux && process.platform !== "darwin") fail(`${kind} mount inspection is unavailable on this platform`);
   const mounted = spawnSync(linux ? "findmnt" : "mount", linux ? ["--list", "--noheadings", "--raw", "--output", "TARGET"] : [],
     { encoding: "utf8", timeout: 5000 });
-  if (mounted.status !== 0 || mounted.stderr || !mounted.stdout?.endsWith("\n")) fail("worktree mount inspection failed");
+  if (mounted.status !== 0 || mounted.stderr || !mounted.stdout?.endsWith("\n")) fail(`${kind} mount inspection failed`);
   for (const line of mounted.stdout.slice(0, -1).split("\n")) {
     const mount = linux
       ? Buffer.from(Buffer.from(line).toString("latin1").replace(/\\x([\da-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))), "latin1").toString()
       : /^[^\n]+? on (\/[^\n]*?) \([^()]*\)$/.exec(line)?.[1];
-    if (!mount || !isAbsolute(mount) || /[\0\r\n�]/.test(mount) || (!linux && mount.includes(" on "))) fail("worktree mount inspection returned an ambiguous path");
-    if (roots.some((root) => inside(resolve(mount), root) || inside(canonicalPrefix(mount), root))) fail(`worktree contains a mount: ${mount}`);
+    if (!mount || !isAbsolute(mount) || /[\0\r\n�]/.test(mount) || (!linux && mount.includes(" on "))) fail(`${kind} mount inspection returned an ambiguous path`);
+    if (roots.some((root) => inside(resolve(mount), root) || inside(canonicalPrefix(mount), root))) fail(`${kind} contains a mount: ${mount}`);
   }
 }
 
-export function worktreeDisposal({ action, w, expected, dependencies }: DisposalRequest, { remote = false, stdio }: { remote?: boolean; stdio?: StdioOptions } = {}): DisposalOutcome {
+export function worktreeDisposal({ action, w, expected, dependencies, estimate }: DisposalRequest, { remote = false, stdio }: { remote?: boolean; stdio?: StdioOptions } = {}): DisposalOutcome {
   let attempted = false;
   try {
     if (!["preview-resolved", "remove-resolved", "check-resolved"].includes(action)) fail("invalid worktree cleanup action");
@@ -153,14 +155,17 @@ export function worktreeDisposal({ action, w, expected, dependencies }: Disposal
       }
       // After the reference check, so a reference is reported even where host mounts are unreadable.
       checkMounts(roots);
-      if (preview) return { gone: false, repository };
+      const size = estimate && spawnSync("du", ["-skx", "--", path, gd], { stdio, encoding: "utf8", timeout: 5000 });
+      const bytes = size && size.status === 0 ? size.stdout.trim().split("\n").reduce((total, line) => total + Number(line.split(/\s+/, 1)[0]) * 1024, 0) : undefined;
+      const stats = bytes === undefined ? {} : { bytes };
+      if (preview) return { gone: false, repository, ...stats };
       const current = verify(checked);
       if (current.directory !== original.directory || current.registration !== original.registration || sourceIdentity() !== repository) fail("worktree identity changed during disposal");
       attempted = true;
       // One --force permits removal with initialized submodules and keeps Git's lock check.
       git(["worktree", "remove", "--force", "--", path], "backend worktree removal failed");
       if (sourceIdentity() !== repository || !absent(registry(git))) fail("backend removal could not be verified");
-      return { gone: true, repository };
+      return { gone: true, repository, ...stats };
     };
     if (!remote || action !== "remove-resolved") return dispose();
     const lock = join(common, `pp-disposal-${nonce}.lock`);

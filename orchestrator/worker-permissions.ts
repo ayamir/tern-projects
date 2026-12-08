@@ -109,6 +109,13 @@ function declarations(settings: WorkerSettings): { resources: ResourceDeclaratio
   return { resources, workflows };
 }
 
+// GC also sees disabled workflows: their directories can outlive the capability switch.
+export function configuredReleaseWorkspaces(settings: WorkerSettings): string[] {
+  const { resources, workflows } = declarations(settings);
+  const releaseInputs = new Set(workflows.filter(({ capability }) => capability === "release-packaging").flatMap(({ inputs }) => inputs ?? []));
+  return resources.filter(({ id, kind }) => kind === "colima-release" && releaseInputs.has(id)).map(({ workspace }) => workspace!);
+}
+
 // Declared bindings: the workflow's inputs fill its capability's slots with registered repositories.
 function bindWorkflow(capability: string, workflow: WorkflowDeclaration, resources: ResourceDeclaration[], repos: Map<string | undefined, RepoEntry>): GrantResource[] {
   const { setting, slots, open } = WORKFLOWS[capability];

@@ -7,7 +7,7 @@ interface HeldLock { path: string; fd: number | undefined; parent: HeldLock | un
 
 const scope = new AsyncLocalStorage<HeldLock>();
 const flock = `use Fcntl qw(:flock);
-open(my $lock, '+<&=3') or die "open lock: $!";
+open(my $lock, '<&=3') or die "open lock: $!";
 if (!flock($lock, LOCK_EX | LOCK_NB)) {
   exit 42 if $!{EWOULDBLOCK} || $!{EAGAIN};
   die "flock: $!";
@@ -37,15 +37,21 @@ export function lifecycleStdio({ innermost = false }: { innermost?: boolean } = 
 const RANKS: Record<string, number> = { ".working-copy.lock": 0, ".project.lock": 1 };
 
 // `wait` (ms) retries a busy lock, for short commits that a concurrent caller releases soon.
-export function withLifecycleLock<T>(project: { root: string }, fn: () => T, file = ".working-copy.lock", { wait = 0 }: { wait?: number } = {}): T {
+export function withLifecycleLock<T>(project: { root: string }, fn: () => T, file = ".working-copy.lock", { wait = 0, readOnly = false }: { wait?: number; readOnly?: boolean } = {}): T {
   const path = join(realpathSync(project.root), file);
   if ([...holding()].some((held) => held.path === path)) return fn();
   const rank = RANKS[file];
   if (rank !== undefined && [...holding()].some((held) => RANKS[basename(held.path)] >= rank)) {
     throw new Error(`lock order violation: ${path} must be taken before any project lock`);
   }
-  const { O_CREAT, O_RDWR, O_NOFOLLOW, O_NONBLOCK } = constants;
-  const fd = openSync(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0o600);
+  const { O_CREAT, O_RDONLY, O_RDWR, O_NOFOLLOW, O_NONBLOCK } = constants;
+  let fd: number;
+  try { fd = openSync(path, (readOnly ? O_RDONLY : O_CREAT | O_RDWR) | O_NOFOLLOW | O_NONBLOCK, 0o600); }
+  catch (error) {
+    // A preview can inspect an older project without creating its lock files.
+    if (readOnly && (error as NodeJS.ErrnoException).code === "ENOENT") return fn();
+    throw error;
+  }
   const held: HeldLock = { path, fd, parent: scope.getStore() };
   const close = () => { held.fd = undefined; closeSync(fd); };
   try {
@@ -71,6 +77,6 @@ export function withLifecycleLock<T>(project: { root: string }, fn: () => T, fil
 // so a free lock proves they exited. No lock file means no agent ever held it; do not create one.
 export function released(location: string, file = ".agent.lock"): boolean {
   if (!lstatSync(join(location, file), { throwIfNoEntry: false })) return true;
-  try { return withLifecycleLock({ root: location }, () => true, file); }
+  try { return withLifecycleLock({ root: location }, () => true, file, { readOnly: true }); }
   catch (error) { if (error instanceof LifecycleBusy) return false; throw error; }
 }

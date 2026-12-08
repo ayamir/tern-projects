@@ -35,6 +35,7 @@ const runner = () => process.env.TP_RUNNER || join(REPO, "bin", "acp-agent.ts");
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export const runPath = (project: Project, id: string, ...parts: string[]): string => project.path(".state", "runs", id, ...parts);
 export const owns = (launch: LaunchRecord | null | undefined): launch is LaunchRecord & { ui: "run" } => launch?.ui === "run";
+export const runIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 // Test hook: the caller exits at one of its crash points around a launch
 // (before-intent, after-intent, before-ack, after-ack).

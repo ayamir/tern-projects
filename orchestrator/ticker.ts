@@ -436,10 +436,12 @@ export function tick(project: Project, options: TickOptions = {}): void {
   const { observer, commands } = ticked;
   // Final cleanup takes the root lock before the project lock, so it runs after tickRecords.
   for (const thread of threads.list(project)) {
-    if (threads.isDeferred(thread) || threads.isOpen(thread) || !thread.working_copy || thread.cleanup?.gone) continue;
+    const last = thread.cleanup;
+    if (threads.isOpen(thread) || ((!thread.working_copy || last?.gone) && last?.scratch?.gone
+        && last.release_work && !last.release_work.blocked && !last.release_work.error)) continue;
     // A Tern launch's exit cannot be confirmed while Tern is unreachable; the next tick retries.
     if (thread.launch && !owns(thread.launch) && !observer.view) continue;
-    try { threads.cleanup(project, thread.id, false, observer.viewFor(thread.launch)); }
+    try { threads.cleanup(project, thread.id, false, thread.launch ? observer.viewFor(thread.launch) : undefined); }
     catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${(error as Error).message}`); }
   }
   for (const name of commands) {

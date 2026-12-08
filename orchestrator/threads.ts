@@ -3,7 +3,7 @@ import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync,
 import { dirname, join, relative } from "node:path";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.ts";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile, type ProfileSettings } from "./config.ts";
-import { legacyWriters, prefix, Project, registrations, repoPath, type RepoEntry } from "./project.ts";
+import { prefix, Project, repoPath, type RepoEntry } from "./project.ts";
 import { reviewedPrLine, validPrUrl } from "./pr.ts";
 import * as tasks from "./tasks.ts";
 import * as tern from "./tern.ts";
@@ -19,6 +19,9 @@ import * as inbox from "./inbox.ts";
 import * as activity from "./activity.ts";
 import { worktreeDisposal } from "./git-disposal.ts";
 import { lifecycleStdio } from "./lifecycle-lock.ts";
+import { assertNoLegacyWriters, checkRetention, reclaimScratch, reclamation, scratchPath, worktreeResidue } from "./reclamation.ts";
+import { problem } from "./reclamation/directory.ts";
+import { assertAgentExited } from "./reclamation/launch.ts";
 import { effectiveGrant, grantDrift, grantInstructions, launchGrants, resolveWorkerGrant, type GrantRequest } from "./worker-permissions.ts";
 import { safehouseExecutable } from "./safehouse.ts";
 import { ROLES, threadRole } from "./thread-role.ts";
@@ -99,7 +102,6 @@ interface FoundInteraction {
 }
 
 export { GROUPS, homeReportPath, isDeferred, isOpen, list, load, nextLines } from "./thread-records.ts";
-const scratchPath = (project: Project, id: string): string => project.agentPath("scratch", "threads", id);
 export const row = (project: Project, thread: ThreadRecord, view?: TernView) => records.row(project, thread, (launch) => launches.live(project, launch, view));
 // A row for a caller that has not inspected Tern; Tern is only consulted for a Tern launch.
 export const observedRow = (project: Project, thread: ThreadRecord) => records.row(project, thread, launches.observer(project, undefined, { views: true }).live);
@@ -750,75 +752,74 @@ export function captureReport(project: Project, thread: ThreadRecord): ThreadRec
   });
 }
 
-// Every path a registered project, active or archived, may still use. A project whose
-// records cannot be read keeps everything, with a reason that names it.
-function cleanupDependencies(project: Project, thread: ThreadRecord): string[] {
-  const dependencies = new Set([project.root]);
-  for (const { slug, status, settings } of registrations(project.root)) {
-    if (status === "unreadable") throw new Error(`project ${slug} has an unreadable .state/project.json; its worktree references cannot be verified`);
-    if (!settings) throw new Error(`project ${slug} is registered but its PROJECT.md is missing; its worktree references cannot be verified`);
-    const candidate = slug === project.slug ? project : new Project(project.root, slug);
-    try {
-      for (const repo of candidate.read().settings.repos) dependencies.add(repo.path);
-      for (const other of list(candidate)) {
-        if ((candidate === project && other.id === thread.id) || other.cleanup?.gone) continue;
-        if (!other.working_copy && !isOpen(other)) continue;
-        dependencies.add(other.cwd);
-        const source = other.working_copy?.source ?? other.repo;
-        if (source) dependencies.add(source);
-      }
-    } catch (error) {
-      throw new Error(`project ${slug} has records that cannot be read (${(error as Error).message}); its worktree references cannot be verified`, { cause: error });
-    }
-  }
-  return [...dependencies];
+function checkClosed(project: Project, thread: ThreadRecord, view?: TernView): void {
+  if (isOpen(thread)) throw new Error("the thread is open; resolve the thread before cleanup");
+  if (!thread.archived_at) throw new Error("report and library archival is unconfirmed");
+  if (thread.launch) assertAgentExited(project, thread.launch, view);
 }
 
-// The preview and the removal make the same checks and report the first reason to keep the
-// worktree. Both hold the root lock, so no project can register a reference in between.
-export function cleanup(project: Project, id: string, preview = false, view?: TernView): CleanupOutcome {
+// All resources share the closure and retention gates; each reports failures independently.
+function once(check: () => void): () => void {
+  let result: { error?: string } | undefined;
+  return () => {
+    if (!result) {
+      try { check(); result = {}; }
+      catch (error) { result = { error: problem(error) }; }
+    }
+    if (result.error) throw new Error(result.error);
+  };
+}
+
+interface CleanupOptions {
+  ignoreKeep?: boolean;
+  inventory?: ReturnType<typeof reclamation>;
+}
+
+export function cleanup(project: Project, id: string, preview = false, view?: TernView, { ignoreKeep, inventory }: CleanupOptions = {}): CleanupOutcome {
   return project.lock(() => {
     const thread = load(project, id);
-    const copy = thread.working_copy;
-    if (!copy || thread.cleanup?.gone) return thread.cleanup ?? { retained: true, reason: "no managed Git worktree" };
     if (isOpen(thread) && !preview) throw new Error("resolve the thread before cleanup");
-    let outcome: CleanupOutcome;
-    try {
-      if (isOpen(thread)) throw new Error("the thread is open; resolve the thread before cleanup");
-      if (!thread.archived_at) throw new Error("report and library archival is unconfirmed");
-      if (thread.launch) {
-        const observer = launches.observer(project, view);
-        const live = observer.live(thread.launch);
-        const why = live.reason ?? live.error ?? observer.error;
-        // Only a positive proof of exit counts; an unverifiable state keeps the worktree.
-        if (live.ended !== true || ["uncertain", "unknown"].includes(live.state)) {
-          throw new Error(`the Agent may still be running (${live.state}${why ? `: ${why}` : ""})`);
+    const safety = inventory ?? reclamation(project);
+    const present = inventory && worktreeResidue(thread);
+    const closed = once(() => checkClosed(project, thread, view));
+    const authorize = once(() => {
+      closed();
+      checkRetention(thread, ignoreKeep);
+      assertNoLegacyWriters(project);
+    });
+
+    const { scratch: _scratch, release_work: _release, ...previousWorktree } = thread.cleanup ?? {};
+    let outcome: CleanupOutcome = Object.keys(previousWorktree).length ? previousWorktree : { retained: true, reason: "no managed Git worktree" };
+    const copy = thread.working_copy;
+    if (copy && !outcome.gone) {
+      try {
+        closed();
+        if (copy.phase !== "ready") throw new Error("Git worktree registration is unconfirmed");
+        const stdio = lifecycleStdio();
+        outcome = worktreeDisposal({ action: "check-resolved", w: copy, dependencies: [] }, { stdio });
+        if (!outcome.gone && !outcome.blocked) {
+          verify(thread);
+          authorize();
+          outcome = worktreeDisposal({ action: preview ? "preview-resolved" : "remove-resolved", w: copy,
+            dependencies: safety.worktreeDependencies(id), estimate: Boolean(inventory) }, { stdio });
         }
-      }
-      if (copy.phase !== "ready") throw new Error("Git worktree registration is unconfirmed");
-      const stdio = lifecycleStdio();
-      const absent = worktreeDisposal({ action: "check-resolved", w: copy, dependencies: [] }, { stdio });
-      if (absent.gone || absent.blocked) outcome = absent;
-      else {
-        verify(thread);
-        const hold = join(metadata(thread), "cleanup.json");
-        if (pathExists(hold) && !pathExists(hold)?.isFile()) throw new Error("cleanup.json is not a regular file");
-        if (readJson<{ keep?: unknown[] }>(hold)?.keep?.length) throw new Error("thread requested retention in cleanup.json");
-        // Older TP registers `tp new --repo` without the root lock, so no lock orders it before removal.
-        if (legacyWriters(project.root)) {
-          throw new Error("legacy writers protocol is on: an older TP may register this worktree without the root lock; run tp legacy-writers off after upgrading every TP that writes this root");
-        }
-        outcome = worktreeDisposal({ action: preview ? "preview-resolved" : "remove-resolved", w: copy,
-          dependencies: cleanupDependencies(project, thread) }, { stdio });
-      }
-    } catch (error) { outcome = { blocked: (error as Error).message }; }
-    if (!preview) {
-      save(project, thread, { cleanup: outcome });
-      if (outcome.blocked || outcome.error) inbox.write(project, "cleanup", id, "resource blocked",
-        `${id}: ${outcome.blocked ?? outcome.error}`, "", `cleanup:${outcome.blocked ?? outcome.error}`);
+      } catch (error) { outcome = { blocked: problem(error) }; }
+    }
+    outcome.scratch = reclaimScratch(project, id, preview, (path) => {
+      authorize();
+      safety.checkDirectoryReferences(path);
+    });
+    outcome.release_work = safety.release(thread, preview, authorize);
+
+    const { scratch, release_work: release } = outcome;
+    const residual = present || scratch.bytes !== undefined || scratch.error || scratch.blocked || release.directories.length;
+    if (!preview && (!inventory || residual)) {
+      if (JSON.stringify(outcome) !== JSON.stringify(thread.cleanup)) save(project, thread, { cleanup: outcome });
+      const reasons = new Set([outcome.blocked ?? outcome.error, scratch.blocked ?? scratch.error, release.blocked ?? release.error]);
+      for (const reason of reasons) if (reason) inbox.write(project, "cleanup", id, "resource blocked", `${id}: ${reason}`, "", `cleanup:${reason}`);
     }
     return outcome;
-  }, { root: true });
+  }, { root: true, readOnly: preview });
 }
 
 // The locked part of resolve. Callers that hold the project lock clean up after releasing it.
@@ -839,7 +840,8 @@ export function markResolved(project: Project, id: string, reason = "manual"): T
 }
 
 export function resolveThread(project: Project, id: string, reason = "manual"): ThreadRecord {
-  if (markResolved(project, id, reason).working_copy) cleanup(project, id);
+  markResolved(project, id, reason);
+  cleanup(project, id);
   return load(project, id);
 }
 
