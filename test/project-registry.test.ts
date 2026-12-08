@@ -411,6 +411,15 @@ test("#15 r1 O-1: the core run, delivery, routine, reclamation and frontend modu
   for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos|ide-dsh|global_script|dock\.composer/i, file);
 });
 
+// The worker tool service and the host test runner it starts (tp-host-test) are host-side Safehouse
+// tooling that names ChipOS variables such as CHIPOS_HOME, so only the Tern and dynamic-import
+// boundaries apply to them.
+test("the worker tool service and its host test runner and everything they import leave out tern.ts", () => {
+  const { seen, edges } = reach(["worker-services.ts", "worker-host-test.ts"]);
+  assert.ok(edges.has("worker-services.ts -> worker-host-test.ts"), [...edges].join("\n"));
+  assert.deepEqual([...seen].filter((file) => /tern\.ts$/.test(file)), []);
+});
+
 // A stand-in Tern that logs every call and answers inspect only on the expected socket.
 function ternStub(temp: string, socket: string) {
   const log = join(temp, "tern-calls.log"), program = join(temp, "tern-stub");
