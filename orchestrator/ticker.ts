@@ -114,7 +114,16 @@ export async function start(root: string): Promise<TickerRecord> {
     if (running) return running;
     await sleep(50);
   }
-  throw new Error(`ticker could not start; see ${tickerPath(root, "log")}`);
+  // Not up in time: stop the process group this call started so it cannot come up later, and
+  // confirm it exited before reporting the failure. It runs `bin/tp`, which execs Node in place.
+  const alive = () => { try { process.kill(child.pid!, 0); return true; } catch { return false; } };
+  const signal = (name: NodeJS.Signals) => { try { process.kill(-child.pid!, name); } catch {} };
+  signal("SIGTERM");
+  for (let tries = 0; tries < 20 && alive(); tries++) await sleep(100);
+  if (alive()) signal("SIGKILL");
+  for (let tries = 0; tries < 20 && alive(); tries++) await sleep(50);
+  if (readJson<TickerRecord>(tickerPath(root, "json"))?.token === token) rmSync(tickerPath(root, "json"), { force: true });
+  throw new Error(`ticker could not start${alive() ? ` and its process ${child.pid} did not exit` : ""}; see ${tickerPath(root, "log")}`);
 }
 
 export async function stop(root: string): Promise<boolean> {
@@ -126,6 +135,8 @@ export async function stop(root: string): Promise<boolean> {
 }
 
 export async function run(root: string, token: string): Promise<void> {
+  // Test hook: a ticker slow to come up, for start()'s timeout.
+  if (process.env.TP_TICKER_START_DELAY_MS) await sleep(Number(process.env.TP_TICKER_START_DELAY_MS));
   mkdirSync(root, { recursive: true });
   return withLifecycleLock({ root }, async () => {
     const pidFile = tickerPath(root, "json");

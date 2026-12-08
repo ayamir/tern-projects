@@ -5,6 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast/scanner";
 import { fileURLToPath } from "node:url";
 import { host, parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.ts";
 import { write as writeInbox } from "../orchestrator/inbox.ts";
@@ -267,11 +269,62 @@ test("compatible writers keep newer project formats byte-for-byte", (context) =>
   }
 });
 
-// Relative modules a source file loads statically: imports and re-exports (single or multiline,
-// type-only included), bare side-effect imports and require() calls.
-function relativeImports(text: string): string[] {
-  return [...text.matchAll(/^\s*(?:import|export)\b(?:[^;]*?\bfrom)?\s*["'](\.[^"']+)["']/gm), ...text.matchAll(/\brequire\(\s*["'](\.[^"']+)["']\s*\)/g)]
-    .map(([, spec]) => spec);
+// Relative modules a source file loads, read from TypeScript's tokens so that strings, comments,
+// template text and regular expressions are never taken for code: import and export-from
+// declarations (type-only included), bare imports and require() calls, with or without
+// semicolons. `dynamic` counts import() calls, which the scan cannot follow.
+// TypeScript 7 exposes its scanner only under typescript/unstable; the version is pinned in package-lock.json.
+function relativeImports(text: string): { specs: string[]; dynamic: number } {
+  const scanner = createScanner(true, undefined, text);
+  // Keywords after which a slash starts a regular expression rather than a division.
+  const beforeExpression = new Set([SyntaxKind.ReturnKeyword, SyntaxKind.TypeOfKeyword, SyntaxKind.InstanceOfKeyword, SyntaxKind.InKeyword,
+    SyntaxKind.OfKeyword, SyntaxKind.NewKeyword, SyntaxKind.DeleteKeyword, SyntaxKind.VoidKeyword, SyntaxKind.ThrowKeyword,
+    SyntaxKind.CaseKeyword, SyntaxKind.DoKeyword, SyntaxKind.ElseKeyword, SyntaxKind.YieldKeyword, SyntaxKind.AwaitKeyword]);
+  const endsOperand = (kind: SyntaxKind) => kind === SyntaxKind.CloseParenToken || kind === SyntaxKind.CloseBracketToken
+    || kind === SyntaxKind.CloseBraceToken || kind === SyntaxKind.StringLiteral || kind === SyntaxKind.NumericLiteral
+    || kind === SyntaxKind.BigIntLiteral || kind === SyntaxKind.RegularExpressionLiteral || kind === SyntaxKind.NoSubstitutionTemplateLiteral
+    || kind === SyntaxKind.TemplateTail || kind === SyntaxKind.PlusPlusToken || kind === SyntaxKind.MinusMinusToken
+    || (tokenIsIdentifierOrKeyword(kind) && !beforeExpression.has(kind));
+  const tokens: { kind: SyntaxKind; value: string }[] = [];
+  const braces: boolean[] = []; // true where a template substitution opened
+  for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
+    const previous = tokens.at(-1)?.kind;
+    if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) && !(previous !== undefined && endsOperand(previous))) kind = scanner.reScanSlashToken();
+    if (kind === SyntaxKind.TemplateHead || kind === SyntaxKind.OpenBraceToken) braces.push(kind === SyntaxKind.TemplateHead);
+    else if (kind === SyntaxKind.CloseBraceToken && braces.pop()) {
+      kind = scanner.reScanTemplateToken(false);
+      if (kind === SyntaxKind.TemplateMiddle) braces.push(true);
+    }
+    tokens.push({ kind, value: scanner.getTokenValue() });
+  }
+  const specs: string[] = [];
+  let dynamic = 0;
+  const relative = (token: { kind: SyntaxKind; value: string } | undefined) => {
+    if (token?.kind === SyntaxKind.StringLiteral && token.value.startsWith(".")) specs.push(token.value);
+  };
+  // The module of an import or export-from declaration starting at `start`: the string after its
+  // `from`, looked for until the declaration ends (a semicolon or the next import or export).
+  const fromClause = (start: number) => {
+    for (let i = start; i < tokens.length; i++) {
+      const { kind } = tokens[i];
+      if (kind === SyntaxKind.SemicolonToken || kind === SyntaxKind.ImportKeyword || kind === SyntaxKind.ExportKeyword) return;
+      if (kind === SyntaxKind.FromKeyword && tokens[i + 1]?.kind === SyntaxKind.StringLiteral) return relative(tokens[i + 1]);
+    }
+  };
+  tokens.forEach(({ kind, value }, i) => {
+    const next = tokens[i + 1]?.kind, previous = tokens[i - 1]?.kind;
+    if (previous === SyntaxKind.DotToken) return;
+    if (kind === SyntaxKind.ImportKeyword) {
+      if (next === SyntaxKind.OpenParenToken) dynamic++;
+      else if (next === SyntaxKind.StringLiteral) relative(tokens[i + 1]);
+      else if (next !== SyntaxKind.DotToken) fromClause(i + 1);
+    } else if (kind === SyntaxKind.ExportKeyword) {
+      const at = tokens[i + 1]?.kind === SyntaxKind.TypeKeyword ? i + 2 : i + 1;
+      if (tokens[at]?.kind === SyntaxKind.OpenBraceToken || tokens[at]?.kind === SyntaxKind.AsteriskToken) fromClause(at);
+    } else if (tokenIsIdentifierOrKeyword(kind) && value === "require" && next === SyntaxKind.OpenParenToken
+      && tokens[i + 3]?.kind === SyntaxKind.CloseParenToken) relative(tokens[i + 2]);
+  });
+  return { specs, dynamic };
 }
 
 // Every file the given orchestrator modules reach through relative imports, and the edges taken.
@@ -280,9 +333,9 @@ function reach(modules: string[]): { seen: Set<string>; edges: Set<string> } {
   const visit = (file: string) => {
     if (seen.has(file)) return;
     seen.add(file);
-    const text = readFileSync(file, "utf8");
-    assert.doesNotMatch(text, /\bimport\s*\(/, `${file} has a dynamic import the scan cannot follow`);
-    for (const spec of relativeImports(text)) {
+    const { specs, dynamic } = relativeImports(readFileSync(file, "utf8"));
+    assert.equal(dynamic, 0, `${file} has a dynamic import the scan cannot follow`);
+    for (const spec of specs) {
       edges.add(`${basename(file)} -> ${basename(spec)}`);
       visit(join(dirname(file), spec));
     }
@@ -291,23 +344,38 @@ function reach(modules: string[]): { seen: Set<string>; edges: Set<string> } {
   return { seen, edges };
 }
 
-test("the static import scan finds single-line, multiline, type-only and bare imports, re-exports and require()", () => {
-  assert.deepEqual(relativeImports([
+test("the static import scan reads declarations from tokens, not from strings, comments or regular expressions", () => {
+  const scan = (...lines: string[]) => relativeImports(lines.join("\n"));
+  assert.deepEqual(scan(
     'import { a } from "./single.ts";',
     "import {",
     "  b,",
     "  c,",
     '} from "./multi.ts";',
     'import type { D } from "./types.ts";',
-    'import "./tern.ts";',
+    'import "./bare.ts";',
     "  import './indented.ts';",
     'export { e } from "./reexport.ts";',
     'export * from "./all.ts";',
+    'export type { F } from "./type-reexport.ts";',
     'const f = require("./required.cjs");',
     'import { readFileSync } from "node:fs";',
     'export const label = "./not-a-module";',
-    'const g = "import x from \'./quoted\'";',
-  ].join("\n")), ["./single.ts", "./multi.ts", "./types.ts", "./tern.ts", "./indented.ts", "./reexport.ts", "./all.ts", "./required.cjs"]);
+  ), { specs: ["./single.ts", "./multi.ts", "./types.ts", "./bare.ts", "./indented.ts", "./reexport.ts", "./all.ts", "./type-reexport.ts", "./required.cjs"], dynamic: 0 });
+  // Without semicolons a bare import ends at the next declaration.
+  assert.deepEqual(scan('import "./tern.ts"', 'import { x } from "./lib.ts"', 'export { y } from "./more.ts"', 'import "./last.ts"'),
+    { specs: ["./tern.ts", "./lib.ts", "./more.ts", "./last.ts"], dynamic: 0 });
+  // Code-like text in strings, template text, comments and regular expressions is not code.
+  assert.deepEqual(scan(
+    'const a = "require(\'./in-string\')";',
+    "const b = `import x from './in-template' ${require(\"./in-substitution\")} require('./after')`;",
+    '// import "./in-line-comment";',
+    '/* import { z } from "./in-block-comment"; require("./also") */',
+    'const c = /["\']require\\("\\.\\/in-regex"\\)/.test(a) ? 1 : 2 / 3;',
+    'const d = { from: "./object-value" };',
+    'obj.require("./member");',
+  ), { specs: ["./in-substitution"], dynamic: 0 });
+  assert.deepEqual(scan('const m = await import("./dynamic.ts");', "const n = import.meta.url;"), { specs: [], dynamic: 1 });
 });
 
 test("project registration and read-only snapshot modules do not depend on Tern or project names", () => {

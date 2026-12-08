@@ -497,15 +497,23 @@ test("#8 S-3: a resumed launch that fails before its session opens keeps the ori
   assert.deepEqual(closed.runtime()!.session_config, original);
 });
 
-test("a session/new from the frontend without a usable cwd or configOptions is refused with the reason, not a TypeError", async (context) => {
+test("a session open request from the frontend without a usable cwd, sessionId or configOptions is refused with the reason, not a TypeError", async (context) => {
   const cwd = relayWorkspace(context);
   const adapter = { command: process.execPath, args: [acpFixture, "codex"], env: {} };
-  for (const [id, params, reason] of [
-    ["no-cwd", {}, "session/new: cwd must be a path"],
-    ["bad-options", { cwd, configOptions: "plan" }, "session/new: configOptions must be an array of options"],
+  const options = "configOptions must be an array of { configId, value } with a string ID and a string or boolean value";
+  for (const [id, method, params, reason] of [
+    ["no-cwd", "session/new", {}, "session/new: cwd must be a path"],
+    ["load-no-session", "session/load", { cwd }, "session/load: sessionId must be a nonempty string"],
+    ["load-empty-session", "session/load", { cwd, sessionId: "" }, "session/load: sessionId must be a nonempty string"],
+    ["resume-no-session", "session/resume", { cwd }, "session/resume: sessionId must be a nonempty string"],
+    ["options-not-array", "session/new", { cwd, configOptions: "plan" }, `session/new: ${options}`],
+    ["option-empty", "session/new", { cwd, configOptions: [{}] }, `session/new: ${options}`],
+    ["option-null", "session/new", { cwd, configOptions: [null] }, `session/new: ${options}`],
+    ["option-bad-id", "session/new", { cwd, configOptions: [{ configId: 7, value: "plan" }] }, `session/new: ${options}`],
+    ["option-bad-value", "session/new", { cwd, configOptions: [{ configId: "mode", value: { id: "plan" } }] }, `session/new: ${options}`],
   ] as const) {
     const runner = relay(context, cwd, { id, profile: "codex", adapter });
-    runner.request(1, "session/new", params);
+    runner.request(1, method, params);
     assert.deepEqual((await runner.reply(1)).error, { code: -32602, message: reason });
     await runner.exited;
     assert.equal(runner.runtime()!.error, reason);

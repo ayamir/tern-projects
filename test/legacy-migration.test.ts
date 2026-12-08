@@ -325,18 +325,37 @@ test("#14-3 apply waits until the running ticker writes the current format", { s
 
 test("#14-3 the ticker records the project format it writes", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, async (t) => {
   const { root, tp } = fixture(t);
-  const { pid } = JSON.parse(tp(["ticker", "start"])) as { pid: number };
-  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  let pid: number | undefined;
+  const alive = () => { try { process.kill(pid!, 0); return true; } catch { return false; } };
   try {
+    // A start that times out stops its own process (see the next test); one that succeeds is stopped below.
+    ({ pid } = JSON.parse(tp(["ticker", "start"])) as { pid: number });
     assert.equal(JSON.parse(tp(["ticker", "status"])).schemaVersion, 2);
   } finally {
     // Stop it before the fixture removes the root: stop finds the ticker through the root's record.
     spawnSync(process.execPath, [command, "--root", root, "ticker", "stop"], { env });
-    for (let tries = 0; tries < 100 && alive(); tries++) await new Promise((resolve) => setTimeout(resolve, 100));
-    const leaked = alive();
-    if (leaked) process.kill(pid, "SIGKILL");
-    assert.equal(leaked, false, `ticker ${pid} did not exit after ticker stop`);
+    if (pid) {
+      for (let tries = 0; tries < 100 && alive(); tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+      const leaked = alive();
+      if (leaked) process.kill(pid, "SIGKILL");
+      assert.equal(leaked, false, `ticker ${pid} did not exit after ticker stop`);
+    }
   }
+});
+
+test("#14-3 a ticker start that times out stops the process it started, which never comes up later", { skip: !psWorks && "ps -p PID -o command= is unavailable" }, async (t) => {
+  const { root } = fixture(t);
+  const delay = 4000;
+  const started = Date.now();
+  const result = spawnSync(process.execPath, [command, "--root", root, "ticker", "start"], { env: { ...env, TP_TICKER_START_DELAY_MS: String(delay) }, encoding: "utf8" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /ticker could not start; see /);
+  assert.doesNotMatch(result.stderr, /did not exit/);
+  // Past the delay, a surviving ticker would have recorded itself.
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, started + delay + 1500 - Date.now())));
+  assert.equal(existsSync(join(root, ".ticker.json")), false);
+  const listing = spawnSync("ps", ["-axo", "pid=,args="], { encoding: "utf8" });
+  if (listing.status === 0) assert.deepEqual(listing.stdout.split("\n").filter((line) => line.includes(`--root ${root} `) && line.includes("ticker run")), []);
 });
 
 // #15: review of #14 r1 (S-1, S-2, S-3, O-1).

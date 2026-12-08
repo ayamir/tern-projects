@@ -132,7 +132,9 @@ export function ready(project: Project, launch: LaunchRecord, { fresh, check }: 
     : `launch ${launch.id} ended before its session opened: ${reason}`);
 }
 
-export function live(project: Project, launch: LaunchRecord | null | undefined): LiveState {
+// `isReleased` is the liveness check; tests replace it to run a runner's start or exit in the
+// middle of an observation.
+export function live(project: Project, launch: LaunchRecord | null | undefined, isReleased: (location: string) => boolean = released): LiveState {
   if (!launch) return { state: "unstarted" };
   const location = runPath(project, launch.id);
   if (!existsSync(join(location, "launch.json"))) return { state: "uncertain", reason: "the launch record is missing" };
@@ -143,7 +145,7 @@ export function live(project: Project, launch: LaunchRecord | null | undefined):
   const state = readJson<RuntimeRecord>(join(location, "runtime.json"), {});
   const pid = Number(readText(join(location, "started"))) || undefined;
   let running;
-  try { running = !released(location); }
+  try { running = !isReleased(location); }
   catch (error) { return { ...state, state: "uncertain", ended: false, reason: `runner liveness could not be checked: ${(error as Error).message}` }; }
   if (running) {
     const current = state.ended ? (state.state === "error" ? "error" : "exited")
@@ -154,6 +156,10 @@ export function live(project: Project, launch: LaunchRecord | null | undefined):
   // released its lock that state no longer changes, so read it again.
   const final = readJson<RuntimeRecord>(join(location, "runtime.json"), {});
   const finalPid = Number(readText(join(location, "started"))) || undefined;
+  // A runner writes `started` only while it holds its lock. One that first appears now may have
+  // taken the lock after the check above, which then proves nothing: observe again. That pass
+  // reads `started` before its lock check, so it does not come back here.
+  if (!pid && finalPid) return live(project, launch, isReleased);
   if (final.ended) return { ...final, pid: finalPid, ended: true, state: final.state === "error" ? "error" : "exited" };
   // Intent recorded but no runner has started: ensure() may still start this same launch,
   // unless close() ended it first. A runner that starts anyway sees shutdown.json and exits.

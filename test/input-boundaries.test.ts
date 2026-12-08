@@ -83,3 +83,41 @@ test("ready() reports a launch whose runner state cannot be verified as pending,
     return true;
   });
 });
+
+// The liveness check of live() runs between its reads; each case runs a runner's start or exit
+// inside that check, so the observation straddles it.
+test("live() straddling a runner's start reports it running, and straddling its exit reports its final state, never uncertain", (context) => {
+  const alpha = project(context);
+  const launch = { id: "c0ffee00-0000-4000-8000-000000000002", ui: "run" } as LaunchRecord;
+  const dir = runs.runPath(alpha, launch.id);
+  mkdirSync(dir, { recursive: true });
+  writeJson(join(dir, "launch.json"), { cwd: alpha.dir });
+
+  // Start: `started` is absent before the check; the runner takes its lock and writes it after the
+  // check found the lock free. The stale result must not stand.
+  const checks: boolean[] = [];
+  const starting = (location: string) => {
+    if (!checks.length) {
+      writeFileSync(join(location, "started"), String(process.pid));
+      writeJson(join(location, "runtime.json"), { state: "starting" });
+      checks.push(true);
+      return true;
+    }
+    checks.push(false);
+    return false;
+  };
+  const started = runs.live(alpha, launch, starting);
+  assert.deepEqual(checks, [true, false]);
+  assert.equal(started.state, "starting");
+  assert.equal(started.pid, process.pid);
+
+  // Exit: the runner writes its final state and releases its lock during the check.
+  writeJson(join(dir, "runtime.json"), { state: "idle", session: "s1" });
+  const exiting = (location: string) => {
+    writeJson(join(location, "runtime.json"), { state: "idle", session: "s1", ended: true });
+    return true;
+  };
+  const ended = runs.live(alpha, launch, exiting);
+  assert.equal(ended.state, "exited");
+  assert.equal(ended.ended, true);
+});
