@@ -177,6 +177,35 @@ test("a process group that survives SIGKILL fails the request and keeps the laun
   assert.equal(existsSync(runtime.dir), false);
 });
 
+test("a group that survives SIGKILL while holding the pipes is reported at the end of the grace periods", { skip: !mac }, async t => {
+  const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "tp-host-stuck-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const runtime = prepareTestRuntime(cwd);
+  t.after(() => rmSync(runtime.dir, { recursive: true, force: true }));
+  // Group signals fail with EPERM, as for a member this user cannot kill; the real command keeps its pipes for 8s.
+  const kill = (pid, name) => {
+    if (pid < 0) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    return process.kill(pid, name);
+  };
+  const services = await startWorkerServices(HOST, { hostTestRoots: [cwd, runtime.dir], hostTestRuntime: runtime, hostTestOptions: { kill } });
+  let started = Date.now();
+  const error = await exec(cli, ["--timeout", "1", "/bin/sleep", "8"], { cwd, env: { ...process.env, ...services.env }, encoding: "utf8" }).catch(error => error);
+  const elapsed = Date.now() - started;
+  const pid = Number(error.stderr?.match(/process group (\d+) survived/)?.[1]);
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch {} });
+  t.diagnostic(`request returned after ${elapsed}ms`);
+  assert.equal(error.code, 125, error.stderr);
+  assert.ok(elapsed >= 4500 && elapsed < 7000, `request returned after ${elapsed}ms instead of after the grace periods`);
+  started = Date.now();
+  const closed = await services.close();
+  t.diagnostic(`services.close() returned after ${Date.now() - started}ms`);
+  assert.ok(Date.now() - started < 1000);
+  assert.deepEqual(closed.leaked, [pid]);
+  assert.equal(runtime.close(closed), false);
+  assert.ok(existsSync(runtime.hostHome), "the runtime of a surviving process group was removed");
+  assert.ok(!gone(pid), "the stand-in command should still be running");
+});
+
 test("only a launch with the explicit hostTest grant finds tp-host-test on PATH", { skip: !mac }, t => {
   const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "tp-host-path-")));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));

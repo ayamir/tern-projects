@@ -100,8 +100,15 @@ export function hostTest(request, roots, runtime, { signal, write, drain, enviro
     cwd, env: hostTestEnv(runtime, env, environment), detached: true, stdio: ["ignore", "pipe", "pipe"],
   });
   const limit = AbortSignal.any([AbortSignal.timeout(timeout * 1000), ...(signal ? [signal] : [])]);
-  let timedOut = false, reaping;
-  const reap = () => (reaping ??= child.pid ? reapGroup(kill, child.pid) : Promise.resolve(true));
+  let timedOut = false, reaping, settle;
+  const finished = new Promise(resolve => {
+    settle = resolve;
+    child.once("error", error => resolve({ error }));
+    child.once("close", (code, name) => resolve({ code, name }));
+  });
+  // A group that survives SIGKILL can hold the pipes open indefinitely, so its close is not awaited.
+  const reap = () => (reaping ??= (child.pid ? reapGroup(kill, child.pid) : Promise.resolve(true))
+    .then(empty => { if (!empty) settle({ leaked: true }); return empty; }));
   const aborted = () => {
     if (limit.reason?.name === "TimeoutError") {
       timedOut = true;
@@ -121,13 +128,11 @@ export function hostTest(request, roots, runtime, { signal, write, drain, enviro
   }
   // Leftover members are terminated as well when the command itself exits.
   child.once("exit", reap);
-  const finished = new Promise(resolve => {
-    child.once("error", error => resolve({ error }));
-    child.once("close", (code, name) => resolve({ code, name }));
-  });
-  return finished.then(async ({ code, name, error }) => {
+  return finished.then(async ({ code, name, error, leaked }) => {
     limit.removeEventListener("abort", aborted);
-    if (!await reap()) {
+    if (leaked || !await reap()) {
+      for (const output of streams) output.removeAllListeners("data").destroy();
+      child.removeAllListeners("exit").removeAllListeners("close").unref();
       write("stderr", Buffer.from(`tp-host-test: process group ${child.pid} survived SIGKILL; its runtime is kept\n`));
       return { code: 125, leaked: child.pid };
     }
