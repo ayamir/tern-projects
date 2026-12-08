@@ -28,7 +28,7 @@ test("local and IDE runtime grants migrate the launch for worker and reviewer pr
   for (const profile of ["worker", "reviewer"]) {
     const runtime = workerGrants({ local_test_runtime: true, browser: true }, { profile });
     assert.equal(runtime.testRuntime, true);
-    assert.equal(runtime.testRuntimeVersion, 3);
+    assert.equal(runtime.testRuntimeVersion, 4);
     assert.equal(runtime.ideTest, false);
     assert.equal(runtime.browserRuntimeVersion, 4);
   }
