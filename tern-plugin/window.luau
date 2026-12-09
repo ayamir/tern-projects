@@ -10,10 +10,13 @@ local thread_tabs = {}
 local opening_quick = false
 local tab_timer
 local sync_timer
+local initialized_window = false
 local last_session_name
 local last_window_key
 local last_quick_panes_key
 local publish_counter = 0
+local instance_counter = 0
+local pane_instances = {}
 
 local function valid_sidebar_width(width)
 	return type(width) == "number" and width > 0 and width % 1 == 0
@@ -104,54 +107,114 @@ local function cancel_timer(handle)
 	return nil
 end
 
-local function record_active_project(config, slug, win_key, force_publish)
-	local root = snapshot.normalize_dir(config and config.root)
-	if not root or not snapshot.project_dir(config, slug) then
-		return nil
-	end
-	if type(win_key) == "string" then
-		snapshot.set_board_window(config, slug, win_key)
-	end
-	local ok, prev = snapshot.kv_get_status(snapshot.active_project_key)
-	local prev_table = ok and type(prev) == "table" and prev or nil
-	local prev_slug, _, prev_pub = snapshot.active_project_from_record(config, prev_table)
-	local changed = prev_slug ~= slug or prev_pub == nil
-	if changed or force_publish then
-		publish_counter += 1
-		local prev_rev = prev_table and type(prev_table.rev) == "number" and prev_table.rev or 0
-		local next_rev = prev_rev + 1
-		local now_ms = math.floor(tern.now())
-		local publish_id = string.format("%d:%s:%d:%d:%s", next_rev, win_key or "", publish_counter, now_ms, slug)
-		if prev_pub == publish_id then
-			publish_counter += 1
-			publish_id = string.format("%d:%s:%d:%d:%s", next_rev, win_key or "", publish_counter, now_ms, slug)
-		end
-		if snapshot.kv_set(snapshot.active_project_key, {
-			root = root,
-			slug = slug,
-			publish_id = publish_id,
-			rev = next_rev,
-		}) then
-			return publish_id
-		end
-	end
-	return prev_pub
+local function next_instance_id()
+	instance_counter += 1
+	return string.format("%d-%d", math.floor(tern.now()), instance_counter)
 end
 
-local function sync_main_window(cx, on_focus)
+local function record_active_project(config, slug, win_key, mode)
+	local root = snapshot.normalize_dir(config and config.root)
+	if not root or not snapshot.project_dir(config, slug) then
+		return false, nil
+	end
+	local bw_ok = true
+	if type(win_key) == "string" then
+		bw_ok = snapshot.set_board_window(config, slug, win_key)
+	end
+	local ok_read, prev = snapshot.read_active_project_record_status()
+	if not ok_read then
+		return false, nil
+	end
+	local prev_table = type(prev) == "table" and prev or nil
+	local prev_slug, _, prev_pub = snapshot.active_project_from_record(config, prev_table)
+	if mode == "init" and prev_slug ~= nil then
+		return bw_ok, prev_pub
+	end
+	if mode == "focus" and prev_slug == slug and prev_pub ~= nil then
+		return bw_ok, prev_pub
+	end
+	publish_counter += 1
+	local prev_rev = prev_table and type(prev_table.rev) == "number" and prev_table.rev or 0
+	local next_rev = prev_rev + 1
+	local now_ms = math.floor(tern.now())
+	local publish_id = string.format("%d:%s:%d:%d:%s", next_rev, win_key or "", publish_counter, now_ms, slug)
+	if prev_pub == publish_id then
+		publish_counter += 1
+		publish_id = string.format("%d:%s:%d:%d:%s", next_rev, win_key or "", publish_counter, now_ms, slug)
+	end
+	local ok_write = snapshot.write_active_project_record({
+		root = root,
+		slug = slug,
+		publish_id = publish_id,
+		rev = next_rev,
+	}, "win-" .. (win_key or ""))
+	if not ok_write then
+		return false, nil
+	end
+	return bw_ok, publish_id
+end
+
+local function sync_main_window(cx, trigger, ev)
 	if cx:window_key() == quick_window then
 		return
 	end
 	local session = cx.sessions:current()
 	local session_name = session and session.name or ""
 	local win_key = cx:window_key()
-	local session_changed = session_name ~= last_session_name or win_key ~= last_window_key
-	last_session_name = session_name
-	last_window_key = win_key
-	if not session_changed and not on_focus then
+	local session_changed = initialized_window and (session_name ~= last_session_name or win_key ~= last_window_key)
+
+	if trigger == "session_ended" then
+		local ok_cfg, config = pcall(snapshot.config)
+		if not ok_cfg or type(config) ~= "table" then
+			return
+		end
+		local ended_slug = type(ev) == "table" and snapshot.session_project(config, ev.name) or nil
+		local ended_was_active = false
+		if type(ev) == "table" and ev.shown == true and ended_slug then
+			local ok_act, active_rec = snapshot.read_active_project_record_status()
+			if not ok_act then
+				return
+			end
+			local active_slug = snapshot.active_project_from_record(config, active_rec)
+			if active_slug == ended_slug then
+				local ok_owner, owner_win = snapshot.get_board_window_status(config, ended_slug)
+				if ok_owner and (owner_win == nil or owner_win == win_key) then
+					ended_was_active = true
+				end
+			end
+		end
+		local slug = snapshot.session_project(config, session_name)
+		if slug then
+			local ok
+			if ended_was_active then
+				ok = record_active_project(config, slug, win_key, "publish")
+			else
+				ok = snapshot.set_board_window(config, slug, win_key)
+			end
+			if ok then
+				initialized_window = true
+				last_session_name = session_name
+				last_window_key = win_key
+			end
+		else
+			initialized_window = true
+			last_session_name = session_name
+			last_window_key = win_key
+		end
+		return
+	end
+
+	local effective = trigger
+	if not initialized_window and trigger ~= "focus" then
+		effective = "init"
+	end
+	if effective == "poll" and not session_changed then
 		return
 	end
 	if not snapshot.parse_session_project(session_name) then
+		initialized_window = true
+		last_session_name = session_name
+		last_window_key = win_key
 		return
 	end
 	local ok, config = pcall(snapshot.config)
@@ -159,28 +222,42 @@ local function sync_main_window(cx, on_focus)
 		return
 	end
 	local slug = snapshot.session_project(config, session_name)
-	if slug then
-		record_active_project(config, slug, win_key, session_changed)
+	if not slug then
+		initialized_window = true
+		last_session_name = session_name
+		last_window_key = win_key
+		return
+	end
+	local mode = effective == "init" and "init"
+		or (effective == "focus" and (session_changed and "publish" or "focus"))
+		or "publish"
+	local ok_sync = record_active_project(config, slug, win_key, mode)
+	if ok_sync then
+		initialized_window = true
+		last_session_name = session_name
+		last_window_key = win_key
 	end
 end
 
 local function prune_quick_board_targets(board_panes)
-	local ok, targets = snapshot.kv_get_status(snapshot.quick_board_targets_key)
-	if not ok or type(targets) ~= "table" then
-		return
-	end
-	local pruned = {}
-	local removed = false
-	for id, entry in targets do
-		if board_panes[tostring(id)] then
-			pruned[tostring(id)] = entry
-		else
-			removed = true
+	for id in pane_instances do
+		if not board_panes[id] then
+			pane_instances[id] = nil
 		end
 	end
-	if removed then
-		snapshot.kv_set(snapshot.quick_board_targets_key, pruned)
+	local ok, ids = snapshot.list_subchannels(snapshot.quick_targets_prefix)
+	if not ok or type(ids) ~= "table" then
+		return false
 	end
+	local all_ok = true
+	for _, id in ids do
+		if not board_panes[tostring(id)] then
+			if not snapshot.remove_quick_board_target(id) then
+				all_ok = false
+			end
+		end
+	end
+	return all_ok
 end
 
 local function sync_quick_board_panes(cx, poke)
@@ -198,26 +275,26 @@ local function sync_quick_board_panes(cx, poke)
 	end
 	table.sort(ids)
 	local signature = table.concat(ids, ",")
-	if signature ~= last_quick_panes_key then
-		local ok, saved = snapshot.kv_get_status(snapshot.quick_board_panes_key)
-		if ok then
-			local saved_ids = {}
-			if type(saved) == "table" then
-				for id, enabled in saved do
-					if enabled == true then
-						table.insert(saved_ids, tostring(id))
-					end
+	local ok_read, saved = snapshot.read_quick_board_panes_status()
+	if ok_read then
+		local saved_ids = {}
+		if type(saved) == "table" then
+			for id, enabled in saved do
+				if enabled == true then
+					table.insert(saved_ids, tostring(id))
 				end
 			end
-			table.sort(saved_ids)
-			if table.concat(saved_ids, ",") ~= signature then
-				if snapshot.kv_set(snapshot.quick_board_panes_key, board_panes) then
-					last_quick_panes_key = signature
-					prune_quick_board_targets(board_panes)
-				end
-			else
+		end
+		table.sort(saved_ids)
+		local panes_differ = table.concat(saved_ids, ",") ~= signature
+		if panes_differ or signature ~= last_quick_panes_key then
+			local panes_ok = true
+			if panes_differ then
+				panes_ok = snapshot.write_quick_board_panes(board_panes)
+			end
+			local targets_ok = panes_ok and prune_quick_board_targets(board_panes) or false
+			if panes_ok and targets_ok then
 				last_quick_panes_key = signature
-				prune_quick_board_targets(board_panes)
 			end
 		end
 	end
@@ -237,7 +314,7 @@ local function schedule_window_sync(cx)
 		apply_sidebar_width(read_sidebar_width())
 		sync_quick_board_panes(cx, false)
 	else
-		sync_main_window(cx, false)
+		sync_main_window(cx, "poll")
 	end
 	sync_timer = tern.timer(is_quick and snapshot.follow_ms or snapshot.window_sync_ms, schedule_window_sync)
 end
@@ -269,7 +346,7 @@ tern.on("window_start", function(cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, true)
 	else
-		sync_main_window(cx, false)
+		sync_main_window(cx, "init")
 	end
 end)
 
@@ -277,7 +354,7 @@ tern.on("focus", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, true)
 	else
-		sync_main_window(cx, true)
+		sync_main_window(cx, "focus")
 	end
 end)
 
@@ -285,7 +362,7 @@ tern.on("tab_created", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
 	else
-		sync_main_window(cx, false)
+		sync_main_window(cx, "poll")
 	end
 end)
 
@@ -293,7 +370,7 @@ tern.on("pane_created", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
 	else
-		sync_main_window(cx, false)
+		sync_main_window(cx, "poll")
 	end
 end)
 
@@ -301,7 +378,7 @@ tern.on("tab_closed", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
 	else
-		sync_main_window(cx, false)
+		sync_main_window(cx, "poll")
 	end
 end)
 
@@ -309,12 +386,12 @@ tern.on("pane_closed", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
 	else
-		sync_main_window(cx, false)
+		sync_main_window(cx, "poll")
 	end
 end)
 
-tern.on("session_ended", function(_, cx)
-	sync_main_window(cx, false)
+tern.on("session_ended", function(ev, cx)
+	sync_main_window(cx, "session_ended", ev)
 end)
 
 tern.on("unload", function()
@@ -355,20 +432,14 @@ end
 local function set_quick_board_target(config, pane_id, slug, opts)
 	local root = snapshot.normalize_dir(config and config.root)
 	if not root then
-		return
+		return false
 	end
 	local explicit = type(opts) == "table" and opts.explicit == true
-	local existing = snapshot.kv_get(snapshot.quick_board_targets_key)
-	local targets = {}
-	local max_seq = 0
-	if type(existing) == "table" then
-		for id, entry in existing do
-			targets[tostring(id)] = entry
-			if type(entry) == "table" and type(entry.seq) == "number" and entry.seq > max_seq then
-				max_seq = entry.seq
-			end
-		end
+	local ok_prev, prev = snapshot.read_quick_board_target_status(pane_id)
+	if not ok_prev then
+		return false
 	end
+	local prev_seq = type(prev) == "table" and type(prev.seq) == "number" and prev.seq or 0
 	local follow_publish_id = nil
 	if explicit then
 		if type(opts) == "table" and type(opts.follow_publish_id) == "string" then
@@ -378,14 +449,17 @@ local function set_quick_board_target(config, pane_id, slug, opts)
 			follow_publish_id = active_pub or ""
 		end
 	end
-	targets[tostring(pane_id)] = {
+	local pane_key = tostring(pane_id)
+	local instance_id = (type(opts) == "table" and opts.instance_id) or pane_instances[pane_key]
+	return snapshot.write_quick_board_target(pane_id, {
 		slug = slug,
 		root = root,
 		explicit = explicit,
-		seq = max_seq + 1,
+		seq = prev_seq + 1,
 		follow_publish_id = follow_publish_id,
-	}
-	snapshot.kv_set(snapshot.quick_board_targets_key, targets)
+		instance_id = instance_id,
+		initial = type(opts) == "table" and opts.initial == true or false,
+	})
 end
 
 local function find_board_pane(cx, cwd)
@@ -413,13 +487,17 @@ local function open_board(cx, config, slug, cwd, opts)
 		local existing = find_board_pane(cx, cwd)
 		if existing then
 			if slug then
-				set_quick_board_target(config, existing.pane, slug, { explicit = explicit })
+				set_quick_board_target(config, existing.pane, slug, {
+					explicit = explicit,
+					initial = false,
+				})
 			end
 			sync_quick_board_panes(cx, true)
 			cx.layout:focus(existing.pane)
 			return
 		end
-		local args = { "--follow" }
+		local instance_id = next_instance_id()
+		local args = { "--follow", "--instance", instance_id }
 		local active_pub = nil
 		if explicit then
 			local _, _, pub = snapshot.active_project(config)
@@ -432,10 +510,13 @@ local function open_board(cx, config, slug, cwd, opts)
 			cx:toast("error", translate("error.open_board"), translate("error.missing_plugin"))
 			return
 		end
+		pane_instances[tostring(created)] = instance_id
 		if explicit and slug then
 			set_quick_board_target(config, created, slug, {
 				explicit = true,
 				follow_publish_id = active_pub,
+				instance_id = instance_id,
+				initial = true,
 			})
 		end
 		sync_quick_board_panes(cx, false)
@@ -507,8 +588,17 @@ tern.route.open(function(request, cx)
 		and request.path:sub(1, #open_prefix) == open_prefix then
 		local config = read_config(cx)
 		local target = request.path:sub(#open_prefix + 1)
-		if config and target == snapshot.active_open_token then
+		local active_prefix = snapshot.active_open_token .. "/"
+		local is_active = target == snapshot.active_open_token or target:sub(1, #active_prefix) == active_prefix
+		if config and is_active then
+			local fallback_slug = target:sub(1, #active_prefix) == active_prefix and target:sub(#active_prefix + 1) or nil
 			local slug, cwd = snapshot.active_project(config)
+			if not cwd and fallback_slug then
+				local fallback_cwd = snapshot.project_dir(config, fallback_slug)
+				if fallback_cwd then
+					slug, cwd = fallback_slug, fallback_cwd
+				end
+			end
 			if not cwd then
 				local fallback = config.quickProject
 				slug = fallback and snapshot.project_slug(config, fallback.dir)
@@ -542,11 +632,15 @@ local function resolve_quick_focus_slug(config, source, link_slug)
 	if link_slug and snapshot.project_dir(config, link_slug) then
 		return link_slug
 	end
+	local ok_disp, displayed_slug = snapshot.get_board_display_status(config, source.pane)
+	if ok_disp and displayed_slug then
+		return displayed_slug
+	end
 	local active_slug, _, active_pub = snapshot.active_project(config)
 	local expected_root = snapshot.normalize_dir(config.root)
-	local targets = snapshot.kv_get(snapshot.quick_board_targets_key)
-	local target = type(targets) == "table" and targets[tostring(source.pane)] or nil
-	if type(target) == "table"
+	local ok_target, target = snapshot.read_quick_board_target_status(source.pane)
+	if ok_target
+		and type(target) == "table"
 		and target.explicit == true
 		and expected_root
 		and snapshot.normalize_dir(target.root) == expected_root
@@ -555,10 +649,11 @@ local function resolve_quick_focus_slug(config, source, link_slug)
 	then
 		return target.slug
 	end
-	if active_slug then
-		return active_slug
+	local source_slug = snapshot.project_slug(config, source.cwd)
+	if source_slug then
+		return source_slug
 	end
-	return snapshot.project_slug(config, source.cwd)
+	return active_slug
 end
 
 tern.route.link(function(link, cx)
@@ -572,9 +667,13 @@ tern.route.link(function(link, cx)
 			local config = read_config(cx)
 			local slug = resolve_quick_focus_slug(config, source, link_slug)
 			if slug then
-				local window = snapshot.get_board_window(config, slug) or ""
-				run_command(cx, { "/bin/sh", "-c", [["$1" quick && exec "$@"]], "tp-dashboard",
-					config.tern, "focus", string.format("%.0f", pane), "--window", window }, translate("error.focus_session"))
+				local ok_win, window = snapshot.get_board_window_status(config, slug)
+				if ok_win and type(window) == "string" then
+					run_command(cx, { "/bin/sh", "-c", [["$1" quick && exec "$@"]], "tp-dashboard",
+						config.tern, "focus", string.format("%.0f", pane), "--window", window }, translate("error.focus_session"))
+				else
+					cx:toast("error", translate("error.focus_session"), translate("error.switch_to_project"))
+				end
 			end
 		elseif cx.session:pane(pane) then
 			cx.layout:focus(pane)
@@ -584,6 +683,29 @@ tern.route.link(function(link, cx)
 	end
 	return { handled = true }
 end)
+
+local function find_matching_session(cx, config, target_slug, name)
+	local id = cx.session:find_session(name)
+	if not id then
+		return nil
+	end
+	local sessions = cx.sessions and cx.sessions.list and cx.sessions:list()
+		or (cx.session and cx.session.sessions and cx.session:sessions())
+	if type(sessions) == "table" and #sessions > 0 then
+		for _, info in sessions do
+			if info.id == id then
+				if snapshot.session_project(config, info.name) == target_slug then
+					return info.id, info.name
+				end
+				return nil
+			end
+		end
+		return nil
+	end
+	if snapshot.session_project(config, name) == target_slug then
+		return id, name
+	end
+end
 
 local function open_dashboard(cx)
 	local config = read_config(cx)
@@ -605,17 +727,22 @@ local function open_dashboard(cx)
 	end
 	local switched_session = false
 	for _, name in fallback_sessions or {} do
-		if cx.session:find_session(name) and snapshot.session_project(config, name) == slug then
-			cx.sessions:switch(name)
+		local matched_id, matched_name = find_matching_session(cx, config, slug, name)
+		if matched_id then
+			cx.sessions:switch(matched_id)
+			initialized_window = true
+			last_session_name = matched_name
+			last_window_key = cx:window_key()
 			switched_session = true
 			break
 		end
 	end
 	if from_session or switched_session then
-		record_active_project(config, slug, cx:window_key(), true)
+		record_active_project(config, slug, cx:window_key(), "focus")
 	end
 	opening_quick = true
-	open_in_quick(cx, config, snapshot.active_open_token)
+	local open_target = slug and (snapshot.active_open_token .. "/" .. slug) or snapshot.active_open_token
+	open_in_quick(cx, config, open_target)
 end
 
 local function register_commands()
