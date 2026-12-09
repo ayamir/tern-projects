@@ -1,0 +1,117 @@
+import { join } from "node:path";
+import { readJson, readText } from "./lib.ts";
+import { released } from "./lifecycle-lock.ts";
+import { assertNoLegacyWriters, checkRetention, reclaimScratch, reclamation, scratchRoot, worktreeResidue } from "./reclamation.ts";
+import { names, problem, reclaimDirectory } from "./reclamation/directory.ts";
+import { runIdPattern } from "./runs.ts";
+import { file, idPattern, isOpen, list, pathExists } from "./thread-records.ts";
+import { cleanup } from "./threads.ts";
+import type { Project } from "./project.ts";
+import type { DirectoryCleanup, LaunchConfig, RuntimeRecord, ThreadRecord } from "./types.ts";
+
+const categories = ["worktree", "scratch", "release_work", "orphan_scratch", "runs"] as const;
+type Category = typeof categories[number];
+type Status = "removed" | "would-remove" | "blocked" | "error";
+interface Item { path: string; thread?: string; status: Status; bytes?: number; reason?: string }
+interface Summary { items: Item[]; counts: Record<Status, number>; bytes: number }
+
+const runRetention = 14 * 24 * 60 * 60 * 1000;
+
+function endedRunOwner(path: string, id: string, threads: Map<string, ThreadRecord>, current: Set<string>, cutoff: number): ThreadRecord {
+  if (current.has(id)) throw new Error("a thread or the coordinator still references this launch");
+  const record = (name: string): string => {
+    const file = join(path, name);
+    const stat = pathExists(file);
+    if (!stat?.isFile()) throw new Error(`run cannot be verified: ${name} is missing or not a regular file`);
+    if (stat.mtimeMs > cutoff) throw new Error("run is within the 14-day retention period");
+    return file;
+  };
+  if (pathExists(path)!.mtimeMs > cutoff) throw new Error("run is within the 14-day retention period");
+  const launch = readJson<LaunchConfig>(record("launch.json"));
+  const binding = launch?.binding as { thread?: string } | undefined;
+  const thread = binding?.thread && threads.get(binding.thread);
+  if (launch?.id !== id || launch.executor !== "run" || !thread || isOpen(thread) || !thread.archived_at) {
+    throw new Error("run is not bound to an archived, resolved thread");
+  }
+  if (readJson<RuntimeRecord>(record("runtime.json"))?.ended !== true || !/^[1-9]\d*$/.test(readText(record("started")))) {
+    throw new Error("runner exit is unconfirmed");
+  }
+  record(".agent.lock");
+  if (!released(path)) throw new Error("the runner or Agent still holds the launch lock");
+  return thread;
+}
+
+function scan(root: string, valid: RegExp, add: (result: DirectoryCleanup) => void): string[] {
+  try { return names(root).filter((name) => valid.test(name)); }
+  catch (error) { add({ path: root, blocked: problem(error) }); return []; }
+}
+
+const summaryOf = (): Summary => ({ items: [], counts: { removed: 0, "would-remove": 0, blocked: 0, error: 0 }, bytes: 0 });
+
+export function collect(project: Project, { preview = false, ignoreKeep = false } = {}) {
+  return project.lock(() => {
+    const summaries = Object.fromEntries(categories.map((category) => [category, summaryOf()])) as Record<Category, Summary>;
+    const add = (category: Category, { path, bytes, blocked, error }: DirectoryCleanup, thread?: string) => {
+      const reason = blocked ?? error;
+      const status = blocked ? "blocked" : error ? "error" : preview ? "would-remove" : "removed";
+      const summary = summaries[category];
+      summary.items.push({ path, status, ...(thread && { thread }), ...(bytes !== undefined && { bytes }), ...(reason && { reason }) });
+      summary.counts[status]++;
+      if (!reason) summary.bytes += bytes ?? 0;
+    };
+    const safety = reclamation(project);
+    const threads = new Map(list(project).map((thread) => [thread.id, thread]));
+    const releaseBlocked = new Set<string>();
+    for (const thread of threads.values()) {
+      if (isOpen(thread)) continue;
+      const worktree = worktreeResidue(thread);
+      const result = cleanup(project, thread.id, preview, undefined, { ignoreKeep, inventory: safety });
+      if (worktree) add("worktree", { path: thread.working_copy!.path, ...result }, thread.id);
+      if (result.scratch && (result.scratch.bytes !== undefined || result.scratch.blocked || result.scratch.error)) add("scratch", result.scratch, thread.id);
+      for (const entry of result.release_work?.directories ?? []) add("release_work", entry, thread.id);
+      if (result.release_work?.blocked || result.release_work?.error) releaseBlocked.add(thread.id);
+    }
+
+    const authorize = (path: string) => {
+      assertNoLegacyWriters(project);
+      safety.checkDirectoryReferences(path);
+    };
+    for (const id of scan(scratchRoot(project), idPattern, (result) => add("orphan_scratch", result))) {
+      // Check the index file as well as the parsed IDs, including an inconsistent record.
+      if (threads.has(id) || pathExists(file(project, id, "json"))) continue;
+      add("orphan_scratch", reclaimScratch(project, id, preview, authorize), id);
+    }
+
+    const runRoot = project.path(".state", "runs");
+    const current = new Set([...threads.values()].map(({ launch }) => launch?.id).filter((id): id is string => Boolean(id)));
+    const coordinator = project.coordinator()?.launch?.id;
+    if (coordinator) current.add(coordinator);
+    const cutoff = Date.now() - runRetention;
+    for (const id of scan(runRoot, runIdPattern, (result) => add("runs", result))) {
+      const path = join(runRoot, id);
+      let thread: string | undefined;
+      const result = reclaimDirectory(runRoot, path, preview, () => {
+        authorize(path);
+        const owner = endedRunOwner(path, id, threads, current, cutoff);
+        thread = owner.id;
+        checkRetention(owner, ignoreKeep);
+        // Keep the launch's workspace binding available for a retry.
+        if (releaseBlocked.has(owner.id)) throw new Error("the thread's release workspace cleanup is pending");
+      });
+      add("runs", result, thread);
+    }
+    return { project: project.slug, dryRun: preview, categories: summaries };
+  }, { root: true, readOnly: preview });
+}
+
+export function render(result: ReturnType<typeof collect>): string {
+  const lines = [`${result.project} · ${result.dryRun ? "GC preview" : "GC"}`];
+  for (const category of categories) {
+    const { items, counts, bytes } = result.categories[category];
+    lines.push(`${category} · ${items.length} · ${Object.entries(counts).map(([status, count]) => `${count} ${status}`).join(", ")} · ~${bytes} B`);
+    for (const { path, status, reason, bytes } of items) {
+      lines.push(`  ${[status, bytes !== undefined && `~${bytes} B`, path, reason].filter(Boolean).join(" · ")}`);
+    }
+  }
+  return lines.join("\n");
+}

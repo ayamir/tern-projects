@@ -33,14 +33,23 @@ export const isOpen = (thread: { status?: string }): boolean => thread.status !=
 export const isDeferred = (thread: { status?: string }): boolean => thread.status === "deferred";
 
 export function list(project: Project): ThreadRecord[] {
+  assertDirectory(project.path("threads"));
   return readdirSync(project.path("threads")).filter((name) => idPattern.test(name.replace(/\.json$/, "")) && name.endsWith(".json"))
-    .map((name) => readJson<ThreadRecord>(project.path("threads", name))!).sort((first, second) => first.id.localeCompare(second.id, "en", { numeric: true }));
+    .map((name) => readRecord(project, name.slice(0, -5))).sort((first, second) => first.id.localeCompare(second.id, "en", { numeric: true }));
 }
 
 export function load(project: Project, id: string | null | undefined): ThreadRecord {
   if (!idPattern.test(id ?? "")) throw new Error("expected a thread ID such as t-0001");
-  const thread = readJson<ThreadRecord>(file(project, id!, "json"));
-  if (!thread) throw new Error(`no thread ${id}`);
+  assertDirectory(project.path("threads"));
+  return readRecord(project, id!);
+}
+
+function readRecord(project: Project, id: string): ThreadRecord {
+  const path = file(project, id, "json"), stat = pathExists(path);
+  if (!stat) throw new Error(`no thread ${id}`);
+  if (!stat.isFile()) throw new Error(`thread record is not a regular file: ${path}`);
+  const thread = readJson<ThreadRecord>(path);
+  if (thread?.id !== id) throw new Error(`thread record does not match ${id}`);
   return thread;
 }
 

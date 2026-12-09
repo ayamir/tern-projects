@@ -148,10 +148,10 @@ export class Project {
   // `root` also takes the data-root lock first, for changes to references other projects'
   // worktree cleanup reads (repositories, thread directories) and for the final removal.
   // A root with legacy writers keeps their protocol: every write takes the root lock.
-  lock<T>(fn: () => T, { root = false }: { root?: boolean } = {}): T {
+  lock<T>(fn: () => T, { root = false, readOnly = false }: { root?: boolean; readOnly?: boolean } = {}): T {
     // Refuse a newer format before creating any lock file; the check inside the lock still decides.
     this.assertWritable();
-    const wait = { wait: 15_000 }, state = this.path(".state");
+    const wait = { wait: 15_000, readOnly }, state = this.path(".state");
     const records = () => withLifecycleLock({ root: state }, () => { this.assertWritable(); return fn(); }, ".project.lock", wait);
     // A nested write keeps the lock its caller holds, even if tp legacy-writers on landed meanwhile:
     // the root lock cannot be taken after a project lock.
@@ -160,7 +160,7 @@ export class Project {
     // setLegacyWriters drains project locks after writing its marker. A writer that checked
     // before the marker and locked after the drain sees it here and joins the root protocol.
     const result: T | typeof JOIN_ROOT = withLifecycleLock({ root: state }, () => legacyWriters(this.root) ? JOIN_ROOT : records(), ".project.lock", wait);
-    return result === JOIN_ROOT ? this.lock(fn, { root: true }) : result;
+    return result === JOIN_ROOT ? this.lock(fn, { root: true, readOnly }) : result;
   }
   get writable(): boolean {
     const version = this.state().schemaVersion;

@@ -14,6 +14,7 @@ export interface LaunchRecord {
   tab?: number | string;
   block?: number;
   grant?: unknown;
+  releaseWorkspace?: string;
 }
 
 // The launch and session a fresh session replaced (thread restart --fresh, coordinator open).
@@ -87,6 +88,7 @@ export interface ThreadRecord {
   browser?: boolean;
   directory: string;
   working_copy: WorkingCopyRecord | null;
+  dependencies?: string[];
   launch: LaunchRecord | null;
   created: string;
   updated?: string;
@@ -155,7 +157,15 @@ export interface ResearchRecord {
   last_checked?: string;
 }
 
-// The last worktree cleanup outcome: a disposal result, or why there was nothing to remove.
+export interface DirectoryCleanup {
+  path: string;
+  gone?: boolean;
+  blocked?: string;
+  error?: string;
+  bytes?: number;
+}
+
+// The top-level result still describes the worktree. The other targets are independent.
 export interface CleanupOutcome {
   gone?: boolean;
   repository?: string;
@@ -163,6 +173,14 @@ export interface CleanupOutcome {
   error?: string;
   retained?: boolean;
   reason?: string;
+  bytes?: number;
+  scratch?: DirectoryCleanup;
+  release_work?: {
+    directories: DirectoryCleanup[];
+    removed: string[];
+    blocked?: string;
+    error?: string;
+  };
 }
 
 // The model, mode and thinking setting an ACP session reported.

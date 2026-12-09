@@ -20,6 +20,7 @@ import * as dashboard from "../orchestrator/dashboard.ts";
 import * as frontends from "../orchestrator/frontends.ts";
 import * as activity from "../orchestrator/activity.ts";
 import * as migrate from "../orchestrator/migrate.ts";
+import * as gc from "../orchestrator/gc.ts";
 import * as interactions from "../orchestrator/interactions.ts";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.ts";
 import type { SessionUpdate } from "../orchestrator/acp-client.ts";
@@ -35,7 +36,7 @@ const options = {
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
   github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
-  add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "no-ticker": flag, "ticker-token": text,
+  add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
   frontend: text, cursor: text, option: text, turn: text,
 } satisfies ParseArgsOptionsConfig;
 type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];
@@ -73,7 +74,8 @@ tp thread delivery <slug> <id> [--request-id ID] [--json]
 tp thread restart <slug> <id> [--fresh] [--lark] [--browser] [--revoke] [--frontend ID]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
 tp thread recheck <slug> <id> --ref REF [--fresh]
-tp thread cleanup <slug> <id> [--dry-run]
+tp thread cleanup <slug> <id> [--dry-run] [--ignore-keep]
+tp gc <slug> [--dry-run] [--ignore-keep] [--json]
 tp thread prompt <slug> <id> --text TEXT [--request-id ID] [--json]
 tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--json]
 tp interaction show <slug> <interaction-id> [--json]
@@ -105,6 +107,8 @@ active turns and start a turn in idle panes. Approvals appear in the Tern block;
 any connection lists pending approvals and questions with thread attach and
 answers them with interaction answer. thread stop interrupts only the active
 turn (or only --turn); the launch keeps its session for the next prompt.
+thread cleanup and gc preview without writing files when given --dry-run.
+--ignore-keep overrides cleanup.json retention; all other safety checks apply.
 Each Worker and coordinator runs in its own local process that keeps running
 after the command exits. With the tern frontend, open, thread start and thread
 attach also show the launch in a native Tern chat; closing it or quitting Tern
@@ -295,13 +299,13 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       console.log(`${id} report acknowledged`);
       break;
     case "resolve": {
-      if (args["dry-run"]) throw new Error("use thread cleanup --dry-run to preview worktree removal");
+      if (args["dry-run"]) throw new Error("use thread cleanup --dry-run to preview thread resource removal");
       const result = threads.resolveThread(project, id);
       showThread(result, args.json);
       if (!args.json && result.cleanup) nice(result.cleanup);
       break;
     }
-    case "cleanup": nice(threads.cleanup(project, id, args["dry-run"])); break;
+    case "cleanup": nice(threads.cleanup(project, id, args["dry-run"], undefined, { ignoreKeep: args["ignore-keep"] })); break;
     case "next": {
       if (args.add !== undefined) threads.addNext(project, id, args.add);
       const next = threads.nextLines(project, id);
@@ -512,7 +516,7 @@ async function main() {
     }
     // Migration state: the legacy writers protocol and, for a project, legacy launches awaiting handoff.
     console.log("\n## Data root");
-    console.log(`legacy writers · ${legacyWriters(root) ? "on; worktree removal waits until tp legacy-writers off" : "off"}`);
+    console.log(`legacy writers · ${legacyWriters(root) ? "on; resource cleanup waits until tp legacy-writers off" : "off"}`);
     for (const { target, launchId, state, approval, executor } of project ? migrate.preview(root, [project.slug]).projects[0]?.handoff ?? [] : []) {
       const how = target === "coordinator" ? `tp open ${project!.slug}` : `tp thread restart ${project!.slug} ${target}`;
       // An older runner stops on any shutdown request, so only its own pane may end it.
@@ -548,6 +552,14 @@ async function main() {
     return;
   }
   if (command === "thread") return threadCommand(openProject(rest[1]), rest[0], rest[2], args);
+  if (command === "gc") {
+    if (rest.length !== 1) throw new Error("use tp gc <slug> [--dry-run] [--ignore-keep] [--json]");
+    const result = gc.collect(openProject(rest[0]), { preview: args["dry-run"], ignoreKeep: args["ignore-keep"] });
+    if (args.json) nice(result);
+    else console.log(gc.render(result));
+    if (Object.values(result.categories).some(({ counts }) => counts.error)) process.exitCode = 1;
+    return;
+  }
   if (command === "library" && rest[0] === "organize") return nice(threads.organizeLibrary(openProject(rest[1])));
   if (command === "activity") return activityCommand(openProject(rest[1]), rest[0], rest[2], args);
   if (command === "coordinator" && rest[0] === "prompt") {
