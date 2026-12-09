@@ -16,6 +16,7 @@ import * as inbox from "./inbox.ts";
 import * as pr from "./pr.ts";
 import * as routines from "./routines.ts";
 import * as activity from "./activity.ts";
+import type { Observer } from "./launches.ts";
 import type { RoutineState } from "./routines.ts";
 import type { ThreadRecord } from "./types.ts";
 
@@ -70,8 +71,6 @@ export interface TickOptions {
   forcePr?: boolean;
   started?: string;
 }
-
-type Observer = ReturnType<typeof launches.observer>;
 
 const tickerPath = (root: string, suffix: string): string => join(root, `.ticker.${suffix}`);
 const states = new Set(["starting", "working", "blocked", "unknown", "uncertain"]);
@@ -344,7 +343,7 @@ function followReviewedPr(project: Project, thread: ThreadRecord): ThreadRecord 
 function followups(project: Project, thread: ThreadRecord, observer: Observer): ThreadRecord {
   if (!thread.pr_followups?.length || observer.live(thread.launch).state !== "idle") return thread;
   for (const entry of thread.pr_followups) {
-    threads.prompt(project, thread.id, entry.text, entry.key, { view: observer.viewFor(thread.launch) });
+    threads.prompt(project, thread.id, entry.text, entry.key, { observer });
     inbox.write(project, "routine", entry.name, "sent to thread", `${entry.name} queued a follow-up for ${thread.id}`, "", entry.key);
   }
   return threads.save(project, threads.load(project, thread.id), { pr_followups: [] });
@@ -352,9 +351,9 @@ function followups(project: Project, thread: ThreadRecord, observer: Observer): 
 
 function updateThread(project: Project, thread: ThreadRecord, observer: Observer, { pollPrs, settings, at, started, active }: { pollPrs: boolean; settings: ProjectSettings; at: number; started: string; active: boolean }): void {
   if (thread.status !== "open" && thread.launch) {
-    const state = observer.live(thread.launch);
-    if (state.block && ["starting", "working", "blocked", "idle"].includes(state.state)) {
-      thread = threads.save(project, thread, { status: "open", error: "", launch: { ...thread.launch, confirmed: true, block: state.block } });
+    const { live, pane } = observer.observe(thread.launch);
+    if (pane && ["starting", "working", "blocked", "idle"].includes(live.state)) {
+      thread = threads.save(project, thread, { status: "open", error: "", launch: { ...thread.launch, confirmed: true, block: pane.block } });
     }
   }
   if (thread.status === "open") {
@@ -369,13 +368,14 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
     }
   }
   thread = threads.captureReport(project, thread);
-  const row = threadRow(project, thread, observer.live);
+  const { live, pane } = observer.observe(thread.launch);
+  const row = threadRow(project, thread, () => live);
   const state = row.live.state;
   if (thread.last_state !== state || thread.last_group !== row.group) {
     const change = (thread.state_sequence ?? 0) + 1;
     // A launch that cannot be observed is not reported as waiting on the user.
     if ((state !== "unknown" && row.group === "waiting-on-you") || row.group === "landing") {
-      const locator = row.live.block ? ` · Tern block ${row.live.block}` : "";
+      const locator = pane ? ` · ${pane.label}` : "";
       inbox.write(project, "thread-state", thread.id, row.group === "landing" ? "landing" : "waiting on you",
         `${thread.id} ${thread.title}: ${state}${locator}`, "", `state:${change}`);
     }
@@ -440,8 +440,10 @@ export function tick(project: Project, options: TickOptions = {}): void {
     if (threads.isOpen(thread) || ((!thread.working_copy || last?.gone) && last?.scratch?.gone
         && last.release_work && !last.release_work.blocked && !last.release_work.error)) continue;
     // A Tern launch's exit cannot be confirmed while Tern is unreachable; the next tick retries.
-    if (thread.launch && !owns(thread.launch) && !observer.view) continue;
-    try { threads.cleanup(project, thread.id, false, thread.launch ? observer.viewFor(thread.launch) : undefined); }
+    try {
+      if (thread.launch && !owns(thread.launch) && !observer.legacyAvailable(thread.launch)) continue;
+      threads.cleanup(project, thread.id, false, observer);
+    }
     catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${(error as Error).message}`); }
   }
   for (const name of commands) {
@@ -483,14 +485,15 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
         writeJson(path, state, true);
       }
       if (!promptReceipt(launches.location(project, coordinator!.launch!), key)) {
-        launches.queue(project, coordinator!.launch!, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key, observer.viewFor(coordinator!.launch!));
+        observer.queue(coordinator!.launch!, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key);
       }
     }
-    if (observer.probed) {
-      if (!observer.error && state.outage) inbox.write(project, "outage", "local", "working again", "Tern daemon responds again", "", `up:${state.outage}`);
-      if (observer.error) {
+    const probe = observer.legacyProbe;
+    if (probe?.attempted) {
+      if (!probe.error && state.outage) inbox.write(project, "outage", "local", "working again", probe.recovered, "", `up:${state.outage}`);
+      if (probe.error) {
         state.outage ??= now();
-        inbox.write(project, "outage", "local", "unreachable", observer.error, "", `down:${state.outage}`);
+        inbox.write(project, "outage", "local", "unreachable", probe.error, "", `down:${state.outage}`);
       } else delete state.outage;
     }
     if (pollPrs) {

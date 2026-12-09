@@ -1,9 +1,10 @@
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
-import { executable } from "./config.ts";
+import { executable, safehouseExecutable } from "./config.ts";
 import { REPO, sh, type ShellResult } from "./lib.ts";
-import { pathsOverlap, prepareReleasePackaging, protectedReleasePath, type ReleasePackaging } from "./release-runtime.ts";
+import { pathsOverlap, protectedReleasePath } from "./release-paths.ts";
+import { prepareReleasePackaging, type ReleasePackaging } from "./release-runtime.ts";
 import { prepareTestRuntime, ideRuntimeInputs, type TestRuntime } from "./test-runtime.ts";
 import { startWorkerServices, type WorkerServices } from "./worker-services.ts";
 import { dockerInstanceName, grantedLaunch } from "./worker-permissions.ts";
@@ -68,11 +69,6 @@ function writeDockerPolicy(location: string, instance: string | undefined): stri
 export function workerDocker(config: Pick<LaunchConfig, "dockerInstance">, home: string, location: string, findMounts?: FindMounts): DockerAccess {
   const instance = config.dockerInstance ?? "chipos-linux-x64";
   return { host: dockerHost(home, instance, findMounts), policy: writeDockerPolicy(location, instance) };
-}
-
-export function safehouseExecutable(): string {
-  if (process.platform !== "darwin") throw new Error("TP worker threads require Agent Safehouse on macOS");
-  return executable("safehouse");
 }
 
 function workerWritableDirectories(config: LaunchConfig, home: string, releaseWorkDir: string | undefined): string[] {

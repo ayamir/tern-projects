@@ -19,8 +19,9 @@ import * as runs from "../orchestrator/runs.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage, InitializeResult, PromptParams, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
-import type { TernPane } from "../orchestrator/tern.ts";
-import type { LaunchConfig, LiveState, RuntimeRecord } from "../orchestrator/types.ts";
+import type { TernPane } from "../orchestrator/frontends/tern-host.ts";
+import type { DisplayedLive } from "../orchestrator/frontends/presentation.ts";
+import type { LaunchConfig, RuntimeRecord } from "../orchestrator/types.ts";
 
 // One line of the attach trace (TP_ATTACH_TRACE): a frame the view sent or received.
 interface TraceEntry {
@@ -120,7 +121,7 @@ test("#7 real Tern: close panes and quit Tern while working and awaiting approva
   tp(["thread", "prompt", "chipos", working.id, "--text", "wait for interrupt"]);
   await state("chipos", working.id, "working");
   await eventually(() => frames(blocked.launch.id).some(({ frame }) => frame.method === "session/request_permission"), 30_000);
-  const before: Record<string, LiveState> = Object.fromEntries([blocked, working].map(({ id }) => [id, show("chipos", id).live]));
+  const before: Record<string, DisplayedLive> = Object.fromEntries([blocked, working].map(({ id }) => [id, show("chipos", id).live]));
   note("before close", { coordinator: opened.coordinator.launchId, threads: Object.fromEntries(Object.entries(before).map(([id, live]) => [id, { launchId: blocked.id === id ? blocked.launch.id : working.launch.id, state: live.state, pid: live.pid, block: live.block }])) });
 
   // Close both panes, then quit Tern: the Workers keep their state and process.

@@ -2,14 +2,19 @@
 // routines, reports and the Library from run records and receipts alone.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.ts";
 import { Project, type ProjectState } from "../orchestrator/project.ts";
 import type { ActivityRecord } from "../orchestrator/activity.ts";
+import type { FrontendListing } from "../orchestrator/frontends.ts";
+import type { TernView } from "../orchestrator/frontends/tern-host.ts";
 import type { InboxItem } from "../orchestrator/inbox.ts";
+import type { Interaction } from "../orchestrator/interactions.ts";
 import type { Delivery, PromptRecord } from "../orchestrator/prompt-queue.ts";
+import type { QuotaSnapshot } from "../orchestrator/quota.ts";
+import type { Board } from "../orchestrator/snapshot.ts";
 import type { ThreadRow } from "../orchestrator/thread-records.ts";
 import type { PendingRoutine, TickerState } from "../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
@@ -30,6 +35,98 @@ async function idleThread(run: Run, slug: string, source: string, requestId = "f
     return row.live.state === "idle" && /Approved in fixture/.test(row.report ?? "") && row;
   });
 }
+
+function recordTernCalls(run: Run) {
+  const log = join(run.temp, "tern-calls"), program = join(run.tools, "tern");
+  const layout = join(run.temp, "tern-inventory.json");
+  writeFileSync(log, "");
+  writeFileSync(program, `#!${process.execPath}
+const fs = require("node:fs");
+const file = ${JSON.stringify(layout)};
+const [command, ...args] = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, "tern " + process.argv.slice(2).join(" ") + "\\n");
+if (!fs.existsSync(file)) process.exit(1);
+const view = JSON.parse(fs.readFileSync(file, "utf8"));
+if (command === "inspect") console.log(JSON.stringify(view));
+else if (command === "close") {
+  const block = Number(args[0]);
+  view.panes = view.panes.filter(({ pane }) => pane !== block);
+  for (const session of view.sessions) {
+    for (const tab of session.tabs) tab.blocks = tab.blocks.filter(({ id }) => id !== block);
+    session.tabs = session.tabs.filter(({ blocks }) => blocks.length);
+  }
+  fs.writeFileSync(file, JSON.stringify(view));
+} else process.exit(1);
+`, { mode: 0o755 });
+  run.env.TP_TERN = program;
+  return {
+    calls: () => readFileSync(log, "utf8").trimEnd().split("\n").filter(Boolean),
+    setInventory: (view: TernView) => writeJson(layout, view),
+    inventory: () => readJson<TernView>(layout)!,
+  };
+}
+
+test("a CLI-only project runs the full lifecycle with zero calls to a present Tern executable", async (context) => {
+  const run = fixture(context);
+  const { root, temp, tp, json, repo, env } = run;
+  const { calls } = recordTernCalls(run);
+  mkdirSync(root);
+  writeJson(join(root, "config.json"), { defaults: { frontend: "cli" }, frontends: { cli: { adapter: "cli" } } });
+
+  const source = repo("cli-repo");
+  tp(["new", "cli-only", "--repo", source]);
+  assert.deepEqual(json<FrontendListing[]>(["frontend", "list"]).map(({ id }) => id), ["cli"]);
+  const opened = json<{ coordinator: { launchId: string } }>(["open", "cli-only", "--no-ticker"]);
+  await eventually(() => json<Board>(["board", "cli-only"]).coordinator.state === "idle");
+  const thread = await idleThread(run, "cli-only", source);
+  assert.equal(thread.launch?.ui, "run");
+  const commands = (action: string, ...args: string[]) => ["thread", action, "cli-only", thread.id, ...args];
+  json<Delivery>(commands("prompt", "--request-id", "format", "--text", "ask structured"));
+  const request = await eventually(() => {
+    const { live } = json<ThreadRow>(commands("show"));
+    return live.state === "blocked" && (live.interactions as Interaction[] | undefined)?.[0];
+  });
+  tp(["ticker", "tick", "cli-only"]);
+  const items = () => json<Inbox>(["inbox", "list", "cli-only"]);
+  assert.deepEqual(items().filter(({ event }) => event === "waiting on you").map(({ summary }) => summary), [`${thread.id} ${thread.title}: blocked`]);
+  json<Interaction>(["interaction", "answer", "cli-only", request.id, "--text", "yaml"]);
+  await eventually(() => json<Interaction>(["interaction", "show", "cli-only", request.id]).state === "answered");
+  await eventually(() => json<Delivery>(commands("delivery", "--request-id", "format")).completed);
+
+  // A real quota result from a local fixture and no use of the test account's credentials.
+  env.CLAUDE_CONFIG_DIR = temp;
+  const quotaClient = join(temp, "quota-client");
+  const usage = { status: "SUCCESS", command: { data: { groups: [{ buckets: [{ window: "weekly", remaining_fraction: 0.8 }] }] } } };
+  writeFileSync(quotaClient, `#!/bin/sh\nprintf '%s\\n' ${quote(JSON.stringify(usage))}\n`, { mode: 0o755 });
+  env.TP_ANTIGRAVITY = quotaClient;
+  const quota = json<QuotaSnapshot>(["quota"]);
+  assert.equal(quota.sources.find(({ id }) => id === "antigravity")?.subscriptions[0]?.windows[0]?.remaining, 80);
+
+  const coordinatorRun = join(root, "cli-only", ".state", "runs", opened.coordinator.launchId);
+  const delivered = (text: string) => records(coordinatorRun).some((record) => record.folder === "sent" && record.completed && record.text.includes(text));
+  await eventually(() => delivered(`${thread.id} waiting on you`));
+  tp(["report", "--thread", `cli-only/${thread.id}`, "--percent", "100", "--activity", "Done"]);
+  await eventually(() => {
+    tp(["ticker", "tick", "cli-only"]);
+    return delivered(`${thread.id} completed`);
+  });
+  assert.equal(items().filter(({ kind }) => kind === "outage").length, 0);
+  assert.match(readFileSync(join(root, "cli-only", "threads", `${thread.id}.md`), "utf8"), /Approved in fixture/);
+
+  // Require the explicit cleanup command to reclaim the worktree after resolve archives it.
+  const retention = join(thread.thread_dir, "cleanup.json");
+  writeJson(retention, { keep: [{ path: ".", why: "test explicit cleanup" }] });
+  const resolved = json<ThreadRecord>(commands("resolve"));
+  assert.equal(resolved.status, "resolved");
+  assert.match(resolved.cleanup?.blocked ?? "", /thread requested retention/);
+  assert.ok(existsSync(thread.cwd));
+  rmSync(retention);
+  assert.equal(json<ThreadRecord["cleanup"]>(commands("cleanup"))?.gone, true);
+  assert.equal(existsSync(thread.cwd), false);
+  assert.equal(readFileSync(join(root, "cli-only", "library", "Work", thread.id, "result.txt"), "utf8"), "fixture output\n");
+  tp(["archive", "cli-only"]);
+  assert.deepEqual(calls(), [], "the Tern executable was never invoked");
+});
 
 test("#12: offline, progress 100 and a report give one confirmed reminder; refreshes and ticks repeat nothing; ack and resolve archive", async (context) => {
   const run = fixture(context);
@@ -124,13 +221,46 @@ esac
   assert.equal(json(["thread", "show", "alpha", thread.id]).pr_unknown, false);
   assert.equal(json(["thread", "show", "alpha", thread.id]).pr_followups.length, 0);
 
+  // Polling and merged-PR resolution must stay offline even with a recorded Tern view.
+  const tern = recordTernCalls(run);
+  const endpoint = { socket: "", configDir: "" };
+  const project = Project.open(root, "alpha"), launchId = thread.launch!.id;
+  const viewDir = project.path(".state", "views", "tern", launchId, sha256("\0").slice(0, 16));
+  mkdirSync(viewDir, { recursive: true });
+  // An older record without a tab ID uses the launch's saved title to verify the tab's split.
+  writeJson(join(viewDir, "view.json"), { launchId, block: 42, frontend: "tern", endpoint });
+  const inventory = {
+    panes: [{ pane: 42, args: [`tp-launch-${launchId}`] }, { pane: 43 }, { pane: 44 }, { pane: 45 }],
+    sessions: [{ name: "fixture", tabs: [
+      { id: 420, name: thread.id, blocks: [{ id: 42 }, { id: 43 }, { id: 44, pip: { owner: 42 } }] },
+      { id: 450, name: "other", blocks: [{ id: 45 }] },
+    ] }],
+  };
+  tern.setInventory(inventory);
+  const scratch = project.agentPath("scratch", "threads", thread.id);
+  assert.ok(existsSync(thread.cwd) && existsSync(scratch));
   writeJson(state, { ...pull, state: "MERGED", statusCheckRollup: [] });
   tp(["report", "--thread", `alpha/${thread.id}`, "--percent", "100", "--activity", "Done"]);
   tp(["ticker", "tick", "alpha"]);
-  const merged = json(["thread", "show", "alpha", thread.id]);
+  const merged = json<ThreadRecord>(["thread", "show", "alpha", thread.id]);
   assert.equal(merged.status, "resolved");
   assert.equal(merged.resolved_reason, "merged");
+  assert.equal(merged.cleanup?.gone, true, JSON.stringify(merged.cleanup));
+  assert.equal(merged.cleanup?.scratch?.gone, true);
+  assert.equal(existsSync(thread.cwd), false);
+  assert.equal(existsSync(scratch), false);
+  tp(["gc", "alpha", "--dry-run", "--json"]);
+  assert.deepEqual(tern.calls(), []);
+  assert.deepEqual(tern.inventory(), inventory);
   assert.equal(readFileSync(join(root, "alpha", "library", "Work", thread.id, "result.txt"), "utf8"), "fixture output\n");
+
+  const resolve = ["thread", "resolve", "alpha", thread.id];
+  assert.equal(json<ThreadRecord>(resolve).resolved_reason, "merged");
+  assert.deepEqual(tern.calls().filter((call) => call.startsWith("tern close ")), ["tern close 44", "tern close 43", "tern close 42"]);
+  assert.deepEqual(tern.inventory().panes, [{ pane: 45 }]);
+  assert.deepEqual(tern.inventory().sessions[0].tabs, [inventory.sessions[0].tabs[1]]);
+  tp(resolve);
+  assert.equal(tern.calls().filter((call) => call.startsWith("tern close ")).length, 3);
 });
 
 test("#12: offline defer, recheck and resolving again keep one reminder per report", async (context) => {

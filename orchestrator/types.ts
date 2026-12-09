@@ -207,15 +207,13 @@ export interface RuntimeRecord {
   at?: string;
 }
 
-// Execution state of a launch as observers see it: the runtime record overlaid with what the
-// observer found (queue, liveness, Tern view block, pending interactions).
+// Execution state of a launch: its runtime record, queue, liveness and pending interactions.
 export interface LiveState extends Omit<RuntimeRecord, "state"> {
   state: string;
   reason?: string;
   queued?: number;
   pending?: boolean;
   stopping?: boolean;
-  block?: number;
   interactions?: unknown[];
 }
 

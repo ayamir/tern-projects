@@ -8,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import { SyntaxKind } from "typescript/unstable/ast";
 import { createScanner, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast/scanner";
 import { fileURLToPath } from "node:url";
+import { board as displayBoard } from "../orchestrator/frontends/presentation.ts";
 import { host, parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.ts";
 import { write as writeInbox } from "../orchestrator/inbox.ts";
 import { Project, type ProjectState } from "../orchestrator/project.ts";
@@ -272,9 +273,9 @@ test("compatible writers keep newer project formats byte-for-byte", (context) =>
 // Relative modules a source file loads, read from TypeScript's tokens so that strings, comments,
 // template text and regular expressions are never taken for code: import and export-from
 // declarations (type-only included), bare imports and require() calls, with or without
-// semicolons. `dynamic` counts import() calls, which the scan cannot follow.
+// semicolons. `dynamic` counts import() calls and computed require() calls that cannot be followed.
 // TypeScript 7 exposes its scanner only under typescript/unstable; the version is pinned in package-lock.json.
-function relativeImports(text: string): { specs: string[]; dynamic: number } {
+function relativeImports(text: string): { specs: string[]; requires: string[]; dynamic: number } {
   const scanner = createScanner(true, undefined, text);
   // Keywords after which a slash starts a regular expression rather than a division.
   const beforeExpression = new Set([SyntaxKind.ReturnKeyword, SyntaxKind.TypeOfKeyword, SyntaxKind.InstanceOfKeyword, SyntaxKind.InKeyword,
@@ -302,10 +303,10 @@ function relativeImports(text: string): { specs: string[]; dynamic: number } {
     }
     tokens.push({ kind, value: scanner.getTokenValue(), closesHead });
   }
-  const specs: string[] = [];
+  const specs: string[] = [], requires: string[] = [];
   let dynamic = 0;
-  const relative = (token: { kind: SyntaxKind; value: string } | undefined) => {
-    if (token?.kind === SyntaxKind.StringLiteral && token.value.startsWith(".")) specs.push(token.value);
+  const relative = (token: { kind: SyntaxKind; value: string } | undefined, into = specs) => {
+    if (token?.kind === SyntaxKind.StringLiteral && token.value.startsWith(".")) into.push(token.value);
   };
   // The module of an import or export-from declaration starting at `start`: the string after its
   // `from`, looked for until the declaration ends (a semicolon or the next import or export).
@@ -326,28 +327,44 @@ function relativeImports(text: string): { specs: string[]; dynamic: number } {
     } else if (kind === SyntaxKind.ExportKeyword) {
       const at = tokens[i + 1]?.kind === SyntaxKind.TypeKeyword ? i + 2 : i + 1;
       if (tokens[at]?.kind === SyntaxKind.OpenBraceToken || tokens[at]?.kind === SyntaxKind.AsteriskToken) fromClause(at);
-    } else if (tokenIsIdentifierOrKeyword(kind) && value === "require" && next === SyntaxKind.OpenParenToken
-      && tokens[i + 3]?.kind === SyntaxKind.CloseParenToken) relative(tokens[i + 2]);
+    } else if (tokenIsIdentifierOrKeyword(kind) && value === "require" && next === SyntaxKind.OpenParenToken) {
+      const argument = tokens[i + 2], end = tokens[i + 3]?.kind;
+      const literal = argument?.kind === SyntaxKind.StringLiteral || argument?.kind === SyntaxKind.NoSubstitutionTemplateLiteral;
+      if (literal && (end === SyntaxKind.CloseParenToken || (end === SyntaxKind.CommaToken && tokens[i + 4]?.kind === SyntaxKind.CloseParenToken))) {
+        if (argument.value.startsWith(".")) requires.push(argument.value);
+      } else dynamic++;
+    }
   });
-  return { specs, dynamic };
+  return { specs, requires, dynamic };
 }
 
 // Every file the given orchestrator modules reach through relative imports, and the edges taken.
-function reach(modules: string[]): { seen: Set<string>; edges: Set<string> } {
-  const seen = new Set<string>(), edges = new Set<string>();
+function reach(modules: string[], { allowLegacyExecutor = false } = {}) {
+  const seen = new Set<string>(), edges = new Set<string>(), deferred = new Set<string>();
+  const launchRouter = join(base, "orchestrator", "launches.ts");
   const visit = (file: string) => {
     if (seen.has(file)) return;
     seen.add(file);
-    const { specs, dynamic } = relativeImports(readFileSync(file, "utf8"));
-    assert.equal(dynamic, 0, `${file} has a dynamic import the scan cannot follow`);
+    const { specs, requires, dynamic } = relativeImports(readFileSync(file, "utf8"));
+    assert.equal(dynamic, 0, `${file} has an import or require() the scan cannot follow`);
+    for (const spec of requires) {
+      if (allowLegacyExecutor && file === launchRouter && spec === "./legacy/tern-pane.ts") {
+        deferred.add(`${basename(file)} -> ${spec}`);
+      } else specs.push(spec);
+    }
     for (const spec of specs) {
       edges.add(`${basename(file)} -> ${basename(spec)}`);
       visit(join(dirname(file), spec));
     }
   };
   for (const name of modules) visit(join(base, "orchestrator", name));
-  return { seen, edges };
+  return { seen, edges, deferred };
 }
+
+const forbiddenFrontendModule = /^(?:tern|tern-host|tern-pane|dashboard|presentation|agent-chat)\.ts$/;
+const assertFrontendBoundary = (seen: Set<string>): void => {
+  assert.deepEqual([...seen].filter((file) => forbiddenFrontendModule.test(basename(file))), []);
+};
 
 test("the static import scan reads declarations from tokens, not from strings, comments or regular expressions", () => {
   const scan = (...lines: string[]) => relativeImports(lines.join("\n"));
@@ -366,10 +383,10 @@ test("the static import scan reads declarations from tokens, not from strings, c
     'const f = require("./required.cjs");',
     'import { readFileSync } from "node:fs";',
     'export const label = "./not-a-module";',
-  ), { specs: ["./single.ts", "./multi.ts", "./types.ts", "./bare.ts", "./indented.ts", "./reexport.ts", "./all.ts", "./type-reexport.ts", "./required.cjs"], dynamic: 0 });
+  ), { specs: ["./single.ts", "./multi.ts", "./types.ts", "./bare.ts", "./indented.ts", "./reexport.ts", "./all.ts", "./type-reexport.ts"], requires: ["./required.cjs"], dynamic: 0 });
   // Without semicolons a bare import ends at the next declaration.
   assert.deepEqual(scan('import "./tern.ts"', 'import { x } from "./lib.ts"', 'export { y } from "./more.ts"', 'import "./last.ts"'),
-    { specs: ["./tern.ts", "./lib.ts", "./more.ts", "./last.ts"], dynamic: 0 });
+    { specs: ["./tern.ts", "./lib.ts", "./more.ts", "./last.ts"], requires: [], dynamic: 0 });
   // Code-like text in strings, template text, comments and regular expressions is not code.
   assert.deepEqual(scan(
     'const a = "require(\'./in-string\')";',
@@ -384,40 +401,56 @@ test("the static import scan reads declarations from tokens, not from strings, c
     'while (more) /require\("\.\/in-while-regex"\)/.test(text);',
     'api?.import("config");',
     'const e = (a) / 2 / (b);',
-  ), { specs: ["./in-substitution"], dynamic: 0 });
-  assert.deepEqual(scan('const m = await import("./dynamic.ts");', "const n = import.meta.url;"), { specs: [], dynamic: 1 });
+  ), { specs: [], requires: ["./in-substitution"], dynamic: 0 });
+  assert.deepEqual(scan('const m = await import("./dynamic.ts");', "const n = import.meta.url;"), { specs: [], requires: [], dynamic: 1 });
+  assert.deepEqual(scan(
+    'require(moduleName);',
+    'require("./" + moduleName);',
+    'require(`./${moduleName}`);',
+    'require(`./fixed.ts`);',
+    'require("./trailing.ts",);',
+    'require("node:fs");',
+  ), { specs: [], requires: ["./fixed.ts", "./trailing.ts"], dynamic: 3 });
 });
 
 test("project registration and read-only snapshot modules do not depend on Tern or project names", () => {
-  const { seen, edges } = reach(["project.ts", "config.ts", "snapshot.ts", "thread-records.ts"]);
+  const { seen, edges } = reach(["project.ts", "config.ts", "snapshot.ts", "thread-records.ts", "types.ts", "frontends/contract.ts"]);
   // snapshot.ts imports runs.ts, which imports prompt-queue.ts over several lines.
   assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
-  assert.deepEqual([...seen].filter((file) => /tern\.ts$/.test(file)), []);
+  assertFrontendBoundary(seen);
   for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos/i, file);
 });
 
 // #15: after the legacy launches are handed over, the independent run, delivery, interaction,
 // routine/Inbox, worktree reclamation and frontend registry modules need neither Tern nor a
 // project name. The scan follows static relative imports and re-exports, including ones that span
-// several lines, and require() calls; these modules have no dynamic imports. The ticker and
-// dispatch (threads.ts, coordinator.ts) are not in it: they reach the legacy Tern bridge
-// through launches.ts until every legacy launch has handed over, and that they then make no
-// Tern call is checked at run time (active-handoff.test.ts).
-test("#15 r1 O-1: the core run, delivery, routine, reclamation and frontend modules and everything they import leave out tern.ts and project names", () => {
-  const { seen, edges } = reach(["runs.ts", "prompt-queue.ts", "interactions.ts", "inbox.ts", "routines.ts", "working-copy.ts", "git-disposal.ts", "lifecycle-lock.ts", "frontends.ts"]);
+// several lines, and require() calls. These modules have no dynamic imports.
+test("#15 r1 O-1: core run, delivery, routine, reclamation and registry modules have no host view dependencies or project names", () => {
+  const { seen, edges } = reach(["runs.ts", "prompt-queue.ts", "interactions.ts", "inbox.ts", "routines.ts", "quota.ts", "working-copy.ts", "git-disposal.ts", "lifecycle-lock.ts", "frontends.ts"]);
   // runs.ts imports prompt-queue.ts over several lines.
   assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
-  assert.deepEqual([...seen].filter((file) => /tern\.ts$/.test(file)), []);
+  assertFrontendBoundary(seen);
   for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos|ide-dsh|global_script|dock\.composer/i, file);
 });
 
-// The worker tool service and the host test runner it starts (tp-host-test) are host-side Safehouse
-// tooling that names ChipOS variables such as CHIPOS_HOME, so only the Tern and dynamic-import
-// boundaries apply to them.
-test("the worker tool service and its host test runner and everything they import leave out tern.ts", () => {
-  const { seen, edges } = reach(["worker-services.ts", "worker-host-test.ts"]);
+test("execution scheduling and GC reach the legacy executor only through the lazy launch router and have no view dependency", () => {
+  const { seen, deferred } = reach(["launches.ts", "threads.ts", "coordinator.ts", "ticker.ts", "gc.ts", "reclamation.ts"], { allowLegacyExecutor: true });
+  assert.deepEqual([...deferred], ["launches.ts -> ./legacy/tern-pane.ts"]);
+  assertFrontendBoundary(seen);
+  for (const file of seen) {
+    // The existing Worker authorization policy still decodes legacy project-bound grants.
+    if (file !== join(base, "orchestrator", "worker-permissions.ts")) {
+      assert.doesNotMatch(readFileSync(file, "utf8"), /chipos|ide-dsh|global_script|dock\.composer/i, file);
+    }
+  }
+});
+
+// The Worker sandbox, tool service and host test runner name variables such as CHIPOS_HOME.
+// The Tern and dynamic-import boundaries still apply.
+test("Safehouse, the worker tool service and its host test runner have no host view dependencies", () => {
+  const { seen, edges } = reach(["safehouse.ts", "worker-services.ts", "worker-host-test.ts"]);
   assert.ok(edges.has("worker-services.ts -> worker-host-test.ts"), [...edges].join("\n"));
-  assert.deepEqual([...seen].filter((file) => /tern\.ts$/.test(file)), []);
+  assertFrontendBoundary(seen);
 });
 
 // A stand-in Tern that logs every call and answers inspect only on the expected socket.
@@ -513,6 +546,7 @@ test("M3: board, dashboard and doctor use the registered Tern adapter and its co
   const calls = stub.calls().length;
   const plain = run("board", "alpha", "--json").json() as Board;
   assert.equal(Object.hasOwn(plain, "ternError"), false);
+  assert.equal(Object.hasOwn(displayBoard(Project.open(root, "alpha")), "ternError"), false);
   run("dashboard", "alpha", "--json").json();
   assert.equal(stub.calls().length, calls);
   assert.equal(exec(["dashboard", "install"]).status, 1);

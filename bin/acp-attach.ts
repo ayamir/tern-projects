@@ -10,11 +10,10 @@ import { createInterface } from "node:readline";
 import { readEvents, type AcpMessage, type InitializeResult, type PromptParams, type SessionResult, type SessionUpdate, type TranscriptEvent, type TurnResult } from "../orchestrator/acp-client.ts";
 import * as coordinator from "../orchestrator/coordinator.ts";
 import * as interactions from "../orchestrator/interactions.ts";
-import * as launches from "../orchestrator/launches.ts";
 import { readJson, sha256 } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
 import { delivery } from "../orchestrator/prompt-queue.ts";
-import { assertCurrent } from "../orchestrator/runs.ts";
+import { assertCurrent, interrupt, live } from "../orchestrator/runs.ts";
 import * as threads from "../orchestrator/threads.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { LaunchConfig, LaunchRecord, RuntimeRecord } from "../orchestrator/types.ts";
@@ -251,8 +250,8 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
   if (method === "session/cancel") {
     try {
       locked((launch) => {
-        const { turn, state } = launches.live(project!, launch);
-        if (turn && ["working", "blocked"].includes(state)) launches.interrupt(project!, launch, turn);
+        const { turn, state } = live(project!, launch);
+        if (turn && ["working", "blocked"].includes(state)) interrupt(project!, launch, turn);
       });
     } catch (failure) { console.error(`tp attach: could not cancel: ${(failure as Error).message}`); }
     return;

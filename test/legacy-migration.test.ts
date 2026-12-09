@@ -11,7 +11,7 @@ import { parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.
 import * as interactions from "../orchestrator/interactions.ts";
 import { Project, create, registrationStatus } from "../orchestrator/project.ts";
 import { queuePrompt } from "../orchestrator/prompt-queue.ts";
-import * as tern from "../orchestrator/tern.ts";
+import { live as paneLive } from "../orchestrator/legacy/tern-pane.ts";
 import * as threads from "../orchestrator/threads.ts";
 import { resolveWorkerGrant } from "../orchestrator/worker-permissions.ts";
 import type { MigrationOutcome, MigrationPreview } from "../orchestrator/migrate.ts";
@@ -587,8 +587,8 @@ test("#15 r1 S-5: a legacy launch whose runtime record holds null is observed li
   const project = new Project(root, "chipos");
   const launch = { id: "pane-3", confirmed: true, ui: "acp", block: 13 };
   // Its pane still shows it: running, state not yet known. Without its pane and launch lock: exited.
-  const shown = tern.live(project, launch, { panes: [{ pane: 13, args: ["tp-launch-pane-3"] }], sessions: [] });
+  const { live: shown } = paneLive(project, launch, { panes: [{ pane: 13, args: ["tp-launch-pane-3"] }], sessions: [] });
   assert.deepEqual([shown.state, Boolean(shown.ended)], ["starting", false]);
-  const gone = tern.live(project, launch, { panes: [], sessions: [] });
+  const { live: gone } = paneLive(project, launch, { panes: [], sessions: [] });
   assert.deepEqual([gone.state, gone.ended], ["exited", true]);
 });

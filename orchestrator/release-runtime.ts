@@ -1,8 +1,9 @@
 import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parse } from "yaml";
 import { executable } from "./config.ts";
 import { sh, type ShellResult } from "./lib.ts";
+import { pathsOverlap, protectedReleasePath } from "./release-paths.ts";
 import { hostBuildCaches, pinnedNodeDirectory, selectedDeveloperRuntime } from "./test-runtime.ts";
 import { dockerInstanceName, releaseInputVariable } from "./worker-permissions.ts";
 import type { LaunchConfig } from "./types.ts";
@@ -27,14 +28,7 @@ const cacheKeys: Record<string, string> = {
   pnpm: "TP_RELEASE_COREPACK_PNPM_CACHE",
 };
 
-const within = (path: string, root: string): boolean => path === root || path.startsWith(root === sep ? sep : root + sep);
-export const pathsOverlap = (a: string, b: string): boolean => within(a, b) || within(b, a);
 const subpath = (path: string) => `(subpath ${JSON.stringify(path)})`;
-
-export function protectedReleasePath(path: string, home: string): boolean {
-  return within(home, path) || [".ssh", ".codex", ".config", ".colima"].some(directory =>
-    pathsOverlap(path, join(home, directory)));
-}
 
 export function validateReleaseColimaConfig(yaml: string, workspaceRoot: string, canonicalize: (path: string) => string = resolve, instance = "release"): void {
   const invalid = `${instance} colima.yaml must mount only ${workspaceRoot} with writable: true`;

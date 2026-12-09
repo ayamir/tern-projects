@@ -13,7 +13,7 @@ import { released } from "../orchestrator/lifecycle-lock.ts";
 import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage } from "../orchestrator/acp-client.ts";
 import type { MigrationPreview } from "../orchestrator/migrate.ts";
-import type { TernView } from "../orchestrator/tern.ts";
+import type { TernView } from "../orchestrator/frontends/tern-host.ts";
 import type { CoordinatorRecord, LaunchConfig, LaunchRecord, RuntimeRecord } from "../orchestrator/types.ts";
 
 const runner = join(base, "bin", "acp-agent.ts");

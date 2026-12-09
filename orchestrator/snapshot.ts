@@ -66,7 +66,7 @@ export function board(project: Project, { seen = false, observe = records.unobse
   };
   return {
     snapshotVersion: SNAPSHOT_VERSION, slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
-    coordinator: { ...observe(record?.launch), profile: record ? record.profile ?? "codex" : settings.coordinator_profile },
+    coordinator: { ...observe(record?.launch, { kind: "coordinator" }), profile: record ? record.profile ?? "codex" : settings.coordinator_profile },
     threads: threads.map((thread) => records.row(project, thread, observe)),
     activity: activity.list(project, threads),
     paths, tasks: tasks.compact(readText(paths.tasks)).trim(),
