@@ -9,6 +9,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import * as frontends from "./frontends.ts";
+import { ternDescriptor } from "./frontends/tern-settings.ts";
 import { now, parseToml, readJson, readText, scanToml, sha256, splitFront, tomlLine, writeAtomic, writeJson } from "./lib.ts";
 import { released, withLifecycleLock } from "./lifecycle-lock.ts";
 import { LEGACY_WRITERS, PROJECT_OWNER, Project, SCHEMA_VERSION, legacyWriters, registrationStatus, type ProjectSettings, type ProjectState } from "./project.ts";
@@ -212,7 +213,7 @@ function declare(text: string, plan: LegacyDeclarations): { text: string; front:
 function endpoints(project: Project, state: LegacyState): EndpointPlan {
   const legacy = { socket: state.socket ?? "", tern_config: state.tern_config ?? "" };
   const own = readJson<TernEndpoint>(project.path(...FILES["tern.json"]));
-  const frontend = frontends.active(project.root, "tern")?.settings ?? null;
+  const frontend = frontends.active(project.root, ternDescriptor)?.settings ?? null;
   const values = (key: "socket" | "tern_config") => new Set([legacy[key], own?.[key], key === "socket" ? frontend?.socket : frontend?.config_dir].filter(Boolean));
   // The effective endpoint stays the same: the project's own record first, then legacy fields.
   const merged = { socket: own?.socket || legacy.socket, tern_config: own?.tern_config || legacy.tern_config };

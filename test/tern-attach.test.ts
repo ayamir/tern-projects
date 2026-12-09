@@ -6,17 +6,18 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import * as interactions from "../orchestrator/interactions.ts";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
+import { readJson, sha256, writeJson } from "../orchestrator/lib.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage, SessionResult, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
+import type { ViewRef } from "../orchestrator/frontends/contract.ts";
 import type { ProjectState } from "../orchestrator/project.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { ViewRecord } from "../orchestrator/tern.ts";
@@ -30,6 +31,7 @@ interface FakeTernState {
   name?: string;
   names?: Record<string, string>;
   closed?: number[];
+  owners?: Record<string, number>;
 }
 
 // A view's ACP agent driven as Tern's ACP client.
@@ -54,15 +56,22 @@ interface OpenedView {
 function fakeTern({ temp, tools }: { temp: string; tools: string }) {
   const state = join(temp, "tern-state.json"), down = join(temp, "tern-down"), failNew = join(temp, "tern-fail-new");
   const dropReply = join(temp, "tern-drop-reply"), keepBlock = join(temp, "tern-keep-block");
+  const hold = join(temp, "tern-hold-new"), waiting = join(temp, "tern-waiting-for-new");
   const fresh: FakeTernState = { panes: [], sessions: [], focused: [] };
   writeJson(state, fresh);
   writeFileSync(join(tools, "tern"), `#!${process.execPath}
 const fs = require("node:fs"), path = require("node:path");
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 if (fs.existsSync(${JSON.stringify(down)})) { console.error("fixture: Tern is not running"); process.exit(1); }
-const file = process.env.TERN_CONFIG_DIR ? path.join(process.env.TERN_CONFIG_DIR, "tern-state.json") : ${JSON.stringify(state)};
+const socket = process.env.TERN_DAEMON_SOCKET || (process.env.TERN_CONFIG_DIR && path.join(process.env.TERN_CONFIG_DIR, "daemon.sock"));
+const file = socket ? socket + ".fixture.json" : ${JSON.stringify(state)};
 const [command, ...args] = process.argv.slice(2);
 if (command === "new") {
+  if (fs.existsSync(${JSON.stringify(hold)})) {
+    fs.writeFileSync(${JSON.stringify(waiting)}, "");
+    while (fs.existsSync(${JSON.stringify(hold)})) pause(10);
+    fs.rmSync(${JSON.stringify(waiting)});
+  }
   pause(300);
   if (fs.existsSync(${JSON.stringify(failNew)})) { console.error("fixture: Tern could not create the pane"); process.exit(1); }
 }
@@ -72,19 +81,35 @@ for (;;) { try { fs.mkdirSync(lock); break; } catch { pause(10); } }
 process.on("exit", () => fs.rmdirSync(lock));
 const view = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : ${JSON.stringify(fresh)};
 const save = () => fs.writeFileSync(file, JSON.stringify(view));
-const tabs = () => { view.sessions = view.panes.length ? [{ name: view.name, tabs: view.panes.map(({ pane }) => ({ id: pane, name: view.names?.[pane], blocks: [{ id: pane }] })) }] : []; };
+const tabs = () => {
+  const byOwner = new Map();
+  for (const { pane } of view.panes) {
+    const owner = view.owners?.[pane] ?? pane;
+    if (!byOwner.has(owner)) byOwner.set(owner, { id: owner, name: view.names?.[owner], blocks: [] });
+    byOwner.get(owner).blocks.push({ id: pane });
+  }
+  view.sessions = byOwner.size ? [{ name: view.name, tabs: [...byOwner.values()] }] : [];
+};
 if (command === "inspect") process.stdout.write(JSON.stringify(view));
 else if (command === "--version") console.log("tern fixture");
-else if (command === "new") {
+else if (command === "new" || command === "split") {
   const block = Math.max(0, ...view.panes.map(({ pane }) => pane), ...(view.closed ?? [])) + 1;
-  view.name = args[1];
-  view.panes.push({ pane: block, args, env: process.env.TERN_CONFIG_DIR ?? "" });
+  if (command === "split") (view.owners ??= {})[block] = Number(args[0]);
+  else view.name = args[1];
+  const lost = fs.existsSync(${JSON.stringify(dropReply)}) && fs.readFileSync(${JSON.stringify(dropReply)}, "utf8");
+  // Simulate a matching pane discovered after an ambiguous reply whose creation was not ours.
+  const recordedArgs = lost === "other" ? args.filter((arg) => !arg.startsWith("TP_VIEW_CREATE=")) : args;
+  view.panes.push({ pane: block, args: recordedArgs, env: process.env.TERN_CONFIG_DIR ?? "" });
   tabs(); save();
   if (fs.existsSync(${JSON.stringify(dropReply)})) { fs.rmSync(${JSON.stringify(dropReply)}); console.error("fixture: launch reply lost"); process.exit(123); }
   process.stdout.write(JSON.stringify({ block, tab: block }));
 } else if (command === "rename") { (view.names ??= {})[args[0]] = args[1]; tabs(); save(); }
 else if (command === "close" && fs.existsSync(${JSON.stringify(keepBlock)}) && fs.readFileSync(${JSON.stringify(keepBlock)}, "utf8") === args[0]) process.exit(0);
 else if (command === "close") {
+  const check = process.env.TP_FIXTURE_FREE_PROJECT_LOCK;
+  if (check && require("node:child_process").spawnSync("/usr/bin/perl", [
+    "-MFcntl=:flock", "-e", 'open(my $lock, "<", $ARGV[0]) or exit 1; flock($lock, LOCK_EX|LOCK_NB) or exit 1;', check
+  ]).status !== 0) { console.error("fixture: project lock is held during close"); process.exit(1); }
   view.panes = view.panes.filter(({ pane }) => pane !== Number(args[0]));
   (view.closed ??= []).push(Number(args[0]));
   tabs(); save();
@@ -94,10 +119,13 @@ else if (command === "plugin" && args[0] === "link") console.log("{}");
 else process.exit(1);
 `, { mode: 0o755 });
   return {
-    read: (configDir?: string) => readJson<FakeTernState>(configDir ? join(configDir, "tern-state.json") : state, fresh),
+    read: (configDir?: string) => readJson<FakeTernState>(configDir ? join(configDir, "daemon.sock.fixture.json") : state, fresh),
     quit: () => writeFileSync(down, ""), start: () => rmSync(down, { force: true }),
     failNew: (failing?: boolean) => failing ? writeFileSync(failNew, "") : rmSync(failNew, { force: true }),
-    dropReply: () => writeFileSync(dropReply, ""),
+    dropReply: (other = false) => writeFileSync(dropReply, other ? "other" : "lost"),
+    holdNew: () => writeFileSync(hold, ""),
+    waitingForNew: () => existsSync(waiting),
+    releaseNew: () => rmSync(hold, { force: true }),
     keepBlock: (block?: number) => block ? writeFileSync(keepBlock, String(block)) : rmSync(keepBlock, { force: true }),
   };
 }
@@ -149,7 +177,7 @@ function setup(context: TestContext) {
 }
 
 test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or quitting Tern leaves the Worker to the CLI, and a new view continues the same launch", async (context) => {
-  const { root, tp, json, fail, repo, runDirs, ternd, tern, waiting, show } = setup(context);
+  const { root, tp, json, fail, repo, runDirs, ternd, waiting, show } = setup(context);
   const chipos = repo("chipos-repo"), other = repo("other-repo");
   tp(["new", "chipos", "--repo", chipos]);
   tp(["new", "other", "--repo", other]);
@@ -189,7 +217,12 @@ test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or qui
   const block = thread.view.block;
   view.close();
   assert.equal((await view.closed)[0], 0);
-  tern("close", String(block));
+  const registered = json<ViewRef[]>(["view", "list", "chipos"]);
+  assert.deepEqual(registered.map(({ target }) => target.owner), [{ kind: "coordinator" }, { kind: "thread", id: thread.id }]);
+  const closed = json<ViewRef[]>(["view", "close", "chipos", thread.id, "--frontend", "tern"]);
+  assert.deepEqual(closed, registered.slice(1));
+  assert.deepEqual(json(["view", "list", "chipos", thread.id]), []);
+  assert.equal(ternd.read().panes.some(({ pane }) => pane === block), false);
   ternd.quit();
   const afterQuit = show("chipos", "t-0001");
   assert.equal(afterQuit.launch.id, launchId);
@@ -480,6 +513,34 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   assert.equal(panes(aa, thread.launch.id).length, 1);
   assert.equal(json(["thread", "attach", "m5", thread.id, "--frontend", "bb"]).view.reused, true);
   assert.equal(readdirSync(join(root, "m5", ".state", "views", "tern", thread.launch.id)).length, 2);
+  const views = () => json<ViewRef[]>(["view", "list", "m5", thread.id]);
+  const aaView = views().find(({ frontendId }) => frontendId === "aa")!;
+
+  // Simulate a record from the previous key scheme and select the same daemon through a symlinked socket.
+  const saved = join(root, "m5", ".state", "views", "tern", thread.launch.id);
+  const oldDir = join(saved, sha256(`\0${aa}`).slice(0, 16));
+  mkdirSync(oldDir);
+  renameSync(join(saved, aaView.endpointKey, "view.json"), join(oldDir, "view.json"));
+  const alias = join(temp, "aa-link");
+  symlinkSync(aa, alias);
+  const settings = JSON.stringify({ socket: join(alias, "daemon.sock"), config_dir: join(temp, "other-plugin-config") });
+  tp(["frontend", "add", "aa-link", "--adapter", "tern", "--settings", settings]);
+  assert.deepEqual(json<ViewRef[]>(["view", "list", "m5", thread.id, "--frontend", "aa-link"]), [aaView]);
+  const reused = json(["thread", "attach", "m5", thread.id, "--frontend", "aa-link"]).view;
+  assert.deepEqual([reused.block, reused.reused], [inAa.block, true]);
+  const registered = views();
+  assert.equal(registered.length, 2);
+  assert.equal(registered.find(({ frontendId }) => frontendId === "aa-link")?.endpointKey, aaView.endpointKey);
+  assert.notEqual(registered.find(({ frontendId }) => frontendId === "bb")?.endpointKey, aaView.endpointKey);
+  assert.equal(existsSync(join(oldDir, "view.json")), false);
+  assert.equal(panes(aa, thread.launch.id).length, 1);
+
+  // Install dispatches to the selected frontend even though aa is preferred.
+  tp(["dashboard", "install", "m5", "--frontend", "bb"]);
+  const installed = readJson<{ root: string; quickProject: { dir: string } }>(join(bb, "plugin-data", "tp-dashboard", "tp.json"))!;
+  assert.equal(installed.root, root);
+  assert.equal(installed.quickProject.dir, join(root, "m5"));
+  assert.equal(existsSync(join(aa, "plugin-data", "tp-dashboard", "tp.json")), false);
   // Observers read the preferred frontend's view; focus uses the requested one.
   assert.equal(show("m5", thread.id).live.block, inAa.block);
   tp(["thread", "focus", "m5", thread.id, "--frontend", "bb"]);
@@ -499,26 +560,36 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
 });
 
 test("#7 S1: a view that cannot be opened reports the full command that retries it", async (context) => {
-  const { root, tp, json, exec, repo, ternd, show } = setup(context);
+  const { root, tp, json, exec, repo, runDirs, ternd, show } = setup(context);
   const source = repo("s1-repo");
   tp(["new", "s1", "--repo", source]);
-  const thread = json([...startArgs("s1", source, "s1"), "--frontend", "cli"], { input: "Fixture task." });
-  await eventually(() => show("s1", thread.id).live.state === "idle");
   ternd.failNew(true);
+  const start = exec([...startArgs("s1", source, "s1"), "--frontend", "tern", "--json"], { input: "Fixture task." });
+  assert.equal(start.status, 1, start.stderr);
+  const thread = JSON.parse(start.stdout) as ThreadRecord & { viewError: string };
+  await eventually(() => show("s1", thread.id).live.state === "idle");
+  const pid = show("s1", thread.id).live.pid;
   const launcher = join(import.meta.dirname, "..", "bin", "tp");
+  const retryThread = `retry with: '${launcher}' --root '${root}' thread attach s1 ${thread.id} --frontend tern`;
+  assert.ok(thread.viewError.includes(retryThread));
   const attach = exec(["thread", "attach", "s1", thread.id, "--frontend", "tern"]);
   assert.notEqual(attach.status, 0);
-  assert.ok(attach.stderr.includes(`retry with: '${launcher}' --root '${root}' thread attach s1 ${thread.id} --frontend tern`), attach.stderr);
-  const open = exec(["open", "s1", "--frontend", "tern", "--no-ticker"]);
+  assert.ok(attach.stderr.includes(retryThread), attach.stderr);
+  const open = exec(["open", "s1", "--frontend", "tern", "--no-ticker", "--json"]);
   assert.notEqual(open.status, 0);
-  assert.ok(open.stderr.includes(`retry with: '${launcher}' --root '${root}' open s1 --frontend tern`), open.stderr);
+  const { coordinator, viewError } = JSON.parse(open.stdout);
+  assert.ok(viewError.includes(`retry with: '${launcher}' --root '${root}' open s1 --frontend tern`), viewError);
+  assert.equal(show("s1", thread.id).live.pid, pid);
+  await eventually(() => json(["board", "s1"]).coordinator.state === "idle");
+  assert.deepEqual(runDirs("s1").sort(), [thread.launch!.id, coordinator.launchId].sort());
   // Running the printed command once Tern can open panes attaches the same launches.
   ternd.failNew(false);
-  assert.equal(json(["thread", "attach", "s1", thread.id, "--frontend", "tern"]).view.launchId, thread.launch.id);
+  assert.equal(json(["thread", "attach", "s1", thread.id, "--frontend", "tern"]).view.launchId, thread.launch!.id);
+  assert.equal(json(["open", "s1", "--frontend", "tern", "--no-ticker"]).view.launchId, coordinator.launchId);
 });
 
-test("#7 S2: a lost pane reply still records the one view; a view that stays open fails resolve, which a retry completes", async (context) => {
-  const { tp, json, fail, repo, ternd, show } = setup(context);
+test("#7 S2: a lost pane reply still records the one view; a split that stays open fails resolve, which a retry completes", async (context) => {
+  const { tp, json, fail, repo, ternd, show, tern } = setup(context);
   const source = repo("s2-repo");
   tp(["new", "s2", "--repo", source]);
   ternd.dropReply();
@@ -529,13 +600,45 @@ test("#7 S2: a lost pane reply still records the one view; a view that stays ope
   assert.equal(ternd.read().panes.filter(({ args }) => args.includes(marker)).length, 1);
   assert.equal(json(["thread", "attach", "s2", thread.id, "--frontend", "tern"]).view.reused, true);
   await eventually(() => show("s2", thread.id).live.state === "idle");
-  // Tern keeps the view open: resolve reports it and leaves the thread open.
-  ternd.keepBlock(thread.view.block);
-  assert.match(fail(["thread", "resolve", "s2", thread.id]).stderr, new RegExp(`Tern block ${thread.view.block} is still open`));
+  // Tern keeps the split open: resolve reports it and leaves the thread open.
+  tern("split", String(thread.view.block));
+  const split = ternd.read().panes.find(({ pane }) => pane !== thread.view.block)!.pane;
+  ternd.keepBlock(split);
+  assert.match(fail(["thread", "resolve", "s2", thread.id]).stderr, new RegExp(`Tern block ${split} is still open`));
   assert.equal(show("s2", thread.id).status, "open");
   ternd.keepBlock();
   assert.equal(json(["thread", "resolve", "s2", thread.id]).status, "resolved");
   assert.equal(ternd.read().panes.some(({ args }) => args.includes(marker)), false);
+  assert.equal(ternd.read().panes.some(({ pane }) => pane === split), false);
+});
+
+test("attach rechecks a replaced launch and rolls back only its own confirmed creation", async (context) => {
+  const { root, tp, json, background, repo, ternd, show } = setup(context);
+  const source = repo("stale-attach-repo");
+  tp(["new", "stale-attach", "--repo", source]);
+  for (const other of [false, true]) {
+    const thread = json([...startArgs("stale-attach", source, other ? "other" : "own"), "--frontend", "cli"], { input: "Fixture task." });
+    await eventually(() => show("stale-attach", thread.id).live.state === "idle");
+    ternd.holdNew();
+    ternd.dropReply(other);
+    const lock = join(root, "stale-attach", ".state", ".project.lock");
+    const attach = background(["thread", "attach", "stale-attach", thread.id, "--frontend", "tern", "--json"], { env: { TP_FIXTURE_FREE_PROJECT_LOCK: lock } });
+    let restarted;
+    try {
+      await eventually(ternd.waitingForNew);
+      restarted = json(["thread", "restart", "stale-attach", thread.id, "--fresh", "--frontend", "cli"]);
+    } finally {
+      ternd.releaseNew();
+    }
+    assert.notEqual(restarted.launch.id, thread.launch.id);
+    const result = await attach;
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(JSON.parse(result.stdout).viewError, /no longer the current launch/);
+    const previous = `tp-launch-${thread.launch.id}`;
+    assert.equal(ternd.read().panes.some(({ args }) => args.includes(previous)), other);
+    const dirs = join(root, "stale-attach", ".state", "views", "tern", thread.launch.id);
+    assert.ok(readdirSync(dirs).every((key) => !existsSync(join(dirs, key, "view.json"))));
+  }
 });
 
 test("manual resolve retries a view left at an offline endpoint after the thread was archived", async (context) => {
