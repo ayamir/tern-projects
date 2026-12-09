@@ -209,7 +209,12 @@ sync_follow = function(state, do_refresh)
 
 	local ok_target, target = snapshot.read_quick_board_target_status(state.cx.pane)
 	local target_is_legacy = type(target) == "table" and target.from_legacy_kv == true
-	local known_target_seq = target_is_legacy and state.legacy_target_seq or state.target_seq
+	local known_target_seq
+	if target_is_legacy then
+		known_target_seq = state.legacy_target_seq
+	else
+		known_target_seq = state.target_seq
+	end
 	local has_new_target = ok_target
 		and type(target) == "table"
 		and type(target.seq) == "number"

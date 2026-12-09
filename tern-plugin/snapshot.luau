@@ -128,7 +128,11 @@ function snapshot.read_channel_status(rel_dir)
 	for index = #parsed, 1, -1 do
 		local item = parsed[index]
 		local ok_read, raw = pcall(tern.fs.read, dir .. "/" .. item.name, max_channel_bytes)
-		if ok_read and type(raw) == "string" and raw ~= "" then
+		if not ok_read then
+			channel_cache[rel_dir] = nil
+			return false, nil, nil, false
+		end
+		if type(raw) == "string" and raw ~= "" then
 			local ok_dec, value = pcall(tern.json.decode, raw)
 			if ok_dec and type(value) == "table" then
 				if index == #parsed then
@@ -140,7 +144,7 @@ function snapshot.read_channel_status(rel_dir)
 			end
 		end
 	end
-	-- Directory is readable via fs.list, but no valid historical channel file could be parsed.
+	-- All candidate channel files were readable via fs.read, yet none decoded to valid JSON.
 	-- Signal corrupted = true with ok = true, value = nil so readers can fall back to legacy KV
 	-- and writers can self-heal by writing seq = max_seq + 1.
 	channel_cache[rel_dir] = nil

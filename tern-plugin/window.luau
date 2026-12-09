@@ -11,7 +11,7 @@ local opening_quick = false
 local tab_timer
 local sync_timer
 local initialized_window = false
-local pending_focus_publish = false
+local pending_focus_publish = nil
 local last_session_name
 local last_window_key
 local last_quick_panes_key
@@ -133,20 +133,20 @@ end
 local function record_active_project(config, slug, win_key, mode)
 	local root = snapshot.normalize_dir(config and config.root)
 	if not root or not snapshot.project_dir(config, slug) then
-		return false, nil
+		return false, nil, false
 	end
 	local bw_ok = ensure_board_window(config, slug, win_key, mode ~= "init")
 	local ok_read, prev = snapshot.read_active_project_record_status()
 	if not ok_read then
-		return false, nil
+		return false, nil, false
 	end
 	local prev_table = type(prev) == "table" and prev or nil
 	local prev_slug, _, prev_pub = snapshot.active_project_from_record(config, prev_table)
 	if mode == "init" and prev_slug ~= nil then
-		return bw_ok, prev_pub
+		return bw_ok, prev_pub, true
 	end
 	if mode == "focus" and prev_slug == slug and prev_pub ~= nil then
-		return bw_ok, prev_pub
+		return bw_ok, prev_pub, true
 	end
 	publish_counter += 1
 	local prev_rev = prev_table and type(prev_table.rev) == "number" and prev_table.rev or 0
@@ -164,9 +164,9 @@ local function record_active_project(config, slug, win_key, mode)
 		rev = next_rev,
 	}, "win-" .. (win_key or ""))
 	if not ok_write then
-		return false, nil
+		return false, prev_pub, true
 	end
-	return bw_ok, publish_id
+	return bw_ok, publish_id, true
 end
 
 local function sync_main_window(cx, trigger, ev)
@@ -207,13 +207,13 @@ local function sync_main_window(cx, trigger, ev)
 				ok = ensure_board_window(config, slug, win_key, false)
 			end
 			if ok then
-				pending_focus_publish = false
+				pending_focus_publish = nil
 				initialized_window = true
 				last_session_name = session_name
 				last_window_key = win_key
 			end
 		else
-			pending_focus_publish = false
+			pending_focus_publish = nil
 			initialized_window = true
 			last_session_name = session_name
 			last_window_key = win_key
@@ -225,11 +225,11 @@ local function sync_main_window(cx, trigger, ev)
 	if not initialized_window and trigger ~= "focus" then
 		effective = "init"
 	end
-	if effective == "poll" and not session_changed and not pending_focus_publish then
+	if effective == "poll" and not session_changed and pending_focus_publish == nil then
 		return
 	end
 	if not snapshot.parse_session_project(session_name) then
-		pending_focus_publish = false
+		pending_focus_publish = nil
 		initialized_window = true
 		last_session_name = session_name
 		last_window_key = win_key
@@ -238,29 +238,60 @@ local function sync_main_window(cx, trigger, ev)
 	local ok, config = pcall(snapshot.config)
 	if not ok or type(config) ~= "table" then
 		if effective == "focus" then
-			pending_focus_publish = true
+			pending_focus_publish = { session_name = session_name, has_baseline = false }
 		end
 		return
 	end
 	local slug = snapshot.session_project(config, session_name)
 	if not slug then
-		pending_focus_publish = false
+		pending_focus_publish = nil
 		initialized_window = true
 		last_session_name = session_name
 		last_window_key = win_key
 		return
 	end
+	local normalized_root = snapshot.normalize_dir(config.root)
+	if effective == "poll" and not session_changed and type(pending_focus_publish) == "table" then
+		local pending = pending_focus_publish
+		if (pending.slug and pending.slug ~= slug)
+			or (pending.root and pending.root ~= normalized_root)
+			or (pending.session_name and pending.session_name ~= session_name)
+		then
+			pending_focus_publish = nil
+			return
+		end
+		local ok_cur, cur_rec = snapshot.read_active_project_record_status()
+		if not ok_cur then
+			return
+		end
+		local _, _, cur_pub = snapshot.active_project_from_record(config, cur_rec)
+		if pending.has_baseline then
+			if cur_pub ~= pending.baseline_publish_id then
+				pending_focus_publish = nil
+				return
+			end
+		elseif cur_pub ~= nil then
+			pending_focus_publish = nil
+			return
+		end
+	end
 	local mode = effective == "init" and "init"
 		or (effective == "focus" and (session_changed and "publish" or "focus"))
 		or (session_changed and "publish" or "focus")
-	local ok_sync = record_active_project(config, slug, win_key, mode)
+	local ok_sync, observed_pub, read_ok = record_active_project(config, slug, win_key, mode)
 	if ok_sync then
-		pending_focus_publish = false
+		pending_focus_publish = nil
 		initialized_window = true
 		last_session_name = session_name
 		last_window_key = win_key
 	elseif effective == "focus" then
-		pending_focus_publish = true
+		pending_focus_publish = {
+			root = normalized_root,
+			slug = slug,
+			session_name = session_name,
+			baseline_publish_id = observed_pub,
+			has_baseline = read_ok == true,
+		}
 	end
 end
 
@@ -307,12 +338,17 @@ local function retry_pending_quick_targets(cx, board_panes)
 	if not ok_cfg or type(config) ~= "table" then
 		return
 	end
+	local current_root = snapshot.normalize_dir(config.root)
 	for id, pending in pending_quick_targets do
 		if board_panes[id] then
-			local pane_num = tonumber(id) or id
-			if set_quick_board_target(config, pane_num, pending.slug, pending.opts) then
+			if pending.opts and pending.opts.root and current_root and pending.opts.root ~= current_root then
 				pending_quick_targets[id] = nil
-				pcall(cx.session.event, cx.session, pane_num, { ev = "action", act = "sync-project" })
+			else
+				local pane_num = tonumber(id) or id
+				if set_quick_board_target(config, pane_num, pending.slug, pending.opts) then
+					pending_quick_targets[id] = nil
+					pcall(cx.session.event, cx.session, pane_num, { ev = "action", act = "sync-project" })
+				end
 			end
 		end
 	end
@@ -572,14 +608,42 @@ end
 local function open_board(cx, config, slug, cwd, opts)
 	local explicit = type(opts) == "table" and opts.explicit == true
 	if cx:window_key() == quick_window then
+		local root = snapshot.normalize_dir(config and config.root)
 		local existing = find_board_pane(cx, cwd)
 		if existing then
 			if slug then
-				local target_opts = { explicit = explicit, initial = false }
+				local pane_key = tostring(existing.pane)
+				local captured_pub = nil
+				if explicit then
+					local _, _, pub = snapshot.active_project(config)
+					captured_pub = pub or ""
+				end
+				local captured_instance = pane_instances[pane_key]
+				if not captured_instance then
+					local ok_prev, prev = snapshot.read_quick_board_target_status(existing.pane)
+					if ok_prev and type(prev) == "table" and type(prev.instance_id) == "string" and prev.instance_id ~= "" then
+						captured_instance = prev.instance_id
+					else
+						local ok_p, _, saved_instances = snapshot.read_quick_board_panes_status()
+						if ok_p and type(saved_instances) == "table"
+							and type(saved_instances[pane_key]) == "string"
+							and saved_instances[pane_key] ~= ""
+						then
+							captured_instance = saved_instances[pane_key]
+						end
+					end
+				end
+				local target_opts = {
+					root = root,
+					explicit = explicit,
+					follow_publish_id = captured_pub,
+					instance_id = captured_instance,
+					initial = false,
+				}
 				if set_quick_board_target(config, existing.pane, slug, target_opts) then
-					pending_quick_targets[tostring(existing.pane)] = nil
+					pending_quick_targets[pane_key] = nil
 				else
-					pending_quick_targets[tostring(existing.pane)] = { slug = slug, opts = target_opts }
+					pending_quick_targets[pane_key] = { slug = slug, opts = target_opts }
 					cx:toast("error", translate("error.open_board"), translate("error.invalid_data"))
 				end
 			end
@@ -604,6 +668,7 @@ local function open_board(cx, config, slug, cwd, opts)
 		pane_instances[tostring(created)] = instance_id
 		if explicit and slug then
 			local target_opts = {
+				root = root,
 				explicit = true,
 				follow_publish_id = active_pub,
 				instance_id = instance_id,

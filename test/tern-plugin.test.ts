@@ -1372,6 +1372,96 @@ do
 	assert_eq(seen_a.slug, seen_b.slug, "Major #5: both VMs agree on deterministic winner with no stale same-name cache")
 end
 
+-- Test 5: Round-4 final 4 surgical regressions (R4 Major 1, Major 2, Major 4, Major 5)
+do
+	-- R4 Major 1: stale failed-focus retry MUST be dropped if another window published a newer active_project before poll
+	reset_env()
+	local w1_state = { window_key = "1", session_name = project_session_name("a"), panes = {}, toasts = {}, switched_sessions = {}, sent_events = {}, focused_history = {}, created_tabs = {} }
+	local w1_cx = make_window_cx(w1_state)
+	local w1_vm = make_vm({ context = "window" }); w1_vm.require("./window")
+	w1_vm.fire_timers(w1_cx, 0)
+	write_state_channel("active-project", active_record("fg-1", "pub-1", root, 2))
+	local orig_w1_write = w1_vm.tern.fs.write
+	w1_vm.tern.fs.write = function(p, t)
+		if p:find("/state/active-project/", 1, true) then error("transient write failure", 0) end
+		orig_w1_write(p, t)
+	end
+	for _, fn in w1_vm.events.focus do fn({}, w1_cx) end
+	w1_vm.tern.fs.write = orig_w1_write
+	-- Another foreground window publishes a newer project before w1's next 1s poll
+	write_state_channel("active-project", active_record("newer-fg", "pub-2", root, 3))
+	w1_vm.fire_timers(w1_cx, 1000)
+	assert_eq(read_state_channel("active-project").slug, "newer-fg", "R4 M1: stale focus retry dropped after newer foreground publish")
+	assert_eq(read_state_channel("active-project").publish_id, "pub-2", "R4 M1: newer foreground publish_id preserved")
+	for _, fn in w1_vm.events.unload do fn() end
+
+	-- R4 Major 2: reused Quick pane target write retry MUST keep request-time follow_publish_id (not re-read newer active_project)
+	reset_env()
+	write_state_channel("active-project", active_record("proj-1", "pub-1", root, 1))
+	local r4_pane = { pane = 101, block = "tp-dashboard.board", cwd = root .. "/proj-1" }
+	local r4_q_state = { window_key = "quick", session_name = "Default", panes = { r4_pane }, focused = r4_pane, toasts = {}, switched_sessions = {}, sent_events = {}, focused_history = {}, created_tabs = {} }
+	local r4_q_cx = make_window_cx(r4_q_state)
+	local r4_q_vm = make_vm({ context = "window" })
+	local orig_r4_write = r4_q_vm.tern.fs.write
+	local fail_r4_target = true
+	r4_q_vm.tern.fs.write = function(p, t)
+		if fail_r4_target and p:find("/state/quick-targets/101/", 1, true) then error("transient target write error", 0) end
+		orig_r4_write(p, t)
+	end
+	r4_q_vm.require("./window")
+	r4_q_vm.fire_timers(r4_q_cx, 0)
+	r4_q_vm.open_routes[1]({ origin = "cli", path = plugin_data .. "/open-board/pinned-x" }, r4_q_cx)
+	-- Before retry tick, main window switches to proj-2 (pub-2)
+	write_state_channel("active-project", active_record("proj-2", "pub-2", root, 2))
+	fail_r4_target = false
+	r4_q_vm.fire_timers(r4_q_cx, 500)
+	local retried_target = read_state_channel("quick-targets/101")
+	assert_eq(retried_target.slug, "pinned-x", "R4 M2: retried target wrote pinned-x")
+	assert_eq(retried_target.follow_publish_id, "pub-1", "R4 M2: retried target preserved request-time follow_publish_id pub-1")
+	-- Host sees pub-2 ~= pub-1 and converges to proj-2 instead of falsely locking pinned-x onto pub-2
+	local r4_h_vm = make_vm({ context = "host", host_panes = { r4_pane } }); r4_h_vm.require("./host")
+	local r4_bc = { pane = 101, cwd = root .. "/proj-1", cols = 120, rows = 40, render = function() end, save = function() end, frame = function() end }
+	local r4_st = r4_h_vm.block_defs.board.init(r4_bc, { "--follow" }, { schema = 2, initialized = true, page = "overview", cwd = root .. "/proj-1", slug = "proj-1", explicit_follow = true, followed_publish_id = "pub-1" })
+	assert_eq(r4_st.slug, "proj-2", "R4 M2: host follows newer proj-2 instead of locking pinned-x onto pub-2")
+	for _, fn in r4_q_vm.events.unload do fn() end
+	for _, fn in r4_h_vm.events.unload do fn() end
+
+	-- R4 Major 4: legacy KV target with seq=1 MUST NOT be skipped when state.target_seq==1 and state.legacy_target_seq==nil
+	reset_env()
+	kv_store.active_project = active_record("active-p", "pub-p", root, 1)
+	kv_store.quick_board_targets = {
+		["55"] = { slug = "legacy-explicit", root = root, explicit = true, seq = 1, follow_publish_id = "pub-p" },
+	}
+	local m4_h_vm = make_vm({ context = "host", host_panes = { { pane = 55 } } }); m4_h_vm.require("./host")
+	local m4_bc = { pane = 55, cwd = root .. "/active-p", cols = 120, rows = 40, render = function() end, save = function() end, frame = function() end }
+	local m4_st = m4_h_vm.block_defs.board.init(m4_bc, { "--follow" }, {
+		schema = 2, initialized = true, page = "overview", cwd = root .. "/active-p", slug = "active-p",
+		explicit_follow = true, followed_publish_id = "pub-p", target_seq = 1, legacy_target_seq = nil,
+	})
+	assert_eq(m4_st.slug, "legacy-explicit", "R4 M4: legacy KV target seq=1 consumed when legacy_target_seq is nil despite target_seq=1")
+	assert_eq(m4_st.legacy_target_seq, 1, "R4 M4: legacy_target_seq advanced to 1")
+	for _, fn in m4_h_vm.events.unload do fn() end
+
+	-- R4 Major 5: transient fs.read I/O error on valid channel file MUST return ok=false (NOT ok=true corrupted=true, NOT legacy KV fallback)
+	reset_env()
+	kv_store.active_project = active_record("stale-kv", "kv-pub", root, 1)
+	write_state_channel("active-project", active_record("real-channel", "ch-pub", root, 2))
+	local io_vm = make_vm({ context = "host" })
+	local orig_io_read = io_vm.tern.fs.read
+	io_vm.tern.fs.read = function(p, limit)
+		if p:find("/state/active-project/", 1, true) then error("EACCES transient read error", 0) end
+		return orig_io_read(p, limit)
+	end
+	local io_snap = io_vm.require("./snapshot")
+	local ok_ch, val_ch, _, corrupt_ch = io_snap.read_channel_status("active-project")
+	assert_eq(ok_ch, false, "R4 M5: transient fs.read error returns ok=false")
+	assert_eq(val_ch, nil, "R4 M5: transient fs.read error returns nil value")
+	assert_eq(corrupt_ch, false, "R4 M5: transient fs.read error is not misclassified as corrupted")
+	local ok_act, rec_act = io_snap.read_active_project_record_status()
+	assert_eq(ok_act, false, "R4 M5: read_active_project_record_status propagates ok=false without falling back to stale KV")
+	assert_eq(rec_act, nil, "R4 M5: stale KV is not returned on transient fs.read error")
+end
+
 real_tern.fs.write(${JSON.stringify(resultPath)}, real_tern.json.encode({ ok = true }))
 `;
 
