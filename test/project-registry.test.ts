@@ -9,6 +9,8 @@ import { SyntaxKind } from "typescript/unstable/ast";
 import { createScanner, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast/scanner";
 import { fileURLToPath } from "node:url";
 import { board as displayBoard } from "../orchestrator/frontends/presentation.ts";
+import { cliAdapter } from "../orchestrator/frontends/cli.ts";
+import { createRegistry } from "../orchestrator/frontends.ts";
 import { host, parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.ts";
 import { write as writeInbox } from "../orchestrator/inbox.ts";
 import { Project, type ProjectState } from "../orchestrator/project.ts";
@@ -18,6 +20,7 @@ import * as threads from "../orchestrator/threads.ts";
 import * as snapshot from "../orchestrator/snapshot.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { FrontendListing, RootConfig } from "../orchestrator/frontends.ts";
+import type { FrontendAdapter } from "../orchestrator/frontends/contract.ts";
 import type { Board } from "../orchestrator/snapshot.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
 
@@ -144,6 +147,8 @@ test("frontends register, enable and report availability independently of Tern",
   tp("frontend", "add", "tern", "--adapter", "tern", "--update");
   assert.match(fail("frontend", "add", "shell", "--adapter", "/bin/sh -c id"), /adapter/);
   assert.match(fail("frontend", "add", "Bad Id", "--adapter", "cli"), /frontend ID/);
+  assert.match(fail("frontend", "add", "bad", "--adapter", "tern", "--settings", '{"socket":"ws://user:password@localhost:8080"}'), /socket must be an absolute path/);
+  assert.match(fail("frontend", "add", "bad", "--adapter", "tern", "--settings", '{"command":"/bin/sh"}'), /setting command is not supported/);
 
   tp("frontend", "disable", "tern");
   frontends = listed();
@@ -174,6 +179,34 @@ test("frontends register, enable and report availability independently of Tern",
   assert.match(doctor.stdout, /^## Frontends$/m);
   assert.match(doctor.stdout, /^tern · unavailable · /m);
   assert.doesNotMatch(doctor.stderr, /executable not found: tern/);
+});
+
+test("the registry accepts adapter-specific settings and uses the capabilities of the selected endpoint", (context) => {
+  const { root } = fixture(context);
+  const local = {
+    id: "local",
+    operations: ["board", "snapshot"],
+    settings(raw) {
+      for (const key of Object.keys(raw)) if (key !== "url" && key !== "session") throw new Error(`unknown setting ${key}`);
+      if (typeof raw.url !== "string" || typeof raw.session !== "string" || !/^[a-z0-9-]+$/.test(raw.session)) throw new Error("expected a local URL and session name");
+      const url = new URL(raw.url);
+      if (url.protocol !== "ws:" || url.hostname !== "localhost" || url.username || url.password) throw new Error("expected a local URL without credentials");
+      return { url: url.href, session: raw.session };
+    },
+    probe({ settings, project }) {
+      if (project !== "demo") return { available: false, reason: "wrong project" };
+      return { available: true, endpointKey: settings.session, operations: ["board"] };
+    },
+  } satisfies FrontendAdapter<{ url: string; session: string }>;
+  const registry = createRegistry([cliAdapter, local]);
+  const url = "ws://localhost:4321", session = "workspace";
+  registry.register(root, "work", "local", { settings: { url, session } });
+  assert.deepEqual(registry.configured(root, "work").context.settings, { url: `${url}/`, session });
+  assert.deepEqual(registry.list(root, "demo").find(({ id }) => id === "work")?.operations, ["board"]);
+  assert.throws(() => registry.select(root, "work", { project: "demo", operation: "snapshot" }), /does not support snapshot/);
+  assert.throws(() => registry.select(root, "work"), /wrong project/);
+  assert.throws(() => registry.register(root, "bad", "local", { settings: { url: "ws://user:pass@localhost", session } }), /without credentials/);
+  assert.throws(() => registry.register(root, "bad", "local", { settings: { url, session, executable: "/bin/sh" } }), /unknown setting executable/);
 });
 
 test("legacy projects round-trip ordinary settings without losing data", (context) => {
@@ -363,7 +396,11 @@ function reach(modules: string[], { allowLegacyExecutor = false } = {}) {
 
 const forbiddenFrontendModule = /^(?:tern|tern-host|tern-pane|dashboard|presentation|agent-chat)\.ts$/;
 const assertFrontendBoundary = (seen: Set<string>): void => {
-  assert.deepEqual([...seen].filter((file) => forbiddenFrontendModule.test(basename(file))), []);
+  const frontendDir = join(base, "orchestrator", "frontends");
+  const pureFrontendFiles = new Set(["contract.ts", "tern-settings.ts"]);
+  assert.deepEqual([...seen].filter((file) => forbiddenFrontendModule.test(basename(file))
+    || (dirname(file) === frontendDir && !pureFrontendFiles.has(basename(file)))), []);
+  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /["']@stencil-hq\/tern(?:["'/])/, file);
 };
 
 test("the static import scan reads declarations from tokens, not from strings, comments or regular expressions", () => {
@@ -457,7 +494,7 @@ test("Safehouse, the worker tool service and its host test runner have no host v
 function ternStub(temp: string, socket: string) {
   const log = join(temp, "tern-calls.log"), program = join(temp, "tern-stub");
   writeFileSync(program, `#!/bin/sh
-printf '%s socket=%s\\n' "$*" "$TERN_DAEMON_SOCKET" >> ${JSON.stringify(log)}
+printf '%s socket=%s config=%s\\n' "$*" "$TERN_DAEMON_SOCKET" "$TERN_CONFIG_DIR" >> ${JSON.stringify(log)}
 case "$1" in
   --version) echo 'tern fixture 1.0' ;;
   inspect) [ "$TERN_DAEMON_SOCKET" = ${JSON.stringify(socket)} ] || { echo 'no daemon on this socket' >&2; exit 1; }; echo '{"panes":[],"sessions":[]}' ;;
@@ -540,6 +577,14 @@ test("M3: board, dashboard and doctor use the registered Tern adapter and its co
   const doctor = run("doctor", "alpha");
   assert.match(doctor.stdout, /^0 Tern panes visible$/m, doctor.stderr);
   assert.doesNotMatch(doctor.stdout, /^tern · missing/m);
+
+  // Each field is resolved independently, including in the project-scoped probe.
+  const project = Project.open(root, "alpha"), legacyConfig = join(temp, "legacy-config");
+  writeJson(project.path(".state", "tern.json"), { socket });
+  writeJson(project.path(".state", "project.json"), { ...project.state(), socket: join(temp, "legacy.sock"), tern_config: legacyConfig });
+  writeJson(join(root, "config.json"), { frontends: { tern: { adapter: "tern", socket: join(temp, "unused.sock"), config_dir: join(temp, "unused-config") } } });
+  assert.match(run("doctor", "alpha").stdout, /^0 Tern panes visible$/m);
+  assert.equal(stub.calls().at(-1), `inspect --json socket=${socket} config=${legacyConfig}`);
 
   // Re-binding the tern ID to the CLI adapter stops all Tern observation.
   assert.equal(run("frontend", "add", "tern", "--adapter", "cli", "--update").status, 0);

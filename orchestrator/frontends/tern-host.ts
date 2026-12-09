@@ -1,9 +1,10 @@
 // The Tern CLI and layout shared by attached views and the legacy pane executor.
-import { join, resolve } from "node:path";
-import { executable } from "../config.ts";
-import * as frontends from "../frontends.ts";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { active } from "../frontends.ts";
 import { readJson, sha256, sh, writeJson } from "../lib.ts";
-import type { FrontendSettings } from "../frontends.ts";
+import { ternDescriptor, type TernSettings } from "./tern-settings.ts";
 import type { Project } from "../project.ts";
 import type { LaunchConfig } from "../types.ts";
 
@@ -22,13 +23,29 @@ const connectionFile = (project: Project): string => project.path(".state", "ter
 // Tern endpoint, per field in this fixed order: the project's own Tern record (.state/tern.json),
 // legacy project.json fields, then the connection of the selected Tern frontend (by default the
 // active one). Without any of them Tern uses its default endpoint.
-export function connection(project: Project, settings: FrontendSettings | undefined = frontends.active(project.root, "tern")?.settings): TernEndpoint {
-  const own = readJson<{ socket?: string; tern_config?: string }>(connectionFile(project)) ?? {}, legacy = project.state() as { socket?: string; tern_config?: string };
-  const frontend: FrontendSettings = settings ?? {};
+export function connection(project?: Project, settings = project && active(project.root, ternDescriptor)?.settings): TernEndpoint {
+  const own = project && readJson<{ socket?: string; tern_config?: string }>(connectionFile(project));
+  const legacy = project?.state() as { socket?: string; tern_config?: string } | undefined;
+  const frontend: TernSettings = settings ?? {};
   return {
-    socket: own.socket || legacy.socket || frontend.socket || "",
-    configDir: own.tern_config || legacy.tern_config || frontend.config_dir || "",
+    socket: own?.socket || legacy?.socket || frontend.socket || "",
+    configDir: own?.tern_config || legacy?.tern_config || frontend.config_dir || "",
   };
+}
+
+// Resolve an existing parent even when the daemon is down and its socket is missing.
+function canonicalPath(path: string): string {
+  try { return realpathSync(path); }
+  catch {
+    const parent = dirname(path);
+    return parent === path || parent === "." ? resolve(path) : join(canonicalPath(parent), basename(path));
+  }
+}
+
+export function endpointKey({ socket, configDir }: TernEndpoint): string {
+  const config = configDir || (process.platform === "darwin" ? join(homedir(), "Library", "Application Support", "Tern") : "");
+  const address = socket || (config && join(config, "daemon.sock"));
+  return sha256(address ? canonicalPath(address) : "").slice(0, 16);
 }
 
 // Pins the Tern endpoint a project was created from, as legacy project.json records did.
@@ -38,17 +55,7 @@ export function rememberConnection(project: Project): void {
   writeJson(connectionFile(project), { socket: socket ? resolve(socket) : "", tern_config: config ? resolve(config) : "" }, true);
 }
 
-// Frontend probe: why Tern cannot be used now, or undefined when it can.
-export function unavailable({ socket, config_dir: configDir }: FrontendSettings = {}): string | undefined {
-  const program = process.env.TP_TERN || "tern";
-  try { executable(program); } catch { return `Tern executable not found (${program})`; }
-  const result = sh([program, "inspect", "--json"], undefined, undefined, {
-    timeout: 8000, env: { TERN_DAEMON_SOCKET: socket || undefined, TERN_CONFIG_DIR: configDir || undefined },
-  });
-  if (!result.ok) return `Tern daemon is not reachable: ${result.out || `exit ${result.code}`}`;
-}
-
-export function command(project: Project, args: string[], endpoint: TernEndpoint = connection(project)): string {
+export function command(project: Project | undefined, args: string[], endpoint: TernEndpoint = connection(project)): string {
   const { socket, configDir: config } = endpoint;
   const result = sh([process.env.TP_TERN || "tern", ...args], undefined, undefined, {
     timeout: 8000,
@@ -58,14 +65,14 @@ export function command(project: Project, args: string[], endpoint: TernEndpoint
   return result.stdout;
 }
 
-export function inspect(project: Project, endpoint?: TernEndpoint): TernView {
+export function inspect(project?: Project, endpoint?: TernEndpoint): TernView {
   const view = JSON.parse(command(project, ["inspect", "--json"], endpoint)) as TernView;
   if (!Array.isArray(view.panes) || !Array.isArray(view.sessions)) throw new Error("Tern did not return pane inventory");
   return view;
 }
 
 export const launchMarker = (id: string): string => `tp-launch-${id}`;
-const paneWords = (pane: { args?: string[] }): string[] => pane.args?.flatMap((arg) => arg.split(/[\s'"]+/)) ?? [];
+export const paneWords = (pane: { args?: string[] }): string[] => pane.args?.flatMap((arg) => arg.split(/[\s'"]+/)) ?? [];
 const tabContains = (tab: TernTab, block: number | undefined): boolean => tab.blocks?.some(({ id }) => id === block);
 const managedPane = (pane: { args?: string[] }): boolean => paneWords(pane).some((word) => /^(?:TP_LAUNCH=)?tp-launch-/.test(word));
 const tabsIn = (view: TernView): TernTab[] => view.sessions.flatMap(({ tabs }) => tabs ?? []);

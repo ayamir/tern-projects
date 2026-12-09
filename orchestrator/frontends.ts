@@ -1,72 +1,54 @@
-// Frontend registry in the data root's config.json. Projects are registered separately
-// (project.ts); a frontend only shows them, so registering one never runs host commands.
-// Availability probes belong to each adapter and are passed in by the entry point.
+// Frontend registration and selection in the data root's config.json. The process supplies
+// trusted adapters. Reading or changing the registry never loads a host implementation.
 import { mkdirSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { readJson, writeJson } from "./lib.ts";
 import { withLifecycleLock } from "./lifecycle-lock.ts";
 import { listSlugs, type ProjectState } from "./project.ts";
+import type { FrontendAdapter, FrontendDescriptor, FrontendSettings, HostContext, Operation, Probe } from "./frontends/contract.ts";
 
-// One entry of config.json `frontends` as written; validated by invalid() before use.
-export interface FrontendConfigEntry {
+interface FrontendConfigEntry {
   adapter?: unknown;
   enabled?: unknown;
   [setting: string]: unknown;
 }
 
-// The parts of the data root's config.json this registry reads and writes.
 export interface RootConfig {
   frontends?: unknown;
   defaults?: { frontend?: string; [key: string]: unknown };
   [key: string]: unknown;
 }
 
-// Connection settings an adapter accepts (absolute paths), e.g. Tern's socket and config_dir.
-export type FrontendSettings = Record<string, string>;
-
-// `probes` maps an adapter ID to a function returning why it is unavailable, if it is.
-export type FrontendProbes = Partial<Record<string, (settings: FrontendSettings) => string | undefined>>;
-
-// A registered frontend with its validation problem, if any.
-export interface FrontendEntry {
+interface FrontendEntry<S> {
   id: string;
   adapter: string;
   enabled: boolean;
-  settings: FrontendSettings;
-  problem: string | undefined;
+  settings: S;
 }
 
-export interface FrontendListing {
-  id: string;
-  adapter: string;
-  enabled: boolean;
+export interface FrontendListing extends FrontendEntry<FrontendSettings> {
   default: boolean;
   available: boolean;
-  settings: FrontendSettings;
-  operations: string[];
+  operations: readonly Operation[];
   reason?: string;
 }
 
-// The frontend chosen for opening or dispatching; `fallback` tells why the preference was skipped.
-export interface FrontendSelection {
-  id: string;
-  adapter: string;
-  settings: FrontendSettings;
-  fallback?: { from: string; reason: string };
-}
-
+type Adapter = FrontendAdapter<FrontendSettings>;
 type Registered = Record<string, unknown>;
 
-// Installed adapters: the display operations each supports and the connection settings it
-// accepts. Adapter IDs are fixed; config cannot name programs.
-const adapters = new Map<string, { operations: string[]; settings: string[] }>([
-  ["cli", { operations: ["board", "snapshot", "context"], settings: [] }],
-  ["tern", { operations: ["board", "snapshot", "dashboard", "focus", "native-chat"], settings: ["socket", "config_dir"] }],
-]);
-const installed = () => [...adapters.keys()].join(" or ");
-const validId = (id: string | undefined): boolean => /^[a-z][a-z0-9-]{0,31}$/.test(id ?? "");
+export interface FrontendSelection {
+  id: string;
+  adapter: Adapter;
+  context: HostContext<FrontendSettings>;
+  fallback?: { from: string; reason: string };
+  probe?: Extract<Probe, { available: true }>;
+}
+
+const validId = (id: string): boolean => /^[a-z][a-z0-9-]{0,31}$/.test(id);
 const configFile = (root: string): string => join(root, "config.json");
 const entryObject = (value: unknown): value is FrontendConfigEntry => !!value && typeof value === "object" && !Array.isArray(value);
+const configAt = (root: string) => readJson<RootConfig>(configFile(root), {});
 
 function registered(config: RootConfig): Registered {
   const frontends: Registered = Object.create(null);
@@ -78,75 +60,45 @@ function registered(config: RootConfig): Registered {
   return frontends;
 }
 
-// Why one entry is unusable, or undefined. Only that frontend is affected.
-function invalid(id: string, entry: unknown): string | undefined {
-  if (!validId(id)) return "invalid frontend ID";
-  if (!entryObject(entry)) return "configuration must be an object";
-  const adapter = adapters.get(entry.adapter as string);
-  if (!adapter) return `adapter ${entry.adapter} is not installed; use ${installed()}`;
-  if (entry.enabled !== undefined && typeof entry.enabled !== "boolean") return "enabled must be true or false";
-  for (const [key, value] of Object.entries(entry)) {
-    if (key === "adapter" || key === "enabled") continue;
-    if (!adapter.settings.includes(key)) return `setting ${key} is not supported by the ${entry.adapter} adapter`;
-    if (typeof value !== "string" || !isAbsolute(value) || /[\x00-\x1f\x7f]/.test(value)) return `${key} must be an absolute path`;
-  }
+function decode<S>(id: string, entry: FrontendConfigEntry, descriptor: FrontendDescriptor<S>): FrontendEntry<S> {
+  const { adapter, enabled = true, ...settings } = entry;
+  if (!validId(id)) throw new Error("invalid frontend ID");
+  if (typeof enabled !== "boolean") throw new Error("enabled must be true or false");
+  return { id, adapter: descriptor.id, enabled, settings: descriptor.settings(settings) };
 }
 
-// New roots prefer the CLI; roots with legacy Tern-era projects keep Tern as the preference.
-export function defaultFrontend(root: string, config: RootConfig = readJson<RootConfig>(configFile(root), {})): string {
+// New roots prefer the CLI. Roots with legacy Tern-era projects keep Tern as the preference.
+export function defaultFrontend(root: string, config: RootConfig = configAt(root)): string {
   if (config.defaults?.frontend) return config.defaults.frontend;
   const legacy = listSlugs(root).some((slug) => readJson<ProjectState>(join(root, slug, ".state", "project.json"), {}).backend === "tern");
   return legacy ? "tern" : "cli";
 }
 
-function entries(root: string, config: RootConfig): FrontendEntry[] {
-  return Object.entries(registered(config)).map(([id, entry]) => {
-    const problem = invalid(id, entry);
-    const { adapter, enabled = true, ...settings } = entryObject(entry) ? entry : {} as FrontendConfigEntry;
-    // A valid entry has a known adapter ID and only absolute-path string settings.
-    return { id, adapter: adapter as string, enabled: enabled !== false, settings: problem ? {} : settings as FrontendSettings, problem };
-  });
-}
-
-// `probes` maps an adapter ID to a function returning why it is unavailable, if it is.
-export function list(root: string, probes: FrontendProbes = {}): FrontendListing[] {
-  const config = readJson<RootConfig>(configFile(root), {});
+function candidates(root: string, config: RootConfig, adapter: string): [string, FrontendConfigEntry][] {
+  const choices = Object.entries(registered(config)).filter((item): item is [string, FrontendConfigEntry] =>
+    entryObject(item[1]) && item[1].adapter === adapter).sort(([first], [second]) => first.localeCompare(second));
+  if (choices.length < 2) return choices;
   const preferred = defaultFrontend(root, config);
-  return entries(root, config).map(({ id, adapter, enabled, settings, problem }) => {
-    let reason = problem ?? (enabled ? undefined : `frontend ${id} is disabled`);
-    if (!reason && Object.hasOwn(probes, adapter)) reason = probes[adapter]!(settings);
-    return {
-      id, adapter, enabled, default: id === preferred, available: !reason, settings,
-      operations: problem ? [] : adapters.get(adapter)!.operations, ...(reason && { reason }),
-    };
-  });
+  const index = choices.findIndex(([id]) => id === preferred);
+  if (index > 0) choices.unshift(...choices.splice(index, 1));
+  return choices;
 }
 
-// The enabled, valid frontend that uses this adapter: the default one if it qualifies,
-// otherwise the first by ID. Board, dashboard and doctor all observe through this entry.
-export function active(root: string, adapter: string): FrontendEntry | undefined {
-  const config = readJson<RootConfig>(configFile(root), {});
-  const usable = entries(root, config).filter((entry) => entry.adapter === adapter && entry.enabled && !entry.problem)
-    .sort((first, second) => first.id.localeCompare(second.id));
-  if (usable.length < 2) return usable[0];
-  const preferred = defaultFrontend(root, config);
-  return usable.find(({ id }) => id === preferred) ?? usable[0];
-}
-
-// New attachments go through this check; disabling a frontend leaves started work running.
-export function requireActive(root: string, adapter: string): FrontendEntry {
-  const found = active(root, adapter);
-  if (found) return found;
-  const candidate = entries(root, readJson<RootConfig>(configFile(root), {})).find((entry) => entry.adapter === adapter);
-  if (candidate?.problem) throw new Error(`frontend ${candidate.id}: ${candidate.problem}`);
-  if (candidate) throw new Error(`frontend ${candidate.id} is disabled; run tp frontend enable ${candidate.id}`);
-  throw new Error(`no ${adapter} frontend is registered; run tp frontend add ${adapter} --adapter ${adapter}`);
+// An enabled, valid frontend using this descriptor. The legacy executor and migration use
+// this offline lookup without importing the composition entry point.
+export function active<S>(root: string, descriptor: FrontendDescriptor<S>, config = configAt(root)): FrontendEntry<S> | undefined {
+  for (const [id, raw] of candidates(root, config, descriptor.id)) {
+    try {
+      const entry = decode(id, raw, descriptor);
+      if (entry.enabled) return entry;
+    } catch { /* An invalid entry only affects that ID. */ }
+  }
 }
 
 function update<T>(root: string, change: (frontends: Registered, config: RootConfig) => { entry: T; changed: boolean }): T {
   mkdirSync(root, { recursive: true });
   return withLifecycleLock({ root }, () => {
-    const config = readJson<RootConfig>(configFile(root), {});
+    const config = configAt(root);
     const frontends = registered(config);
     const result = change(frontends, config);
     if (result.changed) writeJson(configFile(root), { ...config, frontends }, true);
@@ -154,51 +106,157 @@ function update<T>(root: string, change: (frontends: Registered, config: RootCon
   });
 }
 
-// Retrying the same ID and adapter is a no-op; a different adapter needs an explicit update.
-export function register(root: string, id: string, adapter: string, { replace = false }: { replace?: boolean } = {}): FrontendConfigEntry {
-  if (!validId(id)) throw new Error("frontend ID must be lowercase letters, digits and hyphens");
-  if (!adapters.has(adapter)) throw new Error(`adapter ${adapter} is not installed; use ${installed()}`);
-  return update(root, (frontends, config) => {
-    const current = frontends[id] as FrontendConfigEntry | undefined;
-    if (current?.adapter === adapter) return { entry: current, changed: !(entryObject(config.frontends) && Object.hasOwn(config.frontends, id)) };
-    if (current && !replace) throw new Error(`frontend ${id} is registered with adapter ${current.adapter}; use --update to change it`);
-    frontends[id] = { adapter, enabled: current?.enabled ?? true };
-    return { entry: frontends[id] as FrontendConfigEntry, changed: true };
-  });
-}
-
 export function setEnabled(root: string, id: string, enabled: boolean): FrontendConfigEntry {
   return update(root, (frontends) => {
-    if (!validId(id) || !entryObject(frontends[id])) throw new Error(`frontend ${id} is not registered`);
-    frontends[id] = { ...frontends[id] as FrontendConfigEntry, enabled };
-    return { entry: frontends[id] as FrontendConfigEntry, changed: true };
+    const current = frontends[id];
+    if (!validId(id) || !entryObject(current)) throw new Error(`frontend ${id} is not registered`);
+    const entry = { ...current, enabled };
+    frontends[id] = entry;
+    return { entry, changed: true };
   });
 }
 
-// Display operations belong to frontends: one the selected frontend lacks is refused with what it offers.
-export function requireOperation({ id, adapter }: { id: string; adapter: string }, operation: string): void {
-  const { operations } = adapters.get(adapter)!;
-  if (!operations.includes(operation)) throw new Error(`frontend ${id} does not support ${operation}; it supports ${operations.join(", ")}`);
+export function requireOperation(frontend: FrontendSelection, operation: Operation): void {
+  const operations = frontend.probe?.operations ?? frontend.adapter.operations;
+  if (!operations.includes(operation)) throw new Error(`frontend ${frontend.id} does not support ${operation}; it supports ${operations.join(", ")}`);
 }
 
-// The frontend for opening or dispatching. An explicit ID must be usable now, so an unusable
-// one fails before anything is launched. Otherwise the root's preference is used; when it is
-// unusable and `fallback` allows, an available CLI frontend is chosen and the reason reported.
-export function select(root: string, requested: string | undefined, probes: FrontendProbes = {}, { fallback = true }: { fallback?: boolean } = {}): FrontendSelection {
-  const config = readJson<RootConfig>(configFile(root), {});
-  const all = entries(root, config);
-  const preferred = requested ?? defaultFrontend(root, config);
-  const why = (entry: FrontendEntry | undefined): string | undefined => {
-    if (!entry) return `frontend ${preferred} is not registered`;
-    if (entry.problem) return entry.problem;
-    if (!entry.enabled) return `frontend ${entry.id} is disabled`;
-    if (Object.hasOwn(probes, entry.adapter)) return probes[entry.adapter]!(entry.settings);
+interface SelectOptions {
+  project?: string;
+  fallback?: boolean;
+  defaultAdapter?: string;
+  operation?: Operation;
+}
+
+const operationMethods: Partial<Record<Operation, keyof Adapter>> = {
+  "attach-view": "attachView", "list-views": "listViews", focus: "focusView", "close-view": "closeView",
+  "install-plugin": "installPlugin", "native-chat": "nativeChat",
+};
+
+export function createRegistry(adapters: readonly Adapter[]) {
+  const installed = new Map<string, Adapter>();
+  for (const adapter of adapters) {
+    if (installed.has(adapter.id)) throw new Error(`duplicate frontend adapter ${adapter.id}`);
+    for (const operation of adapter.operations) {
+      const method = operationMethods[operation];
+      if (method && !adapter[method]) throw new Error(`adapter ${adapter.id} declares ${operation} without ${method}`);
+    }
+    installed.set(adapter.id, adapter);
+  }
+  const lookup = (id: unknown): Adapter => {
+    const adapter = typeof id === "string" && installed.get(id);
+    if (!adapter) throw new Error(`adapter ${typeof id === "string" ? id : "(missing or invalid)"} is not installed; use ${[...installed.keys()].join(" or ")}`);
+    return adapter;
   };
-  const wanted = all.find(({ id }) => id === preferred);
-  const reason = why(wanted);
-  if (!reason) return { id: wanted!.id, adapter: wanted!.adapter, settings: wanted!.settings };
-  if (requested !== undefined || !fallback) throw new Error(`frontend ${preferred} is unavailable: ${reason}`);
-  const cli = all.find((entry) => entry.adapter === "cli" && entry.id !== preferred && !why(entry));
-  if (!cli) throw new Error(`no frontend is available: ${reason}`);
-  return { id: cli.id, adapter: cli.adapter, settings: cli.settings, fallback: { from: preferred, reason } };
+  const bind = (root: string, project: string | undefined, entry: FrontendEntry<FrontendSettings>, adapter: Adapter): FrontendSelection => ({
+    id: entry.id, adapter, context: { root, project, frontendId: entry.id, settings: entry.settings },
+  });
+  const configured = (root: string, id: string, raw: unknown, project: string | undefined, allowDisabled = false): FrontendSelection => {
+    if (raw === undefined) throw new Error(`frontend ${id} is not registered`);
+    if (!entryObject(raw)) throw new Error("configuration must be an object");
+    const adapter = lookup(raw.adapter);
+    const entry = decode(id, raw, adapter);
+    if (!entry.enabled && !allowDisabled) throw new Error(`frontend ${id} is disabled`);
+    return bind(root, project, entry, adapter);
+  };
+  const preferredFor = (root: string, config: RootConfig, adapterId: string, project?: string): FrontendSelection => {
+    const adapter = lookup(adapterId);
+    const found = active(root, adapter, config);
+    if (found) return bind(root, project, found, adapter);
+    const candidate = candidates(root, config, adapterId)[0];
+    if (!candidate) throw new Error(`no ${adapterId} frontend is registered; run tp frontend add ${adapterId} --adapter ${adapterId}`);
+    const [id, raw] = candidate;
+    try { decode(id, raw, adapter); }
+    catch (error) { throw new Error(`frontend ${id}: ${(error as Error).message}`); }
+    throw new Error(`frontend ${id} is disabled; run tp frontend enable ${id}`);
+  };
+  const probe = (frontend: FrontendSelection): Probe => {
+    const status = frontend.adapter.probe(frontend.context);
+    if (!status.available) return status;
+    return { ...status, operations: status.operations.filter((operation) => frontend.adapter.operations.includes(operation)) };
+  };
+  const usable = (frontend: FrontendSelection): FrontendSelection => {
+    const status = probe(frontend);
+    if (!status.available) throw new Error(status.reason);
+    return { ...frontend, probe: status };
+  };
+
+  return {
+    active(root: string, adapterId: string, project?: string): FrontendSelection | undefined {
+      const adapter = lookup(adapterId);
+      const entry = active(root, adapter);
+      if (entry) return bind(root, project, entry, adapter);
+    },
+    requireActive(root: string, adapterId: string, project?: string): FrontendSelection {
+      return preferredFor(root, configAt(root), adapterId, project);
+    },
+    configured(root: string, id: string, project?: string, { allowDisabled = false } = {}): FrontendSelection {
+      return configured(root, id, registered(configAt(root))[id], project, allowDisabled);
+    },
+    list(root: string, project?: string): FrontendListing[] {
+      const config = configAt(root);
+      const preferred = defaultFrontend(root, config);
+      return Object.entries(registered(config)).map(([id, raw]) => {
+        const adapter = entryObject(raw) && typeof raw.adapter === "string" ? raw.adapter : "";
+        const base = { id, adapter, enabled: !entryObject(raw) || raw.enabled !== false, default: id === preferred };
+        try {
+          const frontend = configured(root, id, raw, project, true);
+          const status = base.enabled ? probe(frontend) : { available: false as const, reason: `frontend ${id} is disabled` };
+          return { ...base, ...(!status.available && { reason: status.reason }), available: status.available, settings: frontend.context.settings,
+            operations: status.available ? status.operations : frontend.adapter.operations };
+        } catch (error) {
+          return { ...base, available: false, settings: {}, operations: [], reason: (error as Error).message };
+        }
+      });
+    },
+    // An explicit ID must be usable before dispatch. Only a preference can fall back to CLI.
+    select(root: string, requested: string | undefined, { project, fallback = true, defaultAdapter, operation }: SelectOptions = {}): FrontendSelection {
+      const config = configAt(root);
+      const all = registered(config);
+      const active = requested === undefined && defaultAdapter ? preferredFor(root, config, defaultAdapter, project) : undefined;
+      const preferred = requested ?? active?.id ?? defaultFrontend(root, config);
+      let selected: FrontendSelection;
+      try { selected = usable(active ?? configured(root, preferred, all[preferred], project)); }
+      catch (error) {
+        const reason = (error as Error).message;
+        if (requested !== undefined || !fallback || defaultAdapter) {
+          throw new Error(`frontend ${preferred} is unavailable: ${reason}`);
+        }
+        for (const [id, raw] of Object.entries(all)) {
+          if (id === preferred || !entryObject(raw) || raw.adapter !== "cli") continue;
+          try {
+            const cli = usable(configured(root, id, raw, project));
+            if (operation) requireOperation(cli, operation);
+            return { ...cli, fallback: { from: preferred, reason } };
+          } catch { /* Try the next configured CLI. */ }
+        }
+        throw new Error(`no frontend is available: ${reason}`);
+      }
+      if (operation) requireOperation(selected, operation);
+      return selected;
+    },
+    register(root: string, id: string, adapterId: string, { replace = false, settings }: { replace?: boolean; settings?: unknown } = {}): FrontendConfigEntry {
+      if (!validId(id)) throw new Error("frontend ID must be lowercase letters, digits and hyphens");
+      const adapter = lookup(adapterId);
+      if (settings !== undefined && (!entryObject(settings) || Object.hasOwn(settings, "adapter") || Object.hasOwn(settings, "enabled"))) {
+        throw new Error("frontend settings must be an object without adapter or enabled");
+      }
+      return update(root, (frontends, config) => {
+        const raw = frontends[id];
+        const current = entryObject(raw) ? raw : undefined;
+        const sameAdapter = current?.adapter === adapterId;
+        if (sameAdapter && settings === undefined) {
+          decode(id, current, adapter);
+          return { entry: current, changed: !(entryObject(config.frontends) && Object.hasOwn(config.frontends, id)) };
+        }
+        const validated = adapter.settings(settings ?? {});
+        const entry = { ...validated, adapter: adapterId, enabled: current?.enabled !== false };
+        if (current && !replace && !isDeepStrictEqual({ enabled: true, ...current }, entry)) {
+          throw new Error(`frontend ${id} is registered with adapter ${current.adapter}; use --update to change it`);
+        }
+        frontends[id] = entry;
+        return { entry, changed: !isDeepStrictEqual(current, entry) };
+      });
+    },
+  };
 }

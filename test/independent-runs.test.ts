@@ -19,12 +19,12 @@ test("CLI opens a coordinator and dispatches a worker without Tern; a new CLI fi
   assert.equal(frontends.find(({ id }) => id === "tern")!.available, false);
   assert.equal(frontends.find(({ id }) => id === "cli")!.default, true);
 
-  // An explicitly requested, unavailable Tern fails before any launch exists.
-  const refused = fail(["open", "alpha", "--frontend", "tern", "--no-ticker"]);
-  assert.match(refused.stderr, /frontend tern is unavailable: Tern executable not found/);
+  // An unavailable or unregistered frontend fails before any launch exists.
+  for (const [frontend, reason] of [["missing", /not registered/], ["tern", /Tern executable not found/]] as const) {
+    assert.match(fail(["open", "alpha", "--frontend", frontend, "--no-ticker"]).stderr, reason);
+    assert.match(fail(startArgs("alpha", source, "tern-only").concat("--frontend", frontend), { input: "Task." }).stderr, reason);
+  }
   assert.equal(existsSync(join(root, "alpha", ".state", "coordinator.json")), false);
-  assert.deepEqual(runDirs("alpha"), []);
-  assert.match(fail(startArgs("alpha", source, "tern-only").concat("--frontend", "tern"), { input: "Task." }).stderr, /frontend tern is unavailable/);
   assert.deepEqual(runDirs("alpha"), []);
 
   const opened = json(["open", "alpha", "--frontend", "cli", "--no-ticker"]);

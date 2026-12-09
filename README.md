@@ -211,9 +211,11 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 独立执行进程的状态只看 `.state/runs/`，不需要 Tern：没有视图记录时，派工、投递、ticker、看板都不询问 Tern；留有视图记录（`.state/views/tern/…/view.json`，例如交接前附着过或 Tern 已关）时，ticker、派工与投递仍不询问 Tern（ticker 为 0 次）；Tern 前端启用时，要显示视图位置的 `tp board`、`tp thread show|list` 和 `tp thread attach --frontend cli` 各询问一次（Tern 离线只影响显示的 block，不影响状态），`tp thread resolve` 会检查并关闭既有视图。显式 `--frontend tern` 的 `open`、`thread start|attach|restart|focus` 才会开窗格或聚焦。
 
-登记了多个 Tern 前端时，`--frontend ID`（`open`、`thread start|attach|restart|focus`）决定探测、开窗格、查找和聚焦用哪个 Tern：项目自己的 `.state/tern.json` 端点优先，否则用所选前端登记的 `socket`/`config_dir`。每个端点的视图分别记在 `.state/views/tern/<launchId>/<端点>/`，可随时重建；`tp board` 和 `tp thread show` 显示首选 Tern 前端的视图，`tp thread resolve` 关闭各端点的视图。
+用 `tp frontend add NAME --adapter tern --settings '{"socket":"/absolute/path/daemon.sock","config_dir":"/absolute/path/config"}'` 登记 Tern 前端。每个连接字段依次取项目的 `.state/tern.json`、旧 `project.json`、所选前端设置和 Tern 默认值。不同 daemon 各有一条 `.state/views/tern/<launchId>/<endpointKey>/view.json`，指向同一 daemon 的别名共用一个视图。`tp board` 和 `tp thread show` 显示首选 Tern 前端的视图。
 
-焦点、标签页和画中画只属于 Tern 前端：`tp thread focus <slug> <id> [--frontend ID]` 聚焦该启动的 Tern 视图，CLI 前端明确报错并列出它支持的操作。显式结案或暂挂线程时，TP 关闭它的视图及该标签页内的分屏和画中画；Tern 未运行时跳过。Ticker 自动结案时结束执行、归档并检查工作树能否回收，之后仍可用 `tp thread resolve` 清理留在前端的视图。`tp dashboard install` 安装到所登记 Tern 前端（或该项目 `.state/tern.json`）指定的 `TERN_CONFIG_DIR` 和 socket。
+用 `tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]` 查看当前启动的登记视图，宿主离线时也能读取绑定。`tp view close <slug> <id|coordinator> [--frontend ID]` 关闭指定启动的视图及其分屏和画中画，执行进程继续运行。省略 `--frontend` 时，关闭该启动在各登记端点的视图。
+
+`tp thread focus <slug> <id> [--frontend ID]` 聚焦该启动的 Tern 视图，CLI 前端明确报错并列出它支持的操作。显式结案或暂挂线程时，TP 关闭它的视图及该标签页内的分屏和画中画。Tern 未运行时跳过。Ticker 自动结案时结束执行、归档并检查工作树能否回收，之后仍可用 `tp thread resolve` 清理留在前端的视图。用 `tp dashboard install [<slug>] [--frontend ID]` 将看板安装到指定的前端，省略参数时沿用启用的首选 Tern 前端。
 
 ### 无 Tern 时用 CLI 派工
 

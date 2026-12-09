@@ -1,3 +1,8 @@
+export type Operation =
+  | "board" | "snapshot" | "context" | "dashboard"
+  | "attach-view" | "list-views" | "focus" | "close-view"
+  | "install-plugin" | "native-chat" | "terminal-view";
+
 export type Owner = { kind: "coordinator" } | { kind: "thread"; id: string };
 
 export type LaunchTarget = Readonly<{
@@ -5,6 +10,15 @@ export type LaunchTarget = Readonly<{
   project: string;
   owner: Owner;
   launchId: string;
+}>;
+
+export type FrontendSettings = Readonly<Record<string, unknown>>;
+
+export type HostContext<S> = Readonly<{
+  root: string;
+  project?: string;
+  frontendId: string;
+  settings: S;
 }>;
 
 // Identity and locator in one frontend endpoint's namespace.
@@ -20,4 +34,55 @@ export type ViewRef = Readonly<{
 export interface ViewObservation {
   readonly views: readonly ViewRef[];
   readonly error?: string;
+}
+
+export type Probe =
+  | { available: true; endpointKey: string; operations: readonly Operation[] }
+  | { available: false; reason: string };
+
+export interface FrontendDescriptor<S> {
+  readonly id: string;
+  readonly operations: readonly Operation[];
+  // Validate only this adapter's supported fields before they reach a host or its commands.
+  settings(raw: FrontendSettings): S;
+}
+
+export interface ViewQuery {
+  // Read durable bindings, including ones whose host is currently offline.
+  recorded?: boolean;
+}
+
+export interface AttachedView {
+  view: ViewRef;
+  reused: boolean;
+  // Fields from an adapter's existing attach receipt used by older CLI consumers.
+  receipt?: Readonly<Record<string, unknown>>;
+}
+
+export interface CloseViewOptions {
+  withAttachments: boolean;
+  // A lifecycle command may leave an offline binding for a subsequent cleanup attempt.
+  skipOffline?: boolean;
+}
+
+export interface PluginInstallation {
+  message: string;
+}
+
+export interface NativeChatBridge {
+  argv: readonly [program: string, ...args: string[]];
+}
+
+export interface FrontendAdapter<S> extends FrontendDescriptor<S> {
+  probe(ctx: HostContext<S>): Probe;
+  // A context selects a configured endpoint. Without it, query all recorded endpoints.
+  listViews?(ctx: HostContext<S> | undefined, targets: readonly LaunchTarget[], query?: ViewQuery): ViewObservation;
+  attachView?(ctx: HostContext<S>, target: LaunchTarget): AttachedView;
+  focusView?(ctx: HostContext<S>, target: LaunchTarget): ViewRef;
+  closeView?(view: ViewRef, options: CloseViewOptions): void;
+  installPlugin?(ctx: HostContext<S>): PluginInstallation;
+  diagnose?(ctx: HostContext<S>): readonly string[];
+  nativeChat?: {
+    bridge(ctx: HostContext<S>, target: LaunchTarget): NativeChatBridge;
+  };
 }

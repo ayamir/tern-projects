@@ -2,6 +2,7 @@
 import { join } from "node:path";
 import * as frontends from "../frontends.ts";
 import { closeAttachments, closeBlock, command, inspect, matching, tabFor } from "../frontends/tern-host.ts";
+import { ternDescriptor } from "../frontends/tern-settings.ts";
 import { cancelTurn } from "../interactions.ts";
 import { released } from "../lifecycle-lock.ts";
 import { readJson } from "../lib.ts";
@@ -41,7 +42,7 @@ function observer(project: Project): LegacyObserver {
   let view: TernView | undefined, probe: LegacyProbe | undefined;
   const inventory = () => {
     if (!probe) {
-      const attempted = Boolean(frontends.active(project.root, "tern"));
+      const attempted = Boolean(frontends.active(project.root, ternDescriptor));
       probe = { attempted, recovered: "Tern daemon responds again" };
       if (!attempted) probe.error = "no Tern frontend is enabled";
       else try { view = inspect(project); } catch (error) { probe.error = (error as Error).message; }
