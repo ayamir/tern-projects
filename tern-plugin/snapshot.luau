@@ -1,13 +1,13 @@
 local snapshot = {
 	poll_ms = 30000,
 	follow_ms = 500,
+	idle_follow_ms = 2000,
 	window_sync_ms = 1000,
 	active_project_key = "active_project",
-	active_project_root_key = "active_project_root",
-	active_project_seq_key = "active_project_seq",
 	board_window_prefix = "board_window:",
 	quick_board_panes_key = "quick_board_panes",
-	quick_board_target_key = "quick_board_target",
+	quick_board_targets_key = "quick_board_targets",
+	active_open_token = "@active",
 }
 local config_path = tern.plugin.data .. "/tp.json"
 local i18n = tern.i18n
@@ -27,8 +27,16 @@ function snapshot.normalize_dir(path)
 	end
 end
 
-function snapshot.kv_get(key)
+function snapshot.kv_get_status(key)
 	local ok, value = pcall(tern.kv.get, key)
+	if ok then
+		return true, value
+	end
+	return false, nil
+end
+
+function snapshot.kv_get(key)
+	local ok, value = snapshot.kv_get_status(key)
 	if ok then
 		return value
 	end
@@ -76,22 +84,58 @@ function snapshot.session_project(config, session_name)
 	return nil, nil, true
 end
 
-function snapshot.active_project(config)
-	local slug = snapshot.kv_get(snapshot.active_project_key)
-	if type(slug) ~= "string" then
+function snapshot.board_window_key(config, slug)
+	local root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	if root and snapshot.project_dir(config, slug) then
+		return snapshot.board_window_prefix .. tern.sha256(root):sub(1, 12) .. ":" .. slug
+	end
+end
+
+function snapshot.get_board_window(config, slug)
+	local key = snapshot.board_window_key(config, slug)
+	if not key then
 		return nil
 	end
+	local value = snapshot.kv_get(key)
+	if type(value) == "string" then
+		return value
+	end
+end
+
+function snapshot.set_board_window(config, slug, win_key)
+	local key = snapshot.board_window_key(config, slug)
+	if not key or type(win_key) ~= "string" then
+		return false
+	end
+	local ok, current = snapshot.kv_get_status(key)
+	if ok and current == win_key then
+		return true
+	end
+	return snapshot.kv_set(key, win_key)
+end
+
+function snapshot.active_project_from_record(config, record)
 	local expected_root = type(config) == "table" and snapshot.normalize_dir(config.root)
-	local saved_root = snapshot.normalize_dir(snapshot.kv_get(snapshot.active_project_root_key))
-	if saved_root and expected_root and saved_root ~= expected_root then
+	if not expected_root or type(record) ~= "table" then
 		return nil
 	end
-	local cwd = snapshot.project_dir(config, slug)
+	local saved_root = snapshot.normalize_dir(record.root)
+	if not saved_root or saved_root ~= expected_root then
+		return nil
+	end
+	if type(record.slug) ~= "string" or type(record.publish_id) ~= "string" or record.publish_id == "" then
+		return nil
+	end
+	local cwd = snapshot.project_dir(config, record.slug)
 	if not cwd then
 		return nil
 	end
-	local seq = snapshot.kv_get(snapshot.active_project_seq_key)
-	return slug, cwd, type(seq) == "number" and seq or 0
+	return record.slug, cwd, record.publish_id
+end
+
+function snapshot.active_project(config)
+	local record = snapshot.kv_get(snapshot.active_project_key)
+	return snapshot.active_project_from_record(config, record)
 end
 
 local days_before_month = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 }

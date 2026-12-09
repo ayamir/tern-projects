@@ -60,29 +60,43 @@ end
 
 local function parse_args(args)
 	local follow = false
-	local followed_seq = nil
+	local publish_id = nil
 	if type(args) == "table" then
 		local index = 1
 		while index <= #args do
 			local arg = args[index]
 			if arg == "--follow" then
 				follow = true
-			elseif arg == "--seq" then
-				local parsed = tonumber(args[index + 1])
-				if parsed then
-					followed_seq = parsed
+			elseif arg == "--publish-id" then
+				local value = args[index + 1]
+				if type(value) == "string" then
+					publish_id = value
 				end
 				index += 1
 			end
 			index += 1
 		end
 	end
-	return follow, followed_seq
+	return follow, publish_id
 end
 
 local function is_quick_board_pane(pane)
 	local panes = snapshot.kv_get(snapshot.quick_board_panes_key)
 	return type(panes) == "table" and panes[tostring(pane)] == true
+end
+
+local function is_following(state)
+	return state.explicit_follow == true or is_quick_board_pane(state.cx.pane)
+end
+
+local function read_pane_target(pane)
+	local targets = snapshot.kv_get(snapshot.quick_board_targets_key)
+	if type(targets) == "table" then
+		local entry = targets[tostring(pane)]
+		if type(entry) == "table" then
+			return entry
+		end
+	end
 end
 
 local refresh
@@ -91,8 +105,10 @@ local sync_follow
 local function switch_project(state, slug, cwd, opts)
 	opts = opts or {}
 	local changed = state.cwd ~= cwd or state.slug ~= slug
-	if opts.followed_seq ~= nil then
-		state.followed_seq = opts.followed_seq
+	if opts.clear_followed_publish_id then
+		state.followed_publish_id = nil
+	elseif opts.followed_publish_id ~= nil then
+		state.followed_publish_id = opts.followed_publish_id
 	end
 	if opts.target_seq ~= nil then
 		state.target_seq = opts.target_seq
@@ -127,67 +143,105 @@ local function switch_project(state, slug, cwd, opts)
 end
 
 sync_follow = function(state, do_refresh)
+	if not is_following(state) then
+		return false
+	end
+
+	local target = read_pane_target(state.cx.pane)
+	local has_new_target = type(target) == "table"
+		and type(target.seq) == "number"
+		and target.seq ~= state.target_seq
+	local active_record = snapshot.kv_get(snapshot.active_project_key)
+	local has_new_active = type(active_record) == "table"
+		and type(active_record.publish_id) == "string"
+		and active_record.publish_id ~= ""
+		and active_record.publish_id ~= state.followed_publish_id
+
+	if not has_new_target and not has_new_active then
+		return false
+	end
+
 	local config = read_config_quiet()
 	if not config then
 		return false
 	end
-	if not state.follow and is_quick_board_pane(state.cx.pane) then
-		state.follow = true
-		state.cx:save()
-	end
-	if not state.follow then
-		return false
+
+	local expected_root = snapshot.normalize_dir(config.root)
+	if has_new_target then
+		local target_root = snapshot.normalize_dir(target.root)
+		local valid_root = expected_root ~= nil and target_root == expected_root
+		if valid_root then
+			if target.explicit == true then
+				local target_cwd = snapshot.project_dir(config, target.slug)
+				if target_cwd then
+					local lock_pub = type(target.follow_publish_id) == "string" and target.follow_publish_id or ""
+					local active_slug, active_cwd, active_pub = snapshot.active_project_from_record(config, active_record)
+					if active_slug and active_cwd and active_pub and active_pub ~= lock_pub then
+						return switch_project(state, active_slug, active_cwd, {
+							followed_publish_id = active_pub,
+							target_seq = target.seq,
+							refresh = do_refresh,
+							save = true,
+						})
+					end
+					return switch_project(state, target.slug, target_cwd, {
+						followed_publish_id = lock_pub,
+						target_seq = target.seq,
+						refresh = do_refresh,
+						save = true,
+					})
+				end
+			else
+				state.target_seq = target.seq
+				state.followed_publish_id = nil
+				local active_slug, active_cwd, active_pub = snapshot.active_project_from_record(config, active_record)
+				if active_slug and active_cwd and active_pub then
+					return switch_project(state, active_slug, active_cwd, {
+						followed_publish_id = active_pub,
+						target_seq = target.seq,
+						refresh = do_refresh,
+						save = true,
+					})
+				end
+				local target_cwd = snapshot.project_dir(config, target.slug)
+				if target_cwd then
+					return switch_project(state, target.slug, target_cwd, {
+						clear_followed_publish_id = true,
+						target_seq = target.seq,
+						refresh = do_refresh,
+						save = true,
+					})
+				end
+				state.cx:save()
+			end
+		end
 	end
 
-	local pane_key = tostring(state.cx.pane)
-	local target = snapshot.kv_get(snapshot.quick_board_target_key)
-	if type(target) == "table"
-		and tostring(target.pane) == pane_key
-		and type(target.seq) == "number"
-		and target.seq ~= state.target_seq
-	then
-		local expected_root = snapshot.normalize_dir(config.root)
-		local target_root = snapshot.normalize_dir(target.root)
-		local target_cwd = (not target_root or not expected_root or target_root == expected_root)
-			and snapshot.project_dir(config, target.slug)
-		if target_cwd then
-			local follow_seq = type(target.follow_seq) == "number" and target.follow_seq or state.followed_seq
-			return switch_project(state, target.slug, target_cwd, {
-				followed_seq = follow_seq,
-				target_seq = target.seq,
+	local active_slug, active_cwd, active_pub = snapshot.active_project_from_record(config, active_record)
+	if active_slug and active_cwd and active_pub and active_pub ~= state.followed_publish_id then
+		if active_cwd ~= state.cwd or active_slug ~= state.slug then
+			return switch_project(state, active_slug, active_cwd, {
+				followed_publish_id = active_pub,
 				refresh = do_refresh,
 				save = true,
 			})
 		end
-	end
-
-	local active_slug, active_cwd, active_seq = snapshot.active_project(config)
-	if active_slug and active_cwd then
-		if state.followed_seq == nil or active_seq ~= state.followed_seq then
-			if active_cwd ~= state.cwd or active_slug ~= state.slug then
-				return switch_project(state, active_slug, active_cwd, {
-					followed_seq = active_seq,
-					refresh = do_refresh,
-					save = true,
-				})
-			elseif state.followed_seq ~= active_seq then
-				state.followed_seq = active_seq
-				state.cx:save()
-			end
-		end
+		state.followed_publish_id = active_pub
+		state.cx:save()
 	end
 	return false
 end
 
 local function schedule_follow(state)
 	cancel_timer(state, "follow_timer")
-	state.follow_timer = tern.timer(snapshot.follow_ms, function()
+	local delay = is_following(state) and snapshot.follow_ms or snapshot.idle_follow_ms
+	state.follow_timer = tern.timer(delay, function()
 		state.follow_timer = nil
 		if not live(state) then
 			return
 		end
 		sync_follow(state, true)
-		if live(state) then
+		if board_runs[state.cx.pane] == state then
 			schedule_follow(state)
 		end
 	end)
@@ -404,8 +458,8 @@ tern.block.define("board", {
 		local page = saved and table.find(pages, saved.page) and saved.page
 			or (saved and saved.activity == true and "activity" or "overview")
 		local config = read_config_quiet()
-		local args_follow, args_seq = parse_args(args)
-		local follow = args_follow or (saved and saved.follow == true) or is_quick_board_pane(cx.pane)
+		local args_follow, args_publish_id = parse_args(args)
+		local explicit_follow = args_follow or (saved and saved.explicit_follow == true) or false
 		local cwd = cx.cwd
 		if saved and type(saved.cwd) == "string" and saved.cwd ~= "" then
 			if not config or snapshot.project_slug(config, saved.cwd) then
@@ -415,17 +469,16 @@ tern.block.define("board", {
 		local slug = (config and snapshot.project_slug(config, cwd))
 			or (saved and type(saved.slug) == "string" and saved.slug)
 			or nil
-		local followed_seq = args_seq
-		if followed_seq == nil and saved and type(saved.followed_seq) == "number" then
-			followed_seq = saved.followed_seq
+		local followed_publish_id
+		if saved and saved.initialized == true then
+			followed_publish_id = type(saved.followed_publish_id) == "string" and saved.followed_publish_id or nil
+		else
+			followed_publish_id = args_publish_id
 		end
 		local target_seq = saved and type(saved.target_seq) == "number" and saved.target_seq or nil
 		if not saved then
-			local existing_target = snapshot.kv_get(snapshot.quick_board_target_key)
-			if type(existing_target) == "table"
-				and tostring(existing_target.pane) == tostring(cx.pane)
-				and type(existing_target.seq) == "number"
-			then
+			local existing_target = read_pane_target(cx.pane)
+			if existing_target and type(existing_target.seq) == "number" then
 				target_seq = existing_target.seq
 			end
 		end
@@ -433,8 +486,8 @@ tern.block.define("board", {
 			cx = cx,
 			cwd = cwd,
 			slug = slug,
-			follow = follow,
-			followed_seq = followed_seq,
+			explicit_follow = explicit_follow,
+			followed_publish_id = followed_publish_id,
 			target_seq = target_seq,
 			project_version = 1,
 			request_id = 0,
@@ -501,11 +554,12 @@ tern.block.define("board", {
 	end,
 	save = function(state)
 		return {
+			initialized = true,
 			page = state.page,
 			cwd = state.cwd,
 			slug = state.slug,
-			follow = state.follow or nil,
-			followed_seq = state.followed_seq,
+			explicit_follow = state.explicit_follow or nil,
+			followed_publish_id = state.followed_publish_id,
 			target_seq = state.target_seq,
 		}
 	end,
@@ -533,6 +587,9 @@ tern.block.define("board", {
 		end
 		if ev.act == "sync-project" then
 			sync_follow(state, true)
+			if board_runs[state.cx.pane] == state then
+				schedule_follow(state)
+			end
 			return
 		end
 		if ev.act == "refresh" then
