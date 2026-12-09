@@ -18,10 +18,12 @@ local snapshot = {
 }
 local config_path = tern.plugin.data .. "/tp.json"
 local state_dir = tern.plugin.data .. "/state"
+local max_channel_bytes = 65536
 local i18n = tern.i18n
 local translate = i18n.t
 local channel_cache = {}
 local channel_write_seq = 0
+local vm_id = tern.sha256(tostring({}) .. "|" .. tostring(os.time()) .. "|" .. string.format("%.6f", tern.now())):sub(1, 8)
 
 function snapshot.config()
 	if not tern.fs.exists(config_path) then
@@ -57,92 +59,121 @@ function snapshot.kv_set(key, value)
 	return ok
 end
 
-local function sanitize_tag(tag)
-	if type(tag) ~= "string" or tag == "" then
-		return "w"
-	end
-	local cleaned = tag:gsub("[^a-zA-Z0-9_-]", "_")
-	return cleaned ~= "" and cleaned:sub(1, 24) or "w"
+local function hash_writer_tag(tag)
+	return tern.sha256(tostring(tag or "") .. "|" .. vm_id):sub(1, 12)
 end
 
-local function entry_seq(name)
-	local digits = type(name) == "string" and name:match("^(%d+)%-")
-	return digits and tonumber(digits) or 0
+local function parse_channel_file(name)
+	if type(name) ~= "string" then
+		return nil
+	end
+	local seq_text, tag_hash, counter_text = name:match("^(%d+)%-([0-9a-f]+)%-(%d+)%.json$")
+	if not seq_text then
+		return nil
+	end
+	local seq = tonumber(seq_text)
+	local counter = tonumber(counter_text)
+	if not seq or not counter then
+		return nil
+	end
+	return { name = name, seq = seq, tag = tag_hash, counter = counter }
+end
+
+local function list_channel_files(dir)
+	local ok_list, entries = pcall(tern.fs.list, dir)
+	if not ok_list or type(entries) ~= "table" then
+		return false, nil
+	end
+	local parsed = {}
+	for _, name in entries do
+		local item = parse_channel_file(name)
+		if item then
+			table.insert(parsed, item)
+		end
+	end
+	table.sort(parsed, function(a, b)
+		if a.seq ~= b.seq then
+			return a.seq < b.seq
+		end
+		if a.tag ~= b.tag then
+			return a.tag < b.tag
+		end
+		if a.counter ~= b.counter then
+			return a.counter < b.counter
+		end
+		return a.name < b.name
+	end)
+	return true, parsed
 end
 
 function snapshot.read_channel_status(rel_dir)
 	local dir = state_dir .. "/" .. rel_dir
 	if not tern.fs.exists(dir) then
 		channel_cache[rel_dir] = nil
-		return true, nil, nil
+		return true, nil, nil, false
 	end
-	local ok_list, entries = pcall(tern.fs.list, dir)
-	if not ok_list or type(entries) ~= "table" then
-		return false, nil, nil
+	local ok_list, parsed = list_channel_files(dir)
+	if not ok_list then
+		return false, nil, nil, false
 	end
-	local latest = entries[#entries]
+	local latest = parsed[#parsed]
 	if not latest then
 		channel_cache[rel_dir] = nil
-		return true, nil, nil
+		return true, nil, nil, false
 	end
 	local cached = channel_cache[rel_dir]
-	if cached and cached.name == latest then
-		return true, cached.value, cached.name
+	if cached and cached.name == latest.name then
+		return true, cached.value, cached.name, false
 	end
-	for index = #entries, 1, -1 do
-		local name = entries[index]
-		if type(name) == "string" and name:sub(-5) == ".json" then
-			local ok_read, raw = pcall(tern.fs.read, dir .. "/" .. name, 65536)
-			if ok_read and type(raw) == "string" and raw ~= "" then
-				local ok_dec, value = pcall(tern.json.decode, raw)
-				if ok_dec and type(value) == "table" then
-					if index == #entries then
-						channel_cache[rel_dir] = { name = name, value = value }
-					else
-						channel_cache[rel_dir] = nil
-					end
-					return true, value, name
+	for index = #parsed, 1, -1 do
+		local item = parsed[index]
+		local ok_read, raw = pcall(tern.fs.read, dir .. "/" .. item.name, max_channel_bytes)
+		if ok_read and type(raw) == "string" and raw ~= "" then
+			local ok_dec, value = pcall(tern.json.decode, raw)
+			if ok_dec and type(value) == "table" then
+				if index == #parsed then
+					channel_cache[rel_dir] = { name = item.name, value = value }
+				else
+					channel_cache[rel_dir] = nil
 				end
+				return true, value, item.name, false
 			end
 		end
 	end
+	-- Directory is readable via fs.list, but no valid historical channel file could be parsed.
+	-- Signal corrupted = true with ok = true, value = nil so readers can fall back to legacy KV
+	-- and writers can self-heal by writing seq = max_seq + 1.
 	channel_cache[rel_dir] = nil
-	return false, nil, nil
+	return true, nil, nil, true
 end
 
 function snapshot.write_channel(rel_dir, payload, writer_tag)
+	local ok_enc, encoded = pcall(tern.json.encode, payload)
+	if not ok_enc or type(encoded) ~= "string" or #encoded > max_channel_bytes then
+		return false, nil
+	end
 	local dir = state_dir .. "/" .. rel_dir
 	local ok_mk = pcall(tern.fs.mkdir, dir)
 	if not ok_mk then
 		return false, nil
 	end
-	local ok_list, entries = pcall(tern.fs.list, dir)
-	if not ok_list or type(entries) ~= "table" then
+	local ok_list, parsed = list_channel_files(dir)
+	if not ok_list then
 		return false, nil
 	end
-	local max_seq = 0
-	for _, name in entries do
-		local seq = entry_seq(name)
-		if seq > max_seq then
-			max_seq = seq
-		end
-	end
+	local max_seq = parsed[#parsed] and parsed[#parsed].seq or 0
 	channel_write_seq += 1
 	local next_seq = max_seq + 1
-	local filename = string.format("%012d-%s-%d.json", next_seq, sanitize_tag(writer_tag), channel_write_seq)
-	local ok_enc, encoded = pcall(tern.json.encode, payload)
-	if not ok_enc or type(encoded) ~= "string" then
-		return false, nil
-	end
+	local filename = string.format("%012.0f-%s-%d.json", next_seq, hash_writer_tag(writer_tag), channel_write_seq)
 	local ok_write = pcall(tern.fs.write, dir .. "/" .. filename, encoded)
 	if not ok_write then
 		return false, nil
 	end
 	local ok_copy, copied = pcall(tern.json.decode, encoded)
 	channel_cache[rel_dir] = { name = filename, value = ok_copy and copied or payload }
-	for _, name in entries do
-		if entry_seq(name) < next_seq - 1 then
-			pcall(tern.fs.remove, dir .. "/" .. name)
+	for _, item in parsed do
+		if item.seq < next_seq - 1 then
+			pcall(tern.fs.remove, dir .. "/" .. item.name)
 		end
 	end
 	return true, filename
@@ -349,23 +380,27 @@ end
 function snapshot.read_quick_board_panes_status()
 	local ok, record = snapshot.read_channel_status(snapshot.quick_panes_channel)
 	if not ok then
-		return false, nil
+		return false, nil, nil
 	end
 	if type(record) == "table" and type(record.panes) == "table" then
-		return true, record.panes
+		return true, record.panes, type(record.instances) == "table" and record.instances or nil
 	end
 	local ok_kv, legacy = snapshot.kv_get_status(snapshot.quick_board_panes_key)
 	if not ok_kv then
-		return false, nil
+		return false, nil, nil
 	end
 	if type(legacy) == "table" then
-		return true, legacy
+		return true, legacy, nil
 	end
-	return true, nil
+	return true, nil, nil
 end
 
-function snapshot.write_quick_board_panes(board_panes)
-	local ok = snapshot.write_channel(snapshot.quick_panes_channel, { panes = board_panes }, "quick")
+function snapshot.write_quick_board_panes(board_panes, instances)
+	local payload = { panes = board_panes }
+	if type(instances) == "table" then
+		payload.instances = instances
+	end
+	local ok = snapshot.write_channel(snapshot.quick_panes_channel, payload, "quick")
 	return ok
 end
 
@@ -380,6 +415,22 @@ function snapshot.read_quick_board_target_status(pane_id)
 	end
 	if type(record) == "table" then
 		return true, record
+	end
+	-- Read-only migration fallback from previous per-pane quick_board_targets KV
+	local ok_kv, legacy_map = snapshot.kv_get_status(snapshot.quick_board_targets_key)
+	if not ok_kv then
+		return false, nil
+	end
+	if type(legacy_map) == "table" then
+		local entry = legacy_map[tostring(pane_id)]
+		if type(entry) == "table" then
+			local copied = {}
+			for k, v in entry do
+				copied[k] = v
+			end
+			copied.from_legacy_kv = true
+			return true, copied
+		end
 	end
 	return true, nil
 end

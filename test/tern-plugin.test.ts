@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,7 +66,9 @@ async function withIsolatedTernDaemon(
     };
     daemon.once("error", (error) => {
       spawnError = error;
-      finish();
+      if (daemon.pid === undefined) {
+        finish();
+      }
     });
     daemon.once("close", finish);
     daemon.once("exit", finish);
@@ -110,10 +113,16 @@ async function withIsolatedTernDaemon(
 
 function readLatestChannelJson<T>(dir: string): T | null {
   if (!existsSync(dir)) return null;
-  const entries = readdirSync(dir).filter((name) => name.endsWith(".json")).sort();
+  const entries = readdirSync(dir)
+    .map((name) => {
+      const m = name.match(/^(\d+)-([0-9a-f]+)-(\d+)\.json$/);
+      return m ? { name, seq: Number(m[1]), tag: m[2], counter: Number(m[3]) } : null;
+    })
+    .filter((item): item is { name: string; seq: number; tag: string; counter: number } => item !== null)
+    .sort((a, b) => (a.seq - b.seq) || a.tag.localeCompare(b.tag) || (a.counter - b.counter) || a.name.localeCompare(b.name));
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     try {
-      return JSON.parse(readFileSync(join(dir, entries[i]), "utf8")) as T;
+      return JSON.parse(readFileSync(join(dir, entries[i].name), "utf8")) as T;
     } catch {
       // Skip any partial file
     }
@@ -187,9 +196,10 @@ test("two real Tern daemons sharing plugin storage never lose concurrent active-
       ? `local ok1 = snapshot.write_active_project_record({ root = "/review", slug = "p" .. i, publish_id = "pub-" .. i, rev = i }, "main")
 		local ok2 = snapshot.set_board_window({ root = "/review" }, "p" .. i, "win-" .. i)
 		assert(ok1 and ok2, "main channel writes failed at round " .. i)`
-      : `local ok1 = snapshot.write_quick_board_panes({ [tostring(i)] = true })
+      : `local ok1 = snapshot.write_quick_board_panes({ [tostring(i)] = true }, { ["42"] = "inst-" .. i })
 		local ok2 = snapshot.write_quick_board_target(42, { slug = "q" .. i, root = "/review", explicit = true, seq = i, follow_publish_id = "pub-" .. i })
-		assert(ok1 and ok2, "quick channel writes failed at round " .. i)`;
+		local ok3 = snapshot.set_board_display(42, { root = "/review", slug = "d" .. i, cwd = "/review/d" .. i, pane = 42 })
+		assert(ok1 and ok2 and ok3, "quick/host channel writes failed at round " .. i)`;
     writeFileSync(join(dir, "host.luau"), `
 local snapshot = require("./snapshot")
 local i = 1
@@ -216,10 +226,13 @@ tern.timer(2, tick)
     assert.equal(reload.status, 0, reload.stderr || reload.stdout);
   }
 
+  const reviewRootHash = createHash("sha256").update("/review").digest("hex").slice(0, 12);
   const rounds = 80;
   let lostMain = 0;
+  let lostBoardWindow = 0;
   let lostQuickPanes = 0;
   let lostQuickTargets = 0;
+  let lostBoardDisplay = 0;
   for (let i = 1; i <= rounds; i += 1) {
     writeFileSync(join(shared, `go${i}`), "go");
     const deadline = Date.now() + 5000;
@@ -230,16 +243,26 @@ tern.timer(2, tick)
     assert.ok(existsSync(join(shared, `quick${i}`)), `quick daemon timed out at round ${i}`);
 
     const active = readLatestChannelJson<{ rev: number; slug: string }>(join(shared, "state", "active-project"));
-    const panes = readLatestChannelJson<{ panes: Record<string, boolean> }>(join(shared, "state", "quick-panes"));
+    const boardWin = readLatestChannelJson<{ slug: string; window: string }>(
+      join(shared, "state", "board-window", `${reviewRootHash}-p${i}`),
+    );
+    const panes = readLatestChannelJson<{ panes: Record<string, boolean>; instances?: Record<string, string> }>(
+      join(shared, "state", "quick-panes"),
+    );
     const target = readLatestChannelJson<{ seq: number; slug: string }>(join(shared, "state", "quick-targets", "42"));
+    const display = readLatestChannelJson<{ slug: string; pane: number }>(join(shared, "state", "board-display", "42"));
     if (active?.rev !== i || active?.slug !== `p${i}`) lostMain += 1;
-    if (panes?.panes?.[String(i)] !== true) lostQuickPanes += 1;
+    if (boardWin?.slug !== `p${i}` || boardWin?.window !== `win-${i}`) lostBoardWindow += 1;
+    if (panes?.panes?.[String(i)] !== true || panes?.instances?.["42"] !== `inst-${i}`) lostQuickPanes += 1;
     if (target?.seq !== i || target?.slug !== `q${i}`) lostQuickTargets += 1;
+    if (display?.slug !== `d${i}` || display?.pane !== 42) lostBoardDisplay += 1;
   }
 
   assert.equal(lostMain, 0, `lost ${lostMain} active_project writes across ${rounds} concurrent rounds`);
+  assert.equal(lostBoardWindow, 0, `lost ${lostBoardWindow} board_window writes across ${rounds} concurrent rounds`);
   assert.equal(lostQuickPanes, 0, `lost ${lostQuickPanes} quick_board_panes writes across ${rounds} concurrent rounds`);
   assert.equal(lostQuickTargets, 0, `lost ${lostQuickTargets} quick_board_targets writes across ${rounds} concurrent rounds`);
+  assert.equal(lostBoardDisplay, 0, `lost ${lostBoardDisplay} board_display writes across ${rounds} concurrent rounds`);
 });
 
 test("tern-plugin Luau session sync, Quick auto-follow, focus routing, and race protection", { skip: !TERN_BIN }, async (context) => {
@@ -377,12 +400,23 @@ local function read_state_channel(rel)
 	local dir = state_root .. "/" .. rel
 	if not vfs_exists(dir) then return nil end
 	local names = vfs_list(dir)
-	for i = #names, 1, -1 do
-		if names[i]:sub(-5) == ".json" then
-			local ok, decoded = pcall(real_tern.json.decode, files[dir .. "/" .. names[i]])
-			if ok and type(decoded) == "table" then
-				return decoded
-			end
+	local parsed = {}
+	for _, n in names do
+		local s, t, c = n:match("^(%d+)%-([0-9a-f]+)%-(%d+)%.json$")
+		if s then
+			table.insert(parsed, { name = n, seq = tonumber(s), tag = t, counter = tonumber(c) })
+		end
+	end
+	table.sort(parsed, function(a, b)
+		if a.seq ~= b.seq then return a.seq < b.seq end
+		if a.tag ~= b.tag then return a.tag < b.tag end
+		if a.counter ~= b.counter then return a.counter < b.counter end
+		return a.name < b.name
+	end)
+	for i = #parsed, 1, -1 do
+		local ok, decoded = pcall(real_tern.json.decode, files[dir .. "/" .. parsed[i].name])
+		if ok and type(decoded) == "table" then
+			return decoded
 		end
 	end
 	return nil
@@ -393,7 +427,7 @@ local function write_state_channel(rel, payload)
 	channel_inject_seq += 1
 	local dir = state_root .. "/" .. rel
 	ensure_dir(dir)
-	local name = string.format("%012d-test-%d.json", channel_inject_seq, channel_inject_seq)
+	local name = string.format("%012.0f-deadbeef-%d.json", channel_inject_seq, channel_inject_seq)
 	vfs_write(dir .. "/" .. name, real_tern.json.encode(payload))
 end
 
@@ -755,7 +789,7 @@ do
 	win1_vm.commands.open.run(win1_cx)
 	assert_eq(#win1_state.toasts, 1, "foreign root open_dashboard toasts error")
 
-	-- M1: Background window cold start (window_start & timer 0) MUST NOT steal active_project from foreground win1
+	-- M1: Background window cold start (window_start & timer 0) MUST NOT steal active_project or overwrite existing board_window
 	local win2_state = {
 		window_key = "2",
 		session_name = project_session_name("chipos-fullstack"),
@@ -767,10 +801,13 @@ do
 	win2_vm.fire_timers(win2_cx, 0)
 	for _, fn in win2_vm.events.window_start do fn(win2_cx) end
 	assert_eq(read_state_channel("active-project").slug, "tern-projects", "M1: background window startup does not steal active_project")
-	assert_eq(read_state_channel(board_window_channel("chipos-fullstack")).window, "2", "background startup still registers its own board_window")
+	assert_eq(read_state_channel(board_window_channel("chipos-fullstack")).window, "", "M1: background cold start does not overwrite existing board_window")
 
-	-- M1: Background window session_ended (external kill of non-active session falling back to another TP session) MUST NOT steal active_project
+	-- M1: Background window session_ended (real Tern order: tab_closed -> pane_closed -> session_ended) MUST NOT steal active_project
 	win2_state.session_name = project_session_name("bg-fallback")
+	for _, fn in win2_vm.events.tab_closed do fn({ tab = 1 }, win2_cx) end
+	for _, fn in win2_vm.events.pane_closed do fn({ pane = 1 }, win2_cx) end
+	assert_eq(read_state_channel("active-project").slug, "tern-projects", "M1: background tab_closed/pane_closed before session_ended does not steal active_project")
 	for _, fn in win2_vm.events.session_ended do
 		fn({ session = 9, name = project_session_name("chipos-fullstack"), shown = true }, win2_cx)
 	end
@@ -940,6 +977,74 @@ do
 	assert_eq(state.data.slug, "proj-c", "stale callbacks did not overwrite proj-c")
 	assert_eq(host_vm.active_timer_count(), 2, "exactly 2 timers live")
 
+	-- M4: board-display MUST update AFTER render() completes so a legacy click arriving at render entry still routes to previous displayed project C
+	write_state_channel(board_window_channel("proj-c"), { root = root, slug = "proj-c", window = "C" })
+	write_state_channel(board_window_channel("not-painted"), { root = root, slug = "not-painted", window = "N" })
+	write_state_channel("active-project", active_record("not-painted", "14::1:1000:not-painted", root, 14))
+	local orig_render = block_cx.render
+	local routed_during_render = nil
+	block_cx.render = function()
+		quick_vm.link_routes[1]({ url = "tern://tp-dashboard/focus/302", pane = 42 }, quick_cx)
+		routed_during_render = quick_vm.pending_procs[#quick_vm.pending_procs].argv[9]
+		orig_render()
+	end
+	host_vm.fire_timers(nil, 500)
+	block_cx.render = orig_render
+	assert_eq(routed_during_render, "C", "M4: legacy click at render entry still routes to previous displayed project C")
+	assert_eq(read_state_channel("board-display/42").slug, "not-painted", "M4: board-display advances after render returns")
+	for _, r in host_vm.pending_procs do
+		if r.argv[5] == "not-painted" then
+			r.cb({ status = 0, stdout = make_project_payload("not-painted", "N", 401, 402), stderr = "", timed_out = false })
+		end
+	end
+	while #host_vm.pending_procs > 0 do table.remove(host_vm.pending_procs, 1) end
+
+	-- Minor #1: Activity & repositories in-flight race protection when project switches mid-request
+	board_def.event(state, { ev = "action", act = "repositories" }, block_cx)
+	board_def.event(state, { ev = "action", act = "repo-add" }, block_cx)
+	state.repo_editor.text = "/repo/extra"
+	board_def.event(state, { ev = "action", act = "repo-save" }, block_cx)
+	local stale_repo_req = table.remove(host_vm.pending_procs, 1)
+	assert_eq(stale_repo_req.argv[4], "set", "repo save in flight")
+
+	write_state_channel("active-project", active_record("proj-d", "15::1:1000:proj-d", root, 15))
+	host_vm.fire_timers(nil, 500)
+	assert_eq(state.slug, "proj-d", "switched to proj-d while repo save in flight")
+	assert_eq(state.repo_editor, nil, "repo_editor cleared on project switch")
+	local proj_d_req = table.remove(host_vm.pending_procs, 1)
+	proj_d_req.cb({ status = 0, stdout = make_project_payload("proj-d", "Project D", 401, 402), stderr = "", timed_out = false })
+	stale_repo_req.cb({ status = 0, stdout = real_tern.json.encode({ repos = { { path = "/repo/stale" } } }), stderr = "", timed_out = false })
+	assert_eq(state.data.repos[1].path, "/repo/proj-d", "Minor #1: stale repo save callback did not overwrite proj-d repos")
+
+	board_def.event(state, { ev = "action", act = "activity" }, block_cx)
+	board_def.event(state, { ev = "action", act = "activity:t-0001" }, block_cx)
+	local stale_activity_req = table.remove(host_vm.pending_procs, 1)
+	local prev_selection = state.activity_selection
+	write_state_channel("active-project", active_record("proj-e", "16::1:1000:proj-e", root, 16))
+	host_vm.fire_timers(nil, 500)
+	local renders_before = renders
+	stale_activity_req.cb({ status = 1, stderr = "late error" })
+	assert_eq(prev_selection.error, nil, "Minor #1: stale activity callback did not mutate cleared selection")
+	assert_eq(renders, renders_before, "Minor #1: stale activity callback did not trigger render")
+
+	-- M4: board-display write failure sets display_dirty and retries on next follow tick
+	local orig_host_write = host_vm.tern.fs.write
+	local fail_display_write = true
+	host_vm.tern.fs.write = function(p, txt)
+		if fail_display_write and p:find("/state/board-display/42/", 1, true) then
+			error("simulated display write error", 0)
+		end
+		orig_host_write(p, txt)
+	end
+	write_state_channel("active-project", active_record("proj-f", "17::1:1000:proj-f", root, 17))
+	host_vm.fire_timers(nil, 500)
+	assert_eq(state.display_dirty, true, "M4: display write failure marks display_dirty")
+	fail_display_write = false
+	host_vm.fire_timers(nil, 500)
+	assert_eq(state.display_dirty, false, "M4: display_dirty cleared after retry")
+	assert_eq(read_state_channel("board-display/42").slug, "proj-f", "M4: board-display updated after retry")
+	host_vm.tern.fs.write = orig_host_write
+
 	-- Closing pane cleans up timers and board-display channel
 	table.remove(host_panes, 1)
 	host_vm.fire_timers(nil, 500)
@@ -1008,6 +1113,32 @@ do
 	assert_eq(st.slug, "second", "#6: init applies second explicit target arrived before init")
 	assert_eq(read_state_channel("board-display/" .. tostring(created_pane.pane)).slug, "second", "#6: display matches second")
 
+	-- Major #4: Quick window VM reloads between create X and reuse Y -> instance_id persisted on disk, Y STILL consumed!
+	local q_reloaded = make_vm({ context = "window" }); q_reloaded.require("./window")
+	q_reloaded.open_routes[1]({ origin = "cli", path = plugin_data .. "/open-board/after-window-reload" }, q_cx)
+	local st_after_q_reload = b_def.init(bc, created_pane.args, nil)
+	assert_eq(st_after_q_reload.slug, "after-window-reload", "Major #4: reuse after Quick window VM reload still consumed by fresh host init")
+	for _, fn in q_reloaded.events.unload do fn() end
+
+	-- Major #4: set_quick_board_target write failure toasts error and retries on next Quick sync tick
+	local q_fail_vm = make_vm({ context = "window" })
+	local orig_qf_write = q_fail_vm.tern.fs.write
+	local fail_target_write = true
+	q_fail_vm.tern.fs.write = function(p, txt)
+		if fail_target_write and p:find("/state/quick-targets/", 1, true) then
+			error("transient target write error", 0)
+		end
+		orig_qf_write(p, txt)
+	end
+	q_fail_vm.require("./window")
+	local toasts_before_tf = #q_state.toasts
+	q_fail_vm.open_routes[1]({ origin = "cli", path = plugin_data .. "/open-board/retry-target" }, q_cx)
+	assert_eq(#q_state.toasts, toasts_before_tf + 1, "Major #4: failed set_quick_board_target toasts error")
+	fail_target_write = false
+	q_fail_vm.fire_timers(q_cx, 0)
+	assert_eq(read_state_channel("quick-targets/" .. tostring(created_pane.pane)).slug, "retry-target", "Major #4: pending quick target retried and persisted")
+	for _, fn in q_fail_vm.events.unload do fn() end
+
 	-- Stale target from a DIFFERENT dead pane instance IS still skipped on brand-new pane init
 	write_state_channel("quick-targets/888", { slug = "dead-stale", root = root, explicit = true, seq = 9, follow_publish_id = "p1", instance_id = "dead-inst", initial = false })
 	local fresh_bc = { pane = 888, cwd = root .. "/fresh-proj", cols = 120, rows = 40, render = function() end, save = function() end, open = function() end, frame = function() end }
@@ -1070,7 +1201,7 @@ do
 	assert_eq(read_state_channel("quick-targets/43").slug, "keep-me", "M6: live pane 43 target preserved")
 	-- Simulate partial/corrupt newest JSON file in active-project channel: reader falls back to previous complete file and recovers once repaired
 	write_state_channel("active-project", active_record("good-prev", "pub-good", root, 1))
-	local partial_path = state_root .. "/active-project/999999999999-partial-1.json"
+	local partial_path = state_root .. "/active-project/999999999999-cafe0001-1.json"
 	vfs_write(partial_path, "{truncated")
 	local partial_vm = make_vm({ context = "host" })
 	local partial_snap = partial_vm.require("./snapshot")
@@ -1099,6 +1230,146 @@ do
 	assert_eq(ci_state.switched_sessions[1], 42, "Minor M5: switched using numeric session id from matched session")
 	assert_eq(read_state_channel(board_window_channel("fallback-proj")).window, "4", "Minor M5: verified session recorded board_window")
 	for _, fn in ci_vm.events.unload do fn() end
+
+	-- Minor #3: fallback_sessions with empty sessions_list MUST NOT switch blindly using config string
+	local empty_list_state = {
+		window_key = "5",
+		session_name = "Default",
+		sessions_list = {},
+		known_sessions = { [string.upper(real_fallback_name)] = 42 },
+		panes = {}, toasts = {}, switched_sessions = {}, sent_events = {}, focused_history = {}, created_tabs = {},
+	}
+	local empty_list_cx = make_window_cx(empty_list_state)
+	local empty_list_vm = make_vm({ context = "window" }); empty_list_vm.require("./window")
+	empty_list_vm.commands.open.run(empty_list_cx)
+	assert_eq(#empty_list_state.switched_sessions, 0, "Minor #3: empty session list does not switch blindly")
+	for _, fn in empty_list_vm.events.unload do fn() end
+end
+
+-- Test 4: Round-3 B1 (corrupted first/only channel file self-healing + legacy KV fallback),
+-- M1 (same-session focus retry), M3 (9f86567 intermediate saved state + legacy quick_board_targets KV + --seq without saved),
+-- Major #5 (numeric rollover 999999999999 -> 1000000000000, 65536-byte oversize rejection, hashed tag uniqueness, non-channel file preservation)
+do
+	-- B1: Truncated first/only active-project file allows fallback to legacy KV AND self-healing on publish
+	reset_env()
+	kv_store.active_project = active_record("kv-fallback", "kv-pub", root, 2)
+	vfs_write(state_root .. "/active-project/000000000001-deadbeef-1.json", "{")
+	local snap_b1 = make_vm({ context = "host" }).require("./snapshot")
+	assert_eq(snap_b1.active_project(snap_b1.config()), "kv-fallback", "B1: corrupted-only channel falls back to valid legacy KV")
+
+	reset_env()
+	vfs_write(state_root .. "/active-project/000000000001-deadbeef-1.json", "{")
+	vfs_write(state_root .. "/quick-panes/000000000001-deadbeef-1.json", "{")
+	vfs_write(state_root .. "/quick-targets/42/000000000001-deadbeef-1.json", "{")
+	local b1_win_state = { window_key = "1", session_name = project_session_name("a"), panes = {}, toasts = {}, switched_sessions = {}, sent_events = {}, focused_history = {}, created_tabs = {} }
+	local b1_cx = make_window_cx(b1_win_state)
+	local b1_vm = make_vm({ context = "window" }); b1_vm.require("./window")
+	b1_vm.fire_timers(b1_cx, 0)
+	assert_eq(read_state_channel("active-project").slug, "a", "B1: active-project self-healed past truncated first file")
+	b1_win_state.session_name = project_session_name("b")
+	for _, fn in b1_vm.events.focus do fn({}, b1_cx) end
+	assert_eq(read_state_channel("active-project").slug, "b", "B1: subsequent publish succeeds after self-heal")
+
+	local b1_q_pane = { pane = 42, block = "tp-dashboard.board", cwd = root .. "/a" }
+	local b1_q_state = { window_key = "quick", session_name = "Default", panes = { b1_q_pane }, focused = b1_q_pane, toasts = {}, switched_sessions = {}, sent_events = {}, focused_history = {}, created_tabs = {} }
+	local b1_q_cx = make_window_cx(b1_q_state)
+	local b1_q_vm = make_vm({ context = "window" }); b1_q_vm.require("./window")
+	b1_q_vm.fire_timers(b1_q_cx, 0)
+	assert_eq(read_state_channel("quick-panes").panes["42"], true, "B1: quick-panes self-healed past truncated first file")
+	b1_q_vm.open_routes[1]({ origin = "cli", path = plugin_data .. "/open-board/healed" }, b1_q_cx)
+	assert_eq(read_state_channel("quick-targets/42").slug, "healed", "B1: quick-targets self-healed past truncated first file")
+	for _, fn in b1_vm.events.unload do fn() end
+	for _, fn in b1_q_vm.events.unload do fn() end
+
+	-- M1: Same-session focus write failure retries on next 1s poll and succeeds when writes recover
+	reset_env()
+	local r_state = { window_key = "1", session_name = project_session_name("a"), panes = {}, toasts = {}, switched_sessions = {}, sent_events = {}, focused_history = {}, created_tabs = {} }
+	local r_cx = make_window_cx(r_state)
+	local r_vm = make_vm({ context = "window" }); r_vm.require("./window")
+	r_vm.fire_timers(r_cx, 0)
+	write_state_channel("active-project", active_record("foreground", "fg-pub", root, 2))
+	local orig_r_write = r_vm.tern.fs.write
+	r_vm.tern.fs.write = function(p, t)
+		if p:find("/state/active-project/", 1, true) then error("one write failed", 0) end
+		orig_r_write(p, t)
+	end
+	for _, fn in r_vm.events.focus do fn({}, r_cx) end
+	assert_eq(read_state_channel("active-project").slug, "foreground", "failed focus did not write")
+	r_vm.tern.fs.write = orig_r_write
+	r_vm.fire_timers(r_cx, 1000)
+	assert_eq(read_state_channel("active-project").slug, "a", "M1: same-session focus write failure retried on next poll")
+	for _, fn in r_vm.events.unload do fn() end
+
+	-- M3: 9f86567 intermediate saved state (initialized=true, no schema) preserves explicit lock + reads legacy quick_board_targets KV + accepts first v2 seq=1
+	reset_env()
+	kv_store.active_project = active_record("active", "current", root, 4)
+	kv_store.quick_board_targets = {
+		["31"] = { slug = "locked", root = root, explicit = true, seq = 1, follow_publish_id = "current" },
+	}
+	local h_m3 = make_vm({ context = "host", host_panes = { { pane = 31 } } }); h_m3.require("./host")
+	local cx_m3 = { pane = 31, cwd = root .. "/born", cols = 120, rows = 40, save = function() end, render = function() end, frame = function() end }
+	local old_9f86567 = { page = "overview", cwd = root .. "/locked", slug = "locked", explicit_follow = true, followed_publish_id = "current", target_seq = 1, initialized = true }
+	local st_m3 = h_m3.block_defs.board.init(cx_m3, { "--follow", "--publish-id", "birth" }, old_9f86567)
+	assert_eq(st_m3.slug, "locked", "M3: 9f86567 intermediate saved state preserves explicit lock")
+	-- First v2 target (seq 1) is NOT swallowed by legacy target_seq=1
+	write_state_channel("quick-targets/31", { slug = "v2-first", root = root, explicit = true, seq = 1, follow_publish_id = "current" })
+	h_m3.fire_timers(nil, 500)
+	assert_eq(st_m3.slug, "v2-first", "M3: first v2 target (seq 1) applied after 9f86567 migration")
+	-- Brand-new pane (saved == nil) with legacy --seq 4 arg migrates to active_record rev=4 publish_id
+	local cx_seq = { pane = 32, cwd = root .. "/seq-lock", cols = 120, rows = 40, save = function() end, render = function() end, frame = function() end }
+	local st_seq = h_m3.block_defs.board.init(cx_seq, { "--follow", "--seq", "4" }, nil)
+	assert_eq(st_seq.slug, "seq-lock", "M3: brand-new pane with legacy --seq preserves lock against matching rev")
+	for _, fn in h_m3.events.unload do fn() end
+
+	-- Major #5: Real filesystem rollover (999999999999 -> 1000000000000), oversize (>65536B) rejection,
+	-- hashed tag uniqueness (tag/a vs tag_a), and non-channel file/subdir preservation on prune
+	local rfs = real_tern.fs
+	local rs = wrapped.snapshot(real_tern, nil)
+	local rbase = real_tern.plugin.data .. "/state/"
+	rs.remove_channel("roll")
+	rfs.mkdir(rbase .. "roll")
+	rfs.write(rbase .. "roll/999999999999-aabbccdd-1.json", real_tern.json.encode({ value = "old" }))
+	rfs.write(rbase .. "roll/unrelated.txt", "keep")
+	rfs.mkdir(rbase .. "roll/subdir")
+	local ok_roll = rs.write_channel("roll", { value = "new" }, "x")
+	assert_ok(ok_roll, "Major #5: rollover write succeeds")
+	local _, roll_same = rs.read_channel_status("roll")
+	local _, roll_fresh = wrapped.snapshot(real_tern, nil).read_channel_status("roll")
+	assert_eq(roll_same.value, "new", "Major #5: same VM reads rolled-over seq 1000000000000")
+	assert_eq(roll_fresh.value, "new", "Major #5: fresh VM reads rolled-over seq 1000000000000 numerically")
+	-- Write one more generation to trigger prune and verify unrelated file + subdir are preserved
+	assert_ok(rs.write_channel("roll", { value = "third" }, "x"), "Major #5: third write succeeds")
+	assert_ok(rfs.exists(rbase .. "roll/unrelated.txt"), "Major #5: prune preserves non-channel file")
+	assert_ok(rfs.exists(rbase .. "roll/subdir"), "Major #5: prune preserves unrelated subdirectory")
+	rs.remove_channel("roll")
+
+	rs.remove_channel("limit")
+	local ok_over = rs.write_channel("limit", { value = string.rep("p", 65536) }, "writer")
+	assert_eq(ok_over, false, "Major #5: payload exceeding 65536 bytes rejected before writing")
+	local ok_lim, val_lim = rs.read_channel_status("limit")
+	assert_eq(ok_lim, true, "Major #5: rejected oversize write left channel readable")
+	assert_eq(val_lim, nil, "Major #5: rejected oversize write did not pollute writer cache")
+	rs.remove_channel("limit")
+
+	-- Hashed tag + VM nonce prevents same-filename collision for tags that sanitize identically
+	reset_env()
+	local va_vm = make_vm({ context = "window" }); local vb_vm = make_vm({ context = "window" })
+	local sa = va_vm.require("./snapshot"); local sb = vb_vm.require("./snapshot")
+	local dest = state_root .. "/active-project"
+	local orig_list = va_vm.tern.fs.list
+	va_vm.tern.fs.list = function(p)
+		local before = orig_list(p)
+		if p == dest then
+			assert_ok(sb.write_channel("active-project", { slug = "B" }, "tag_a"))
+		end
+		return before
+	end
+	assert_ok(sa.write_channel("active-project", { slug = "A" }, "tag/a"))
+	va_vm.tern.fs.list = orig_list
+	assert_eq(#vfs_list(dest), 2, "Major #5: tag/a and tag_a produce distinct hashed filenames (no overwrite)")
+	local _, seen_a = sa.read_channel_status("active-project")
+	local _, seen_b = sb.read_channel_status("active-project")
+	assert_eq(seen_a.slug, seen_b.slug, "Major #5: both VMs agree on deterministic winner with no stale same-name cache")
 end
 
 real_tern.fs.write(${JSON.stringify(resultPath)}, real_tern.json.encode({ ok = true }))

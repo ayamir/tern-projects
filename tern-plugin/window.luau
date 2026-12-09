@@ -11,12 +11,14 @@ local opening_quick = false
 local tab_timer
 local sync_timer
 local initialized_window = false
+local pending_focus_publish = false
 local last_session_name
 local last_window_key
 local last_quick_panes_key
 local publish_counter = 0
 local instance_counter = 0
 local pane_instances = {}
+local pending_quick_targets = {}
 
 local function valid_sidebar_width(width)
 	return type(width) == "number" and width > 0 and width % 1 == 0
@@ -112,15 +114,28 @@ local function next_instance_id()
 	return string.format("%d-%d", math.floor(tern.now()), instance_counter)
 end
 
+local function ensure_board_window(config, slug, win_key, overwrite)
+	if type(win_key) ~= "string" then
+		return true
+	end
+	if not overwrite then
+		local ok_bw, existing = snapshot.get_board_window_status(config, slug)
+		if not ok_bw then
+			return false
+		end
+		if type(existing) == "string" then
+			return true
+		end
+	end
+	return snapshot.set_board_window(config, slug, win_key)
+end
+
 local function record_active_project(config, slug, win_key, mode)
 	local root = snapshot.normalize_dir(config and config.root)
 	if not root or not snapshot.project_dir(config, slug) then
 		return false, nil
 	end
-	local bw_ok = true
-	if type(win_key) == "string" then
-		bw_ok = snapshot.set_board_window(config, slug, win_key)
-	end
+	local bw_ok = ensure_board_window(config, slug, win_key, mode ~= "init")
 	local ok_read, prev = snapshot.read_active_project_record_status()
 	if not ok_read then
 		return false, nil
@@ -189,14 +204,16 @@ local function sync_main_window(cx, trigger, ev)
 			if ended_was_active then
 				ok = record_active_project(config, slug, win_key, "publish")
 			else
-				ok = snapshot.set_board_window(config, slug, win_key)
+				ok = ensure_board_window(config, slug, win_key, false)
 			end
 			if ok then
+				pending_focus_publish = false
 				initialized_window = true
 				last_session_name = session_name
 				last_window_key = win_key
 			end
 		else
+			pending_focus_publish = false
 			initialized_window = true
 			last_session_name = session_name
 			last_window_key = win_key
@@ -208,10 +225,11 @@ local function sync_main_window(cx, trigger, ev)
 	if not initialized_window and trigger ~= "focus" then
 		effective = "init"
 	end
-	if effective == "poll" and not session_changed then
+	if effective == "poll" and not session_changed and not pending_focus_publish then
 		return
 	end
 	if not snapshot.parse_session_project(session_name) then
+		pending_focus_publish = false
 		initialized_window = true
 		last_session_name = session_name
 		last_window_key = win_key
@@ -219,10 +237,14 @@ local function sync_main_window(cx, trigger, ev)
 	end
 	local ok, config = pcall(snapshot.config)
 	if not ok or type(config) ~= "table" then
+		if effective == "focus" then
+			pending_focus_publish = true
+		end
 		return
 	end
 	local slug = snapshot.session_project(config, session_name)
 	if not slug then
+		pending_focus_publish = false
 		initialized_window = true
 		last_session_name = session_name
 		last_window_key = win_key
@@ -230,19 +252,29 @@ local function sync_main_window(cx, trigger, ev)
 	end
 	local mode = effective == "init" and "init"
 		or (effective == "focus" and (session_changed and "publish" or "focus"))
-		or "publish"
+		or (session_changed and "publish" or "focus")
 	local ok_sync = record_active_project(config, slug, win_key, mode)
 	if ok_sync then
+		pending_focus_publish = false
 		initialized_window = true
 		last_session_name = session_name
 		last_window_key = win_key
+	elseif effective == "focus" then
+		pending_focus_publish = true
 	end
 end
+
+local set_quick_board_target
 
 local function prune_quick_board_targets(board_panes)
 	for id in pane_instances do
 		if not board_panes[id] then
 			pane_instances[id] = nil
+		end
+	end
+	for id in pending_quick_targets do
+		if not board_panes[id] then
+			pending_quick_targets[id] = nil
 		end
 	end
 	local ok, ids = snapshot.list_subchannels(snapshot.quick_targets_prefix)
@@ -260,6 +292,32 @@ local function prune_quick_board_targets(board_panes)
 	return all_ok
 end
 
+local function retry_pending_quick_targets(cx, board_panes)
+	local has_pending = false
+	for id in pending_quick_targets do
+		if board_panes[id] then
+			has_pending = true
+			break
+		end
+	end
+	if not has_pending then
+		return
+	end
+	local ok_cfg, config = pcall(snapshot.config)
+	if not ok_cfg or type(config) ~= "table" then
+		return
+	end
+	for id, pending in pending_quick_targets do
+		if board_panes[id] then
+			local pane_num = tonumber(id) or id
+			if set_quick_board_target(config, pane_num, pending.slug, pending.opts) then
+				pending_quick_targets[id] = nil
+				pcall(cx.session.event, cx.session, pane_num, { ev = "action", act = "sync-project" })
+			end
+		end
+	end
+end
+
 local function sync_quick_board_panes(cx, poke)
 	if cx:window_key() ~= quick_window then
 		return
@@ -274,9 +332,24 @@ local function sync_quick_board_panes(cx, poke)
 		end
 	end
 	table.sort(ids)
-	local signature = table.concat(ids, ",")
-	local ok_read, saved = snapshot.read_quick_board_panes_status()
+	local ok_read, saved, saved_instances = snapshot.read_quick_board_panes_status()
 	if ok_read then
+		if type(saved_instances) == "table" then
+			for id, inst in saved_instances do
+				if board_panes[tostring(id)] and type(inst) == "string" and inst ~= "" and not pane_instances[tostring(id)] then
+					pane_instances[tostring(id)] = inst
+				end
+			end
+		end
+		local live_instances = {}
+		local inst_parts = {}
+		for _, id in ids do
+			local inst = pane_instances[id]
+			if type(inst) == "string" and inst ~= "" then
+				live_instances[id] = inst
+				table.insert(inst_parts, id .. "=" .. inst)
+			end
+		end
 		local saved_ids = {}
 		if type(saved) == "table" then
 			for id, enabled in saved do
@@ -286,11 +359,22 @@ local function sync_quick_board_panes(cx, poke)
 			end
 		end
 		table.sort(saved_ids)
-		local panes_differ = table.concat(saved_ids, ",") ~= signature
+		local saved_inst_parts = {}
+		if type(saved_instances) == "table" then
+			for _, id in saved_ids do
+				local inst = saved_instances[id]
+				if type(inst) == "string" and inst ~= "" then
+					table.insert(saved_inst_parts, id .. "=" .. inst)
+				end
+			end
+		end
+		local signature = table.concat(ids, ",") .. "|" .. table.concat(inst_parts, ",")
+		local saved_signature = table.concat(saved_ids, ",") .. "|" .. table.concat(saved_inst_parts, ",")
+		local panes_differ = saved_signature ~= signature
 		if panes_differ or signature ~= last_quick_panes_key then
 			local panes_ok = true
 			if panes_differ then
-				panes_ok = snapshot.write_quick_board_panes(board_panes)
+				panes_ok = snapshot.write_quick_board_panes(board_panes, live_instances)
 			end
 			local targets_ok = panes_ok and prune_quick_board_targets(board_panes) or false
 			if panes_ok and targets_ok then
@@ -298,6 +382,7 @@ local function sync_quick_board_panes(cx, poke)
 			end
 		end
 	end
+	retry_pending_quick_targets(cx, board_panes)
 	if poke then
 		for _, pane in cx.session:panes() do
 			if pane.block == block then
@@ -361,32 +446,24 @@ end)
 tern.on("tab_created", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
-	else
-		sync_main_window(cx, "poll")
 	end
 end)
 
 tern.on("pane_created", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
-	else
-		sync_main_window(cx, "poll")
 	end
 end)
 
 tern.on("tab_closed", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
-	else
-		sync_main_window(cx, "poll")
 	end
 end)
 
 tern.on("pane_closed", function(_, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
-	else
-		sync_main_window(cx, "poll")
 	end
 end)
 
@@ -429,7 +506,7 @@ local function project_for_window(cx, config)
 	end
 end
 
-local function set_quick_board_target(config, pane_id, slug, opts)
+set_quick_board_target = function(config, pane_id, slug, opts)
 	local root = snapshot.normalize_dir(config and config.root)
 	if not root then
 		return false
@@ -439,7 +516,7 @@ local function set_quick_board_target(config, pane_id, slug, opts)
 	if not ok_prev then
 		return false
 	end
-	local prev_seq = type(prev) == "table" and type(prev.seq) == "number" and prev.seq or 0
+	local prev_seq = type(prev) == "table" and prev.from_legacy_kv ~= true and type(prev.seq) == "number" and prev.seq or 0
 	local follow_publish_id = nil
 	if explicit then
 		if type(opts) == "table" and type(opts.follow_publish_id) == "string" then
@@ -450,7 +527,18 @@ local function set_quick_board_target(config, pane_id, slug, opts)
 		end
 	end
 	local pane_key = tostring(pane_id)
-	local instance_id = (type(opts) == "table" and opts.instance_id) or pane_instances[pane_key]
+	local instance_id = (type(opts) == "table" and opts.instance_id)
+		or pane_instances[pane_key]
+		or (type(prev) == "table" and type(prev.instance_id) == "string" and prev.instance_id ~= "" and prev.instance_id)
+	if not instance_id then
+		local ok_panes, _, saved_instances = snapshot.read_quick_board_panes_status()
+		if ok_panes and type(saved_instances) == "table" and type(saved_instances[pane_key]) == "string" and saved_instances[pane_key] ~= "" then
+			instance_id = saved_instances[pane_key]
+		end
+	end
+	if instance_id then
+		pane_instances[pane_key] = instance_id
+	end
 	return snapshot.write_quick_board_target(pane_id, {
 		slug = slug,
 		root = root,
@@ -487,10 +575,13 @@ local function open_board(cx, config, slug, cwd, opts)
 		local existing = find_board_pane(cx, cwd)
 		if existing then
 			if slug then
-				set_quick_board_target(config, existing.pane, slug, {
-					explicit = explicit,
-					initial = false,
-				})
+				local target_opts = { explicit = explicit, initial = false }
+				if set_quick_board_target(config, existing.pane, slug, target_opts) then
+					pending_quick_targets[tostring(existing.pane)] = nil
+				else
+					pending_quick_targets[tostring(existing.pane)] = { slug = slug, opts = target_opts }
+					cx:toast("error", translate("error.open_board"), translate("error.invalid_data"))
+				end
 			end
 			sync_quick_board_panes(cx, true)
 			cx.layout:focus(existing.pane)
@@ -512,12 +603,18 @@ local function open_board(cx, config, slug, cwd, opts)
 		end
 		pane_instances[tostring(created)] = instance_id
 		if explicit and slug then
-			set_quick_board_target(config, created, slug, {
+			local target_opts = {
 				explicit = true,
 				follow_publish_id = active_pub,
 				instance_id = instance_id,
 				initial = true,
-			})
+			}
+			if set_quick_board_target(config, created, slug, target_opts) then
+				pending_quick_targets[tostring(created)] = nil
+			else
+				pending_quick_targets[tostring(created)] = { slug = slug, opts = target_opts }
+				cx:toast("error", translate("error.open_board"), translate("error.invalid_data"))
+			end
 		end
 		sync_quick_board_panes(cx, false)
 		return
@@ -691,20 +788,18 @@ local function find_matching_session(cx, config, target_slug, name)
 	end
 	local sessions = cx.sessions and cx.sessions.list and cx.sessions:list()
 		or (cx.session and cx.session.sessions and cx.session:sessions())
-	if type(sessions) == "table" and #sessions > 0 then
-		for _, info in sessions do
-			if info.id == id then
-				if snapshot.session_project(config, info.name) == target_slug then
-					return info.id, info.name
-				end
-				return nil
-			end
-		end
+	if type(sessions) ~= "table" then
 		return nil
 	end
-	if snapshot.session_project(config, name) == target_slug then
-		return id, name
+	for _, info in sessions do
+		if info.id == id then
+			if snapshot.session_project(config, info.name) == target_slug then
+				return info.id, info.name
+			end
+			return nil
+		end
 	end
+	return nil
 end
 
 local function open_dashboard(cx)
