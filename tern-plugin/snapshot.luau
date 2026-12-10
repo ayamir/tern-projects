@@ -1,7 +1,29 @@
-local snapshot = { poll_ms = 30000 }
+local snapshot = {
+	poll_ms = 30000,
+	follow_ms = 500,
+	idle_follow_ms = 2000,
+	window_sync_ms = 1000,
+	active_project_key = "active_project",
+	active_project_root_key = "active_project_root",
+	active_project_seq_key = "active_project_seq",
+	board_window_prefix = "board_window:",
+	quick_board_panes_key = "quick_board_panes",
+	quick_board_targets_key = "quick_board_targets",
+	active_open_token = "@active",
+	active_project_channel = "active-project",
+	quick_panes_channel = "quick-panes",
+	quick_targets_prefix = "quick-targets",
+	board_display_prefix = "board-display",
+	board_window_channel_prefix = "board-window",
+}
 local config_path = tern.plugin.data .. "/tp.json"
+local state_dir = tern.plugin.data .. "/state"
+local max_channel_bytes = 65536
 local i18n = tern.i18n
 local translate = i18n.t
+local channel_cache = {}
+local channel_write_seq = 0
+local vm_id = tern.sha256(tostring({}) .. "|" .. tostring(os.time()) .. "|" .. string.format("%.6f", tern.now())):sub(1, 8)
 
 function snapshot.config()
 	if not tern.fs.exists(config_path) then
@@ -10,17 +32,452 @@ function snapshot.config()
 	return tern.json.decode(tern.fs.read(config_path))
 end
 
+function snapshot.normalize_dir(path)
+	if type(path) == "string" and path ~= "" then
+		local trimmed = path:gsub("/+$", "")
+		return trimmed ~= "" and trimmed or "/"
+	end
+end
+
+function snapshot.kv_get_status(key)
+	local ok, value = pcall(tern.kv.get, key)
+	if ok then
+		return true, value
+	end
+	return false, nil
+end
+
+function snapshot.kv_get(key)
+	local ok, value = snapshot.kv_get_status(key)
+	if ok then
+		return value
+	end
+end
+
+function snapshot.kv_set(key, value)
+	local ok = pcall(tern.kv.set, key, value)
+	return ok
+end
+
+local function hash_writer_tag(tag)
+	return tern.sha256(tostring(tag or "") .. "|" .. vm_id):sub(1, 12)
+end
+
+local function parse_channel_file(name)
+	if type(name) ~= "string" then
+		return nil
+	end
+	local seq_text, tag_hash, counter_text = name:match("^(%d+)%-([0-9a-f]+)%-(%d+)%.json$")
+	if not seq_text then
+		return nil
+	end
+	local seq = tonumber(seq_text)
+	local counter = tonumber(counter_text)
+	if not seq or not counter then
+		return nil
+	end
+	return { name = name, seq = seq, tag = tag_hash, counter = counter }
+end
+
+local function list_channel_files(dir)
+	local ok_list, entries = pcall(tern.fs.list, dir)
+	if not ok_list or type(entries) ~= "table" then
+		return false, nil
+	end
+	local parsed = {}
+	for _, name in entries do
+		local item = parse_channel_file(name)
+		if item then
+			table.insert(parsed, item)
+		end
+	end
+	table.sort(parsed, function(a, b)
+		if a.seq ~= b.seq then
+			return a.seq < b.seq
+		end
+		if a.tag ~= b.tag then
+			return a.tag < b.tag
+		end
+		if a.counter ~= b.counter then
+			return a.counter < b.counter
+		end
+		return a.name < b.name
+	end)
+	return true, parsed
+end
+
+function snapshot.read_channel_status(rel_dir)
+	local dir = state_dir .. "/" .. rel_dir
+	if not tern.fs.exists(dir) then
+		channel_cache[rel_dir] = nil
+		return true, nil, nil, false
+	end
+	local ok_list, parsed = list_channel_files(dir)
+	if not ok_list then
+		return false, nil, nil, false
+	end
+	local latest = parsed[#parsed]
+	if not latest then
+		channel_cache[rel_dir] = nil
+		return true, nil, nil, false
+	end
+	local cached = channel_cache[rel_dir]
+	if cached and cached.name == latest.name then
+		return true, cached.value, cached.name, false
+	end
+	for index = #parsed, 1, -1 do
+		local item = parsed[index]
+		local ok_read, raw = pcall(tern.fs.read, dir .. "/" .. item.name, max_channel_bytes)
+		if not ok_read then
+			channel_cache[rel_dir] = nil
+			return false, nil, nil, false
+		end
+		if type(raw) == "string" and raw ~= "" then
+			local ok_dec, value = pcall(tern.json.decode, raw)
+			if ok_dec and type(value) == "table" then
+				if index == #parsed then
+					channel_cache[rel_dir] = { name = item.name, value = value }
+				else
+					channel_cache[rel_dir] = nil
+				end
+				return true, value, item.name, false
+			end
+		end
+	end
+	-- All candidate channel files were readable via fs.read, yet none decoded to valid JSON.
+	-- Signal corrupted = true with ok = true, value = nil so readers can fall back to legacy KV
+	-- and writers can self-heal by writing seq = max_seq + 1.
+	channel_cache[rel_dir] = nil
+	return true, nil, nil, true
+end
+
+function snapshot.write_channel(rel_dir, payload, writer_tag)
+	local ok_enc, encoded = pcall(tern.json.encode, payload)
+	if not ok_enc or type(encoded) ~= "string" or #encoded > max_channel_bytes then
+		return false, nil
+	end
+	local dir = state_dir .. "/" .. rel_dir
+	local ok_mk = pcall(tern.fs.mkdir, dir)
+	if not ok_mk then
+		return false, nil
+	end
+	local ok_list, parsed = list_channel_files(dir)
+	if not ok_list then
+		return false, nil
+	end
+	local max_seq = parsed[#parsed] and parsed[#parsed].seq or 0
+	channel_write_seq += 1
+	local next_seq = max_seq + 1
+	local filename = string.format("%012.0f-%s-%d.json", next_seq, hash_writer_tag(writer_tag), channel_write_seq)
+	local ok_write = pcall(tern.fs.write, dir .. "/" .. filename, encoded)
+	if not ok_write then
+		return false, nil
+	end
+	local ok_copy, copied = pcall(tern.json.decode, encoded)
+	channel_cache[rel_dir] = { name = filename, value = ok_copy and copied or payload }
+	for _, item in parsed do
+		if item.seq < next_seq - 1 then
+			pcall(tern.fs.remove, dir .. "/" .. item.name)
+		end
+	end
+	return true, filename
+end
+
+function snapshot.remove_channel(rel_dir)
+	local dir = state_dir .. "/" .. rel_dir
+	channel_cache[rel_dir] = nil
+	if not tern.fs.exists(dir) then
+		return true
+	end
+	local ok = pcall(tern.fs.remove, dir)
+	return ok
+end
+
+function snapshot.list_subchannels(rel_prefix)
+	local dir = state_dir .. "/" .. rel_prefix
+	if not tern.fs.exists(dir) then
+		return true, {}
+	end
+	local ok, entries = pcall(tern.fs.list, dir)
+	if not ok or type(entries) ~= "table" then
+		return false, nil
+	end
+	return true, entries
+end
+
 function snapshot.project_dir(config, slug)
-	if type(slug) == "string" and #slug <= 40 and slug:match("^[a-z0-9][a-z0-9-]*$") then
-		return config.root:gsub("/+$", "") .. "/" .. slug
+	local root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	if root and type(slug) == "string" and #slug <= 40 and slug:match("^[a-z0-9][a-z0-9-]*$") then
+		return (root == "/" and "" or root) .. "/" .. slug
 	end
 end
 
 function snapshot.project_slug(config, cwd)
-	local slug = cwd and cwd:match("/([^/]+)$")
-	if slug and snapshot.project_dir(config, slug) == cwd then
+	local normalized = snapshot.normalize_dir(cwd)
+	local slug = normalized and normalized:match("/([^/]+)$")
+	if slug and snapshot.project_dir(config, slug) == normalized then
 		return slug
 	end
+end
+
+function snapshot.parse_session_project(session_name)
+	if type(session_name) ~= "string" then
+		return nil
+	end
+	local slug, hash = session_name:match("^[tp]p%-([a-z0-9][a-z0-9-]*)%-([a-f0-9]+)$")
+	if slug and #hash == 10 then
+		return slug, hash
+	end
+end
+
+function snapshot.session_project(config, session_name)
+	local slug, hash = snapshot.parse_session_project(session_name)
+	if not slug then
+		return nil, nil, false
+	end
+	local cwd = snapshot.project_dir(config, slug)
+	if cwd and tern.sha256(cwd):sub(1, 10) == hash then
+		return slug, cwd, true
+	end
+	return nil, nil, true
+end
+
+function snapshot.board_window_key(config, slug)
+	local root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	if root and snapshot.project_dir(config, slug) then
+		return snapshot.board_window_prefix .. tern.sha256(root):sub(1, 12) .. ":" .. slug
+	end
+end
+
+local function board_window_channel(config, slug)
+	local root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	if root and snapshot.project_dir(config, slug) then
+		return snapshot.board_window_channel_prefix .. "/" .. tern.sha256(root):sub(1, 12) .. "-" .. slug, root
+	end
+end
+
+function snapshot.get_board_window_status(config, slug)
+	local channel, expected_root = board_window_channel(config, slug)
+	if not channel then
+		return true, nil
+	end
+	local ok, record = snapshot.read_channel_status(channel)
+	if not ok then
+		return false, nil
+	end
+	if type(record) == "table" then
+		if snapshot.normalize_dir(record.root) == expected_root and record.slug == slug and type(record.window) == "string" then
+			return true, record.window
+		end
+		return true, nil
+	end
+	-- Read-only migration fallback from previous root-scoped KV key
+	local legacy_key = snapshot.board_window_key(config, slug)
+	if legacy_key then
+		local ok_kv, value = snapshot.kv_get_status(legacy_key)
+		if not ok_kv then
+			return false, nil
+		end
+		if type(value) == "string" then
+			return true, value
+		end
+	end
+	return true, nil
+end
+
+function snapshot.get_board_window(config, slug)
+	local ok, value = snapshot.get_board_window_status(config, slug)
+	if ok then
+		return value
+	end
+end
+
+function snapshot.set_board_window(config, slug, win_key)
+	local channel, root = board_window_channel(config, slug)
+	if not channel or type(win_key) ~= "string" then
+		return false
+	end
+	local ok_read, existing = snapshot.read_channel_status(channel)
+	if ok_read and type(existing) == "table"
+		and snapshot.normalize_dir(existing.root) == root
+		and existing.slug == slug
+		and existing.window == win_key
+	then
+		return true
+	end
+	local ok_write = snapshot.write_channel(channel, {
+		root = root,
+		slug = slug,
+		window = win_key,
+	}, "bw-" .. win_key)
+	return ok_write
+end
+
+function snapshot.read_active_project_record_status()
+	local ok, record = snapshot.read_channel_status(snapshot.active_project_channel)
+	if not ok then
+		return false, nil
+	end
+	if type(record) == "table" then
+		return true, record
+	end
+	-- Read-only migration fallback from legacy tern.kv formats (v2 table or v1 string+root+seq)
+	local ok_kv, legacy = snapshot.kv_get_status(snapshot.active_project_key)
+	if not ok_kv then
+		return false, nil
+	end
+	if type(legacy) == "table" then
+		return true, legacy
+	end
+	if type(legacy) == "string" and legacy ~= "" then
+		local ok_root, legacy_root = snapshot.kv_get_status(snapshot.active_project_root_key)
+		local ok_seq, legacy_seq = snapshot.kv_get_status(snapshot.active_project_seq_key)
+		if not ok_root or not ok_seq then
+			return false, nil
+		end
+		local normalized_root = snapshot.normalize_dir(legacy_root)
+		if normalized_root then
+			local rev = type(legacy_seq) == "number" and legacy_seq or 0
+			return true, {
+				root = normalized_root,
+				slug = legacy,
+				publish_id = "legacy-seq:" .. tostring(rev),
+				rev = rev,
+			}
+		end
+	end
+	return true, nil
+end
+
+function snapshot.write_active_project_record(record, writer_tag)
+	local ok = snapshot.write_channel(snapshot.active_project_channel, record, writer_tag)
+	return ok
+end
+
+function snapshot.active_project_from_record(config, record)
+	local expected_root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	if not expected_root or type(record) ~= "table" then
+		return nil
+	end
+	local saved_root = snapshot.normalize_dir(record.root)
+	if not saved_root or saved_root ~= expected_root then
+		return nil
+	end
+	if type(record.slug) ~= "string" or type(record.publish_id) ~= "string" or record.publish_id == "" then
+		return nil
+	end
+	local cwd = snapshot.project_dir(config, record.slug)
+	if not cwd then
+		return nil
+	end
+	return record.slug, cwd, record.publish_id
+end
+
+function snapshot.active_project(config)
+	local ok, record = snapshot.read_active_project_record_status()
+	if not ok then
+		return nil
+	end
+	return snapshot.active_project_from_record(config, record)
+end
+
+function snapshot.read_quick_board_panes_status()
+	local ok, record = snapshot.read_channel_status(snapshot.quick_panes_channel)
+	if not ok then
+		return false, nil, nil
+	end
+	if type(record) == "table" and type(record.panes) == "table" then
+		return true, record.panes, type(record.instances) == "table" and record.instances or nil
+	end
+	local ok_kv, legacy = snapshot.kv_get_status(snapshot.quick_board_panes_key)
+	if not ok_kv then
+		return false, nil, nil
+	end
+	if type(legacy) == "table" then
+		return true, legacy, nil
+	end
+	return true, nil, nil
+end
+
+function snapshot.write_quick_board_panes(board_panes, instances)
+	local payload = { panes = board_panes }
+	if type(instances) == "table" then
+		payload.instances = instances
+	end
+	local ok = snapshot.write_channel(snapshot.quick_panes_channel, payload, "quick")
+	return ok
+end
+
+local function quick_target_channel(pane_id)
+	return snapshot.quick_targets_prefix .. "/" .. tostring(pane_id)
+end
+
+function snapshot.read_quick_board_target_status(pane_id)
+	local ok, record = snapshot.read_channel_status(quick_target_channel(pane_id))
+	if not ok then
+		return false, nil
+	end
+	if type(record) == "table" then
+		return true, record
+	end
+	-- Read-only migration fallback from previous per-pane quick_board_targets KV
+	local ok_kv, legacy_map = snapshot.kv_get_status(snapshot.quick_board_targets_key)
+	if not ok_kv then
+		return false, nil
+	end
+	if type(legacy_map) == "table" then
+		local entry = legacy_map[tostring(pane_id)]
+		if type(entry) == "table" then
+			local copied = {}
+			for k, v in entry do
+				copied[k] = v
+			end
+			copied.from_legacy_kv = true
+			return true, copied
+		end
+	end
+	return true, nil
+end
+
+function snapshot.write_quick_board_target(pane_id, entry)
+	local ok = snapshot.write_channel(quick_target_channel(pane_id), entry, "qt-" .. tostring(pane_id))
+	return ok
+end
+
+function snapshot.remove_quick_board_target(pane_id)
+	return snapshot.remove_channel(quick_target_channel(pane_id))
+end
+
+local function board_display_channel(pane_id)
+	return snapshot.board_display_prefix .. "/" .. tostring(pane_id)
+end
+
+function snapshot.get_board_display_status(config, pane_id)
+	local expected_root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	if not expected_root then
+		return true, nil
+	end
+	local ok, record = snapshot.read_channel_status(board_display_channel(pane_id))
+	if not ok then
+		return false, nil
+	end
+	if type(record) == "table"
+		and snapshot.normalize_dir(record.root) == expected_root
+		and type(record.slug) == "string"
+		and snapshot.project_dir(config, record.slug)
+	then
+		return true, record.slug, record
+	end
+	return true, nil
+end
+
+function snapshot.set_board_display(pane_id, record)
+	local ok = snapshot.write_channel(board_display_channel(pane_id), record, "bd-" .. tostring(pane_id))
+	return ok
+end
+
+function snapshot.remove_board_display(pane_id)
+	return snapshot.remove_channel(board_display_channel(pane_id))
 end
 
 local days_before_month = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 }

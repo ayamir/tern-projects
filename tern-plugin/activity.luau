@@ -144,8 +144,10 @@ function activity.load(state, live, action, on_change)
 		return
 	end
 	selection.loading = true
-	snapshot.activity(state.cwd, action or "show", selection.id, function(card, err)
-		if not live(state) or state.activity_selection ~= selection then
+	local version = state.project_version
+	local cwd = state.cwd
+	snapshot.activity(cwd, action or "show", selection.id, function(card, err)
+		if not live(state) or state.activity_selection ~= selection or state.project_version ~= version or state.cwd ~= cwd then
 			return
 		end
 		selection.loading = false

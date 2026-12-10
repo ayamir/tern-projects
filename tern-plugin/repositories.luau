@@ -93,12 +93,14 @@ local function save(state, editor, live)
 	end
 	editor.saving = true
 	editor.error = nil
-	snapshot.update_repos(state.cwd, editor.action, paths, function(data, err)
-		if not live(state) then
+	local version = state.project_version
+	local cwd = state.cwd
+	snapshot.update_repos(cwd, editor.action, paths, function(data, err)
+		if not live(state) or state.repo_editor ~= editor or state.project_version ~= version or state.cwd ~= cwd then
 			return
 		end
 		editor.saving = false
-		if data and type(data.repos) == "table" then
+		if data and type(data.repos) == "table" and state.data then
 			state.data.repos = data.repos
 			close(state, state.cx)
 		else

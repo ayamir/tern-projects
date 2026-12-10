@@ -24,6 +24,19 @@ local function state_label(state)
 	return translate("state." .. state, { default = state })
 end
 
+local function cancel_timer(state, field)
+	local handle = state[field]
+	if handle then
+		handle:cancel()
+		state[field] = nil
+	end
+end
+
+local function stop_state(state)
+	cancel_timer(state, "timer")
+	cancel_timer(state, "follow_timer")
+end
+
 local function live(state)
 	if board_runs[state.cx.pane] ~= state then
 		return false
@@ -33,25 +46,305 @@ local function live(state)
 			return true
 		end
 	end
+	stop_state(state)
 	board_runs[state.cx.pane] = nil
+	snapshot.remove_board_display(state.cx.pane)
 	return false
 end
 
-local function refresh(state)
+local function read_config_quiet()
+	local ok, config = pcall(snapshot.config)
+	if ok and type(config) == "table" then
+		return config
+	end
+end
+
+local function parse_args(args)
+	local follow = false
+	local publish_id = nil
+	local legacy_seq = nil
+	local instance_id = nil
+	if type(args) == "table" then
+		local index = 1
+		while index <= #args do
+			local arg = args[index]
+			if arg == "--follow" then
+				follow = true
+			elseif arg == "--publish-id" then
+				local value = args[index + 1]
+				if type(value) == "string" then
+					publish_id = value
+				end
+				index += 1
+			elseif arg == "--seq" then
+				local parsed = tonumber(args[index + 1])
+				if parsed then
+					legacy_seq = parsed
+				end
+				index += 1
+			elseif arg == "--instance" then
+				local value = args[index + 1]
+				if type(value) == "string" and value ~= "" then
+					instance_id = value
+				end
+				index += 1
+			end
+			index += 1
+		end
+	end
+	return follow, publish_id, legacy_seq, instance_id
+end
+
+local function follow_status(state)
+	if state.explicit_follow == true then
+		return true, true
+	end
+	local ok, panes = snapshot.read_quick_board_panes_status()
+	if not ok then
+		return false, false
+	end
+	return true, type(panes) == "table" and panes[tostring(state.cx.pane)] == true
+end
+
+local function is_following(state)
+	local ok, following = follow_status(state)
+	return ok and following
+end
+
+local function record_displayed_project(state, config)
+	local cfg = config or read_config_quiet()
+	local root = cfg and snapshot.normalize_dir(cfg.root)
+	local slug = (state.data and state.data.slug) or state.slug
+	if not root or not slug or not snapshot.project_dir(cfg, slug) then
+		return
+	end
+	if not state.display_dirty and state.displayed_root == root and state.displayed_slug == slug and state.displayed_cwd == state.cwd then
+		return
+	end
+	if snapshot.set_board_display(state.cx.pane, {
+		root = root,
+		slug = slug,
+		cwd = state.cwd,
+		pane = state.cx.pane,
+	}) then
+		state.displayed_root = root
+		state.displayed_slug = slug
+		state.displayed_cwd = state.cwd
+		state.display_dirty = false
+	else
+		state.display_dirty = true
+	end
+end
+
+local refresh
+local sync_follow
+
+local function switch_project(state, slug, cwd, opts)
+	opts = opts or {}
+	local changed = state.cwd ~= cwd or state.slug ~= slug
+	if opts.clear_followed_publish_id then
+		state.followed_publish_id = nil
+	elseif opts.followed_publish_id ~= nil then
+		state.followed_publish_id = opts.followed_publish_id
+	end
+	if opts.legacy_target_seq ~= nil then
+		state.legacy_target_seq = opts.legacy_target_seq
+	elseif opts.target_seq ~= nil then
+		state.target_seq = opts.target_seq
+	end
+	if not changed then
+		if opts.save then
+			state.cx:save()
+		end
+		record_displayed_project(state, opts.config)
+		return false
+	end
+	cancel_timer(state, "timer")
+	repositories.blur(state, state.cx)
+	state.project_version = (state.project_version or 0) + 1
+	state.request_id = (state.request_id or 0) + 1
+	state.cwd = cwd
+	state.slug = slug
+	state.data = nil
+	state.error = nil
+	state.updated = nil
+	state.loading = false
+	state.activity_selection = nil
+	state.activity_query = nil
+	state.activity_page = nil
+	state.activity_filter_focused = false
+	state.repo_editor = nil
+	state.cx:save()
+	if opts.refresh ~= false then
+		refresh(state, true)
+		state.cx:render()
+	end
+	record_displayed_project(state, opts.config)
+	return true
+end
+
+sync_follow = function(state, do_refresh)
+	if state.display_dirty then
+		record_displayed_project(state)
+	end
+	local ok_follow, following = follow_status(state)
+	if not ok_follow then
+		return false
+	end
+	if not following then
+		local drifted = state.home_cwd ~= nil and (state.cwd ~= state.home_cwd or state.slug ~= state.home_slug)
+		if drifted then
+			return switch_project(state, state.home_slug, state.home_cwd, {
+				clear_followed_publish_id = true,
+				refresh = do_refresh,
+				save = true,
+			})
+		end
+		if state.followed_publish_id ~= nil then
+			state.followed_publish_id = nil
+			state.cx:save()
+		end
+		return false
+	end
+
+	local ok_target, target = snapshot.read_quick_board_target_status(state.cx.pane)
+	local target_is_legacy = type(target) == "table" and target.from_legacy_kv == true
+	local known_target_seq
+	if target_is_legacy then
+		known_target_seq = state.legacy_target_seq
+	else
+		known_target_seq = state.target_seq
+	end
+	local has_new_target = ok_target
+		and type(target) == "table"
+		and type(target.seq) == "number"
+		and target.seq ~= known_target_seq
+	local ok_active, active_record = snapshot.read_active_project_record_status()
+	local has_new_active = ok_active
+		and type(active_record) == "table"
+		and type(active_record.publish_id) == "string"
+		and active_record.publish_id ~= ""
+		and active_record.publish_id ~= state.followed_publish_id
+
+	if not has_new_target and not has_new_active then
+		return false
+	end
+
+	local config = read_config_quiet()
+	if not config then
+		return false
+	end
+
+	local expected_root = snapshot.normalize_dir(config.root)
+	if has_new_target then
+		local target_root = snapshot.normalize_dir(target.root)
+		local valid_root = expected_root ~= nil and target_root == expected_root
+		if valid_root then
+			local seq_field = target_is_legacy and "legacy_target_seq" or "target_seq"
+			if target.explicit == true then
+				local target_cwd = snapshot.project_dir(config, target.slug)
+				if target_cwd then
+					local lock_pub = type(target.follow_publish_id) == "string" and target.follow_publish_id or ""
+					local active_slug, active_cwd, active_pub = snapshot.active_project_from_record(config, active_record)
+					if active_slug and active_cwd and active_pub and active_pub ~= lock_pub then
+						local opts = {
+							followed_publish_id = active_pub,
+							refresh = do_refresh,
+							save = true,
+							config = config,
+						}
+						opts[seq_field] = target.seq
+						return switch_project(state, active_slug, active_cwd, opts)
+					end
+					local opts = {
+						followed_publish_id = lock_pub,
+						refresh = do_refresh,
+						save = true,
+						config = config,
+					}
+					opts[seq_field] = target.seq
+					return switch_project(state, target.slug, target_cwd, opts)
+				end
+			else
+				state[seq_field] = target.seq
+				state.followed_publish_id = nil
+				local active_slug, active_cwd, active_pub = snapshot.active_project_from_record(config, active_record)
+				if active_slug and active_cwd and active_pub then
+					local opts = {
+						followed_publish_id = active_pub,
+						refresh = do_refresh,
+						save = true,
+						config = config,
+					}
+					opts[seq_field] = target.seq
+					return switch_project(state, active_slug, active_cwd, opts)
+				end
+				local target_cwd = snapshot.project_dir(config, target.slug)
+				if target_cwd then
+					local opts = {
+						clear_followed_publish_id = true,
+						refresh = do_refresh,
+						save = true,
+						config = config,
+					}
+					opts[seq_field] = target.seq
+					return switch_project(state, target.slug, target_cwd, opts)
+				end
+				state.cx:save()
+			end
+		end
+	end
+
+	local active_slug, active_cwd, active_pub = snapshot.active_project_from_record(config, active_record)
+	if active_slug and active_cwd and active_pub and active_pub ~= state.followed_publish_id then
+		if active_cwd ~= state.cwd or active_slug ~= state.slug then
+			return switch_project(state, active_slug, active_cwd, {
+				followed_publish_id = active_pub,
+				refresh = do_refresh,
+				save = true,
+				config = config,
+			})
+		end
+		state.followed_publish_id = active_pub
+		state.cx:save()
+	end
+	return false
+end
+
+local function schedule_follow(state)
+	cancel_timer(state, "follow_timer")
+	local delay = is_following(state) and snapshot.follow_ms or snapshot.idle_follow_ms
+	state.follow_timer = tern.timer(delay, function()
+		state.follow_timer = nil
+		if not live(state) then
+			return
+		end
+		sync_follow(state, true)
+		if board_runs[state.cx.pane] == state then
+			schedule_follow(state)
+		end
+	end)
+end
+
+refresh = function(state, force)
+	if not force and sync_follow(state, true) then
+		return
+	end
 	if state.page == "quota" then
 		quota.load(state, live)
 	end
-	if state.loading then
+	if state.loading and not force then
 		return
 	end
-	if state.timer then
-		state.timer:cancel()
-		state.timer = nil
-	end
+	cancel_timer(state, "timer")
+	state.request_id = (state.request_id or 0) + 1
+	local req_id = state.request_id
+	local req_cwd = state.cwd
+	local req_version = state.project_version
 	state.loading = true
 	local repos = state.data and state.data.repos
-	snapshot.load_project(state.cwd, function(data, err, updated)
-		if not live(state) then
+	snapshot.load_project(req_cwd, function(data, err, updated)
+		if not live(state) or state.request_id ~= req_id or state.cwd ~= req_cwd or state.project_version ~= req_version then
 			return
 		end
 		state.loading = false
@@ -60,6 +353,7 @@ local function refresh(state)
 				data.repos = state.data.repos
 			end
 			state.data = data
+			state.slug = data.slug or state.slug
 			state.error = nil
 			state.updated = updated
 			if state.page == "activity" then
@@ -69,6 +363,8 @@ local function refresh(state)
 			state.error = err and err ~= "" and err or translate("error.invalid_board")
 		end
 		state.cx:render()
+		record_displayed_project(state)
+		cancel_timer(state, "timer")
 		state.timer = tern.timer(snapshot.poll_ms, function()
 			state.timer = nil
 			if live(state) then
@@ -90,20 +386,23 @@ local function section(heading, count)
 	return ui.text({ ui.span(heading, "strong"), ui.span("  " .. count, "num muted") })
 end
 
-local function focus_action(block)
+local function focus_action(block, slug)
+	if slug then
+		return string.format("focus:%s:%.0f", slug, block)
+	end
 	return string.format("focus:%.0f", block)
 end
 
-local function session_cell(label, block)
+local function session_cell(label, block, slug)
 	if block then
-		return { button = { text = label, act = focus_action(block), variant = "quiet" } }
+		return { button = { text = label, act = focus_action(block, slug), variant = "quiet" } }
 	end
 	return ""
 end
 
-local function thread_cell(thread, block)
+local function thread_cell(thread, block, slug)
 	if block then
-		return session_cell(thread.id .. "  " .. thread.title, block)
+		return session_cell(thread.id .. "  " .. thread.title, block, slug)
 	end
 	return {
 		text = { ui.span(thread.id .. "  ", thread.pinned and "accent" or "num muted"), ui.span(thread.title) },
@@ -153,6 +452,7 @@ local function thread_progress(thread)
 end
 
 local function board_view(project, nodes)
+	local slug = project.slug
 	local coordinator = project.coordinator
 	local coordinator_badge = snapshot.role_badge("coordinator")
 	coordinator_badge.key = "coordinator"
@@ -161,7 +461,7 @@ local function board_view(project, nodes)
 		coordinator_widget = "button"
 		coordinator_badge.variant = "quiet"
 		coordinator_badge.size = "sm"
-		coordinator_badge.actions = { click = focus_action(coordinator.block) }
+		coordinator_badge.actions = { click = focus_action(coordinator.block, slug) }
 	end
 	local project_status = translate("state." .. project.status, { default = translate("state.unknown") })
 	table.insert(nodes, ui.row({
@@ -179,11 +479,11 @@ local function board_view(project, nodes)
 		local group = groups[rank]
 		totals[rank] = (totals[rank] or 0) + 1
 		table.insert(threads, { id = thread.id, rank = rank, cells = {
-			thread_cell(thread, thread.block),
+			thread_cell(thread, thread.block, slug),
 			{ badge = snapshot.role_badge(thread.role) },
 			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
-			thread.block and session_cell(translate("board.session"), thread.block)
+			thread.block and session_cell(translate("board.session"), thread.block, slug)
 				or thread.research and { ui.link("GitHub", thread.research.github) } or "",
 		} })
 	end
@@ -225,24 +525,116 @@ end
 
 tern.block.define("board", {
 	font = "sans",
-	title = function()
-		return translate("manifest.blocks.board.title")
+	title = function(state)
+		local base = translate("manifest.blocks.board.title")
+		local label = (state and state.data and state.data.name) or (state and state.slug)
+		return label and (base .. " · " .. label) or base
 	end,
-	init = function(cx, _, saved)
+	init = function(cx, args, saved)
 		local previous = board_runs[cx.pane]
-		if previous and previous.timer then
-			previous.timer:cancel()
+		if previous then
+			stop_state(previous)
 		end
 		local page = saved and table.find(pages, saved.page) and saved.page
 			or (saved and saved.activity == true and "activity" or "overview")
-		local state = { cx = cx, cwd = cx.cwd, loading = false, page = page }
+		local config = read_config_quiet()
+		local args_follow, args_publish_id, args_legacy_seq, args_instance_id = parse_args(args)
+		local saved_v2 = type(saved) == "table" and saved.schema == 2
+		local saved_v1_5 = type(saved) == "table" and not saved_v2 and saved.initialized == true
+		local explicit_follow = args_follow or ((saved_v2 or saved_v1_5) and saved.explicit_follow == true) or false
+		local home_cwd = cx.cwd
+		if saved_v2 and type(saved.home_cwd) == "string" and saved.home_cwd ~= "" then
+			if not config or snapshot.project_slug(config, saved.home_cwd) then
+				home_cwd = saved.home_cwd
+			end
+		end
+		local home_slug = (config and snapshot.project_slug(config, home_cwd))
+			or (saved_v2 and type(saved.home_slug) == "string" and saved.home_slug)
+			or nil
+		local cwd = home_cwd
+		if type(saved) == "table" and type(saved.cwd) == "string" and saved.cwd ~= "" then
+			if not config or snapshot.project_slug(config, saved.cwd) then
+				cwd = saved.cwd
+			end
+		end
+		local slug = (config and snapshot.project_slug(config, cwd))
+			or (type(saved) == "table" and type(saved.slug) == "string" and saved.slug)
+			or home_slug
+		local function migrate_legacy_seq(seq)
+			if seq == nil or not config then
+				return nil
+			end
+			local ok_act, active_record = snapshot.read_active_project_record_status()
+			if ok_act and type(active_record) == "table" then
+				local active_slug, _, active_pub = snapshot.active_project_from_record(config, active_record)
+				if active_slug and active_pub and active_record.rev == seq then
+					return active_pub
+				end
+			end
+		end
+		local followed_publish_id
+		if saved_v2 or saved_v1_5 then
+			followed_publish_id = type(saved.followed_publish_id) == "string" and saved.followed_publish_id or nil
+		elseif type(saved) == "table" then
+			local legacy_seq = (type(saved.followed_seq) == "number" and saved.followed_seq) or args_legacy_seq
+			if legacy_seq ~= nil then
+				followed_publish_id = migrate_legacy_seq(legacy_seq)
+			elseif args_publish_id ~= nil then
+				followed_publish_id = args_publish_id
+			end
+		else
+			if args_publish_id ~= nil then
+				followed_publish_id = args_publish_id
+			elseif args_legacy_seq ~= nil then
+				followed_publish_id = migrate_legacy_seq(args_legacy_seq)
+			end
+		end
+		local target_seq = nil
+		local legacy_target_seq = nil
+		if saved_v2 then
+			target_seq = type(saved.target_seq) == "number" and saved.target_seq or nil
+			legacy_target_seq = type(saved.legacy_target_seq) == "number" and saved.legacy_target_seq or nil
+		elseif saved_v1_5 then
+			legacy_target_seq = type(saved.target_seq) == "number" and saved.target_seq or nil
+		elseif not saved then
+			local ok_t, existing_target = snapshot.read_quick_board_target_status(cx.pane)
+			if ok_t and type(existing_target) == "table" and type(existing_target.seq) == "number" then
+				if existing_target.from_legacy_kv == true then
+					legacy_target_seq = existing_target.seq
+				elseif existing_target.instance_id ~= args_instance_id or existing_target.initial == true then
+					target_seq = existing_target.seq
+				end
+			end
+		end
+		local state = {
+			cx = cx,
+			cwd = cwd,
+			slug = slug,
+			home_cwd = home_cwd,
+			home_slug = home_slug,
+			explicit_follow = explicit_follow,
+			followed_publish_id = followed_publish_id,
+			target_seq = target_seq,
+			legacy_target_seq = legacy_target_seq,
+			project_version = 1,
+			request_id = 0,
+			loading = false,
+			page = page,
+		}
 		board_runs[cx.pane] = state
-		refresh(state)
+		sync_follow(state, false)
+		refresh(state, true)
+		record_displayed_project(state, config)
+		schedule_follow(state)
 		return state
 	end,
 	view = function(state)
 		local heading = { ui.span(translate("manifest.blocks.board.title"), "title") }
 		local on_quota = state.page == "quota"
+		local project_label = (state.data and state.data.name) or state.slug
+		if project_label and not on_quota then
+			table.insert(heading, ui.span(" · " .. project_label, "muted"))
+		end
 		local stamp, loading = state.updated, state.loading
 		if on_quota then
 			stamp = state.quota_data and state.quota_data.updated
@@ -272,7 +664,10 @@ tern.block.define("board", {
 				table.insert(nodes, ui.text({ ui.span(translate("board.refresh_failed", { detail = state.error }), "error") }))
 			end
 			if state.page == "activity" then
-				activity.view(state, nodes, thread_cell)
+				local active_slug = state.data.slug or state.slug
+				activity.view(state, nodes, function(card, target_block)
+					return thread_cell(card, target_block, active_slug)
+				end)
 			elseif state.page == "repositories" then
 				repositories.view(state, nodes)
 			else
@@ -286,7 +681,19 @@ tern.block.define("board", {
 		return { main = ui.col({ ui.node("col", { key = "page", gap = "md", max = { w = "150ch" } }, nodes) }) }
 	end,
 	save = function(state)
-		return { page = state.page }
+		return {
+			schema = 2,
+			initialized = true,
+			page = state.page,
+			cwd = state.cwd,
+			slug = state.slug,
+			home_cwd = state.home_cwd,
+			home_slug = state.home_slug,
+			explicit_follow = state.explicit_follow or nil,
+			followed_publish_id = state.followed_publish_id,
+			target_seq = state.target_seq,
+			legacy_target_seq = state.legacy_target_seq,
+		}
 	end,
 	key = function(state, key, cx)
 		if state.page == "activity" and activity.key(state, key, cx) then
@@ -310,6 +717,13 @@ tern.block.define("board", {
 		if ev.ev ~= "action" then
 			return
 		end
+		if ev.act == "sync-project" then
+			sync_follow(state, true)
+			if board_runs[state.cx.pane] == state then
+				schedule_follow(state)
+			end
+			return
+		end
 		if ev.act == "refresh" then
 			refresh_page(state)
 			return
@@ -323,9 +737,24 @@ tern.block.define("board", {
 			end
 			return
 		end
-		local block = string.match(ev.act or "", "^focus:(%d+)$")
-		if block then
-			cx:open("tern://tp-dashboard/focus/" .. block)
+		local link_slug, focus_block = string.match(ev.act or "", "^focus:([a-z0-9][a-z0-9-]*):(%d+)$")
+		if not focus_block then
+			focus_block = string.match(ev.act or "", "^focus:(%d+)$")
+			link_slug = (state.data and state.data.slug) or state.slug
+		end
+		if focus_block then
+			local url = "tern://tp-dashboard/focus/" .. focus_block
+			if link_slug then
+				url = url .. "?project=" .. link_slug
+			end
+			cx:open(url)
 		end
 	end,
 })
+
+tern.on("unload", function()
+	for pane, state in board_runs do
+		stop_state(state)
+		board_runs[pane] = nil
+	end
+end)
