@@ -11,7 +11,7 @@ import type { Board, EventPage } from "../snapshot.ts";
 import type { BoardGroup, ThreadRow } from "../thread-records.ts";
 import type { LaunchRecord, LiveState, ThreadRecord } from "../types.ts";
 
-export type DisplayedLive = LiveState & { block?: number };
+export type DisplayedLive = LiveState & { block?: number; views?: readonly ViewRef[] };
 interface DisplayedThread extends ThreadRow {
   live: DisplayedLive;
 }
@@ -20,11 +20,17 @@ interface LegacyBoard extends Board {
   coordinator: DisplayedLive & { profile: string };
   threads: DisplayedThread[];
   ternError?: string;
+  viewErrors?: readonly ViewError[];
 }
+
+interface ViewError { adapter: string; message: string }
 
 const ownerKey = (owner: Owner): string => owner.kind === "thread" ? owner.id : owner.kind;
 
-export type ViewSource = (targets: readonly LaunchTarget[]) => ViewObservation;
+export interface ViewSource {
+  adapter: string;
+  read(targets: readonly LaunchTarget[]): ViewObservation | Promise<ViewObservation>;
+}
 
 export function launchTarget(project: Project, owner: Owner, launch: LaunchRecord): LaunchTarget {
   return { root: project.root, project: project.slug, owner, launchId: launch.id };
@@ -46,11 +52,12 @@ export function attachReceipt({ view, reused, receipt }: AttachedView) {
   return { ...(receipt ?? view), reused, ...(block !== undefined && { block }) };
 }
 
-function projection(project: Project, source?: ViewSource) {
+function projection(project: Project, sources: readonly ViewSource[]) {
   const execution = launches.observer(project);
   const targets: LaunchTarget[] = [];
   const blocks = new Map<string, number>();
-  let viewError: string | undefined;
+  const viewRefs = new Map<string, ViewRef[]>();
+  const viewErrors: ViewError[] = [];
   return {
     observe(launch: LaunchRecord | null | undefined, owner: Owner): LiveState {
       const { live, pane } = execution.observe(launch);
@@ -58,52 +65,67 @@ function projection(project: Project, source?: ViewSource) {
       if (runs.owns(launch)) targets.push(launchTarget(project, owner, launch));
       return live;
     },
-    collect() {
-      if (!source || !targets.length) return;
-      const result = source(targets);
-      viewError = result.error;
-      for (const view of result.views) {
-        const block = ternBlock(view);
-        if (block !== undefined) blocks.set(ownerKey(view.target.owner), block);
+    async collect() {
+      if (!targets.length) return;
+      for (const { adapter, result } of await Promise.all(sources.map(async (source) => ({ adapter: source.adapter, result: await source.read(targets) })))) {
+        if (result.error) viewErrors.push({ adapter, message: result.error });
+        for (const view of result.views) {
+          const key = ownerKey(view.target.owner);
+          const block = ternBlock(view);
+          if (block !== undefined) blocks.set(key, block);
+          const refs = viewRefs.get(key) ?? [];
+          refs.push(view);
+          viewRefs.set(key, refs);
+        }
       }
     },
-    display<State extends LiveState>(live: State, owner: Owner): State & { block?: number } {
-      const block = blocks.get(ownerKey(owner));
-      return block === undefined ? live : { ...live, block };
+    display<State extends LiveState>(live: State, owner: Owner): State & DisplayedLive {
+      const key = ownerKey(owner);
+      const block = blocks.get(key);
+      const views = viewRefs.get(key);
+      return { ...live, ...(block !== undefined && { block }), ...(views && { views }) };
     },
-    get ternError() { return source && (execution.legacyProbe?.error ?? viewError); },
+    get ternError() {
+      if (sources.some(({ adapter }) => adapter === "tern")) return execution.legacyProbe?.error ?? viewErrors.find(({ adapter }) => adapter === "tern")?.message;
+    },
+    viewErrors,
   };
 }
 
 // The shared read model is built from execution first. Views only supply display coordinates.
-export function board(project: Project, { seen = false, views }: { seen?: boolean; views?: ViewSource } = {}): LegacyBoard {
+export async function board(project: Project, { seen = false, views = [] }: { seen?: boolean; views?: readonly ViewSource[] } = {}): Promise<LegacyBoard> {
   const projected = projection(project, views);
   const data = snapshot.board(project, { seen, observe: projected.observe });
-  projected.collect();
+  await projected.collect();
   const coordinator = projected.display(data.coordinator, { kind: "coordinator" });
   const threads = data.threads.map((row) => ({ ...row, live: projected.display(row.live, { kind: "thread", id: row.id }) }));
-  const { ternError } = projected;
-  return { ...data, coordinator, threads, ...(ternError !== undefined && { ternError }) };
+  const { ternError, viewErrors } = projected;
+  return { ...data, coordinator, threads, ...(ternError !== undefined && { ternError }), ...(viewErrors.length && { viewErrors }) };
 }
 
-export function threadRow(project: Project, thread: ThreadRecord, views?: ViewSource): DisplayedThread {
+export async function threadRow(project: Project, thread: ThreadRecord, views: readonly ViewSource[] = []): Promise<DisplayedThread> {
   const projected = projection(project, views);
   const row = records.row(project, thread, projected.observe);
-  projected.collect();
+  await projected.collect();
   return { ...row, live: projected.display(row.live, { kind: "thread", id: thread.id }) };
 }
 
-export function events(project: Project, thread: ThreadRecord, cursor?: string, views?: ViewSource): EventPage {
-  return snapshot.events(project, thread.launch, cursor, () => ({ thread: threadRow(project, thread, views), report: reportText(project, thread) }));
+export async function events(project: Project, thread: ThreadRecord, cursor?: string, views?: readonly ViewSource[]): Promise<EventPage> {
+  const page = snapshot.events(project, thread.launch, cursor, () => undefined);
+  if (!page.reset) return page;
+  return { ...page, snapshot: { thread: await threadRow(project, thread, views), report: reportText(project, thread) } };
 }
+
+const otherViews = (live: DisplayedLive) => (live.views ?? []).filter((view) => view.adapter !== "tern").map((view) => " · " + viewLabel(view)).join("");
 
 export function renderBoard(data: LegacyBoard, details = false): string {
   const lines = [
     `# ${data.settings.name || data.slug} · ${data.status}`,
     ...(data.settings.goal ? [`Goal: ${data.settings.goal}`] : []),
-    `Coordinator: ${data.coordinator.profile} · ${data.coordinator.state}${data.coordinator.block ? ` · block ${data.coordinator.block}` : ""}`,
+    `Coordinator: ${data.coordinator.profile} · ${data.coordinator.state}${data.coordinator.block ? ` · block ${data.coordinator.block}` : ""}${otherViews(data.coordinator)}`,
     ...(data.coordinator.interactions ?? []).map((request) => `  ${interactions.line(request as interactions.Interaction)}`),
     ...(data.ternError ? [`Tern: ${data.ternError}`] : []),
+    ...(data.viewErrors ?? []).filter(({ adapter }) => adapter !== "tern").map(({ adapter, message }) => adapter + ": " + message),
   ];
   if (details) lines.push(
     `Commands: ${data.command}`,
@@ -125,7 +147,7 @@ export function renderBoard(data: LegacyBoard, details = false): string {
     if (!rows.length) continue;
     lines.push("", `## ${label}`);
     for (const thread of rows) {
-      const locator = thread.live.block ? ` · block ${thread.live.block}` : "";
+      const locator = (thread.live.block ? ` · block ${thread.live.block}` : "") + otherViews(thread.live);
       const progress = thread.progress ? ` · ${thread.progress.percent}% ${thread.progress.activity}` : "";
       const pr = thread.pr ? ` · PR ${thread.pr_state}: ${thread.pr}` : "";
       lines.push(`- ${thread.id} ${thread.title} · ${thread.profile ?? "codex"} · ${thread.live.state}${locator}${progress}${pr}`);

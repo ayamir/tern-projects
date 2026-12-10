@@ -1,0 +1,6 @@
+{
+  "id": "tp-dashboard",
+  "name": "TP Projects",
+  "media": [],
+  "requirements": { "paseo": "=0.13.2" }
+}

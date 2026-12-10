@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
 import { SyntaxKind } from "typescript/unstable/ast";
 import { createScanner, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast/scanner";
@@ -181,7 +181,7 @@ test("frontends register, enable and report availability independently of Tern",
   assert.doesNotMatch(doctor.stderr, /executable not found: tern/);
 });
 
-test("the registry accepts adapter-specific settings and uses the capabilities of the selected endpoint", (context) => {
+test("the registry accepts adapter-specific settings and uses the capabilities of the selected endpoint", async (context) => {
   const { root } = fixture(context);
   const local = {
     id: "local",
@@ -202,9 +202,9 @@ test("the registry accepts adapter-specific settings and uses the capabilities o
   const url = "ws://localhost:4321", session = "workspace";
   registry.register(root, "work", "local", { settings: { url, session } });
   assert.deepEqual(registry.configured(root, "work").context.settings, { url: `${url}/`, session });
-  assert.deepEqual(registry.list(root, "demo").find(({ id }) => id === "work")?.operations, ["board"]);
-  assert.throws(() => registry.select(root, "work", { project: "demo", operation: "snapshot" }), /does not support snapshot/);
-  assert.throws(() => registry.select(root, "work"), /wrong project/);
+  assert.deepEqual((await registry.list(root, "demo")).find(({ id }) => id === "work")?.operations, ["board"]);
+  await assert.rejects(registry.select(root, "work", { project: "demo", operation: "snapshot" }), /does not support snapshot/);
+  await assert.rejects(registry.select(root, "work"), /wrong project/);
   assert.throws(() => registry.register(root, "bad", "local", { settings: { url: "ws://user:pass@localhost", session } }), /without credentials/);
   assert.throws(() => registry.register(root, "bad", "local", { settings: { url, session, executable: "/bin/sh" } }), /unknown setting executable/);
 });
@@ -394,13 +394,15 @@ function reach(modules: string[], { allowLegacyExecutor = false } = {}) {
   return { seen, edges, deferred };
 }
 
-const forbiddenFrontendModule = /^(?:tern|tern-host|tern-pane|dashboard|presentation|agent-chat)\.ts$/;
+const forbiddenFrontendModule = /^(?:tern|tern-host|tern-pane|paseo|paseo-host|dashboard|presentation|agent-chat)\.ts$/;
 const assertFrontendBoundary = (seen: Set<string>): void => {
   const frontendDir = join(base, "orchestrator", "frontends");
-  const pureFrontendFiles = new Set(["contract.ts", "tern-settings.ts"]);
+  const pluginDir = join(base, "paseo-plugin") + sep;
+  const pureFrontendFiles = new Set(["contract.ts", "tern-settings.ts", "paseo-settings.ts"]);
   assert.deepEqual([...seen].filter((file) => forbiddenFrontendModule.test(basename(file))
+    || file.startsWith(pluginDir)
     || (dirname(file) === frontendDir && !pureFrontendFiles.has(basename(file)))), []);
-  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /["']@stencil-hq\/tern(?:["'/])/, file);
+  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /["'](?:@stencil-hq\/tern(?:["'/])|@getpaseo\/)/, file);
 };
 
 test("the static import scan reads declarations from tokens, not from strings, comments or regular expressions", () => {
@@ -450,8 +452,9 @@ test("the static import scan reads declarations from tokens, not from strings, c
   ), { specs: [], requires: ["./fixed.ts", "./trailing.ts"], dynamic: 3 });
 });
 
-test("project registration and read-only snapshot modules do not depend on Tern or project names", () => {
-  const { seen, edges } = reach(["project.ts", "config.ts", "snapshot.ts", "thread-records.ts", "types.ts", "frontends/contract.ts"]);
+test("project registration, read-only snapshots and settings descriptors have no host runtime dependencies", () => {
+  const { seen, edges } = reach(["project.ts", "config.ts", "snapshot.ts", "thread-records.ts", "types.ts",
+    "frontends/contract.ts", "frontends/tern-settings.ts", "frontends/paseo-settings.ts"]);
   // snapshot.ts imports runs.ts, which imports prompt-queue.ts over several lines.
   assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
   assertFrontendBoundary(seen);
@@ -558,7 +561,7 @@ test("M2: worktree cleanup keeps references from registered projects whose recor
   assert.deepEqual((JSON.parse(tp("list", "--json", "--all")) as Listed[]).map(({ slug }) => slug), ["alpha"]);
 });
 
-test("M3: board, dashboard and doctor use the registered Tern adapter and its connection", (context) => {
+test("M3: board, dashboard and doctor use the registered Tern adapter and its connection", async (context) => {
   const { temp, root, tp, exec } = fixture(context);
   const socket = join(temp, "frontend.sock");
   const stub = ternStub(temp, socket);
@@ -591,7 +594,7 @@ test("M3: board, dashboard and doctor use the registered Tern adapter and its co
   const calls = stub.calls().length;
   const plain = run("board", "alpha", "--json").json() as Board;
   assert.equal(Object.hasOwn(plain, "ternError"), false);
-  assert.equal(Object.hasOwn(displayBoard(Project.open(root, "alpha")), "ternError"), false);
+  assert.equal(Object.hasOwn(await displayBoard(Project.open(root, "alpha")), "ternError"), false);
   run("dashboard", "alpha", "--json").json();
   assert.equal(stub.calls().length, calls);
   assert.equal(exec(["dashboard", "install"]).status, 1);

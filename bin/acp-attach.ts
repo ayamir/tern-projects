@@ -121,14 +121,15 @@ function answer({ id, result, error }: AcpMessage & { result?: interactions.Repl
   if (!record) return;
   if (error || result?.outcome?.outcome === "cancelled" || result?.action === "cancel") return;
   shown.delete(record.id);
-  try { locked(() => threads.answer(project!, record.id, { reply: { result, error } })); }
+  try { locked(() => threads.answer(project!, record.id, { expectedLaunchId: config!.id, reply: { result, error } })); }
   catch (failure) { console.error(`tp attach: ignored the answer to ${record.id}: ${(failure as Error).message}`); }
 }
 
 // Queues input as the thread's or coordinator's own follow-up would be.
 function enqueue(text: string, key: string, steer: boolean) {
   const { thread } = config!.binding ?? {};
-  locked(() => thread ? threads.prompt(project!, thread, text, key, { steer }) : coordinator.prompt(project!, text, key, { steer }));
+  const options = { steer, expectedLaunchId: config!.id };
+  locked(() => thread ? threads.prompt(project!, thread, text, key, options) : coordinator.prompt(project!, text, key, options));
 }
 
 // Follows a delivery this view queued until `settle` returns true or the launch ends.

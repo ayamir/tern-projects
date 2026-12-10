@@ -1,0 +1,18 @@
+{
+  "name": "tp-paseo-dashboard",
+  "private": true,
+  "type": "module",
+  "scripts": { "typecheck": "tsc --noEmit" },
+  "devDependencies": {
+    "@getpaseo/client": "0.13.2",
+    "@getpaseo/plugin": "0.13.2",
+    "@getpaseo/protocol": "0.13.2",
+    "@tanstack/react-query": "5.90.21",
+    "@types/node": "26.6.11",
+    "@types/react": "19.2.14",
+    "react": "19.2.3",
+    "react-native": "0.86.3",
+    "typescript": "7.0.2",
+    "zod": "4.4.3"
+  }
+}

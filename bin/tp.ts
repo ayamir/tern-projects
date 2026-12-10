@@ -10,8 +10,11 @@ import { Project, create, legacyWriters, listSlugs, prefix, rootOf, set, setLega
 import * as coordinator from "../orchestrator/coordinator.ts";
 import * as threads from "../orchestrator/threads.ts";
 import { cliAdapter } from "../orchestrator/frontends/cli.ts";
+import { paseoAdapter } from "../orchestrator/frontends/paseo.ts";
 import { rememberConnection, ternAdapter } from "../orchestrator/frontends/tern.ts";
 import * as presentation from "../orchestrator/frontends/presentation.ts";
+import { terminalConnection, terminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
+import { runTui } from "../orchestrator/frontends/tui.ts";
 import * as launches from "../orchestrator/launches.ts";
 import * as runs from "../orchestrator/runs.ts";
 import * as ticker from "../orchestrator/ticker.ts";
@@ -40,12 +43,12 @@ const options = {
   github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
-  frontend: text, settings: text, cursor: text, option: text, turn: text,
+  frontend: text, settings: text, cursor: text, option: text, turn: text, "launch-id": text,
 } satisfies ParseArgsOptionsConfig;
 type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];
 // A thread as the CLI shows it: its record, maybe its board row and the view it opened.
-type ShownThread = ThreadRecord & { view?: { block?: number }; viewError?: string; live?: { block?: number } };
-const adapters: readonly FrontendAdapter<FrontendSettings>[] = [cliAdapter, ternAdapter];
+type ShownThread = ThreadRecord & { view?: ReturnType<typeof presentation.attachReceipt>; viewError?: string; live?: { block?: number } };
+const adapters: readonly FrontendAdapter<FrontendSettings>[] = [cliAdapter, ternAdapter, paseoAdapter];
 const frontends = createRegistry(adapters);
 const help = `TP (Tern Project)
 
@@ -54,15 +57,19 @@ tp new <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
 tp open <slug> [--frontend ID] [--profile NAME] [--fresh] [--no-ticker] [--json]
 tp recover <slug> [--json]
 tp list [--json]
-tp context [<slug>] [--json]
-tp board <slug> [--json]
+tp context [<slug>] [--frontend ID] [--json]
+tp board <slug> [--frontend ID] [--json]
 tp dashboard [<slug>] --json
 tp dashboard install [<slug>] [--frontend ID]
 tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]
 tp view close <slug> <id|coordinator> [--frontend ID] [--json]
+tp view snapshot <slug> <id|coordinator> --json
+tp view tui <slug> <id|coordinator> [--cursor CURSOR]
 tp quota --json
 tp profile choose <slug> <name> [name ...]
-tp coordinator prompt <slug> --text TEXT
+tp coordinator attach <slug> [--frontend ID] [--launch-id ID] [--json]
+tp coordinator prompt <slug> --text TEXT [--launch-id ID]
+tp coordinator stop <slug> [--launch-id ID] [--turn TURN]
 tp set <slug> KEY VALUE [--json]
 tp set <slug> release_packaging true|false
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
@@ -74,8 +81,8 @@ tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
 tp thread list <slug> [--json]
 tp thread show|focus|stop|restart|ack|resolve <slug> <id>
 tp thread focus <slug> <id> [--frontend ID]
-tp thread stop <slug> <id> [--turn TURN]
-tp thread attach <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
+tp thread stop <slug> <id> [--launch-id ID] [--turn TURN]
+tp thread attach <slug> <id> [--frontend ID] [--launch-id ID] [--cursor CURSOR] [--json]
 tp thread events <slug> <id> [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
 tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--revoke] [--frontend ID]
@@ -83,8 +90,8 @@ tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-fi
 tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run] [--ignore-keep]
 tp gc <slug> [--dry-run] [--ignore-keep] [--json]
-tp thread prompt <slug> <id> --text TEXT [--request-id ID] [--json]
-tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--json]
+tp thread prompt <slug> <id> --text TEXT [--launch-id ID] [--request-id ID] [--json]
+tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--launch-id ID] [--json]
 tp interaction show <slug> <interaction-id> [--json]
 tp thread next <slug> <id> [--add TEXT | --line N]
 tp library organize <slug>
@@ -147,22 +154,33 @@ migration, no turn is running and the registration files hold no other edits;
 otherwise stay on this version and reconcile with thread delivery, interaction
 show|answer and recover. tp doctor reports both.`;
 
-const frontendLine = ({ id, adapter, available, reason, operations, default: preferred }: FrontendListing) =>
-  `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
+const frontendLine = ({ id, adapter, available, reason, operations, default: preferred, version }: FrontendListing) =>
+  `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${version ? ` ${version}` : ""}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
 
-function displayViews(project: Project): presentation.ViewSource | undefined {
+const viewSources = ({ adapter, context }: FrontendSelection): presentation.ViewSource[] =>
+  adapter.listViews ? [{ adapter: adapter.id, read: (targets) => adapter.listViews!(context, targets) }] : [];
+
+function ternViews(project: Project): presentation.ViewSource[] {
   const frontend = frontends.active(project.root, ternAdapter.id, project.slug);
-  if (frontend?.adapter.listViews) return (targets) => frontend.adapter.listViews!(frontend.context, targets);
+  return frontend ? viewSources(frontend) : [];
 }
 
-const board = (project: Project, seen = false) => presentation.board(project, { seen, views: displayViews(project) });
+function displayViews(project: Project, requested?: string): presentation.ViewSource[] {
+  if (requested !== undefined) return viewSources(frontends.configured(project.root, requested, project.slug, { allowDisabled: true }));
+  return [
+    ...ternViews(project),
+    { adapter: paseoAdapter.id, read: (targets) => paseoAdapter.listViews(undefined, targets) },
+  ];
+}
+
+const board = (project: Project, seen = false, frontend?: string) => presentation.board(project, { seen, views: displayViews(project, frontend) });
 
 // After a launch is confirmed, a view that cannot be opened is reported with the command that
 // retries it (`retry`: the tp arguments after the root); the launch keeps running.
-function attachView(selected: FrontendSelection, project: Project, owner: Owner, launch: LaunchRecord | null, retry: string) {
+async function attachView(selected: FrontendSelection, project: Project, owner: Owner, launch: LaunchRecord | null | undefined, retry: string) {
   if (!runs.owns(launch) || !selected.probe?.operations.includes("attach-view") || !selected.adapter.attachView) return {};
   try {
-    const attached = selected.adapter.attachView(selected.context, presentation.launchTarget(project, owner, launch));
+    const attached = await selected.adapter.attachView(selected.context, presentation.launchTarget(project, owner, launch));
     return { view: presentation.attachReceipt(attached) };
   }
   catch (error) {
@@ -172,22 +190,35 @@ function attachView(selected: FrontendSelection, project: Project, owner: Owner,
 }
 
 // Explicit lifecycle commands clean up registered views after execution has ended.
+const pendingPaseoCloses: { target: LaunchTarget; withAttachments: boolean }[] = [];
 const detach: AfterRunClose = (project, launch, { withAttachments = false }) => {
   const binding = readJson<{ binding?: { thread?: string; coordinator?: string } }>(runs.runPath(project, launch.id, "launch.json"))?.binding;
   const owner: Owner | undefined = binding?.thread ? { kind: "thread", id: binding.thread }
     : binding?.coordinator ? { kind: "coordinator" } : undefined;
   if (!owner) return;
   const target = presentation.launchTarget(project, owner, launch);
-  for (const adapter of adapters) {
-    if (!adapter.listViews || !adapter.closeView) continue;
-    for (const view of adapter.listViews(undefined, [target], { recorded: true }).views) {
-      try { adapter.closeView(view, { withAttachments, skipOffline: true }); }
-      catch (error) { if (withAttachments) throw error; }
-    }
+  pendingPaseoCloses.push({ target, withAttachments });
+  for (const view of ternAdapter.listViews(undefined, [target], { recorded: true }).views) {
+    try { ternAdapter.closeView(view, { withAttachments, skipOffline: true }); }
+    catch (error) { if (withAttachments) throw error; }
   }
 };
 
-function viewCommand(project: Project, action: string, ownerId: string | undefined, args: Args) {
+async function closePaseoViews(): Promise<void> {
+  // Lifecycle callbacks can run inside project.lock. Paseo RPCs run after those commits.
+  for (const { target, withAttachments } of pendingPaseoCloses) {
+    try {
+      const { views } = await paseoAdapter.listViews(undefined, [target], { recorded: true });
+      for (const view of views) await paseoAdapter.closeView(view, { withAttachments, skipOffline: true });
+    } catch (error) {
+      if (!withAttachments) continue;
+      console.error("Paseo view cleanup: " + (error as Error).message);
+      process.exitCode = 1;
+    }
+  }
+}
+
+async function viewCommand(project: Project, action: string, ownerId: string | undefined, args: Args) {
   const selected = args.frontend === undefined ? undefined : frontends.configured(project.root, args.frontend, project.slug, { allowDisabled: true });
   if (selected) requireOperation(selected, action === "close" ? "close-view" : "list-views");
   const targets: LaunchTarget[] = [];
@@ -202,8 +233,8 @@ function viewCommand(project: Project, action: string, ownerId: string | undefin
   const views = [];
   for (const adapter of selected ? [selected.adapter] : adapters) {
     if (!adapter.listViews || (action === "close" && !adapter.closeView)) continue;
-    for (const view of adapter.listViews(selected?.context, targets, { recorded: true }).views) {
-      if (action === "close") adapter.closeView?.(view, { withAttachments: true });
+    for (const view of (await adapter.listViews(selected?.context, targets, { recorded: true })).views) {
+      if (action === "close") await adapter.closeView?.(view, { withAttachments: true });
       views.push(view);
     }
   }
@@ -236,16 +267,17 @@ const message = (args: Args) => args["text-file"] ? contents(args["text-file"]) 
 
 function showThread(thread: ShownThread, json: boolean | undefined) {
   const block = thread.view?.block ?? thread.live?.block ?? thread.launch?.block;
+  const paseoview = thread.view && "adapter" in thread.view && thread.view.adapter === "paseo" ? " · Paseo terminal " + String(thread.view.viewId) : "";
   if (json) nice(thread);
-  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : ""}\n${thread.cwd}`);
+  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : paseoview}\n${thread.cwd}`);
   if (!json && thread.viewError) console.error(thread.viewError);
 }
 
-function threadCommand(project: Project, action: string, id: string, args: Args) {
+async function threadCommand(project: Project, action: string, id: string, args: Args) {
   if (action === "start") {
     if (args.repo?.length! > 1) throw new Error("a thread takes one --repo");
     // Thread start requires the preferred frontend to be available before it dispatches.
-    const selected = frontends.select(project.root, args.frontend, { project: project.slug, fallback: false });
+    const selected = await frontends.select(project.root, args.frontend, { project: project.slug, fallback: false });
     const started = threads.start(project, {
       title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
@@ -253,10 +285,10 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       lark: args.lark, browser: args.browser,
     });
     return showThread(threads.isOpen(started) && !threads.isDeferred(started)
-      ? { ...started, ...attachView(selected, project, { kind: "thread", id: started.id }, started.launch, threadRetry(project, started.id)) } : started, args.json);
+      ? { ...started, ...await attachView(selected, project, { kind: "thread", id: started.id }, started.launch, threadRetry(project, started.id)) } : started, args.json);
   }
   if (action === "list") {
-    const data = board(project);
+    const data = await board(project, false, args.frontend);
     if (args.json) nice(data.threads);
     else console.log(presentation.renderBoard({ ...data, inbox: [] }));
     return;
@@ -266,16 +298,18 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
   switch (action) {
     case "attach": {
       // Attaching reads the thread's current state; it never dispatches or restarts.
-      const selected = frontends.select(project.root, args.frontend, { project: project.slug });
+      launches.requireExpected(thread.launch, args["launch-id"]);
+      const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
       // A Tern view of a launch that still runs; an ended launch only has its record to show. Its
       // state needs no Tern view; the row below asks for the view's block once.
       const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(launches.observer(project).live(thread.launch).state)
-        ? attachView(selected, project, owner, thread.launch, threadRetry(project, id)) : {};
-      const views = displayViews(project);
-      const row = presentation.threadRow(project, thread, views);
+        ? await attachView(selected, project, owner, thread.launch, threadRetry(project, id)) : {};
+      const views = selected.adapter.id === cliAdapter.id && args.frontend !== undefined ? ternViews(project)
+        : displayViews(project, selected.adapter.id === paseoAdapter.id ? selected.id : undefined);
+      const row = await presentation.threadRow(project, thread, views);
       const report = threads.reportText(project, thread);
       // With --cursor, attaching also replays the events this view missed.
-      const events = args.cursor === undefined ? undefined : presentation.events(project, thread, args.cursor, views);
+      const events = args.cursor === undefined ? undefined : await presentation.events(project, thread, args.cursor, views);
       if (args.json) nice({ project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), thread: row, report, ...(events && { events }), ...(view && { view }), ...(viewError && { viewError }) });
       else {
         showThread({ ...row, view, viewError }, false);
@@ -287,7 +321,7 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       break;
     }
     case "events": {
-      const events = presentation.events(project, thread, args.cursor, displayViews(project));
+      const events = await presentation.events(project, thread, args.cursor, displayViews(project, args.frontend));
       if (args.json) nice(events);
       else showEvents(events);
       break;
@@ -299,7 +333,7 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       break;
     }
     case "show": {
-      const row = { ...presentation.threadRow(project, thread, displayViews(project)), grant_status: threads.grantStatus(project, thread) };
+      const row = { ...await presentation.threadRow(project, thread, displayViews(project, args.frontend)), grant_status: threads.grantStatus(project, thread) };
       const report = threads.reportText(project, thread);
       if (args.json) nice({ ...row, report });
       else {
@@ -318,29 +352,30 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       break;
     }
     case "prompt": {
-      const record = threads.prompt(project, id, message(args), args["request-id"], { steer: true });
+      const record = threads.prompt(project, id, message(args), args["request-id"], { steer: true, expectedLaunchId: args["launch-id"] });
       if (args.json) nice(record);
       else console.log(`${id} follow-up submitted: ${deliveryLine(record!)}`);
       break;
     }
     case "focus": {
       // Focus is a display operation of the frontend that shows the thread; others refuse it.
-      const selected = frontends.select(project.root, args.frontend, { project: project.slug, defaultAdapter: ternAdapter.id, operation: "focus" });
+      const selected = await frontends.select(project.root, args.frontend, { project: project.slug, defaultAdapter: ternAdapter.id, operation: "focus" });
       if (!thread.launch) throw new Error("pane is unstarted");
-      const view = selected.adapter.focusView!(selected.context, presentation.launchTarget(project, owner, thread.launch));
+      const view = await selected.adapter.focusView!(selected.context, presentation.launchTarget(project, owner, thread.launch));
       console.log(presentation.viewLabel(view));
       break;
     }
     case "stop":
-      project.lock(() => launches.interrupt(project, threads.load(project, id).launch, args.turn));
-      console.log(`${id} interrupt requested`);
+      threads.stop(project, id, { turn: args.turn, expectedLaunchId: args["launch-id"] });
+      if (args.json) nice({ state: "interrupt requested" });
+      else console.log(`${id} interrupt requested`);
       break;
     case "restart": {
       // The new launch is shown in the requested frontend, else where the root prefers; an
       // unavailable preference needs no view. An unavailable --frontend fails before any launch.
-      const selected = frontends.select(project.root, args.frontend, { project: project.slug });
+      const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
       const restarted = threads.restart(project, id, args.fresh, args, detach);
-      showThread({ ...restarted, ...attachView(selected, project, owner, restarted.launch, threadRetry(project, id)) }, args.json);
+      showThread({ ...restarted, ...await attachView(selected, project, owner, restarted.launch, threadRetry(project, id)) }, args.json);
       break;
     }
     case "defer":
@@ -372,7 +407,7 @@ function threadCommand(project: Project, action: string, id: string, args: Args)
       if (args.line !== undefined) {
         const selected = next[Number(args.line) - 1];
         if (!selected) throw new Error("no such Next action");
-        threads.prompt(project, id, selected, args["request-id"], { steer: true });
+        threads.prompt(project, id, selected, args["request-id"], { steer: true, expectedLaunchId: args["launch-id"] });
         console.log(`${id} Next action submitted`);
       } else console.log(next.map((line, index) => `${index + 1}. ${line}`).join("\n"));
       break;
@@ -478,7 +513,7 @@ async function main() {
   if (command === "frontend") {
     const [action, id] = rest;
     if (action === "list" && rest.length === 1) {
-      const entries = frontends.list(root);
+      const entries = await frontends.list(root);
       if (args.json) nice(entries);
       else for (const entry of entries) console.log(frontendLine(entry));
     } else if (action === "add" && rest.length === 2) {
@@ -516,19 +551,32 @@ async function main() {
     return;
   }
   if (command === "dashboard") {
-    if (rest.length <= 1 && args.json && args.frontend === undefined) nice(dashboard.snapshot(root, rest[0], board));
+    if (rest.length <= 1 && args.json && args.frontend === undefined) {
+      nice(await dashboard.snapshot(root, rest[0], (project) => presentation.board(project, { views: ternViews(project) })));
+    }
     else if (rest[0] === "install" && rest.length <= 2) {
       const selected = args.frontend === undefined ? frontends.requireActive(root, ternAdapter.id, rest[1])
         : frontends.configured(root, args.frontend, rest[1]);
       requireOperation(selected, "install-plugin");
-      console.log(selected.adapter.installPlugin!(selected.context).message);
+      console.log((await selected.adapter.installPlugin!(selected.context)).message);
     } else throw new Error("use tp dashboard [<slug>] --json or tp dashboard install [<slug>] [--frontend ID]");
     return;
   }
   if (command === "view") {
     const [action, slug, owner] = rest;
+    if ((action === "snapshot" || action === "tui") && rest.length === 3) {
+      const project = openProject(slug);
+      const target: Owner = owner === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: owner };
+      if (action === "snapshot") {
+        const data = terminalSnapshot(project, target);
+        if (args.json) nice(data);
+        else console.log([data.title, data.state, data.launchId, data.notice].filter(Boolean).join(" · "));
+        return;
+      }
+      return runTui(terminalConnection(project, target), args.cursor);
+    }
     if (!((action === "list" && rest.length >= 2 && rest.length <= 3) || (action === "close" && rest.length === 3))) {
-      throw new Error("use tp view list <slug> [<id>|coordinator] or tp view close <slug> <id|coordinator>");
+      throw new Error("use tp view list <slug> [<id>|coordinator] or tp view close|snapshot|tui <slug> <id|coordinator>");
     }
     return viewCommand(openProject(slug), action, owner, args);
   }
@@ -596,7 +644,7 @@ async function main() {
     }
     console.log("\n## Frontends");
     const observed = new Map(adapters.map((adapter) => [adapter.id, frontends.active(root, adapter.id, project?.slug)]));
-    for (const entry of frontends.list(root, project?.slug)) {
+    for (const entry of await frontends.list(root, project?.slug)) {
       console.log(frontendLine(entry));
       const selected = observed.get(entry.adapter);
       if (entry.id !== selected?.id || !entry.available) continue;
@@ -613,7 +661,7 @@ async function main() {
   if (command === "interaction") {
     if (!["answer", "show"].includes(rest[0]) || rest.length !== 3) throw new Error("use tp interaction answer <slug> <interaction-id> --option ID | --text TEXT, or tp interaction show <slug> <interaction-id>");
     const result = rest[0] === "show" ? threads.interaction(openProject(rest[1]), rest[2])
-      : threads.answer(openProject(rest[1]), rest[2], { option: args.option, text: args.text });
+      : threads.answer(openProject(rest[1]), rest[2], { option: args.option, text: args.text, expectedLaunchId: args["launch-id"] });
     if (args.json) nice(result);
     else console.log([result.id, result.thread, result.state, result.decision && interactions.describe(result.decision), result.delivery?.reason ?? result.reason].filter(Boolean).join(" · "));
     return;
@@ -629,14 +677,40 @@ async function main() {
   }
   if (command === "library" && rest[0] === "organize") return nice(threads.organizeLibrary(openProject(rest[1])));
   if (command === "activity") return activityCommand(openProject(rest[1]), rest[0], rest[2], args);
-  if (command === "coordinator" && rest[0] === "prompt") {
-    coordinator.prompt(openProject(rest[1]), message(args));
-    console.log("coordinator follow-up queued");
+  if (command === "coordinator") {
+    const project = openProject(rest[1]);
+    const expectedLaunchId = args["launch-id"];
+    if (rest[0] === "prompt") {
+      coordinator.prompt(project, message(args), args["request-id"], { expectedLaunchId, steer: expectedLaunchId !== undefined });
+      if (args.json) nice({ state: "queued" });
+      else console.log("coordinator follow-up queued");
+    } else if (rest[0] === "stop") {
+      coordinator.stop(project, { expectedLaunchId, turn: args.turn });
+      if (args.json) nice({ state: "interrupt requested" });
+      else console.log("coordinator interrupt requested");
+    } else if (rest[0] === "attach") {
+      const owner = { kind: "coordinator" } as const;
+      const launch = project.coordinator()?.launch;
+      launches.requireExpected(launch, expectedLaunchId);
+      const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
+      const data = terminalSnapshot(project, owner);
+      const shown = data.launchId === launch?.id && ["starting", "working", "blocked", "idle"].includes(data.state)
+        ? await attachView(selected, project, owner, launch, "coordinator attach " + project.slug) : {};
+      if (args.json) nice({ ...data, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }), ...shown });
+      else {
+        console.log([data.title, data.state, data.launchId, data.notice].filter(Boolean).join(" · "));
+        if (shown.viewError) console.error(shown.viewError);
+      }
+    } else throw new Error("use tp coordinator attach|prompt|stop <slug>");
     return;
   }
   if (command === "inbox") {
     const project = openProject(rest[1]);
-    if (rest[0] === "done") console.log(inbox.done(project, rest.slice(2), args.all));
+    if (rest[0] === "done") {
+      const count = inbox.done(project, rest.slice(2), args.all);
+      if (args.json) nice({ count });
+      else console.log(count);
+    }
     else if (rest[0] === "list") nice(inbox.unhandled(project));
     else throw new Error("inbox takes list or done");
     return;
@@ -656,11 +730,12 @@ async function main() {
   switch (command) {
     case "open": {
       // An explicit frontend that cannot be used fails here, before any launch exists.
-      const selected = frontends.select(root, args.frontend, { project: project.slug });
+      const selected = await frontends.select(root, args.frontend, { project: project.slug });
       const opened = coordinator.open(project, args.fresh, args.profile, detach);
       // open() returns once the coordinator record holds its launch.
       const { launch, profile } = opened.record as CoordinatorRecord & { launch: LaunchRecord };
-      const { view, viewError } = attachView(selected, project, { kind: "coordinator" }, launch, `open ${project.slug}`);
+      const retry = selected.adapter.id === paseoAdapter.id ? `coordinator attach ${project.slug}` : `open ${project.slug}`;
+      const { view, viewError } = await attachView(selected, project, { kind: "coordinator" }, launch, retry);
       if (!args["no-ticker"]) await ticker.start(root);
       const block = view?.block || opened.pane?.block || launch.block;
       if (args.json) {
@@ -689,7 +764,7 @@ async function main() {
     }
     case "context":
     case "board": {
-      const data = board(project, command === "context");
+      const data = await board(project, command === "context", args.frontend);
       if (args.json) nice(data);
       else console.log(presentation.renderBoard(data, command === "context"));
       break;
@@ -714,3 +789,4 @@ catch (error) {
   console.error((error as Error).message);
   process.exitCode = 1;
 }
+finally { await closePaseoViews(); }

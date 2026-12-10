@@ -32,6 +32,7 @@ export interface FrontendListing extends FrontendEntry<FrontendSettings> {
   available: boolean;
   operations: readonly Operation[];
   reason?: string;
+  version?: string;
 }
 
 type Adapter = FrontendAdapter<FrontendSettings>;
@@ -170,13 +171,13 @@ export function createRegistry(adapters: readonly Adapter[]) {
     catch (error) { throw new Error(`frontend ${id}: ${(error as Error).message}`); }
     throw new Error(`frontend ${id} is disabled; run tp frontend enable ${id}`);
   };
-  const probe = (frontend: FrontendSelection): Probe => {
-    const status = frontend.adapter.probe(frontend.context);
+  const probe = async (frontend: FrontendSelection): Promise<Probe> => {
+    const status = await frontend.adapter.probe(frontend.context);
     if (!status.available) return status;
     return { ...status, operations: status.operations.filter((operation) => frontend.adapter.operations.includes(operation)) };
   };
-  const usable = (frontend: FrontendSelection): FrontendSelection => {
-    const status = probe(frontend);
+  const usable = async (frontend: FrontendSelection): Promise<FrontendSelection> => {
+    const status = await probe(frontend);
     if (!status.available) throw new Error(status.reason);
     return { ...frontend, probe: status };
   };
@@ -193,30 +194,31 @@ export function createRegistry(adapters: readonly Adapter[]) {
     configured(root: string, id: string, project?: string, { allowDisabled = false } = {}): FrontendSelection {
       return configured(root, id, registered(configAt(root))[id], project, allowDisabled);
     },
-    list(root: string, project?: string): FrontendListing[] {
+    async list(root: string, project?: string): Promise<FrontendListing[]> {
       const config = configAt(root);
       const preferred = defaultFrontend(root, config);
-      return Object.entries(registered(config)).map(([id, raw]) => {
+      return Promise.all(Object.entries(registered(config)).map(async ([id, raw]) => {
         const adapter = entryObject(raw) && typeof raw.adapter === "string" ? raw.adapter : "";
         const base = { id, adapter, enabled: !entryObject(raw) || raw.enabled !== false, default: id === preferred };
         try {
           const frontend = configured(root, id, raw, project, true);
-          const status = base.enabled ? probe(frontend) : { available: false as const, reason: `frontend ${id} is disabled` };
+          const status = base.enabled ? await probe(frontend) : { available: false as const, reason: `frontend ${id} is disabled` };
           return { ...base, ...(!status.available && { reason: status.reason }), available: status.available, settings: frontend.context.settings,
+            ...(status.available && status.version && { version: status.version }),
             operations: status.available ? status.operations : frontend.adapter.operations };
         } catch (error) {
           return { ...base, available: false, settings: {}, operations: [], reason: (error as Error).message };
         }
-      });
+      }));
     },
     // An explicit ID must be usable before dispatch. Only a preference can fall back to CLI.
-    select(root: string, requested: string | undefined, { project, fallback = true, defaultAdapter, operation }: SelectOptions = {}): FrontendSelection {
+    async select(root: string, requested: string | undefined, { project, fallback = true, defaultAdapter, operation }: SelectOptions = {}): Promise<FrontendSelection> {
       const config = configAt(root);
       const all = registered(config);
       const active = requested === undefined && defaultAdapter ? preferredFor(root, config, defaultAdapter, project) : undefined;
       const preferred = requested ?? active?.id ?? defaultFrontend(root, config);
       let selected: FrontendSelection;
-      try { selected = usable(active ?? configured(root, preferred, all[preferred], project)); }
+      try { selected = await usable(active ?? configured(root, preferred, all[preferred], project)); }
       catch (error) {
         const reason = (error as Error).message;
         if (requested !== undefined || !fallback || defaultAdapter) {
@@ -225,7 +227,7 @@ export function createRegistry(adapters: readonly Adapter[]) {
         for (const [id, raw] of Object.entries(all)) {
           if (id === preferred || !entryObject(raw) || raw.adapter !== "cli") continue;
           try {
-            const cli = usable(configured(root, id, raw, project));
+            const cli = await usable(configured(root, id, raw, project));
             if (operation) requireOperation(cli, operation);
             return { ...cli, fallback: { from: preferred, reason } };
           } catch { /* Try the next configured CLI. */ }

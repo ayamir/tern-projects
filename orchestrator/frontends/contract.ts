@@ -37,7 +37,7 @@ export interface ViewObservation {
 }
 
 export type Probe =
-  | { available: true; endpointKey: string; operations: readonly Operation[] }
+  | { available: true; endpointKey: string; operations: readonly Operation[]; version?: string }
   | { available: false; reason: string };
 
 export interface FrontendDescriptor<S> {
@@ -73,14 +73,16 @@ export interface NativeChatBridge {
   argv: readonly [program: string, ...args: string[]];
 }
 
+type HostResult<T> = T | Promise<T>;
+
 export interface FrontendAdapter<S> extends FrontendDescriptor<S> {
-  probe(ctx: HostContext<S>): Probe;
+  probe(ctx: HostContext<S>): HostResult<Probe>;
   // A context selects a configured endpoint. Without it, query all recorded endpoints.
-  listViews?(ctx: HostContext<S> | undefined, targets: readonly LaunchTarget[], query?: ViewQuery): ViewObservation;
-  attachView?(ctx: HostContext<S>, target: LaunchTarget): AttachedView;
-  focusView?(ctx: HostContext<S>, target: LaunchTarget): ViewRef;
-  closeView?(view: ViewRef, options: CloseViewOptions): void;
-  installPlugin?(ctx: HostContext<S>): PluginInstallation;
+  listViews?(ctx: HostContext<S> | undefined, targets: readonly LaunchTarget[], query?: ViewQuery): HostResult<ViewObservation>;
+  attachView?(ctx: HostContext<S>, target: LaunchTarget): HostResult<AttachedView>;
+  focusView?(ctx: HostContext<S>, target: LaunchTarget): HostResult<ViewRef>;
+  closeView?(view: ViewRef, options: CloseViewOptions): HostResult<void>;
+  installPlugin?(ctx: HostContext<S>): HostResult<PluginInstallation>;
   diagnose?(ctx: HostContext<S>): readonly string[];
   nativeChat?: {
     bridge(ctx: HostContext<S>, target: LaunchTarget): NativeChatBridge;
