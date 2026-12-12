@@ -43,9 +43,14 @@ if (antigravity) models.push([orchestrator, "Orchestrator"]);
 const customModel = process.env.ANTHROPIC_CUSTOM_MODEL_OPTION;
 if (profile === "claude" && customModel) models.push([customModel, customModel]);
 const thinkingId = antigravity ? "thought_level" : profile === "claude" ? "effort" : "reasoning_effort";
+// TP_FIXTURE_EFFORTS: the thinking levels as the pinned Codex ACP lists them (no "default" choice).
+// A new session starts at the first one, or at the level a .fixture-effort file in its working
+// directory names, as a workspace configuration would set it.
+const efforts: Choice[] = process.env.TP_FIXTURE_EFFORTS ? process.env.TP_FIXTURE_EFFORTS.split(",").map((level) => [level, level]) : [["default", "Default"], ["high", "High"]];
+const startEffort = existsSync(".fixture-effort") ? readFileSync(".fixture-effort", "utf8").trim() : efforts[0][0];
 type Id = AcpMessage["id"];
 let sessionId: string | undefined, promptId: Id, pending: { id: string; toolCall?: object; elicitation?: boolean } | undefined, detail: string,
-  capabilities: { elicitation?: { form?: unknown } } | undefined, counter = 0, mode = initialMode, model = "fixture-model", effort = "default";
+  capabilities: { elicitation?: { form?: unknown } } | undefined, counter = 0, mode = initialMode, model = "fixture-model", effort = startEffort;
 // Like a real adapter, a loaded session comes back with the configuration it was saved with.
 // TP_FIXTURE_RESUME_DRIFT loses it; TP_FIXTURE_RESUME_OTHER answers a load with another session.
 let sessions: string | undefined;
@@ -59,10 +64,11 @@ const select = (id: string, name: string, currentValue: string, options: Choice[
   id, name, category: id, type: "select", currentValue,
   options: options.map(([value, name]) => ({ value, name })),
 });
-const configOptions = () => [
-  select("mode", "Mode", mode, modes),
-  select("model", "Model", model, models),
-  ...(model === orchestrator ? [] : [select(thinkingId, "Effort", effort, [["default", "Default"], ["high", "High"]])]),
+// The options of the open session, or of a new one in the same place (session/options).
+const configOptions = (current = { mode, model, effort }) => [
+  select("mode", "Mode", current.mode, modes),
+  select("model", "Model", current.model, models),
+  ...(current.model === orchestrator ? [] : [select(thinkingId, "Effort", current.effort, efforts)]),
 ];
 
 function complete(stopReason = "end_turn") {
@@ -105,7 +111,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     capabilities = params.clientCapabilities;
     const _meta = antigravity ? { antigravity: { tier: true } }
       : process.env.TP_FIXTURE_NO_STEERING ? {} : { steering: { supported: true } };
-    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta });
+    // Like the pinned Codex and Claude adapters, not Antigravity, it reports a new session's options.
+    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, ...(!antigravity && { sessionCapabilities: { options: {} } }) }, authMethods: [], _meta });
+  } else if (method === "session/options") {
+    assert.equal(antigravity, false);
+    assert.equal(params.cwd, process.cwd());
+    reply(id, { configOptions: configOptions({ mode: initialMode, model: "fixture-model", effort: startEffort }) });
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     assert.equal(params.cwd, process.cwd());
     const expiredSession = process.env.TP_FIXTURE_EXPIRED_SESSION;
@@ -166,7 +177,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     for (const { configId, value } of antigravity ? [] : params.configOptions ?? []) {
       if (configId === "mode" && modes.some(([option]) => option === value)) mode = value;
       if (configId === "model" && models.some(([option]) => option === value)) model = value;
-      if (configId === thinkingId && value === "high") effort = value;
+      if (configId === thinkingId && efforts.some(([option]) => option === value)) effort = value;
     }
     sessionId = params.sessionId && !process.env.TP_FIXTURE_RESUME_OTHER ? params.sessionId : randomUUID();
     saveSession();

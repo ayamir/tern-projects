@@ -2,7 +2,7 @@
 // resumes its session with the new model, thinking setting and mode; another client needs --fresh;
 // a refused switch leaves the thread record and its launch untouched.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -31,13 +31,17 @@ function configure(run: Run, slug: string): void {
     // Antigravity's Orchestrator model offers no thinking level; orch-high asks for one anyway.
     "orch-antigravity": { provider: "antigravity/gemini-pro-orchestrator", mode: "default" },
     "orch-high": { provider: "antigravity/gemini-pro-orchestrator", thinking: "high", mode: "default" },
+    "orch-nomode": { provider: "antigravity/gemini-pro-orchestrator" },
+    // Codex profiles that leave the thinking level out: on the starting model, and on another one.
+    "start-codex": { provider: "codex/fixture-model" },
+    "other-codex": { provider: "codex/another-model" },
   };
   for (const { client, mode } of clients) {
     profiles[`l1-${client}`] = { provider: `${client}/fixture-model` };
     profiles[`l2-${client}`] = { provider: `${client}/another-model`, thinking: "high", ...(mode && { mode }) };
   }
   writeJson(file, { ...readJson<object>(file, {}), profiles });
-  run.tp(["set", slug, "thread_profiles", Object.keys(profiles).filter((name) => name !== "locked-codex").join(",")]);
+  run.tp(["set", slug, "thread_profiles", ["codex", "claude", ...Object.keys(profiles).filter((name) => name !== "locked-codex")].join(",")]);
 }
 
 function tools(run: Run, slug: string, id: string) {
@@ -274,4 +278,64 @@ test("#43 r1 P2-2: recovering a planned worktree saves only the worktree; the sw
   const switched = run.json<Shown>(["thread", "restart", "alpha", "t-0001", "--profile", "l2-codex"]);
   assert.equal(switched.profile, "l2-codex");
   assert.equal((await tools(run, "alpha", "t-0001").state("idle")).live.session_config!.model, "another-model");
+});
+
+// Review t-0363 round 2.
+
+// The thinking levels and session/options of the pinned Codex ACP: no "default" choice.
+const pinnedCodex = (run: Run) => run.adapter("codex", { TP_FIXTURE_EFFORTS: "low,medium,high,xhigh" });
+
+test("#43 r2 P1-1: with the pinned Codex option shape, a switch that leaves the thinking level out resumes at the level the working directory starts with", async (context) => {
+  const run = fixture(context);
+  const env = pinnedCodex(run);
+  const { id, t } = await begin(run, "alpha", "l2-codex", env);
+  const idle = await t.state("idle");
+  assert.deepEqual(idle.live.session_config, { model: "another-model", mode: "plan", thinking: "high" });
+  // The workspace configures new sessions to start at medium.
+  writeFileSync(join(idle.cwd, ".fixture-effort"), "medium\n");
+  run.json(["thread", "restart", "alpha", id, "--profile", "start-codex"], { env });
+  const resumed = await t.state("idle");
+  assert.equal(resumed.live.session, idle.live.session);
+  assert.deepEqual(resumed.live.session_config, { model: "fixture-model", mode: "workspace-write", thinking: "medium" });
+  run.json(["thread", "restart", "alpha", id, "--fresh"], { env });
+  const fresh = await t.state("idle");
+  assert.notEqual(fresh.live.session, idle.live.session);
+  assert.deepEqual(fresh.live.session_config, resumed.live.session_config);
+});
+
+test("#43 r2 P1-1: when the client cannot tell the starting thinking level of the target model, the switch fails and asks for --fresh", async (context) => {
+  const run = fixture(context);
+  const env = pinnedCodex(run);
+  const { id, t } = await begin(run, "alpha", "l2-codex", env);
+  await t.state("idle");
+  const refused = run.fail(["thread", "restart", "alpha", id, "--profile", "other-codex"], { env });
+  assert.match(refused.stderr, /does not report the reasoning_effort a new session starts with on another-model.*--fresh/s);
+  run.json(["thread", "restart", "alpha", id, "--profile", "other-codex", "--fresh"], { env });
+  assert.deepEqual((await t.state("idle")).live.session_config, { model: "another-model", mode: "workspace-write", thinking: "low" });
+});
+
+for (const client of ["codex", "claude"]) {
+  test(`#43 r2 P1-2 ${client}: switching to the built-in profile, which names no model, resumes on the model a new session starts with`, async (context) => {
+    const run = fixture(context);
+    const { id, t } = await begin(run, client, `l2-${client}`);
+    const idle = await t.state("idle");
+    run.json(["thread", "restart", client, id, "--profile", client]);
+    const resumed = await t.state("idle");
+    assert.equal(resumed.live.session, idle.live.session);
+    run.json(["thread", "restart", client, id, "--fresh"]);
+    const fresh = await t.state("idle");
+    assert.notEqual(fresh.live.session, idle.live.session);
+    assert.deepEqual(resumed.live.session_config, fresh.live.session_config);
+    assert.equal(fresh.live.session_config!.model, "fixture-model");
+  });
+}
+
+test("#43 r2 P2: Antigravity, which does not report a new session's options, refuses a switch that leaves the mode out", async (context) => {
+  const run = fixture(context);
+  const { id, t } = await begin(run, "alpha", "l2-antigravity");
+  await t.state("idle");
+  const refused = run.fail(["thread", "restart", "alpha", id, "--profile", "orch-nomode"]);
+  assert.match(refused.stderr, /does not report the mode a new session starts with.*--fresh/s);
+  run.json(["thread", "restart", "alpha", id, "--profile", "orch-nomode", "--fresh"]);
+  assert.equal((await t.state("idle")).live.session_config!.model, "gemini-pro-orchestrator");
 });

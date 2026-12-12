@@ -117,7 +117,8 @@ turn (or only --turn); the launch keeps its session for the next prompt.
 thread restart --profile switches an open thread to another allowed profile
 in place (same thread, worktree, branch, scratch, library and report). The same
 client resumes its session with the new model, thinking setting and mode (those
-the profile leaves out return to what a new session starts with); another
+the profile leaves out return to what the client reports a new session starts
+with; when it cannot tell, use --fresh); another
 client (or routing) needs --fresh. A running turn needs --revoke to end it now.
 thread cleanup and gc preview without writing files when given --dry-run.
 --ignore-keep overrides cleanup.json retention; all other safety checks apply.

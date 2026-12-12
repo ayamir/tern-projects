@@ -479,7 +479,10 @@ function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pa
       // An idle launch is ended only if its runner still finds itself idle; --revoke ends it regardless.
       try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" && !revoke }, afterRunClose); }
       catch (error) {
-        const retry = `${fresh ? " --fresh" : ""}${reconfigure ? ` --profile ${thread.profile}` : ""}`;
+        // The retry repeats what this request would have recorded with the new launch.
+        const saved = load(project, thread.id);
+        const retry = `${fresh ? " --fresh" : ""}${reconfigure ? ` --profile ${thread.profile}` : ""}`
+          + `${thread.lark && !saved.lark ? " --lark" : ""}${thread.browser && !saved.browser ? " --browser" : ""}`;
         if ((error as CloseError).older) throw new Error(`${(error as Error).message}, then run ${prefix(project.root)} thread restart ${project.slug} ${thread.id}${retry} once it has exited`);
         if (!(error as CloseError).busy) throw error;
         throw new Error(`${(error as Error).message}. Wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${thread.id}, `

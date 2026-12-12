@@ -24,9 +24,10 @@ type Env = Record<string, string | undefined>;
 type Written = (error?: Error | null) => void;
 // A session configuration option this launch sets: model, thinking setting or mode.
 interface ConfigOption { configId: string; value: unknown }
-interface SelectOption { id: string; currentValue?: unknown; options?: { value?: unknown }[]; _meta?: { jetbrains?: { air?: { recommendedValue?: unknown } } }; [key: string]: unknown }
-// A session open this runner relays: its expected options and whether a profile switch configures it.
-interface Setup { resumed?: string; expected: ConfigOption[]; reconfigure?: boolean }
+interface SelectOption { id: string; currentValue?: unknown; [key: string]: unknown }
+// A session open this runner relays: its expected options, whether a profile switch configures it,
+// and the place it opens (cwd, directories, Claude routing) a new session would start in.
+interface Setup { resumed?: string; expected: ConfigOption[]; reconfigure?: boolean; place?: SessionParams & { cwd: string; additionalDirectories?: string[] } }
 interface ClaudeSettings { env?: Env; [key: string]: unknown }
 interface ClaudeOptions { env?: Env; settings?: string | ClaudeSettings; [key: string]: unknown }
 interface SessionParams { _meta?: { claudeCode?: { options?: ClaudeOptions; [key: string]: unknown }; [key: string]: unknown }; [key: string]: unknown }
@@ -154,8 +155,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   const initialOptions: ConfigOption[] = [
     ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId: configId as string, value }));
-  // The mode a new session starts with when the profile names none: Claude's default, or the one
-  // Codex takes from INITIAL_AGENT_MODE. Antigravity starts in its own.
+  // The mode TP opens a new session with when the profile names none: Claude's default, or the one
+  // Codex takes from INITIAL_AGENT_MODE. Otherwise the client reports its own (session/options).
   const freshMode = claude ? "default" : config.adapter.env?.INITIAL_AGENT_MODE;
   // A resumed session keeps its own model and thinking setting unless routing is native or a
   // profile switch (reconfigure) asks for this launch's.
@@ -163,6 +164,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   // stdin, stdout and stderr are always pipes; lifecycleStdio() only adds lock descriptors after them.
   const child = spawn(launch.command, launch.args, { cwd: config.cwd, env: launch.env, stdio: lifecycleStdio() }) as ChildProcessWithoutNullStreams;
   const optionRequests = new Map<Rpc, { timer: NodeJS.Timeout; resolve: (result: { configOptions?: SelectOption[] }) => void; reject: (error: Error) => void }>();
+  // The client answers session/options: the options a new session would start with.
+  let startOptions = false;
   const setups = new Map<Rpc, Setup>();
   const prompts = new Map<Rpc, PromptEntry>();
   // Pending requests for a person, by the agent's JSON-RPC ID: { session, id (interaction ID), record }.
@@ -362,30 +365,16 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     status();
   }
 
-  function setOption(sessionId: string, option: ConfigOption): Promise<{ configOptions?: SelectOption[] }> {
+  // A request of the runner's own to the agent, answered through optionRequests.
+  function request(method: string, params: object): Promise<{ configOptions?: SelectOption[] }> {
     const id = `tp-option-${randomUUID()}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         optionRequests.delete(id);
-        reject(new Error(`ACP did not respond to ${option.configId} setup`));
+        reject(new Error(`ACP did not respond to ${method}`));
       }, inputTimeout);
       optionRequests.set(id, { timer, resolve, reject });
-      writeFrame(child.stdin, { jsonrpc: "2.0", id, method: "session/set_config_option", params: { sessionId, ...option } });
-    });
-  }
-
-  // What a new session starts with for each option a profile switch leaves out and the session's
-  // model still offers: the fresh mode above, else the default the client declares (its recommended
-  // value, or a "default" choice). A model without the option (Antigravity's Orchestrator has no
-  // thinking level) needs nothing.
-  function defaults(options: SelectOption[], expected: ConfigOption[]): ConfigOption[] {
-    return [thinkingOption, "mode"].filter((id) => !expected.some(({ configId }) => configId === id)).flatMap((id) => {
-      const option = options.find((entry) => entry.id === id);
-      if (!option) return [];
-      const value = (id === "mode" ? freshMode : undefined) ?? option._meta?.jetbrains?.air?.recommendedValue
-        ?? (option.options?.some(({ value }) => value === "default") ? "default" : undefined);
-      if (value === undefined) throw new Error(`the client declares no default ${id}; set it in the profile or restart with --fresh`);
-      return [{ configId: id, value }];
+      writeFrame(child.stdin, { jsonrpc: "2.0", id, method, params });
     });
   }
 
@@ -395,17 +384,38 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     const apply = async (options: ConfigOption[]): Promise<boolean> => {
       for (const option of options) {
         if (current().find(({ id }) => id === option.configId)?.currentValue === option.value) continue;
-        const result = await setOption(opened, option);
+        const result = await request("session/set_config_option", { sessionId: opened, ...option });
         if (ending || !setups.has(message.id)) return false;
         (message.result as SessionResult).configOptions = result.configOptions;
       }
       return true;
     };
+    // A profile switch sets each option its profile leaves out, and the session still offers, to what
+    // a new session in the same place starts with, as the client reports it: the model first, then
+    // the thinking level (known only for that starting model) and the mode TP or the client starts in.
+    const reset: ConfigOption[] = [];
+    let start: SelectOption[] | undefined;
+    const startValue = async (id: string): Promise<unknown> => {
+      if (!startOptions) return undefined;
+      const { cwd, additionalDirectories, _meta } = setup.place!;
+      start ??= (await request("session/options", { cwd, ...(additionalDirectories && { additionalDirectories }), ...(_meta && { _meta }) })).configOptions ?? [];
+      return start.find((option) => option.id === id)?.currentValue;
+    };
+    const restore = async (id: string): Promise<boolean> => {
+      if (setup.expected.some(({ configId }) => configId === id) || !current().some((option) => option.id === id)) return true;
+      const model = current().find((option) => option.id === "model")?.currentValue;
+      const value = id === "mode" && freshMode ? freshMode
+        : id !== thinkingOption || model === await startValue("model") ? await startValue(id) : undefined;
+      if (value === undefined) {
+        throw new Error(`the client does not report the ${id} a new session starts with${id === thinkingOption ? ` on ${model}` : ""}; `
+          + "set it in the profile or restart with --fresh");
+      }
+      reset.push({ configId: id, value });
+      return apply([{ configId: id, value }]);
+    };
     try {
       if (!await apply(setup.expected)) return;
-      // Defaults depend on the model just set, so they follow the profile's own options.
-      const reset = setup.reconfigure ? defaults(current(), setup.expected) : [];
-      if (!await apply(reset)) return;
+      if (setup.reconfigure) for (const id of ["model", thinkingOption, "mode"]) if (!await restore(id)) return;
       writeFrame(toClient, finishSetup(message, opened, [...setup.expected, ...reset]));
     } catch (failure) {
       if (ending || !setups.has(message.id)) return;
@@ -483,7 +493,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         }
         if (options.length) params.configOptions = options;
       }
-      setups.set(message.id, { resumed: params.sessionId, expected, reconfigure: !ready && !fresh && message.method !== "session/fork" && config.reconfigure === true });
+      setups.set(message.id, { resumed: params.sessionId, expected, reconfigure: !ready && !fresh && message.method !== "session/fork" && config.reconfigure === true, place: params });
       status();
       return JSON.stringify(message);
     }
@@ -559,6 +569,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         rewritten = true;
       }
       steering = (message.result as SessionResult | undefined)?._meta?.steering?.supported === true;
+      startOptions = (message.result as { agentCapabilities?: { sessionCapabilities?: { options?: unknown } } } | undefined)?.agentCapabilities?.sessionCapabilities?.options != null;
       status();
     }
     const prompt = prompts.get(message.id);

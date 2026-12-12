@@ -447,6 +447,10 @@ test("#43 r1 P3: an idle c4df246 thread refuses --profile with a retry that keep
   const refused = s.fail(["thread", "restart", "alpha", id, "--profile", "up", "--frontend", "cli"], { env: s.ternEnv });
   assert.match(refused.stderr, new RegExp(`older executor that cannot be ended only when idle.*thread restart alpha ${id} --profile up once it has exited`, "s"));
   assert.equal(readFileSync(file, "utf8"), before);
+  // Permissions asked for with it are kept in the retry too (review r2 P3).
+  const combined = s.fail(["thread", "restart", "alpha", id, "--profile", "up", "--fresh", "--lark", "--browser", "--frontend", "cli"], { env: s.ternEnv });
+  assert.match(combined.stderr, new RegExp(`thread restart alpha ${id} --fresh --profile up --lark --browser once it has exited`));
+  assert.equal(readFileSync(file, "utf8"), before);
   assert.deepEqual([legacy.runtime()!.state, released(legacy.location)], ["idle", false]);
   const switched = s.json(["thread", "restart", "alpha", id, "--profile", "up", "--revoke", "--frontend", "cli"], { env: s.ternEnv });
   assert.equal(switched.profile, "up");
