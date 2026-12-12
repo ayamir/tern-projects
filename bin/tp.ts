@@ -78,7 +78,7 @@ tp thread stop <slug> <id> [--turn TURN]
 tp thread attach <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
 tp thread events <slug> <id> [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
-tp thread restart <slug> <id> [--fresh] [--lark] [--browser] [--revoke] [--frontend ID]
+tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--revoke] [--frontend ID]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
 tp thread recheck <slug> <id> --ref REF [--fresh]
 tp thread cleanup <slug> <id> [--dry-run] [--ignore-keep]
@@ -114,6 +114,10 @@ active turns and start a turn in idle panes. Approvals appear in the Tern block;
 any connection lists pending approvals and questions with thread attach and
 answers them with interaction answer. thread stop interrupts only the active
 turn (or only --turn); the launch keeps its session for the next prompt.
+thread restart --profile switches an open thread to another allowed profile
+in place (same thread, worktree, branch, scratch, library and report). The same
+client resumes its session with the new model, thinking setting and mode; another
+client (or routing) needs --fresh. A running turn needs --revoke to end it now.
 thread cleanup and gc preview without writing files when given --dry-run.
 --ignore-keep overrides cleanup.json retention; all other safety checks apply.
 Each Worker and coordinator runs in its own local process that keeps running

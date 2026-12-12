@@ -152,7 +152,9 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   const initialOptions: ConfigOption[] = [
     ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId: configId as string, value }));
-  const resumedOptions = config.native ? initialOptions : initialOptions.filter(({ configId }) => configId === "mode");
+  // A resumed session keeps its own model and thinking setting unless routing is native or a
+  // profile switch (reconfigure) asks for this launch's.
+  const resumedOptions = config.native || config.reconfigure ? initialOptions : initialOptions.filter(({ configId }) => configId === "mode");
   // stdin, stdout and stderr are always pipes; lifecycleStdio() only adds lock descriptors after them.
   const child = spawn(launch.command, launch.args, { cwd: config.cwd, env: launch.env, stdio: lifecycleStdio() }) as ChildProcessWithoutNullStreams;
   const optionRequests = new Map<Rpc, { timer: NodeJS.Timeout; resolve: (result: { configOptions?: SelectOption[] }) => void; reject: (error: Error) => void }>();

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.ts";
-import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile, safehouseExecutable, type ProfileSettings } from "./config.ts";
+import { agentAdapter, agentExecutable, namedProfile, profileSettings, requireAllowedProfile, safehouseExecutable, type ProfileSettings } from "./config.ts";
 import { prefix, Project, repoPath, type RepoEntry } from "./project.ts";
 import { reviewedPrLine, validPrUrl } from "./pr.ts";
 import * as tasks from "./tasks.ts";
@@ -46,11 +46,13 @@ export interface StartOptions {
   browser?: boolean;
 }
 
-// Capabilities tp thread restart adds, and whether it may end a running launch to apply them.
+// Capabilities tp thread restart adds, the profile it switches to, and whether it may end a
+// running launch to apply them.
 export interface RestartGrants {
   lark?: boolean;
   browser?: boolean;
   revoke?: boolean;
+  profile?: string;
 }
 
 // tp thread defer: the research record of a thread set aside for a later recheck.
@@ -83,12 +85,14 @@ interface LaunchOptions {
   fresh_from?: FreshFrom;
   previous?: LaunchRecord | null;
   restart?: boolean;
+  reconfigure?: boolean;
 }
 
 interface ReopenOptions {
   fresh?: boolean;
   newRound?: boolean;
   revoke?: boolean;
+  reconfigure?: boolean;
   afterRunClose?: AfterRunClose;
 }
 
@@ -231,7 +235,7 @@ const pendingGrant = (desired: Grant, changes: string[]): PendingGrant | undefin
 
 // Records an independent launch intent that settle() starts outside the lock. Frontends attach
 // their own views afterwards.
-function startLaunch(project: Project, thread: ThreadRecord, { program, agentSettings, resume, original, fresh_from, previous, restart = false }: LaunchOptions): ThreadRecord {
+function startLaunch(project: Project, thread: ThreadRecord, { program, agentSettings, resume, original, fresh_from, previous, restart = false, reconfigure }: LaunchOptions): ThreadRecord {
   const desired = resolveGrant(project, thread, agentSettings.agent);
   const record = (launch: LaunchRecord): void => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
   if (!restart && thread.launch && !runs.owns(thread.launch)) {
@@ -252,6 +256,7 @@ function startLaunch(project: Project, thread: ThreadRecord, { program, agentSet
     ...launchGrants(grant), grant,
     prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
     cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, original, fresh_from, previous, profile: agent, program,
+    ...(reconfigure && { reconfigure }),
     previousLocation: (previous && launches.location(project, previous)) as string | undefined,
     recheckCommit: thread.recheck?.commit,
     additionalDirectories: [thread.thread_dir, scratchPath(project, thread.id)].filter((directory) => directory !== thread.cwd),
@@ -370,13 +375,22 @@ export function restartIntent(project: Project, id: string, fresh?: boolean, gra
   const thread = load(project, id);
   if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
   if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
+  const updated = { ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser) };
+  // --profile is checked before anything is written; the record takes it only with the new launch.
+  const target = grants.profile === undefined ? updated : switchProfile(project, updated, grants.profile, fresh);
+  const profileChange = target !== updated;
   const observation = launches.observer(project).observe(thread.launch);
   const { live: status } = observation;
-  const updated = { ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser) };
   // --fresh rebuilds with the profile's current client, as reopenLaunch() does.
-  const desired = resolveGrant(project, updated, fresh ? launchSettings(project, thread, fresh).agent : undefined);
+  const desired = resolveGrant(project, target, fresh ? launchSettings(project, target, fresh).agent : undefined);
   const changes = thread.launch ? grantDrift(desired, launchGrant(project, thread.launch)) : [];
   const grantChange = changes.length > 0;
+  if (profileChange && ["starting", "working", "blocked"].includes(status.state)) {
+    // The running launch keeps its profile; nothing records the new one unless --revoke ends it.
+    if (grants.revoke === true) return reopenLaunch(project, target, observation, { fresh, revoke: true, reconfigure: true, afterRunClose });
+    throw new Error(`launch ${thread.launch!.id} is ${status.state}; wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${id}, `
+      + `then retry --profile ${target.profile}, or add --revoke to end the launch now`);
+  }
   if (grantChange && ["starting", "working", "blocked"].includes(status.state)) {
     // The running launch keeps its grant until it exits; the difference stays visible meanwhile.
     const waiting = save(project, updated, { pending_grant: pendingGrant(desired, changes) });
@@ -392,7 +406,7 @@ export function restartIntent(project: Project, id: string, fresh?: boolean, gra
   const mode = thread.agent_settings?.mode;
   // An idle legacy launch (a Tern pane, ui "acp") hands over to an independent run: reopenLaunch ends
   // it only once its runner confirms it is idle and has exited, then resumes the same session.
-  const migrate = status.state === "idle" && (fresh || grantChange || !runs.owns(thread.launch) || status.steering === undefined
+  const migrate = status.state === "idle" && (fresh || grantChange || profileChange || !runs.owns(thread.launch) || status.steering === undefined
     || (mode !== undefined && status.startup_mode !== mode));
   if (liveStates.includes(status.state) && !migrate) {
     return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant
@@ -404,11 +418,33 @@ export function restartIntent(project: Project, id: string, fresh?: boolean, gra
       + `no new session was started. Check it, then run ${prefix(project.root)} recover ${project.slug}`);
   }
   if (!fresh && status.ended && !status.session) {
-    throw new Error(`launch ${thread.launch!.id} has no saved session to resume; run ${prefix(project.root)} thread restart ${project.slug} ${id} --fresh to open a new one`);
+    throw new Error(`launch ${thread.launch!.id} has no saved session to resume; run ${prefix(project.root)} thread restart ${project.slug} ${id} --fresh`
+      + `${profileChange ? ` --profile ${target.profile}` : ""} to open a new one`);
   }
-  // An explicit --revoke for a permission change or --fresh ends an idle launch too, even one whose
-  // runner cannot end only when idle (c4df246); a plain restart keeps the idle-only handoff.
-  return reopenLaunch(project, updated, observation, { fresh, revoke: grants.revoke === true && (grantChange || fresh), afterRunClose });
+  // An explicit --revoke for a permission change, a profile change or --fresh ends an idle launch too,
+  // even one whose runner cannot end only when idle (c4df246); a plain restart keeps the idle-only handoff.
+  return reopenLaunch(project, target, observation, {
+    fresh, revoke: grants.revoke === true && (grantChange || fresh || profileChange), reconfigure: profileChange, afterRunClose,
+  });
+}
+
+// The thread with the profile --profile names, or the same record when that changes nothing. A
+// resumed session stays with its client and routing, so switching either needs --fresh. The role
+// is kept as recorded: a thread without one would otherwise infer it from the new profile.
+function switchProfile(project: Project, thread: ThreadRecord, name: string, fresh?: boolean): ThreadRecord {
+  if (!name.trim()) throw new Error("--profile requires a profile name");
+  const { settings, profiles } = project.read();
+  namedProfile(profiles, name);
+  requireAllowedProfile(settings, "thread", name);
+  const agentSettings = profileSettings(profiles, name);
+  const current = thread.agent_settings;
+  if (name === (thread.profile ?? "codex") && JSON.stringify(agentSettings) === JSON.stringify(current)) return thread;
+  const client = (settings: ProfileSettings) => `${settings.agent}${settings.native ? " (native)" : ""}`;
+  if (!fresh && current && client(current) !== client(agentSettings)) {
+    throw new Error(`profile ${name} runs ${client(agentSettings)} and cannot resume this thread's ${client(current)} session; `
+      + `run ${prefix(project.root)} thread restart ${project.slug} ${thread.id} --profile ${name} --fresh to open a new one`);
+  }
+  return { ...thread, profile: name, agent_settings: agentSettings, role: threadRole(thread) };
 }
 
 // The agent settings a restart launches with: --fresh takes the profile's current ones.
@@ -419,7 +455,7 @@ function launchSettings(project: Project, thread: ThreadRecord, fresh?: boolean)
   return profileSettings(profiles, profile, stored);
 }
 
-function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pane }: ExecutionObservation, { fresh, newRound = false, revoke = false, afterRunClose }: ReopenOptions): ThreadRecord {
+function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pane }: ExecutionObservation, { fresh, newRound = false, revoke = false, reconfigure = false, afterRunClose }: ReopenOptions): ThreadRecord {
   let launching = false;
   try {
     const { settings } = project.read();
@@ -442,6 +478,8 @@ function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pa
     return startLaunch(project, prepare(project, thread, settings.repos), {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
       original: fresh ? undefined : status.session_config,
+      // A resumed session takes the switched profile's model, thinking setting and mode.
+      reconfigure: reconfigure && !fresh,
       // A new session replacing an earlier one keeps where it came from.
       // A launch that never opened a session passes on the source it was opened from.
       fresh_from: !thread.launch || (!fresh && status.session) ? undefined
