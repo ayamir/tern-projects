@@ -24,7 +24,9 @@ type Env = Record<string, string | undefined>;
 type Written = (error?: Error | null) => void;
 // A session configuration option this launch sets: model, thinking setting or mode.
 interface ConfigOption { configId: string; value: unknown }
-interface SelectOption { id: string; currentValue?: unknown; [key: string]: unknown }
+interface SelectOption { id: string; currentValue?: unknown; options?: { value?: unknown }[]; _meta?: { jetbrains?: { air?: { recommendedValue?: unknown } } }; [key: string]: unknown }
+// A session open this runner relays: its expected options and whether a profile switch configures it.
+interface Setup { resumed?: string; expected: ConfigOption[]; reconfigure?: boolean }
 interface ClaudeSettings { env?: Env; [key: string]: unknown }
 interface ClaudeOptions { env?: Env; settings?: string | ClaudeSettings; [key: string]: unknown }
 interface SessionParams { _meta?: { claudeCode?: { options?: ClaudeOptions; [key: string]: unknown }; [key: string]: unknown }; [key: string]: unknown }
@@ -152,13 +154,16 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   const initialOptions: ConfigOption[] = [
     ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId: configId as string, value }));
+  // The mode a new session starts with when the profile names none: Claude's default, or the one
+  // Codex takes from INITIAL_AGENT_MODE. Antigravity starts in its own.
+  const freshMode = claude ? "default" : config.adapter.env?.INITIAL_AGENT_MODE;
   // A resumed session keeps its own model and thinking setting unless routing is native or a
   // profile switch (reconfigure) asks for this launch's.
   const resumedOptions = config.native || config.reconfigure ? initialOptions : initialOptions.filter(({ configId }) => configId === "mode");
   // stdin, stdout and stderr are always pipes; lifecycleStdio() only adds lock descriptors after them.
   const child = spawn(launch.command, launch.args, { cwd: config.cwd, env: launch.env, stdio: lifecycleStdio() }) as ChildProcessWithoutNullStreams;
   const optionRequests = new Map<Rpc, { timer: NodeJS.Timeout; resolve: (result: { configOptions?: SelectOption[] }) => void; reject: (error: Error) => void }>();
-  const setups = new Map<Rpc, { resumed?: string; expected: ConfigOption[] }>();
+  const setups = new Map<Rpc, Setup>();
   const prompts = new Map<Rpc, PromptEntry>();
   // Pending requests for a person, by the agent's JSON-RPC ID: { session, id (interaction ID), record }.
   const dialogs = new Map<Rpc, Dialog>();
@@ -184,6 +189,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       : prompts.size || delivery ? "working" : ready ? "idle" : "starting";
     writeState({
       state, session, session_config: sessionConfig, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode,
+      // The session opened with this launch's configuration confirmed.
+      ...(ready && { opened: true }),
       ended, error: error || deliveryError, resume_failed: resumeFailed,
     });
   }
@@ -314,8 +321,9 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       if (refused) return refuseSetup(message.id, `ACP did not apply ${refused.configId} ${JSON.stringify(refused.value)}`);
       const actual = readConfig(options);
       // A resumed session keeps the original session's configuration, except what this launch sets.
+      // A profile switch confirmed every option the new model offers above instead.
       const requested = new Set(expected.map(({ configId }) => (configId === thinkingOption ? "thinking" : configId)));
-      const changed = !ready && config.resume && Object.entries(config.original ?? {})
+      const changed = !ready && config.resume && !config.reconfigure && Object.entries(config.original ?? {})
         .find(([key, value]) => value !== undefined && !requested.has(key) && actual[key as keyof SessionConfig] !== value);
       if (changed) {
         const [key, value] = changed;
@@ -359,25 +367,49 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         optionRequests.delete(id);
-        reject(new Error(`Antigravity ACP did not respond to ${option.configId} setup`));
+        reject(new Error(`ACP did not respond to ${option.configId} setup`));
       }, inputTimeout);
       optionRequests.set(id, { timer, resolve, reject });
       writeFrame(child.stdin, { jsonrpc: "2.0", id, method: "session/set_config_option", params: { sessionId, ...option } });
     });
   }
 
-  async function configureSession(message: AcpMessage, opened: string, setup: { expected: ConfigOption[] }): Promise<void> {
-    try {
-      for (const option of setup.expected) {
-        if ((message.result as SessionResult).configOptions?.find(({ id }: SelectOption) => id === option.configId)?.currentValue === option.value) continue;
+  // What a new session starts with for each option a profile switch leaves out and the session's
+  // model still offers: the fresh mode above, else the default the client declares (its recommended
+  // value, or a "default" choice). A model without the option (Antigravity's Orchestrator has no
+  // thinking level) needs nothing.
+  function defaults(options: SelectOption[], expected: ConfigOption[]): ConfigOption[] {
+    return [thinkingOption, "mode"].filter((id) => !expected.some(({ configId }) => configId === id)).flatMap((id) => {
+      const option = options.find((entry) => entry.id === id);
+      if (!option) return [];
+      const value = (id === "mode" ? freshMode : undefined) ?? option._meta?.jetbrains?.air?.recommendedValue
+        ?? (option.options?.some(({ value }) => value === "default") ? "default" : undefined);
+      if (value === undefined) throw new Error(`the client declares no default ${id}; set it in the profile or restart with --fresh`);
+      return [{ configId: id, value }];
+    });
+  }
+
+  async function configureSession(message: AcpMessage, opened: string, setup: Setup): Promise<void> {
+    const current = (): SelectOption[] => (message.result as SessionResult).configOptions ?? [];
+    // Sets each option that differs; false once the setup was cancelled or the runner is ending.
+    const apply = async (options: ConfigOption[]): Promise<boolean> => {
+      for (const option of options) {
+        if (current().find(({ id }) => id === option.configId)?.currentValue === option.value) continue;
         const result = await setOption(opened, option);
-        if (ending || !setups.has(message.id)) return;
+        if (ending || !setups.has(message.id)) return false;
         (message.result as SessionResult).configOptions = result.configOptions;
       }
-      writeFrame(toClient, finishSetup(message, opened, setup.expected));
+      return true;
+    };
+    try {
+      if (!await apply(setup.expected)) return;
+      // Defaults depend on the model just set, so they follow the profile's own options.
+      const reset = setup.reconfigure ? defaults(current(), setup.expected) : [];
+      if (!await apply(reset)) return;
+      writeFrame(toClient, finishSetup(message, opened, [...setup.expected, ...reset]));
     } catch (failure) {
       if (ending || !setups.has(message.id)) return;
-      writeFrame(toClient, refuseSetup(message.id, `Antigravity ACP setup: ${(failure as Error).message}`));
+      writeFrame(toClient, refuseSetup(message.id, `ACP setup: ${(failure as Error).message}`));
     }
   }
 
@@ -451,7 +483,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         }
         if (options.length) params.configOptions = options;
       }
-      setups.set(message.id, { resumed: params.sessionId, expected });
+      setups.set(message.id, { resumed: params.sessionId, expected, reconfigure: !ready && !fresh && message.method !== "session/fork" && config.reconfigure === true });
       status();
       return JSON.stringify(message);
     }
@@ -553,7 +585,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       if (opened && !ready && config.resume && opened !== config.resume) {
         throw new Error(`ACP resumed a different session (${opened}, not the original ${config.resume})`);
       }
-      if (antigravity && opened && setup.expected.length) {
+      if (opened && (setup.reconfigure || (antigravity && setup.expected.length))) {
         void configureSession(message, opened as string, setup);
         return false;
       }

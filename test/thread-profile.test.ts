@@ -3,13 +3,14 @@
 // a refused switch leaves the thread record and its launch untouched.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readJson, writeJson } from "../orchestrator/lib.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage, TranscriptEvent } from "../orchestrator/acp-client.ts";
 import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { LaunchConfig, LaunchRecord } from "../orchestrator/types.ts";
+import type { LaunchConfig, LaunchRecord, ThreadRecord } from "../orchestrator/types.ts";
 
 type Run = ReturnType<typeof fixture>;
 type Shown = ThreadRow & { launch: LaunchRecord };
@@ -25,7 +26,12 @@ const l2 = (mode?: string) => ({ model: "another-model", thinking: "high", ...(m
 
 function configure(run: Run, slug: string): void {
   const file = join(run.root, "config.json");
-  const profiles: Record<string, object> = { "locked-codex": { provider: "codex/another-model" } };
+  const profiles: Record<string, object> = {
+    "locked-codex": { provider: "codex/another-model" },
+    // Antigravity's Orchestrator model offers no thinking level; orch-high asks for one anyway.
+    "orch-antigravity": { provider: "antigravity/gemini-pro-orchestrator", mode: "default" },
+    "orch-high": { provider: "antigravity/gemini-pro-orchestrator", thinking: "high", mode: "default" },
+  };
   for (const { client, mode } of clients) {
     profiles[`l1-${client}`] = { provider: `${client}/fixture-model` };
     profiles[`l2-${client}`] = { provider: `${client}/another-model`, thinking: "high", ...(mode && { mode }) };
@@ -174,4 +180,98 @@ test("#43: a launch that ended without a session needs --fresh, which opens one 
   const fresh = run.json<Shown>(["thread", "restart", "alpha", id, "--profile", "l2-codex", "--fresh"]);
   assert.equal(fresh.profile, "l2-codex");
   assert.equal((await t.state("idle")).live.session_config!.model, "another-model");
+});
+
+// Review t-0363 round 1.
+
+for (const client of ["codex", "claude"]) {
+  test(`#43 r1 P1-1 ${client}: a profile that leaves thinking and mode out resumes the session with what a new session starts with`, async (context) => {
+    const run = fixture(context);
+    const { id, t } = await begin(run, client, `l2-${client}`);
+    const idle = await t.state("idle");
+    assert.equal(idle.live.session_config!.thinking, "high");
+    run.json(["thread", "restart", client, id, "--profile", `l1-${client}`]);
+    const resumed = await t.state("idle");
+    assert.equal(resumed.live.session, idle.live.session);
+    // The same profile started fresh is the reference.
+    run.json(["thread", "restart", client, id, "--fresh"]);
+    const fresh = await t.state("idle");
+    assert.notEqual(fresh.live.session, idle.live.session);
+    assert.deepEqual(resumed.live.session_config, fresh.live.session_config);
+    assert.deepEqual(fresh.live.session_config, { model: "fixture-model", mode: client === "claude" ? "default" : "workspace-write", thinking: "default" });
+  });
+}
+
+test("#43 r1 P1-3: Antigravity resumes onto the Orchestrator model, which has no thinking level; a profile that asks for one there is refused", async (context) => {
+  const run = fixture(context);
+  const { id, t } = await begin(run, "alpha", "l2-antigravity");
+  const idle = await t.state("idle");
+  run.json(["thread", "restart", "alpha", id, "--profile", "orch-antigravity"]);
+  const resumed = await t.state("idle");
+  assert.equal(resumed.live.session, idle.live.session);
+  assert.deepEqual(resumed.live.session_config, { model: "gemini-pro-orchestrator", mode: "default" });
+  // An explicit request the client cannot apply still fails, with the --fresh alternative.
+  const refused = run.fail(["thread", "restart", "alpha", id, "--profile", "orch-high"]);
+  assert.match(refused.stderr, /thought_level.*--fresh/s);
+  assert.equal(t.show().live.state, "error");
+});
+
+for (const retry of ["--profile", "plain"]) {
+  test(`#43 r1 P1-2: after a switch fails to resume, a ${retry} retry applies the new profile; once it is confirmed, a plain restart resumes as before`, async (context) => {
+    const run = fixture(context);
+    const { id, t } = await begin(run, "alpha", "l1-codex");
+    const idle = await t.state("idle");
+    const failed = run.fail(["thread", "restart", "alpha", id, "--profile", "l2-codex"], { env: run.adapter("codex", { TP_FIXTURE_LOAD_UNAVAILABLE: "1" }) });
+    assert.match(failed.stderr, /could not resume session/);
+    assert.equal(t.show().live.state, "error");
+    run.json(["thread", "restart", "alpha", id, ...(retry === "plain" ? [] : ["--profile", "l2-codex"])]);
+    assert.equal(t.launchFile().reconfigure, true);
+    const applied = await t.state("idle");
+    assert.equal(applied.live.session, idle.live.session);
+    assert.deepEqual(applied.live.session_config, { model: "another-model", mode: "plan", thinking: "high" });
+    // Confirmed: the next plain restart keeps the session's own configuration again.
+    process.kill(-applied.live.pid!, "SIGKILL");
+    await t.state("gone");
+    run.json(["thread", "restart", "alpha", id]);
+    assert.equal(t.launchFile().reconfigure, undefined);
+    assert.deepEqual((await t.state("idle")).live.session_config, applied.live.session_config);
+  });
+}
+
+test("#43 r1 P2-1: a record without agent_settings is checked against the client its launch ran", async (context) => {
+  const run = fixture(context);
+  const { id, t } = await begin(run, "alpha", "l1-codex");
+  const idle = await t.state("idle");
+  const file = join(run.root, "alpha", "threads", `${id}.json`);
+  const { agent_settings: _, ...older } = readJson<ThreadRecord>(file)!;
+  writeJson(file, older);
+  const before = t.record(), runs = run.runDirs("alpha");
+  assert.match(run.fail(["thread", "restart", "alpha", id, "--profile", "l2-claude"]).stderr, /runs claude and cannot resume this thread's codex session.*--fresh/);
+  assert.equal(t.record(), before);
+  assert.deepEqual(run.runDirs("alpha"), runs);
+  assert.deepEqual([t.show().launch.id, t.show().live.state], [idle.launch.id, "idle"]);
+});
+
+test("#43 r1 P2-2: recovering a planned worktree saves only the worktree; the switch is recorded with the new launch", async (context) => {
+  const run = fixture(context);
+  const source = run.repo("planned-repo");
+  run.tp(["new", "alpha", "--repo", source]);
+  configure(run, "alpha");
+  // A start interrupted before its launch intent leaves a ready worktree and no launch.
+  assert.equal(run.fail([...startArgs("alpha", source, "first"), "--profile", "l1-codex"], { input: "Fixture task.", env: { TP_FAULT_POINT: "before-intent" } }).status, 86);
+  const file = join(run.root, "alpha", "threads", "t-0001.json");
+  const record = readJson<ThreadRecord>(file)!;
+  // Back to an interrupted creation: planned, with Git's creation lock still on the checkout.
+  const copy = record.working_copy!;
+  assert.equal(spawnSync("git", ["-C", copy.path, "worktree", "lock", "--reason", `pp creation ${copy.nonce}`, copy.path]).status, 0);
+  writeJson(file, { ...record, working_copy: { ...copy, phase: "planned", identity: undefined } });
+  assert.equal(run.fail(["thread", "restart", "alpha", "t-0001", "--profile", "l2-codex"], { env: { TP_FAULT_POINT: "before-intent" } }).status, 86);
+  const recovered = readJson<ThreadRecord>(file)!;
+  assert.equal(recovered.working_copy!.phase, "ready");
+  assert.equal(recovered.launch, null);
+  assert.deepEqual([recovered.profile, recovered.agent_settings, recovered.role], ["l1-codex", record.agent_settings, record.role]);
+  assert.deepEqual(run.runDirs("alpha"), []);
+  const switched = run.json<Shown>(["thread", "restart", "alpha", "t-0001", "--profile", "l2-codex"]);
+  assert.equal(switched.profile, "l2-codex");
+  assert.equal((await tools(run, "alpha", "t-0001").state("idle")).live.session_config!.model, "another-model");
 });

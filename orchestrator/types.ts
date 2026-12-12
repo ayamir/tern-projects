@@ -201,6 +201,8 @@ export interface RuntimeRecord {
   ended?: boolean;
   error?: string;
   resume_failed?: boolean;
+  // The runner opened its session with the configuration it was asked for.
+  opened?: boolean;
   ui?: string;
   pid?: number;
   close_if_idle?: boolean;

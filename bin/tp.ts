@@ -116,7 +116,8 @@ answers them with interaction answer. thread stop interrupts only the active
 turn (or only --turn); the launch keeps its session for the next prompt.
 thread restart --profile switches an open thread to another allowed profile
 in place (same thread, worktree, branch, scratch, library and report). The same
-client resumes its session with the new model, thinking setting and mode; another
+client resumes its session with the new model, thinking setting and mode (those
+the profile leaves out return to what a new session starts with); another
 client (or routing) needs --fresh. A running turn needs --revoke to end it now.
 thread cleanup and gc preview without writing files when given --dry-run.
 --ignore-keep overrides cleanup.json retention; all other safety checks apply.
@@ -134,7 +135,7 @@ compatible runner is asked to end once idle. A runner of an older release
 (c4df246) would stop on any request, even mid-turn, so this automatic handoff
 never asks it: finish or answer its turn in its Tern pane, exit that Agent, then
 hand over. Explicit actions still end it: thread restart --revoke (a permission
-change or --fresh) and thread resolve stop it at once, mid-turn too; thread stop
+change, --profile or --fresh) and thread resolve stop it at once, mid-turn too; thread stop
 only interrupts the current turn. It kept
 no session configuration and answered approvals only in its pane, so neither
 is carried over. migrate preview lists these launches under handoff.
