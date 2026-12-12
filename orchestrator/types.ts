@@ -201,6 +201,8 @@ export interface RuntimeRecord {
   ended?: boolean;
   error?: string;
   resume_failed?: boolean;
+  // The runner opened its session with the configuration it was asked for.
+  opened?: boolean;
   ui?: string;
   pid?: number;
   close_if_idle?: boolean;
@@ -296,6 +298,8 @@ export interface LaunchConfig extends LaunchGrants {
   resume?: string;
   // The resumed session's configuration, kept until the session opens.
   original?: SessionConfig | null;
+  // tp thread restart --profile: the resumed session is set to this launch's model, thinking and mode.
+  reconfigure?: boolean;
   recheckCommit?: string;
   // A legacy Tern pane's daemon, for keystrokes the runner sends to its own pane.
   tern?: { command: string; socket?: string; configDir?: string };

@@ -431,3 +431,30 @@ test("#15 r2 M-1: after a permission is withdrawn, a plain restart keeps an idle
   }
   assert.equal(s.runDirs("alpha").length, runCount + 2);
 });
+
+// #43 review t-0363 P3: the refusal of an idle c4df246 thread keeps the profile switch in its retry.
+test("#43 r1 P3: an idle c4df246 thread refuses --profile with a retry that keeps it; --revoke switches it on the same session", async (context) => {
+  const s = setup(context);
+  const older = exportRelease(s, context);
+  if (!older) return;
+  const source = s.repo("older-profile-repo");
+  s.tp(["new", "alpha", "--repo", source]);
+  const config = join(s.root, "config.json");
+  writeJson(config, { ...readJson<object>(config, {}), profiles: { up: { provider: "codex/another-model", thinking: "high" } } });
+  const id = s.json([...startArgs("alpha", source, "older"), "--frontend", "cli"], { input: "Fixture task." }).id;
+  const legacy = await olderLegacy(s, context, older, id);
+  const file = join(s.root, "alpha", "threads", `${id}.json`), before = readFileSync(file, "utf8");
+  const refused = s.fail(["thread", "restart", "alpha", id, "--profile", "up", "--frontend", "cli"], { env: s.ternEnv });
+  assert.match(refused.stderr, new RegExp(`older executor that cannot be ended only when idle.*thread restart alpha ${id} --profile up once it has exited`, "s"));
+  assert.equal(readFileSync(file, "utf8"), before);
+  // Permissions asked for with it are kept in the retry too (review r2 P3).
+  const combined = s.fail(["thread", "restart", "alpha", id, "--profile", "up", "--fresh", "--lark", "--browser", "--frontend", "cli"], { env: s.ternEnv });
+  assert.match(combined.stderr, new RegExp(`thread restart alpha ${id} --fresh --profile up --lark --browser once it has exited`));
+  assert.equal(readFileSync(file, "utf8"), before);
+  assert.deepEqual([legacy.runtime()!.state, released(legacy.location)], ["idle", false]);
+  const switched = s.json(["thread", "restart", "alpha", id, "--profile", "up", "--revoke", "--frontend", "cli"], { env: s.ternEnv });
+  assert.equal(switched.profile, "up");
+  assert.equal(readJson<LaunchConfig>(join(s.root, "alpha", ".state", "runs", switched.launch.id, "launch.json"))!.resume, legacy.session);
+  const shown = await eventually(() => { const row = show(s, "alpha", id); return row.live.state === "idle" && row; });
+  assert.equal(shown.live.session_config.model, "another-model");
+});
