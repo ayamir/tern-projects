@@ -1,15 +1,15 @@
 import { join } from "node:path";
 import { readJson, readText } from "./lib.ts";
-import { released } from "./lifecycle-lock.ts";
+import { released, withLifecycleLock } from "./lifecycle-lock.ts";
 import { assertNoLegacyWriters, checkRetention, reclaimScratch, reclamation, scratchRoot, worktreeResidue } from "./reclamation.ts";
-import { names, problem, reclaimDirectory } from "./reclamation/directory.ts";
+import { canonicalDirectory, names, problem, reclaimDirectory } from "./reclamation/directory.ts";
 import { runIdPattern } from "./runs.ts";
 import { file, idPattern, isOpen, list, pathExists } from "./thread-records.ts";
 import { cleanup } from "./threads.ts";
 import type { Project } from "./project.ts";
 import type { DirectoryCleanup, LaunchConfig, RuntimeRecord, ThreadRecord } from "./types.ts";
 
-const categories = ["worktree", "scratch", "release_work", "orphan_scratch", "runs"] as const;
+const categories = ["worktree", "scratch", "release_work", "orphan_scratch", "runs", "views"] as const;
 type Category = typeof categories[number];
 type Status = "removed" | "would-remove" | "blocked" | "error";
 interface Item { path: string; thread?: string; status: Status; bytes?: number; reason?: string }
@@ -48,6 +48,23 @@ function scan(root: string, valid: RegExp, add: (result: DirectoryCleanup) => vo
 
 const summaryOf = (): Summary => ({ items: [], counts: { removed: 0, "would-remove": 0, blocked: 0, error: 0 }, bytes: 0 });
 
+function reclaimViews(root: string, launchId: string, preview: boolean, authorize: (path: string) => void): DirectoryCleanup[] {
+  let adapters: string[];
+  try { adapters = names(root).filter((name) => /^[a-z][a-z0-9-]{0,31}$/.test(name)); }
+  catch (error) { return [{ path: root, blocked: problem(error) }]; }
+  return adapters.flatMap((adapter): DirectoryCleanup[] => {
+    const parent = join(root, adapter), path = join(parent, launchId);
+    try {
+      if (!canonicalDirectory(parent) || !canonicalDirectory(path)) return [];
+      const endpoints = names(path).filter((name) => /^[a-f0-9]{16}$/.test(name) && pathExists(join(path, name))?.isDirectory());
+      const remove = (index: number): DirectoryCleanup => index === endpoints.length
+        ? reclaimDirectory(parent, path, preview, () => authorize(path))
+        : withLifecycleLock({ root: join(path, endpoints[index]) }, () => remove(index + 1), ".view.lock", { readOnly: true });
+      return [remove(0)];
+    } catch (error) { return [{ path, blocked: problem(error) }]; }
+  });
+}
+
 export function collect(project: Project, { preview = false, ignoreKeep = false } = {}) {
   return project.lock(() => {
     const summaries = Object.fromEntries(categories.map((category) => [category, summaryOf()])) as Record<Category, Summary>;
@@ -83,6 +100,7 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
     }
 
     const runRoot = project.path(".state", "runs");
+    const viewRoot = project.path(".state", "views");
     const current = new Set([...threads.values()].map(({ launch }) => launch?.id).filter((id): id is string => Boolean(id)));
     const coordinator = project.coordinator()?.launch?.id;
     if (coordinator) current.add(coordinator);
@@ -90,14 +108,24 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
     for (const id of scan(runRoot, runIdPattern, (result) => add("runs", result))) {
       const path = join(runRoot, id);
       let thread: string | undefined;
-      const result = reclaimDirectory(runRoot, path, preview, () => {
+      const authorizeRun = () => {
         authorize(path);
         const owner = endedRunOwner(path, id, threads, current, cutoff);
         thread = owner.id;
         checkRetention(owner, ignoreKeep);
         // Keep the launch's workspace binding available for a retry.
         if (releaseBlocked.has(owner.id)) throw new Error("the thread's release workspace cleanup is pending");
-      });
+      };
+      const planned = reclaimDirectory(runRoot, path, true, authorizeRun);
+      if (planned.blocked || planned.error || planned.gone) {
+        add("runs", planned, thread);
+        continue;
+      }
+      const views = reclaimViews(viewRoot, id, preview, authorize);
+      for (const result of views) add("views", result, thread);
+      // Keep the run's ownership evidence for the next GC when a binding cannot be reclaimed.
+      const result = views.some(({ blocked, error }) => blocked || error) ? { path, blocked: "view record cleanup is pending" }
+        : preview ? planned : reclaimDirectory(runRoot, path, false, authorizeRun);
       add("runs", result, thread);
     }
     return { project: project.slug, dryRun: preview, categories: summaries };

@@ -387,9 +387,11 @@ test("dashboard scopes threads, activity and Inbox to one project and leaves Inb
   assert.match(projects[0].error!, /no front matter/);
   assert.equal(projects[1].status, "paused");
   assert.deepEqual(projects[2].threads, [
-    { id: "t-0001", title: "Open", profile: "research-gpt", role: "researcher", group: "waiting-on-you", state: "unstarted", pr: { url: pr, state: "OPEN" } },
+    { id: "t-0001", title: "Open", profile: "research-gpt", role: "researcher", group: "waiting-on-you", state: "unstarted",
+      pr: { url: pr, state: "OPEN" }, interactions: [], views: [] },
   ]);
-  assert.deepEqual(projects[2].inbox, [{ id: item, summary: "Review the report" }]);
+  assert.deepEqual(projects[2].resolvedThreads.map(({ id }) => id), ["t-0002"]);
+  assert.deepEqual(projects[2].inbox, [{ id: item, summary: "Review the report", body: "Report contents" }]);
   assert.deepEqual(projects[2].activity.map(({ id, role, latest }) => `${id} ${role} ${latest!.text}`).sort(), [
     "t-0001 researcher Sample conclusion", "t-0002 reviewer Review conclusion",
   ]);
@@ -398,7 +400,7 @@ test("dashboard scopes threads, activity and Inbox to one project and leaves Inb
   const scoped: DashboardProject = JSON.parse(tp("dashboard", "paused", "--json")).project;
   assert.equal(scoped.threads[0].title, "Other project");
   assert.equal(scoped.threads[0].role, "worker");
-  assert.deepEqual(scoped.inbox, [{ id: otherItem, summary: "Other project's report" }]);
+  assert.deepEqual(scoped.inbox, [{ id: otherItem, summary: "Other project's report", body: "Report contents" }]);
   assert.deepEqual(scoped.activity.map(({ latest }) => latest!.text), ["Other conclusion"]);
   assert.equal(existsSync(project.path(".state", "inbox-seen.json")), false);
   assert.equal(existsSync(other.path(".state", "inbox-seen.json")), false);

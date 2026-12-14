@@ -149,7 +149,7 @@ test("Paseo aliases attach once, project boards show the terminal, and install a
   assert.equal((await plugin.terminal(address) as Attached).view.viewId, view.viewId);
   const item = inboxWrite(Project.open(s.root, slug), "thread-state", thread.id, "fixture", "An Inbox item");
   await plugin.note(slug, thread.id, "Verified from the board");
-  const board = await plugin.board(slug) as { activity: { latest?: { text: string } }[]; inbox: { id: string }[] };
+  const { project: board } = await plugin.board(slug) as { project: { activity: { latest?: { text: string } }[]; inbox: { id: string }[] } };
   assert.equal(board.activity[0].latest?.text, "Verified from the board");
   assert.ok(board.inbox.some(({ id }) => id === item));
   assert.deepEqual(await plugin.done(slug, item), { count: 1 });

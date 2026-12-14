@@ -13,11 +13,13 @@ import { cliAdapter } from "../orchestrator/frontends/cli.ts";
 import { herdrAdapter, herdrTuiBinding } from "../orchestrator/frontends/herdr.ts";
 import { paseoAdapter } from "../orchestrator/frontends/paseo.ts";
 import { rememberConnection, ternAdapter } from "../orchestrator/frontends/tern.ts";
+import { connection, endpointKey } from "../orchestrator/frontends/tern-host.ts";
 import * as presentation from "../orchestrator/frontends/presentation.ts";
 import { terminalConnection, terminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 import { runTui } from "../orchestrator/frontends/tui.ts";
 import * as launches from "../orchestrator/launches.ts";
 import * as runs from "../orchestrator/runs.ts";
+import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
 import * as ticker from "../orchestrator/ticker.ts";
 import * as inbox from "../orchestrator/inbox.ts";
 import * as routines from "../orchestrator/routines.ts";
@@ -55,23 +57,25 @@ const help = `TP (Tern Project)
 
 tp new <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
     [--coordinator-profile NAME] [--thread-profile NAME]
+tp help
+tp skill
 tp open <slug> [--frontend ID] [--profile NAME] [--fresh] [--no-ticker] [--json]
 tp recover <slug> [--json]
-tp list [--json]
+tp list [--all] [--json]
 tp context [<slug>] [--frontend ID] [--json]
 tp board <slug> [--frontend ID] [--json]
-tp dashboard [<slug>] --json
+tp dashboard [<slug>] [--frontend TERN_ID] --json
 tp dashboard install [<slug>] [--frontend ID]
 tp view list <slug> [<id>|coordinator] [--frontend ID] [--launch-id ID] [--json]
 tp view close <slug> <id|coordinator> [--frontend ID] [--launch-id ID] [--json]
 tp view native <slug> <id|coordinator> --frontend ID [--launch-id ID] [--json]
-tp view snapshot <slug> <id|coordinator> --json
+tp view snapshot <slug> <id|coordinator> [--json]
 tp view tui <slug> <id|coordinator> [--cursor CURSOR] [--launch-id ID]
 tp quota --json
 tp profile choose <slug> <name> [name ...]
 tp coordinator attach <slug> [--frontend ID] [--launch-id ID] [--json]
-tp coordinator prompt <slug> --text TEXT [--launch-id ID]
-tp coordinator stop <slug> [--launch-id ID] [--turn TURN]
+tp coordinator prompt <slug> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]
+tp coordinator stop <slug> [--launch-id ID] [--turn TURN] [--json]
 tp set <slug> KEY VALUE [--json]
 tp set <slug> release_packaging true|false
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
@@ -79,32 +83,36 @@ tp pause|resume|archive|unarchive <slug>
 tp legacy-writers on|off
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile NAME] [--role worker|reviewer|researcher] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
-    [--frontend ID]
-tp thread list <slug> [--json]
-tp thread show|focus|stop|restart|ack|resolve <slug> <id>
-tp thread focus <slug> <id> [--frontend ID]
-tp thread stop <slug> <id> [--launch-id ID] [--turn TURN]
+    [--frontend ID] [--json]
+tp thread list <slug> [--frontend ID] [--json]
+tp thread show <slug> <id> [--frontend ID] [--json]
+tp thread focus <slug> <id> [--frontend ID] [--launch-id ID]
+tp thread stop <slug> <id> [--launch-id ID] [--turn TURN] [--json]
 tp thread attach <slug> <id> [--frontend ID] [--launch-id ID] [--cursor CURSOR] [--json]
-tp thread events <slug> <id> [--cursor CURSOR] [--json]
+tp thread events <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
-tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--revoke] [--frontend ID]
-tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE]
-tp thread recheck <slug> <id> --ref REF [--fresh]
+tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--revoke] [--frontend ID] [--json]
+tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE] [--json]
+tp thread recheck <slug> <id> --ref REF [--fresh] [--json]
+tp thread ack <slug> <id>
+tp thread resolve <slug> <id> [--json]
 tp thread cleanup <slug> <id> [--dry-run] [--ignore-keep]
 tp gc <slug> [--dry-run] [--ignore-keep] [--json]
-tp thread prompt <slug> <id> --text TEXT [--launch-id ID] [--request-id ID] [--json]
+tp thread prompt <slug> <id> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]
 tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--launch-id ID] [--json]
 tp interaction show <slug> <interaction-id> [--json]
-tp thread next <slug> <id> [--add TEXT | --line N]
+tp thread next <slug> <id> [--add TEXT] [--line N [--launch-id ID] [--request-id ID]]
 tp library organize <slug>
 tp report --thread <slug>/<id> --percent N --activity TEXT
 tp activity list <slug>
 tp activity show <slug> <id>
-tp activity note|ask|decide <slug> <id> --text TEXT [--request-id ID]
-tp activity pin <slug> <id> [--text FOCUS]
-tp activity unpin <slug> <id>
-tp inbox list|done <slug> [id ... | --all]
-tp routine list|approve <slug> [name]
+tp activity note|ask|decide <slug> <id> (--text TEXT | --text-file FILE) [--request-id ID] [--json]
+tp activity pin <slug> <id> [--text FOCUS | --text-file FILE] [--json]
+tp activity unpin <slug> <id> [--json]
+tp inbox list <slug>
+tp inbox done <slug> [id ... | --all] [--json]
+tp routine list <slug>
+tp routine approve <slug> <name>
 tp ticker start|status|stop|run
 tp ticker tick <slug>
 tp frontend list [--json]
@@ -115,15 +123,17 @@ tp doctor [slug] [--profile NAME]
 tp migrate preview|apply [<slug> ...] [--json]
 tp migrate rollback <slug> [--json]
 
-Run tp context from a project directory to omit the slug.
-Use --root PATH to select a TP root. migrate preview only reads the root;
-apply moves legacy projects to schemaVersion 2 and rollback restores a
-migration's snapshot while no newer data exists. Use --task-file - or --text-file -
-to pass multiline text on standard input. Thread prompt and next --line steer
-active turns and start a turn in idle panes. Approvals appear in the Tern block;
-any connection lists pending approvals and questions with thread attach and
-answers them with interaction answer. thread stop interrupts only the active
-turn (or only --turn); the launch keeps its session for the next prompt.
+Run tp context from a project directory to omit the slug. list --all includes
+archived projects. Use --root PATH to select a TP root. migrate preview reads
+the root. apply moves legacy projects to schemaVersion 2, and rollback restores
+the project registration if its snapshot still matches and no newer data exists.
+Use --task-file - or --text-file - to read multiline text from standard input.
+thread prompt and next --line start a turn when idle and require steering
+support during an active turn. Check pending input with thread show or attach
+and submit a decision with interaction answer. Use --launch-id to guard an
+action against a replaced launch. view list and close can target old launch IDs
+when an owner is supplied. thread stop interrupts the active turn (or checks
+the specified --turn). The launch keeps its session for the next prompt.
 thread restart --profile switches an open thread to another allowed profile
 in place (same thread, worktree, branch, scratch, library and report). The same
 client resumes its session with the new model, thinking setting and mode (those
@@ -132,11 +142,13 @@ with; when it cannot tell, use --fresh); another
 client (or routing) needs --fresh. A running turn needs --revoke to end it now.
 thread cleanup and gc preview without writing files when given --dry-run.
 --ignore-keep overrides cleanup.json retention; all other safety checks apply.
-Each Worker and coordinator runs in its own local process that keeps running
-after the command exits. With the tern frontend, open, thread start and thread
-attach also show the launch in a native Tern chat; closing it or quitting Tern
-only detaches that view. open and thread start --frontend default to the
-root's defaults.frontend (cli for new roots); without Tern, use --frontend cli.
+Each Worker and coordinator has a local execution process. Multiple frontends
+can attach to the same launch. Closing a view leaves its runner and pending
+input in place. New roots prefer cli. Use --frontend ID to select a registered
+Tern, Paseo or Herdr endpoint. An explicit unavailable endpoint fails before
+dispatch. open can fall back to cli when the root preference is unavailable.
+thread start requires its selected or preferred frontend. frontend list shows
+the operations the probed endpoint supports.
 
 Legacy launches that older TP versions started in a Tern pane stay there while
 working or waiting for an answer. thread restart (or open for the coordinator)
@@ -161,7 +173,7 @@ const frontendLine = ({ id, adapter, available, reason, operations, default: pre
   `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${version ? ` ${version}` : ""}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}${nativeChat ? ` (${nativeChat.join(", ")})` : ""}${nativeChatError ? ` · native ACP: ${nativeChatError}` : ""}`;
 
 const viewSources = ({ adapter, context }: FrontendSelection): presentation.ViewSource[] =>
-  adapter.listViews ? [{ adapter: adapter.id, read: (targets) => adapter.listViews!(context, targets) }] : [];
+  adapter.listViews ? [{ adapter: adapter.id, frontendId: context.frontendId, read: (targets) => adapter.listViews!(context, targets) }] : [];
 
 function ternViews(project: Project): presentation.ViewSource[] {
   const frontend = frontends.active(project.root, ternAdapter.id, project.slug);
@@ -170,14 +182,20 @@ function ternViews(project: Project): presentation.ViewSource[] {
 
 function displayViews(project: Project, requested?: string): presentation.ViewSource[] {
   if (requested !== undefined) return viewSources(frontends.configured(project.root, requested, project.slug, { allowDisabled: true }));
-  return [
-    ...ternViews(project),
-    ...adapters.flatMap((adapter): presentation.ViewSource[] => adapter === ternAdapter || !adapter.listViews ? []
-      : [{ adapter: adapter.id, read: (targets) => adapter.listViews!(undefined, targets) }]),
-  ];
+  return [...ternViews(project), ...recordedViewSources.filter(({ adapter }) => adapter !== "tern")];
 }
 
+const recordedViewSources = adapters.flatMap((adapter): presentation.ViewSource[] => adapter.listViews
+  ? [{ adapter: adapter.id, read: (targets) => adapter.listViews!(undefined, targets) }] : []);
+
 const board = (project: Project, seen = false, frontend?: string) => presentation.board(project, { seen, views: displayViews(project, frontend) });
+
+function dashboardEndpoint(root: string, requested?: string, project?: string): FrontendSelection | undefined {
+  if (requested === undefined) return frontends.active(root, ternAdapter.id, project);
+  const selected = frontends.configured(root, requested, project, { allowDisabled: true });
+  if (selected.adapter !== ternAdapter) throw new Error("dashboard --frontend selects a Tern endpoint for block IDs");
+  return selected;
+}
 
 // After a launch is confirmed, a view that cannot be opened is reported with the command that
 // retries it (`retry`: the tp arguments after the root); the launch keeps running.
@@ -595,15 +613,23 @@ async function main() {
     return;
   }
   if (command === "dashboard") {
-    if (rest.length <= 1 && args.json && args.frontend === undefined) {
-      nice(await dashboard.snapshot(root, rest[0], (project) => presentation.board(project, { views: ternViews(project) })));
+    if (rest.length <= 1 && rest[0] !== "install" && args.json) {
+      const endpoint = dashboardEndpoint(root, args.frontend, rest[0]);
+      nice(await dashboard.snapshot(root, rest[0], (project) => {
+        const tern = endpoint ? endpointKey(connection(project, endpoint.context.settings)) : undefined;
+        return presentation.board(project, { views: recordedViewSources, tern: tern === undefined ? null
+          : { endpointKey: tern, legacy: tern === endpointKey(connection(project)) } });
+      }, async (project) => ({
+        frontends: (await frontends.list(root, project.slug)).map(({ settings: _settings, ...capabilities }) => capabilities),
+        ternFrontend: endpoint?.id,
+      })));
     }
     else if (rest[0] === "install" && rest.length <= 2) {
       const selected = args.frontend === undefined ? frontends.requireActive(root, ternAdapter.id, rest[1])
         : frontends.configured(root, args.frontend, rest[1]);
       requireOperation(selected, "install-plugin");
       console.log((await selected.adapter.installPlugin!(selected.context)).message);
-    } else throw new Error("use tp dashboard [<slug>] --json or tp dashboard install [<slug>] [--frontend ID]");
+    } else throw new Error("use tp dashboard [<slug>] [--frontend TERN_ID] --json or tp dashboard install [<slug>] [--frontend ID]");
     return;
   }
   if (command === "view") {
@@ -636,7 +662,7 @@ async function main() {
   }
   if (command === "quota") {
     if (rest.length || !args.json) throw new Error("use tp quota --json");
-    nice(await quotaSnapshot());
+    nice({ snapshotVersion: SNAPSHOT_VERSION, ...await quotaSnapshot() });
     return;
   }
   if (command === "profile" && rest[0] === "choose") {

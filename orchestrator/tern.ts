@@ -1,15 +1,15 @@
 // Tern view bindings for independent launches. Their panes only relay input and output.
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { mkdirSync, readdirSync, rmdirSync, unlinkSync, type Dirent } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { agentNames, executable } from "./config.ts";
 import { closeAttachments, closeBlock, command, endpointKey, inspect, launchMarker, matching, paneWords, sessionNames, tabFor } from "./frontends/tern-host.ts";
 import { now, readJson, sha256, writeJson } from "./lib.ts";
 import { holds, withLifecycleLock } from "./lifecycle-lock.ts";
 import { assertCurrent, owns, runPath } from "./runs.ts";
 import { load } from "./thread-records.ts";
-import type { AttachedView, CloseViewOptions, LaunchTarget, NativeChatBridge, ViewObservation, ViewRef } from "./frontends/contract.ts";
+import type { AttachedView, CloseViewOptions, LaunchTarget, NativeChatBridge, ViewIssue, ViewObservation, ViewRef } from "./frontends/contract.ts";
 import type { TernEndpoint, TernPane, TernView } from "./frontends/tern-host.ts";
 import type * as LegacyPane from "./legacy/tern-pane.ts";
 import type { Project } from "./project.ts";
@@ -38,11 +38,11 @@ const validBlock = (block: number | undefined): block is number => typeof block 
 function bindings(project: Project, launchId: string): Binding[] {
   if (!/^[a-z0-9][a-z0-9_-]*$/i.test(launchId)) throw new Error("invalid launch ID");
   const dir = viewPath(project, launchId);
-  let keys: string[];
-  try { keys = readdirSync(dir); }
+  let entries: Dirent[];
+  try { entries = readdirSync(dir, { withFileTypes: true }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
   const found: Binding[] = [];
-  for (const key of keys.filter((name) => /^[a-f0-9]{16}$/.test(name)).sort()) {
+  for (const key of entries.filter((entry) => entry.isDirectory() && /^[a-f0-9]{16}$/.test(entry.name)).map(({ name }) => name).sort()) {
     const file = join(dir, key, "view.json");
     const record = readJson<ViewRecord>(file);
     if (record?.launchId !== launchId || !validBlock(record.block) || !record.endpoint) continue;
@@ -50,7 +50,9 @@ function bindings(project: Project, launchId: string): Binding[] {
     if (typeof socket !== "string" || typeof configDir !== "string") continue;
     // Accept bindings written before keys were derived from the canonical daemon socket.
     const previousKey = sha256(`${socket}\0${configDir}`).slice(0, 16);
-    if (key === previousKey) found.push({ file, key: endpointKey(record.endpoint), record });
+    // Before the Linux default path was known, implicit endpoints hashed the empty address.
+    const oldDefault = !socket && !configDir && key === sha256("").slice(0, 16);
+    if (key === previousKey || oldDefault) found.push({ file, key: endpointKey(record.endpoint), record });
     else found.unshift({ file, key, record });
   }
   return found;
@@ -71,7 +73,7 @@ export function listViews(project: Project, targets: readonly LaunchTarget[], en
   const views: ViewRef[] = [];
   const inventories = new Map<string, { view?: TernView; error?: string }>();
   const selected = endpoint && endpointKey(endpoint);
-  let error: string | undefined;
+  const issues: ViewIssue[] = [];
   for (const target of targets) {
     const seen = new Set<string>();
     for (const binding of bindings(project, target.launchId)) {
@@ -88,15 +90,18 @@ export function listViews(project: Project, targets: readonly LaunchTarget[], en
         catch (failure) { observation = { error: (failure as Error).message }; }
         inventories.set(key, observation);
       }
-      error ??= observation.error;
-      if (!observation.view) continue;
+      const failed = (message: string) => issues.push({ endpointKey: key, frontendId: record.frontend, message });
+      if (!observation.view) {
+        if (observation.error) failed(observation.error);
+        continue;
+      }
       try {
         const pane = matching(observation.view, target.launchId);
         if (pane) views.push(ref(target, key, { ...record, block: pane.pane, tab: tabFor(observation.view, pane.pane)?.id }));
-      } catch (failure) { error ??= (failure as Error).message; }
+      } catch (failure) { failed((failure as Error).message); }
     }
   }
-  return { views, ...(error !== undefined && { error }) };
+  return { views, ...(issues.length && { error: issues[0].message, issues }) };
 }
 
 function currentConfig(project: Project, target: LaunchTarget): LaunchConfig {
@@ -165,7 +170,13 @@ export function attach(project: Project, target: LaunchTarget, frontendId: strin
       project.lock(() => {
         try { currentConfig(project, target); } catch (error) { stale = true; throw error; }
         writeJson(file, record, true);
-        for (const old of superseded) unlinkSync(old.file);
+        for (const old of superseded) {
+          unlinkSync(old.file);
+          try { rmdirSync(dirname(old.file)); }
+          catch (error) {
+            if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+          }
+        }
       });
     } catch (error) {
       if (created && (stale || !project.writable)) {

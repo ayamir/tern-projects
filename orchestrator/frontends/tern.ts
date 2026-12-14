@@ -33,10 +33,13 @@ export const ternAdapter = {
   ...ternDescriptor,
   probe(ctx) {
     const endpoint = connection(hostProject(ctx), ctx.settings);
-    try { executable(program()); } catch { return { available: false, reason: `Tern executable not found (${program()})` }; }
+    const key = endpointKey(endpoint);
+    try { executable(program()); } catch { return { available: false, endpointKey: key, reason: `Tern executable not found (${program()})` }; }
+    const release = sh([program(), "--version"], undefined, undefined, { timeout: 8_000 });
+    const version = release.ok ? /^tern (\S+)/i.exec(release.stdout)?.[1] : undefined;
     try { inspect(undefined, endpoint); }
-    catch (error) { return { available: false, reason: `Tern daemon is not reachable: ${(error as Error).message}` }; }
-    return { available: true, endpointKey: endpointKey(endpoint), operations: this.operations };
+    catch (error) { return { available: false, endpointKey: key, version, reason: `Tern daemon is not reachable: ${(error as Error).message}` }; }
+    return { available: true, endpointKey: key, version, operations: this.operations };
   },
   listViews(ctx, targets, { recorded = false } = {}) {
     const first = targets[0];
@@ -105,6 +108,6 @@ function installPlugin(ctx: HostContext<TernSettings>): PluginInstallation {
     : dirname(result.dir);
   const data = join(state, "plugin-data", plugin);
   mkdirSync(data, { recursive: true });
-  writeJson(join(data, "tp.json"), { tp: TP_LAUNCHER, tern, root: ctx.root, quickProject }, true);
+  writeJson(join(data, "tp.json"), { tp: TP_LAUNCHER, tern, root: ctx.root, frontend: ctx.frontendId, quickProject }, true);
   return { message: "Open TP 项目看板 in the Tern command palette." };
 }

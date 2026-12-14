@@ -3,10 +3,8 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { commands } from "./server/commands.ts";
 import installation from "./server/installation.json" with { type: "json" };
-import {
-  activity, answerRpc, board, boardRpc, doneRpc, noteRpc, projectList, projectsRpc,
-  promptRpc, snapshotRpc, stopRpc, terminalReceipt, terminalRpc, terminalSnapshot,
-} from "./shared/dashboard.ts";
+import { activity, dashboard, projectList, terminalReceipt, terminalSnapshot } from "./shared/dashboard.ts";
+import { answerRpc, boardRpc, doneRpc, noteRpc, projectsRpc, promptRpc, quotaRpc, snapshotRpc, stopRpc, terminalRpc } from "./shared/rpc.ts";
 
 const absolutePath = z.string().refine(isAbsolute);
 const configuration = z.object({
@@ -25,7 +23,13 @@ export default function contribute(server: PluginServerContext) {
     if (preferred > 0) projects.unshift(...projects.splice(preferred, 1));
     return projects;
   });
-  server.handle(boardRpc, async (input) => board.parse(await cli.board(boardRpc.input.parse(input).project)));
+  server.handle(boardRpc, async (input) => ({
+    ...dashboard.parse(await cli.board(boardRpc.input.parse(input).project)).project, localFrontend: result.data.frontend,
+  }));
+  server.handle(quotaRpc, async (input) => {
+    quotaRpc.input.parse(input);
+    return quotaRpc.output.parse(await cli.quota());
+  });
   server.handle(snapshotRpc, async (input) => terminalSnapshot.parse(await cli.snapshot(snapshotRpc.input.parse(input))));
   server.handle(terminalRpc, async (input) => {
     const result = terminalReceipt.safeParse(await cli.terminal(terminalRpc.input.parse(input)));

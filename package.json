@@ -15,12 +15,13 @@
     "@types/node": "26.6.11",
     "@types/ws": "8.18.1",
     "typescript": "7.0.2",
-    "ws": "8.23.2"
+    "ws": "8.23.2",
+    "zod": "4.6.7"
   },
   "scripts": {
     "tp": "bin/tp",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
-    "test:tern": "TP_REAL_TERN=1 node --test test/workflow.test.ts test/real-tern-attach.test.ts"
+    "test:tern": "TP_REAL_TERN=1 node --test test/workflow.test.ts test/real-tern-attach.test.ts test/tern-plugin.test.ts"
   }
 }

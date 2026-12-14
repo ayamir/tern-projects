@@ -11,6 +11,7 @@ save_failed = "Could not save the sidebar width"
 activity = "Project Activity"
 empty_inbox = "No pending messages"
 empty_threads = "No open threads"
+frontends = "Frontends"
 inbox = "Inbox"
 loading = "Loading TP project…"
 overview = "Overview"
@@ -21,6 +22,15 @@ repositories = "Repositories"
 session = "Session"
 threads = "Open Threads"
 updated = "Updated {time}"
+views = "Views and pending input"
+
+[view]
+native-chat = "Native chat"
+terminal = "Terminal"
+
+[interaction]
+permission = "Approval"
+input = "Question"
 
 [quota]
 empty = "No subscription"

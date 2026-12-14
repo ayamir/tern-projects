@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { endpointKey } from "../orchestrator/frontends/paseo-host.ts";
 import { released, withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { readJson, writeJson } from "../orchestrator/lib.ts";
 import { commands } from "../paseo-plugin/server/commands.ts";
+import { openBridge, openPaseo, prompt } from "./fixtures/paseo-acp.ts";
 import { mockPaseo, type Agent } from "./fixtures/paseo.ts";
 import { base, eventually, fixture, startArgs, type BackgroundResult } from "./fixtures/runs.ts";
-import type { AcpMessage, SessionResult, SessionUpdate } from "../orchestrator/acp-client.ts";
+import type { AcpMessage, SessionResult } from "../orchestrator/acp-client.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
 import type { ViewRef } from "../orchestrator/frontends/contract.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
@@ -65,38 +63,62 @@ async function setup(context: TestContext, version: string) {
   return { s, host, repo, register, publish, install, probe, start, show, state, attach, recordDir, events, plugin };
 }
 
-function openBridge(context: TestContext, argv: readonly [string, ...string[]], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
-  const [program, ...args] = argv;
-  const child = spawn(program, args, options);
-  const frames: AcpMessage[] = [];
-  let errors = "";
-  createInterface({ input: child.stdout }).on("line", (line) => frames.push(JSON.parse(line)));
-  child.stderr.on("data", (chunk) => { errors += chunk; });
-  const closed = once(child, "close");
-  const close = async () => { child.stdin.end(); await closed; };
-  context.after(close);
-  const send = (frame: AcpMessage) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
-  const reply = (id: AcpMessage["id"]) => eventually(() => frames.find((frame) => !frame.method && frame.id === id));
-  const initialize = async () => {
-    send({ id: 1, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "Paseo", version: "dev" }, clientCapabilities: {} } });
-    return (await reply(1)).result;
-  };
-  const open = async (sessionId?: string, id = 2) => {
-    send({ id, method: sessionId ? "session/load" : "session/new", params: { sessionId, cwd: options.cwd ?? "/", mcpServers: [] } });
-    return reply(id);
-  };
-  const requests = (method: string) => frames.filter((frame) => frame.method === method);
-  const updates = () => requests("session/update").map(({ params }) => (params as SessionUpdate).update!);
-  return { frames, closed, close, send, reply, initialize, open, requests, updates, errors: () => errors };
-}
+test("only a historical native create confirmed absent by its daemon can be cleared explicitly", async (context) => {
+  const { s, host, install, start, state, attach, recordDir } = await setup(context, "0.13.2");
+  assert.equal((await install()).status, 0);
+  const thread = start();
+  await state(thread.id, "idle");
+  host.beforeAgentCreate = async () => null;
+  assert.match((await attach(thread.id)).stderr, /creation is unconfirmed/);
+  const old = launchId(thread), dir = recordDir(old);
+  const intent = join(dir, "agent-creation.json"), attempt = readJson<{ agentId: string; cwd: string }>(intent)!;
+  const pointer = join(attempt.cwd, `.${attempt.agentId}.json`);
+  const close = () => s.background(["view", "close", slug, thread.id, "--frontend", "paseo", "--launch-id", old, "--json"]);
+  assert.match((await close()).stderr, /still unconfirmed/);
+  const restarted = parse<ThreadRecord>(await s.background(["thread", "restart", slug, thread.id, "--fresh", "--frontend", "cli", "--json"]));
+  assert.notEqual(launchId(restarted), old);
+  assert.deepEqual(readJson(pointer), { dir });
+  const { serverId } = host;
+  host.serverId = "replacement";
+  assert.match((await close()).stderr, /still unconfirmed/);
+  assert.ok(existsSync(intent));
+  host.serverId = serverId;
+  const [cleared] = parse<Attached[]>(await close());
+  assert.equal(cleared.viewId, attempt.agentId);
+  assert.equal(existsSync(intent), false);
+  assert.equal(existsSync(pointer), false);
+  assert.deepEqual(host.archived, []);
+});
 
-function openPaseo(context: TestContext, agent: Agent, env: NodeJS.ProcessEnv, override: NodeJS.ProcessEnv = {}) {
-  return openBridge(context, acpCommand, { cwd: agent.cwd, env: { ...env, PASEO_AGENT_ID: agent.id, ...override } });
-}
-
-function prompt(view: ReturnType<typeof openBridge>, sessionId: string, id: number, text: string, requestKey?: string) {
-  view.send({ id, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text }], ...(requestKey && { requestKey }) } });
-}
+test("native rollback cannot delete receipts after the project format changes", async (context) => {
+  const { s, host, install, start, show, state, attach, recordDir } = await setup(context, "0.13.2");
+  assert.equal((await install()).status, 0);
+  const thread = start();
+  await state(thread.id, "idle");
+  const creating = Promise.withResolvers<Agent>(), finish = Promise.withResolvers<void>();
+  host.beforeAgentCreate = async (agent) => {
+    creating.resolve(agent);
+    await finish.promise;
+    return agent;
+  };
+  const format = join(s.root, slug, ".state", "project.json"), original = readJson<object>(format)!;
+  host.beforeArchive = async () => { writeJson(format, { ...original, schemaVersion: 100 }); };
+  const attaching = attach(thread.id);
+  const created = await creating.promise;
+  const restarting = s.background(["thread", "restart", slug, thread.id, "--fresh", "--frontend", "cli", "--json"]);
+  try {
+    try { await eventually(() => show(thread.id).launch?.id !== launchId(thread)); }
+    finally { finish.resolve(); }
+    assert.match((await attaching).stderr, /no longer the current launch/);
+    assert.deepEqual(host.archived, [created.id]);
+    const dir = recordDir(launchId(thread));
+    assert.ok(existsSync(join(dir, "agent-creation.json")));
+    assert.deepEqual(readJson(join(created.cwd, `.${created.id}.json`)), { dir });
+  } finally {
+    writeJson(format, original);
+    await restarting;
+  }
+});
 
 for (const version of ["0.13.2", "0.16.2"]) {
   test(`Paseo ${version}: fixed native provider, launch binding and one view per endpoint`, { timeout: 45_000 }, async (context) => {

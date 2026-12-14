@@ -9,6 +9,7 @@ import {
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { readJson, writeJson } from "../orchestrator/lib.ts";
+import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { Project } from "../orchestrator/project.ts";
 import * as threads from "../orchestrator/threads.ts";
 import type { CleanupOutcome, ThreadRecord } from "../orchestrator/types.ts";
@@ -289,21 +290,40 @@ test("gc previews without writing lock files, and reclaims resolved and orphaned
   const deferred = run({ thread: "t-0003" }, true, old);
   const uncertain = run({ thread: id }, false, old);
   const recent = run({ thread: id }, true, new Date());
+  const views = (adapter: string, launch = oldRun.launch) => project.path(".state", "views", adapter, launch);
+  const endpoint = "f00df00df00df00d";
+  for (const adapter of ["tern", "paseo", "herdr"]) put(join(views(adapter), endpoint, "view.json"));
+  const currentView = put(join(views("tern", active.launch), endpoint, "view.json"));
+  const recentView = put(join(views("paseo", recent.launch), endpoint, "view.json"));
+  const outside = put(join(temp, "outside-views", "proof"));
+  symlinkSync(dirname(outside), join(views("tern"), endpoint, "outside"));
   project.setCoordinator({ launch: { id: coordinator.launch, ui: "run", confirmed: true } });
   for (const path of [project.root + "/.working-copy.lock", project.path(".state", ".project.lock")]) rmSync(path, { force: true });
   const before = tree(temp);
   const preview = json<GcReport>(["gc", "alpha", "--dry-run"]);
   assert.deepEqual(tree(temp), before);
-  for (const [kind, path] of [["scratch", scratch(project)], ["release_work", release], ["orphan_scratch", orphan], ["runs", oldRun.path]]) {
+  for (const [kind, path] of [["scratch", scratch(project)], ["release_work", release], ["orphan_scratch", orphan], ["runs", oldRun.path],
+    ...["tern", "paseo", "herdr"].map((adapter) => ["views", views(adapter)])]) {
     const item = preview.categories[kind].items.find((entry) => entry.path === path);
     assert.equal(item?.status, "would-remove", JSON.stringify(item));
     assert.ok(item.bytes! > 0);
   }
   assert.equal(preview.categories.orphan_scratch.items.find((entry) => entry.path === scratch(project, "t-0006"))?.status, "blocked");
+  const symlinkRoot = views("extra");
+  mkdirSync(dirname(symlinkRoot));
+  symlinkSync(dirname(outside), symlinkRoot);
+  const blocked = withLifecycleLock({ root: join(views("herdr"), endpoint) }, () => json<GcReport>(["gc", "alpha"]), ".view.lock");
+  assert.equal(blocked.categories.runs.items.find((entry) => entry.path === oldRun.path)?.status, "blocked");
+  assert.equal(blocked.categories.views.items.find((entry) => entry.path === views("herdr"))?.status, "blocked");
+  assert.match(blocked.categories.views.items.find((entry) => entry.path === symlinkRoot)?.reason ?? "", /symbolic links/);
+  assert.ok(existsSync(oldRun.path));
+  assert.ok(existsSync(outside));
+  rmSync(symlinkRoot);
   const applied = json<GcReport>(["gc", "alpha"]);
   assert.equal(applied.categories.runs.items.find((entry) => entry.path === oldRun.path)?.status, "removed");
-  for (const path of [scratch(project), release, orphan, oldRun.path]) assert.equal(existsSync(path), false, path);
-  for (const path of [...retained, coordinator.path, active.path, deferred.path, uncertain.path, recent.path]) assert.ok(existsSync(path), path);
+  assert.equal(applied.categories.views.items.find((entry) => entry.path === views("herdr"))?.status, "removed");
+  for (const path of [scratch(project), release, orphan, oldRun.path, views("herdr"), views("paseo"), views("tern")]) assert.equal(existsSync(path), false, path);
+  for (const path of [...retained, coordinator.path, active.path, deferred.path, uncertain.path, recent.path, currentView, recentView, outside]) assert.ok(existsSync(path), path);
   assert.match(tp(["gc", "alpha", "--dry-run"]), /orphan_scratch.*0/);
 });
 

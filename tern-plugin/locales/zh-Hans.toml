@@ -11,6 +11,7 @@ save_failed = "无法保存侧边栏宽度"
 activity = "项目动态"
 empty_inbox = "没有待处理消息"
 empty_threads = "没有未结案线程"
+frontends = "前端端点"
 inbox = "Inbox"
 loading = "读取 TP 项目…"
 overview = "概览"
@@ -21,6 +22,15 @@ repositories = "仓库"
 session = "会话"
 threads = "未结案线程"
 updated = "{time} 更新"
+views = "视图与待决输入"
+
+[view]
+native-chat = "原生对话"
+terminal = "终端"
+
+[interaction]
+permission = "审批"
+input = "表单或问题"
 
 [quota]
 empty = "未订阅"

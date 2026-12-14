@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { commands, viewCommand } from "../herdr-plugin/commands.ts";
 import { herdrAdapter } from "../orchestrator/frontends/herdr.ts";
 import { herdrDescriptor } from "../orchestrator/frontends/herdr-settings.ts";
-import { readJson, readText } from "../orchestrator/lib.ts";
+import { readJson, readText, writeJson } from "../orchestrator/lib.ts";
 import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { Project } from "../orchestrator/project.ts";
 import type { ViewRef } from "../orchestrator/frontends/contract.ts";
@@ -199,6 +200,73 @@ test("Herdr recovers lost receipts, retains ambiguous intents and can explicitly
   assert.match(late.stderr, /no longer registered/);
 });
 
+test("an offline named Herdr session keeps only the selected frontend's compatible recorded bindings", async (context) => {
+  const { s, host, start } = await setup(context);
+  const otherDir = join(s.temp, "second");
+  mkdirSync(otherDir);
+  const other = await mockHerdr(context, { temp: otherDir, tools: otherDir });
+  s.tp(["frontend", "add", frontend, "--adapter", "herdr", "--update", "--settings", '{"session":"fixture"}']);
+  register(s, "other", { socket: other.socket });
+  const thread = start("named");
+  await eventually(() => snapshot(s, thread.id).state === "idle");
+  const { view } = await attach(s, thread.id);
+  const alternate = (await attach(s, thread.id, "other")).view;
+  assert.equal(readJson<{ session?: string }>(recordPath(s, view.target.launchId, view.endpointKey))?.session, "fixture");
+  await host.stop();
+
+  const list = () => s.background(["view", "list", slug, thread.id, "--frontend", frontend, "--json"]);
+  const offline = await list();
+  const recorded = parse<ViewRef[]>(offline);
+  assert.deepEqual(recorded.map(({ viewId, frontendId, endpointKey }) => [viewId, frontendId, endpointKey]),
+    [[view.viewId, frontend, view.endpointKey]]);
+  assert.deepEqual(recorded[0].locator, { socket: host.socket, state: "attached" });
+  assert.match(offline.stderr, /No Herdr session named fixture/);
+  const { viewErrors } = parse<{ viewErrors: { adapter: string; frontendId: string; message: string }[] }>(
+    await s.background(["board", slug, "--frontend", frontend, "--json"]));
+  assert.deepEqual(viewErrors.map(({ adapter, frontendId }) => [adapter, frontendId]), [["herdr", frontend]]);
+  assert.match(viewErrors[0].message, /No Herdr session named fixture/);
+  assert.ok(existsSync(recordPath(s, alternate.target.launchId, alternate.endpointKey)));
+
+  s.tp(["frontend", "add", frontend, "--adapter", "herdr", "--update", "--settings", '{"session":"changed"}']);
+  assert.deepEqual(parse<ViewRef[]>(await list()), []);
+  const file = recordPath(s, view.target.launchId, view.endpointKey);
+  const { session: _session, ...legacy } = readJson<Record<string, unknown>>(file)!;
+  writeJson(file, legacy);
+  const old = parse<ViewRef[]>(await list());
+  assert.deepEqual(old.map(({ viewId }) => viewId), [view.viewId]);
+});
+
+test("Herdr rolls back a confirmed pane in the wrong workspace without polling for a match", async (context) => {
+  const { s, host, start } = await setup(context, { workspace: "w2" });
+  const thread = start("misplaced");
+  await eventually(() => snapshot(s, thread.id).state === "idle");
+  const unrelated = host.unrelated(thread.cwd);
+  host.create = async (pane) => {
+    pane.workspace_id = "w1";
+    host.panes.set(pane.pane_id, pane);
+    return {};
+  };
+  const result = await s.background(["thread", "attach", slug, thread.id, "--frontend", frontend, "--json"]);
+  assert.equal(result.status, 1);
+  assert.match(JSON.parse(result.stdout).viewError, /different workspace/);
+  assert.equal(host.calls.filter(({ method }) => method === "pane.list").length, 2, "probe and receipt verification only");
+  assert.equal(host.closed.length, 1);
+  assert.deepEqual([...host.panes.values()], [unrelated]);
+  assert.deepEqual(parse<ViewRef[]>(await s.background(["view", "list", slug, thread.id, "--frontend", frontend, "--json"])), []);
+  assert.equal(snapshot(s, thread.id).state, "idle");
+});
+
+test("a Herdr dashboard started in an uninstalled session prints the installation command", async (context) => {
+  const { s, host } = await setup(context);
+  mkdirSync(host.config);
+  const result = spawnSync(process.execPath, [join(base, "herdr-plugin", "index.ts"), "dashboard"], {
+    env: { ...s.env, HERDR_SOCKET_PATH: host.socket, HERDR_PLUGIN_CONFIG_DIR: host.config }, encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /Install TP Projects.*tp dashboard install --frontend ID/);
+  assert.doesNotMatch(result.stderr, /ENOENT/);
+});
+
 test("a replaced launch only rolls back a pane proved to belong to this attach", async (context) => {
   const { s, host, start } = await setup(context);
   const lock = join(s.root, slug, ".state");
@@ -286,7 +354,7 @@ test("Herdr dashboard install links once, enables its own existing plugin and op
   const thread = start("plugin-operations");
   await eventually(() => snapshot(s, thread.id).state === "idle");
   assert.equal((await tp.projects())[0].slug, slug);
-  assert.equal((await tp.board(slug)).threads[0].id, thread.id);
+  assert.equal((await tp.board(slug)).project.threads[0].id, thread.id);
   const noteText = "--help `literal` $(literal)";
   await tp.note(slug, thread.id, noteText);
   assert.equal((await tp.activity(slug, thread.id)).entries?.[0].text, noteText);

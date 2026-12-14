@@ -564,11 +564,49 @@ local function request(build_args, done)
 	end
 end
 
+local function version_supported(data)
+	return type(data) == "table" and (data.snapshotVersion == nil or data.snapshotVersion == 1)
+end
+
+local function board_args(config, slug)
+	local args = { "dashboard" }
+	if slug then table.insert(args, slug) end
+	if config.frontend then
+		table.insert(args, "--frontend")
+		table.insert(args, config.frontend)
+	end
+	table.insert(args, "--json")
+	return args
+end
+
+function snapshot.dashboard_project(data)
+	if not version_supported(data) then return nil end
+	local project = data.project
+	if type(project) == "table" and type(project.slug) == "string" and type(project.name) == "string"
+		and type(project.threads) == "table" and type(project.inbox) == "table" and type(project.activity) == "table" then
+		return project
+	end
+end
+
+function snapshot.quota_data(data)
+	if version_supported(data) and type(data.sources) == "table" then return data end
+end
+
+function snapshot.focus_block(project, row)
+	if not row or type(row.block) ~= "number" then return nil end
+	if not project.ternFrontend then return row.block end
+	for _, endpoint in project.frontends or {} do
+		if endpoint.id == project.ternFrontend and endpoint.available and table.find(endpoint.operations, "focus") then
+			return row.block
+		end
+	end
+end
+
 function snapshot.load_all(done)
-	request(function()
-		return { "dashboard", "--json" }
+	request(function(config)
+		return board_args(config)
 	end, function(data, err, cx)
-		if data and type(data.projects) ~= "table" then
+		if data and (not version_supported(data) or type(data.projects) ~= "table") then
 			done(nil, translate("error.invalid_board"))
 		else
 			done(data, err, cx)
@@ -578,12 +616,13 @@ end
 
 function snapshot.load_project(cwd, done)
 	request(function(config)
-		return { "dashboard", require_project(config, cwd), "--json" }
+		return board_args(config, require_project(config, cwd))
 	end, function(data, err)
-		if data and type(data.project) ~= "table" then
+		local project = snapshot.dashboard_project(data)
+		if data and not project then
 			done(nil, translate("error.invalid_board"))
 		else
-			done(data and data.project, err, data and data.updated)
+			done(project, err, data and data.updated)
 		end
 	end)
 end
@@ -592,7 +631,7 @@ function snapshot.load_quota(done)
 	request(function()
 		return { "quota", "--json" }
 	end, function(data, err)
-		if data and type(data.sources) ~= "table" then
+		if data and not snapshot.quota_data(data) then
 			done(nil, translate("error.invalid_data"))
 		else
 			done(data, err)

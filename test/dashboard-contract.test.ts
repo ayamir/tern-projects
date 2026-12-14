@@ -1,0 +1,94 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { dashboardLines, quotaLines } from "../herdr-plugin/index.ts";
+import { board as paseoBoard, dashboard, quota } from "../paseo-plugin/shared/dashboard.ts";
+import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
+import example from "./fixtures/dashboard/v1.json" with { type: "json" };
+import { fixture, eventually, startArgs } from "./fixtures/runs.ts";
+import type { DashboardProject } from "../orchestrator/dashboard.ts";
+import type { ThreadRecord } from "../orchestrator/types.ts";
+
+test("versioned dashboard examples retain the same data through Paseo RPC and Herdr presentation", () => {
+  for (const exampleBoard of [example.coexisting, example.oneOffline]) {
+    assert.equal(exampleBoard.snapshotVersion, SNAPSHOT_VERSION);
+    assert.deepEqual(dashboard.parse(exampleBoard), exampleBoard);
+    const boardResponse = { ...exampleBoard.project, localFrontend: "paseo" };
+    assert.deepEqual(paseoBoard.parse(boardResponse), boardResponse);
+    const printed = dashboardLines(exampleBoard).join("\n");
+    assert.match(printed, /Billing · (active|paused)/);
+    assert.match(printed, /t-0001 · Audit invoices · reviewer · waiting-on-you · blocked/);
+    assert.match(printed, /t-0002 · Track tax rules · researcher · deferred/);
+    assert.match(printed, /t-0003 · Draft the checklist · worker · resolved/);
+    assert.match(printed, /Approval .*Read invoice records/);
+    assert.match(printed, /Question .*Choose an output format/);
+    assert.match(printed, /Review the rounding policy/);
+    assert.match(printed, /Review is ready/);
+    assert.match(printed, /paseo · terminal · terminal-3/);
+    assert.match(printed, /paseo · native-chat · agent-4/);
+    assert.match(printed, /herdr · terminal · pane-1/);
+    if (exampleBoard.project.status === "paused") {
+      assert.match(printed, /tern \(aaaaaaaaaaaaaaaa\) · tern inspect failed/);
+      assert.equal(printed.match(/tern inspect failed/g)?.length, 2, "one view diagnostic and one frontend status");
+      assert.match(printed, /Native ACP is gated/);
+      assert.doesNotMatch(printed, /tern · native-chat · 21/);
+    }
+  }
+  assert.equal(example.quota.snapshotVersion, SNAPSHOT_VERSION);
+  assert.deepEqual(quota.parse(example.quota), example.quota);
+  assert.match(quotaLines(example.quota).join("\n"), /5 hours · 64% left · resets .*[\s\S]*Weekly · Unlimited[\s\S]*claude · unavailable/);
+  const future = { ...example.coexisting, snapshotVersion: SNAPSHOT_VERSION + 1 };
+  assert.equal(dashboard.safeParse(future).success, false);
+  assert.throws(() => dashboardLines(future), /Unsupported TP snapshot version/);
+  const { snapshotVersion: _version, ...legacy } = example.coexisting;
+  assert.deepEqual(dashboard.parse(legacy).project, example.coexisting.project);
+  assert.deepEqual(dashboardLines(legacy), dashboardLines(example.coexisting));
+});
+
+test("board, context, thread show, attach and dashboard keep their CLI JSON paths", async (context) => {
+  const s = fixture(context), slug = "billing", repo = s.repo("billing");
+  s.tp(["new", slug, "--repo", repo]);
+  const thread = s.json<ThreadRecord>([...startArgs(slug, repo, "contract"), "--role", "reviewer"], { input: "Fixture task." });
+  const show = () => s.json(["thread", "show", slug, thread.id, "--frontend", "cli"]);
+  await eventually(() => show().live.state === "idle");
+  s.tp(["thread", "prompt", slug, thread.id, "--text", "ask structured"]);
+  const pending = await eventually(() => show().live.interactions?.[0]);
+  const board = s.json(["board", slug, "--frontend", "cli"]);
+  const full = s.json(["context", slug, "--frontend", "cli"]);
+  for (const payload of [board, full]) {
+    for (const field of ["snapshotVersion", "settings", "status", "slug", "coordinator", "threads", "inbox", "activity", "profiles", "paths", "tasks", "memory", "routines", "instructions", "command"]) {
+      assert.ok(Object.hasOwn(payload, field), field);
+    }
+    assert.equal(payload.snapshotVersion, SNAPSHOT_VERSION);
+    assert.equal(payload.threads[0].live.interactions[0].id, pending.id);
+  }
+  const attached = s.json(["thread", "attach", slug, thread.id, "--frontend", "cli"]);
+  assert.equal(attached.thread.live.interactions[0].id, pending.id);
+  assert.equal(attached.report, show().report);
+  const projected = dashboard.parse(s.json(["dashboard", slug]));
+  assert.equal(projected.project.threads[0].interactions[0].id, pending.id);
+  assert.equal(projected.project.threads[0].role, "reviewer");
+  const index = s.json<{ projects: DashboardProject[]; snapshotVersion: number; updated: string }>(["dashboard"]);
+  assert.deepEqual(index.projects, [projected.project]);
+  assert.equal(index.snapshotVersion, SNAPSHOT_VERSION);
+  assert.equal(typeof index.updated, "string");
+});
+
+test("help documents the public frontend commands and README always gives board a project slug", (context) => {
+  const s = fixture(context);
+  const help = s.tp(["help"]);
+  for (const command of [
+    "tp skill", "tp list [--all] [--json]", "tp dashboard install [<slug>] [--frontend ID]",
+    "tp view list <slug> [<id>|coordinator] [--frontend ID] [--launch-id ID] [--json]",
+    "tp view close <slug> <id|coordinator> [--frontend ID] [--launch-id ID] [--json]",
+    "tp view tui <slug> <id|coordinator> [--cursor CURSOR] [--launch-id ID]",
+    "tp view native <slug> <id|coordinator> --frontend ID [--launch-id ID] [--json]",
+    "tp coordinator attach <slug> [--frontend ID] [--launch-id ID] [--json]",
+    "tp gc <slug> [--dry-run] [--ignore-keep] [--json]",
+    "tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--revoke] [--frontend ID] [--json]",
+    "tp thread prompt <slug> <id> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]",
+    "tp routine approve <slug> <name>",
+  ]) assert.ok(help.split("\n").includes(command), command);
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  assert.doesNotMatch(readme, /\btp[ \t]+board[ \t]*(?=--|[`。；，]|$)/m);
+});

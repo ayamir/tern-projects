@@ -65,13 +65,14 @@ end
 local function update_tabs(data, cx)
 	local titles, colors = {}, {}
 	for _, project in data.projects do
-		local coordinator = project.coordinator and project.coordinator.block
+		local coordinator = snapshot.focus_block(project, project.coordinator)
 		local coordinator_tab = coordinator and cx.session:tab_of(coordinator)
 		if coordinator_tab then
 			colors[coordinator_tab] = snapshot.role_color("coordinator")
 		end
 		for _, thread in project.threads do
-			if thread.block then
+			local block = snapshot.focus_block(project, thread)
+			if block then
 				local parts = { thread.id }
 				local percent = thread.progress and thread.progress.percent
 				if type(percent) == "number" then
@@ -81,8 +82,8 @@ local function update_tabs(data, cx)
 				if pr then
 					table.insert(parts, snapshot.pr_label(pr, "en"))
 				end
-				titles[thread.block] = table.concat(parts, " ")
-				local tab = cx.session:tab_of(thread.block)
+				titles[block] = table.concat(parts, " ")
+				local tab = cx.session:tab_of(block)
 				if tab then
 					local color = snapshot.role_color(thread.role)
 					if color_priority[color] > (color_priority[colors[tab]] or 0) then

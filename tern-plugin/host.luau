@@ -437,10 +437,10 @@ local function thread_progress(thread)
 	end
 	if thread.state == "deferred" and thread.research then
 		local commit = thread.research.lastChecked
-		return {
+		if type(commit) == "string" then return {
 			text = { ui.span(translate("board.last_checked") .. "  ", "muted"), ui.span(string.sub(commit, 1, 10), "num") },
 			title = commit,
-		}
+		} end
 	end
 	if type(percent) == "number" then
 		return {
@@ -451,40 +451,74 @@ local function thread_progress(thread)
 	return ui.span(state_label(thread.state), "muted")
 end
 
+local function launch_detail(launch)
+	local lines = {}
+	for _, view in launch.views or {} do
+		table.insert(lines, view.frontendId .. " · " .. translate("view." .. view.kind) .. " " .. view.viewId)
+	end
+	for _, request in launch.interactions or {} do
+		local kind = translate("interaction." .. request.kind)
+		table.insert(lines, kind .. " · " .. (request.title or request.message or request.id))
+	end
+	return table.concat(lines, "\n")
+end
+
 local function board_view(project, nodes)
 	local slug = project.slug
 	local coordinator = project.coordinator
+	if project.error or not coordinator then
+		table.insert(nodes, ui.text({ ui.span(project.error or translate("error.invalid_board"), "error") }))
+		return
+	end
 	local coordinator_badge = snapshot.role_badge("coordinator")
 	coordinator_badge.key = "coordinator"
 	local coordinator_widget = "badge"
-	if coordinator.block then
+	local coordinator_block = snapshot.focus_block(project, coordinator)
+	if coordinator_block then
 		coordinator_widget = "button"
 		coordinator_badge.variant = "quiet"
 		coordinator_badge.size = "sm"
-		coordinator_badge.actions = { click = focus_action(coordinator.block, slug) }
+		coordinator_badge.actions = { click = focus_action(coordinator_block, slug) }
 	end
-	local project_status = translate("state." .. project.status, { default = translate("state.unknown") })
+	local project_status = translate("state." .. (project.status or "unknown"), { default = translate("state.unknown") })
 	table.insert(nodes, ui.row({
 		ui.badge(project_status, project.status == "active" and "success" or "muted"),
 		ui.node(coordinator_widget, coordinator_badge),
 		ui.text({ ui.span(state_label(coordinator.state) .. " · " .. coordinator.profile, "muted") }),
 	}))
-	if project.warning then
+	local coordinator_detail = launch_detail(coordinator)
+	if coordinator_detail ~= "" then
+		table.insert(nodes, ui.text({ ui.span(coordinator_detail, "muted") }))
+	end
+	local shown = {}
+	for _, issue in project.viewErrors or {} do
+		shown[issue.message] = true
+		local source = issue.frontendId or issue.adapter
+		if issue.endpointKey then source ..= " (" .. issue.endpointKey .. ")" end
+		table.insert(nodes, ui.text({ ui.span(source .. " · " .. issue.message, "warning") }))
+	end
+	if project.warning and not shown[project.warning] then
 		table.insert(nodes, ui.text({ ui.span(project.warning, "warning") }))
+	end
+	if coordinator.error and coordinator.error ~= project.warning then
+		table.insert(nodes, ui.text({ ui.span(coordinator.error, "error") }))
 	end
 
 	local threads, inbox, totals = {}, {}, {}
 	for _, thread in project.threads do
 		local rank = group_order[thread.group] or #groups
 		local group = groups[rank]
+		local block = snapshot.focus_block(project, thread)
+		local detail = launch_detail(thread)
 		totals[rank] = (totals[rank] or 0) + 1
 		table.insert(threads, { id = thread.id, rank = rank, cells = {
-			thread_cell(thread, thread.block, slug),
+			thread_cell(thread, block, slug),
 			{ badge = snapshot.role_badge(thread.role) },
 			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
-			thread.block and session_cell(translate("board.session"), thread.block, slug)
-				or thread.research and { ui.link("GitHub", thread.research.github) } or "",
+			block and session_cell(translate("board.session"), block, slug)
+				or thread.research and thread.research.github and { ui.link("GitHub", thread.research.github) } or "",
+			detail ~= "" and { text = detail, title = detail } or "",
 		} })
 	end
 	for _, item in project.inbox do
@@ -514,6 +548,7 @@ local function board_view(project, nodes)
 		{ id = "progress", head = translate("column.progress"), grow = 1, priority = 1 },
 		{ id = "pr", head = "PR", priority = 2 },
 		{ id = "session", head = "", align = "end", priority = 3 },
+		{ id = "views", head = translate("board.views"), grow = 1, priority = 1 },
 	}, threads, { empty = translate("board.empty_threads") })
 	thread_table.p.role = "tp.thread.table"
 	table.insert(nodes, thread_table)
@@ -521,6 +556,17 @@ local function board_view(project, nodes)
 	table.insert(nodes, ui.table({
 		{ id = "summary", head = translate("column.message"), grow = 1, priority = 3 },
 	}, inbox, { empty = translate("board.empty_inbox") }))
+	local endpoints = project.frontends or {}
+	if #endpoints > 0 then table.insert(nodes, section(translate("board.frontends"), #endpoints)) end
+	for _, endpoint in endpoints do
+		local status = endpoint.available and table.concat(endpoint.operations, ", ") or endpoint.reason
+		if endpoint.nativeChat then status = status .. " · " .. table.concat(endpoint.nativeChat, ", ") end
+		local name = endpoint.id .. (endpoint.version and " · " .. endpoint.version or "")
+		table.insert(nodes, ui.text({ ui.span(name, "strong"), ui.span(" · " .. (status or ""), "muted") }))
+		if endpoint.nativeChatError then
+			table.insert(nodes, ui.text({ ui.span(endpoint.nativeChatError, "warning") }))
+		end
+	end
 end
 
 tern.block.define("board", {

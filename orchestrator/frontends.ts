@@ -30,6 +30,7 @@ interface FrontendEntry<S> {
 export interface FrontendListing extends FrontendEntry<FrontendSettings> {
   default: boolean;
   available: boolean;
+  endpointKey?: string;
   operations: readonly Operation[];
   reason?: string;
   version?: string;
@@ -209,12 +210,12 @@ export function createRegistry(adapters: readonly Adapter[]) {
         const base = { id, adapter, enabled: !entryObject(raw) || raw.enabled !== false, default: id === preferred };
         try {
           const frontend = configured(root, id, raw, project, true);
-          const status = base.enabled ? await probe(frontend) : { available: false as const, reason: `frontend ${id} is disabled` };
+          const status: Probe = base.enabled ? await probe(frontend) : { available: false, reason: `frontend ${id} is disabled` };
           return { ...base, ...(!status.available && { reason: status.reason }), available: status.available, settings: frontend.context.settings,
-            ...(status.available && status.version && { version: status.version }),
+            ...(status.endpointKey && { endpointKey: status.endpointKey }), ...(status.version && { version: status.version }),
             ...(status.available && status.nativeChat && { nativeChat: status.nativeChat }),
             ...(status.available && status.nativeChatError && { nativeChatError: status.nativeChatError }),
-            operations: status.available ? status.operations : frontend.adapter.operations.filter((operation) => operation !== "native-chat") };
+            operations: status.available ? status.operations : [] };
         } catch (error) {
           return { ...base, available: false, settings: {}, operations: [], reason: (error as Error).message };
         }

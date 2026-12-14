@@ -1,35 +1,45 @@
 # TP（Tern Project）
 
-`tp` 负责项目登记、派工、Git worktree、消息队列、报告、Inbox、PR 跟进和结案。协调员和各条任务线程由本机独立执行进程运行，不依赖任何前端；CLI 始终可用，Stencil Tern 是可选的前端，在其内置 Agent 对话里显示同一次启动并提供输入框、工具审批及停止按钮。
+`tp` 负责项目登记、派工、Git worktree、消息队列、报告、Inbox、PR 跟进和结案。协调员和各条任务线程各有一个本机执行进程。CLI、Stencil Tern、Paseo 和 Herdr 可以同时查看和操作同一次启动，使用同一份事件和审批记录。
 
 这个独立 Node.js 项目沿用 [Paseo Projects](https://github.com/ayamir/paseo-projects) 的项目文件约定和本机 Git 工作流，也承继自 [herdr-projects](https://github.com/eliasstravik/herdr-projects)。默认数据目录是本目录的 `projects/`，也可以用 `--root` 或 `TP_ROOT` 指定一个独立根目录。
 
 ## 开始
 
-需要所选 Agent 的本机 CLI 及其登录凭据、mise、Git、Perl 和 rsync；只用 CLI 时不需要 Tern（见「无 Tern 时用 CLI 派工」）。使用 Tern 前端时需要运行中的 Stencil Tern。跟进 GitHub PR 时还需要已登录的 `gh`。`mise.toml` 固定 TP 的 Node 版本，`mise exec -- npm ci` 安装 ACP 适配器。Tern 的 **Settings › Terminal › Programs › Native program surfaces** 需保持开启。已在 Tern `0.9.41 (efce075)` 上验证。
+需要所选 Agent 的本机 CLI 与登录凭据、mise、Git、Perl 和 rsync。macOS Worker 需要 Agent Safehouse。跟进 GitHub PR 还需要已登录的 `gh`。`tp doctor` 会统一检查这些组件，包括 `gh`、Worker 沙箱和已登记前端。`mise.toml` 固定 TP 的 Node 版本，`mise exec -- npm ci` 安装 ACP 适配器。
+
+新数据根默认使用 CLI。先启动协调员，再向同一会话发送任务。
 
 ```sh
 brew install eugene1g/safehouse/agent-safehouse
 mise install
 mise exec -- npm ci
-bin/tp doctor
 bin/tp new billing --name 'Billing' --goal 'Ship invoices' --repo "$HOME/dev/billing"
 bin/tp open billing
+bin/tp coordinator prompt billing --text '找出发票金额的舍入规则，提出验证方案。'
+bin/tp board billing --json
 ```
 
-在 Tern 的会话切换器中打开 `tp-billing-…`，选中 **Billing · coordinator** 标签页。在底部输入任务，按 Enter 发送，按 Shift+Enter 换行。协调员给出派工提案后，在同一对话里回复确认。线程标签页以编号命名，例如 `t-0001`。
+使用 Tern 时，先运行 Stencil Tern 并开启 **Settings › Terminal › Programs › Native program surfaces**。若项目已经用 CLI 启动，直接附着已有协调员即可。
+
+```sh
+bin/tp open billing --frontend tern
+bin/tp dashboard install billing --frontend tern
+```
+
+在 Tern 会话切换器打开 `tp-billing-…`，选择协调员标签。已有独立协调员也可用 `bin/tp coordinator attach billing --frontend tern` 打开视图。按 Enter 发送，按 Shift+Enter 换行。协调员给出派工提案后可在原对话确认。Paseo 和 Herdr 的显式接入命令见[前端矩阵](docs/frontends.md)。
 
 macOS 上新派工、重启和恢复的任务线程都通过 Agent Safehouse 启动。沙盒启动失败时线程会报错。Codex、Claude Code 和 Antigravity 的 Full Access 设置仅在沙盒内生效。协调者仍在宿主机运行，已启动的线程要在下次实际启动进程时才会使用新策略。
 
 线程可以写入分配的工作目录、报告、Library 和 scratch。Safehouse 还允许使用 Agent 的本地状态、部分开发工具缓存和当前仓库的共享 Git 元数据。TP 额外保护了 `~/.config`、常用 shell 启动文件以及 Neovim 插件目录。可用 `tp doctor` 检查 Safehouse 安装。[Agent Safehouse](https://github.com/eugene1g/agent-safehouse)
 
-需要 Docker 的任务在 `tp thread start` 加 `--docker`。线程只获得项目登记的一个 Colima 实例的 Docker socket，重启线程时保留授权。`schemaVersion: 2` 的项目需在 `PROJECT.md` 声明 `[[resources]]`（`kind = "colima-docker"`、`instance = "<Colima 实例名>"`），未声明时 `--docker` 会被拒绝；旧项目沿用 `chipos-linux-x64`。实例需用 `colima start <实例名> --mount none` 启动，启动时会核验配置与实际挂载。工作目录里的文件可通过构建上下文或 `docker cp` 传入容器，数据可放在命名卷中。同一实例里的容器、镜像和卷由获准线程共享。
+需要 Docker 的任务在 `tp thread start` 加 `--docker`。线程只获得项目登记的一个 Colima 实例的 Docker socket，重启线程时保留授权。`schemaVersion: 2` 的项目需在 `PROJECT.md` 声明 `[[resources]]`，例如 `id = "build-docker"`、`kind = "colima-docker"` 和 `instance = "billing-build"` 各占一行。资源 `id` 必须唯一，旧项目沿用 `chipos-linux-x64`。实例需用 `colima start <实例名> --mount none` 启动，启动时会核验配置与实际挂载。工作目录里的文件可通过构建上下文或 `docker cp` 传入容器，数据可放在命名卷中。同一实例里的容器、镜像和卷由获准线程共享。
 
 用 `tp set <slug> lark true` 和 `tp set <slug> browser true` 分别为项目持久启用飞书 CLI 和 Ego Lite。新启动的 Worker 和 Reviewer 自动继承，已有线程可在空闲时用 `tp thread restart <slug> <id>` 加载。也可在 `tp thread start` 或 `restart` 时用 `--lark`、`--browser` 为单个线程授权。飞书 CLI 使用本机已登录身份，能访问该身份授权的资源。浏览器线程运行 `ego-browser skill` 查看操作。用 `ego-browser viewport WIDTH HEIGHT [DPR]` 设置截图尺寸与像素比（默认 1，范围 0.5–4），用 `ego-browser select CSS_SELECTOR VALUE` 选择原生下拉框选项。打开本地应用后可用 `ego-browser wait SELECTOR` 等待应用就绪，并用 `ego-browser screenshot FILE.png` 保存截图。
 
-用 `ego-browser setFiles SELECTOR FILE [FILE ...]` 为浏览器文件控件选取一个或多个普通文件；若 SELECTOR 是点击后才弹出文件选择器的按钮，也会自动回退为点击并附加到该选择器。若需显式点击按钮后附加，使用 `ego-browser chooseFiles SELECTOR FILE [FILE ...]`。请使用当前线程工作树、library、scratch 或本次启动私有 `$TMPDIR` 内的绝对路径。提交页面上的表单后，再运行 `ego-browser finish`。
+文件输入控件使用 `ego-browser setFiles SELECTOR FILE [FILE ...]`。按钮打开的文件选择器使用 `ego-browser chooseFiles SELECTOR FILE [FILE ...]`。`setFiles` 在 Ego Lite 报 `requires a file input` 时会回退到选择器。请使用当前线程工作树、library、scratch 或本次启动私有 `$TMPDIR` 内普通文件的绝对路径。提交页面上的表单后，再运行 `ego-browser finish`。
 
-项目持续需要访问 `internal-server` 时，运行 `tp set <slug> internal_server_ssh true`。新启动的 Worker 通过 `ssh internal-server`、`scp` 或 `sftp` 复用宿主 OpenSSH 建立的目标连接。首次使用时认证，连接空闲十分钟后可按需重建。项目设置保存在 `PROJECT.md`。关闭时将设置改为 `false`。已运行线程通过 `tp thread restart <slug> <id>` 在空闲时加载新权限，重启会按原任务书继续任务。
+项目持续需要访问 `internal-server` 时，运行 `tp set <slug> internal_server_ssh true`。新启动的 Worker 通过 `ssh internal-server`、`scp` 或 `sftp` 复用宿主 OpenSSH 建立的目标连接。宿主认证必须能在 `BatchMode=yes` 下非交互完成，连接空闲十分钟后可按需重建。项目设置保存在 `PROJECT.md`。关闭时将设置改为 `false`。已运行线程通过 `tp thread restart <slug> <id>` 在空闲时加载新权限，重启会按原任务书继续任务。
 
 用 `tp set <slug> local_test_runtime true` 启用隔离测试。每次启动 Claude、Codex 或 Antigravity Worker 和 Reviewer 都会得到专属短路径 `$TMPDIR`。保留该变量，使 `tsx` 的 IPC 和其他测试 Unix socket 可在此监听和连接。Gateway 测试使用该目录下的独立 root，从 PATH 调用的 `ps -axo pid=,args=` 枚举沙盒可见进程。若宿主已安装 `~/.local/bin/codex`，测试线程可从 PATH 执行它，只读访问解析出的 standalone 版本包，并使用 `$TMPDIR` 内的 `CODEX_HOME`。原生 Codex Worker 的会话适配器使用其自身的登录和会话权限。
 
@@ -39,11 +49,19 @@ macOS 上新派工、重启和恢复的任务线程都通过 Agent Safehouse 启
 
 项目同时托管 ide-dsh 与 chipos-gateway 时，可用 `tp set <slug> ide_test_runtime true` 授权 IDE 实机验收。IDE Worker 用 `tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE` 启动测试，并在同一次线程启动中用 `tp-ide-test scripts/dev-private-down.sh` 收尾。包装器在 `$TMPDIR/ide-test` 生成 Gateway checkout、Runtime 和私有 HOME，并在 Gateway 的 `RuntimeConfig/runtime.json` 写入两个空闲回环端口。IDE 通过相同的 `GW_DEV_DATA_PORT` 和 `GW_DEV_MGMT_PORT` 连接。可在首次调用时显式指定两个端口，或只指定其中一个，避开共享的 8080 和 28081。同一启动复用已分配的端口。IDE runtime 策略版本 5 只读开放选定的 Apple C/C++ 工具链，并安全设置 `DEVELOPER_DIR`；支持标准 CommandLineTools、Xcode.app 和 Xcode-beta.app，拒绝越界或重定向路径，不授予工具链写权限。升级后重启空闲 IDE Worker 即可迁移策略。
 
-Worker 授权由项目登记与线程申请共同决定。`schemaVersion: 2` 的新项目在 `PROJECT.md` 中用 `[[repos]]` 的唯一 `id`、`[[resources]]`（`git-objects-read`、`git-checkout-read`、`colima-docker` 或 `colima-release`）和带 `capability`（`ide-test` 或 `release-packaging`）的 `[[workflows]]` 声明绑定；工作流只在其 `repo` 对应的线程中生效，仓库目录名不带来任何权限。未迁移的旧项目沿用原先按目录名绑定 `chipos-gateway` 与发布仓库的规则；登记了多个名为 `chipos-gateway` 的仓库时拒绝猜测，须为 Gateway 声明 `id` 和 `ide-test` 工作流。项目文件只能引用这些宿主已实现的类型，不能声明命令或沙箱规则。简报、Safehouse 启动和空闲重启使用同一份授权记录；`tp thread show` 显示当前启动的授权指纹及待生效差异，忙碌线程在下一次空闲重启时应用。需要立即撤销旧授权时用 `tp thread restart <slug> <id> --revoke`：TP 先结束当前启动，确认其已退出后才释放服务并按新授权重建；无法确认退出时保留原启动和待生效差异并报错。`tp thread start --role` 可单独记录任务角色。
+Worker 授权由项目登记与线程申请共同决定。`schemaVersion: 2` 的新项目在 `PROJECT.md` 中用 `[[repos]]` 的唯一 `id`、`[[resources]]`（`git-objects-read`、`git-checkout-read`、`colima-docker` 或 `colima-release`）和带 `capability`（`ide-test` 或 `release-packaging`）的 `[[workflows]]` 声明绑定；工作流只在其 `repo` 对应的线程中生效，仓库目录名不带来任何权限。未迁移的旧项目沿用原先按目录名绑定 `chipos-gateway` 与发布仓库的规则；登记了多个名为 `chipos-gateway` 的仓库时拒绝猜测，须为 Gateway 声明 `id` 和 `ide-test` 工作流。项目文件只能引用这些宿主已实现的类型，不能声明命令或沙箱规则。简报、Safehouse 启动和空闲重启使用同一份授权记录。`tp thread show <slug> <id> --json` 的 `grant_status` 显示当前启动的授权指纹及待生效差异，忙碌线程在下一次空闲重启时应用。需要立即撤销旧授权时用 `tp thread restart <slug> <id> --revoke`：TP 先结束当前启动，确认其已退出后才释放服务并按新授权重建；无法确认退出时保留原启动和待生效差异并报错。`--revoke` 控制何时结束旧启动。通过 `--lark`、`--browser` 保存的单线程授权会随重启保留。角色由 `--role` 记录，档位和项目授权各自独立。
 
 联合离线打包（`release_packaging = true`）由项目自己的 `release-packaging` 工作流声明全部发布资源。工作流的 `repo` 是发布脚本仓库，只有该仓库的线程获得 `tp-release-pack`、`hdiutil` 代理和专用实例；`inputs` 列出一个或多个 `git-checkout-read` 输入（只读，按 `slot`（缺省为资源 `id`）导出为 `TP_RELEASE_<SLOT>_REPO`，第一个输入的 `.nvmrc` 固定 Node 版本）和恰好一个 `colima-release` 资源：
 
 ```toml
+[[repos]]
+id = "app"
+path = "/work/app"
+
+[[repos]]
+id = "scripts"
+path = "/work/packaging"
+
 [[resources]]
 id = "app-src"
 kind = "git-checkout-read"
@@ -71,22 +89,21 @@ inputs = ["app-src", "release-vm"]
 ```sh
 printf '检查为何发票金额四舍五入错误，并在报告里记录如何验证。' |
   bin/tp thread start billing --title '发票舍入' \
-    --repo "$HOME/dev/billing" --task-file - --request-id billing-rounding
+    --repo "$HOME/dev/billing" --task-file - --request-id billing-rounding --frontend cli
 bin/tp thread show billing t-0001
-bin/tp thread focus billing t-0001
 bin/tp thread prompt billing t-0001 --text '加上负数金额的覆盖。'
 bin/tp thread resolve billing t-0001
 ```
 
-也可用 `mise exec -- npm run tp -- help` 查看命令。CLI、ticker 和 Tern ACP 共用 `bin/tp`，从仓库的 mise 配置选择 Node，并在调用者的原工作目录执行。已有 TP 项目可继续使用原数据和 Tern 会话。源码为 TypeScript，由 Node 原生类型擦除直接执行，无构建步骤，因此需要 Node 24 或更高版本（`package.json` 的 `engines.node` 为 `>=24`；`mise.toml` 固定 26.14.0）。迁移前写入 Tern 设置的 `bin/acp-agent.mjs`、`bin/acp-attach.mjs`，以及迁移前启动的 Worker 在 `TP_SSH_CONFIG` 中引用的 `bin/ssh-tools/connect.mjs`，都保留为转发到同名 `.ts` 的兼容入口。
+要在 Tern 查看 CLI 启动的线程，在线程仍在运行时执行 `bin/tp thread attach billing t-0001 --frontend tern`，随后可用 `bin/tp thread focus billing t-0001 --frontend tern` 聚焦。用 `bin/tp help` 查命令，`bin/tp skill` 查协调员指引，`bin/tp list --all` 包含已归档项目。CLI、ticker 和 Tern ACP 共用 `bin/tp`，从仓库的 mise 配置选择 Node 并在调用者的原工作目录执行。源码由 Node 原生类型擦除直接执行，需要 Node 24 或更高版本。`mise.toml` 固定 26.14.0。旧版写入 Tern 设置的 `bin/acp-agent.mjs`、`bin/acp-attach.mjs`，以及已有 Worker 的 `TP_SSH_CONFIG` 引用的 `bin/ssh-tools/connect.mjs`，保留为同名 `.ts` 的兼容入口。
 
 ## Tern 项目看板
 
-在 TP 仓库运行一次 `bin/tp dashboard install`。切到某个 TP 项目的 Tern 会话，从命令面板选择 **TP 项目看板**，即可在快捷终端打开该项目自己的看板。概览显示该项目的协调者、未结案线程、PR 和待处理 Inbox。单击 **协调者** 或线程的编号与标题可跳到对应标签。
+在 TP 仓库运行 `bin/tp dashboard install --frontend tern`。切到某个 TP 项目的 Tern 会话，从命令面板选择 **TP 项目看板**。概览显示协调员、未结案线程、PR、待处理 Inbox、可用操作、各端点的视图和问题归属。本端点已有对应视图时，单击协调员或线程编号可跳到相应标签。
 
 可用 `bin/tp dashboard install chipos-fullstack` 设置默认项目，供在普通 Tern 会话中打开看板时使用。
 
-加载 TP 插件时，Tern 标签侧边栏会自动使用 265px。可从命令面板打开 **TP 侧边栏宽度**，输入像素值。插件会在下次加载时恢复本机保存的宽度。
+Tern 标签侧边栏默认宽度为 265px，上限为窗口宽度的 50%。可从命令面板打开 **TP 侧边栏宽度** 调整本机设置。
 
 切到 **项目动态** 分页查看各线程的最新结论和待决定问题。单击仍有标签的线程编号或标题即可跳到该标签。点 **历史** 展开历次报告、协调者结论和决定，也可以打开原始报告或置顶该线程。置顶线程排在列表顶部，可以用线程编号、标题或关注的问题搜索。报告和决定保存在项目的 `activity/` 下，结案及移除 WorkTree 后仍可查看。
 
@@ -100,11 +117,11 @@ Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归�
 
 看板和命令面板的文案跟随 Tern 的界面语言，目前提供简体中文和英文，其他语言回退到英文。刷新时间、项目动态和线程历史按运行看板的宿主时区显示。看板顶部的刷新时间和线程历史会标出对应时刻的 UTC 偏移。
 
-安装插件后，协调者标签为红色，执行线程为蓝色，复审线程为绿色，使用 `research-*` 档位的研究线程为紫色。线程标签显示线程编号、Agent 最近汇报的进度、PR 编号和英文状态，例如 `t-0005 100% #95 Open`。标签每 30 秒更新，优先显示线程自己的 PR，其次显示正在复审的 PR。
+安装插件后，协调员标签为红色，`worker` 为蓝色，`reviewer` 为绿色，`researcher` 为紫色。标签每 30 秒更新，显示线程编号、最近进度及自己的 PR 或正在复审的 PR，例如 `t-0005 100% #95 Open`。
 
 ## 选择 Agent
 
-协调员和任务线程都支持 `codex`、`claude` 和 `antigravity`，默认使用 `codex`。TP 用 `tern acp` 打开各 Provider 的界面，并从 ACP 连接读取会话和任务状态。Codex 初始使用 **Workspace access**，由用户处理升级审批。Claude Code 初始使用 **Manual** 模式（ACP 的 `default`）。Antigravity 通过 `agy acp` 启动，复用本机 `agy` 的登录。
+协调员和任务线程都支持 `codex`、`claude` 和 `antigravity`，默认使用 `codex`。TP 执行进程通过 ACP 直接启动 Provider 并读取状态。Tern 的 `tern acp` 用于显示已附着的会话。Codex 初始使用 **Workspace access**，由用户处理升级审批。Claude Code 初始使用 **Manual** 模式（ACP 的 `default`）。Antigravity 通过 `agy acp` 启动，复用本机 `agy` 的登录。
 
 用 `TP_CODEX`、`TP_CLAUDE` 或 `TP_ANTIGRAVITY` 指定对应的 CLI 可执行文件。Agent 从本机登录配置和运行环境读取凭据。用 `TP_CODEX_ACP` 或 `TP_CLAUDE_ACP` 可指定兼容的 ACP 适配器。
 
@@ -119,7 +136,7 @@ bin/tp open billing --profile claude
 
 ### 命名档位与配额
 
-在 TP 数据根目录的 `config.json` 加入 `profiles` 和可选的 `defaults`。`provider` 使用 `AGENT/MODEL`，其中 `AGENT` 为 `codex`、`claude` 或 `antigravity`，`MODEL` 使用对应 ACP 服务的模型 ID。可以通过 `description` 描述适合的任务。
+在 TP 数据根目录的 `config.json` 加入 `profiles` 和可选的 `defaults`。`provider` 可用 `AGENT` 或 `AGENT/MODEL`。`AGENT` 为 `codex`、`claude` 或 `antigravity`，`MODEL` 使用对应 ACP 服务的模型 ID。可用 `description` 描述任务用途。
 
 ```json
 {
@@ -176,16 +193,16 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 ## 线程工作流
 
 - **派工简报**　`brief.md` 将任务正文放在最前面，附工作目录、报告、交付目录、临时目录和进度命令。通用规则和项目记忆提供文件引用，线程按任务查阅。
-- **输入和审批**　在 Tern 的审批弹窗中查看详情并选择允许或拒绝。点 **Stop** 中断当前轮。TP 排队的任务简报和后续消息由执行进程直接交给 Agent，Tern 视图同步显示。Tern `0.9.41` 中需要补充信息时可在对话里直接问答，结构化问答表单有待 Tern 支持。
-- **工作副本**　`--base REF` 选起始提交。`--kind checkout` 明确使用共享 checkout。省略 `--repo` 会使用该线程的临时目录作为工作目录。创建 worktree 和 launch 都先落盘。重试相同的 `--request-id` 会找到原线程，同一个 ID 的输入须一致。
-- **查看和交付**　在项目目录运行 `tp context`，可查看任务、记忆、线程、Next 和 Inbox。从其他目录运行 `tp context <slug>`。`tp board --json` 提供同一份只读数据。报告同步到 `threads/<id>.md`。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
+- **输入和审批**　在 Tern 原生审批卡片、Paseo 看板、共享 TUI 或 CLI 回答。结构化表单可用 Paseo 看板、共享 TUI 或 CLI 处理。各连接共用同一条决策记录。发送追问或转发 Next 时，只有声明支持 steer 的 Agent 能接收忙时插话。
+- **工作副本**　`--base REF` 选起始提交。`--kind checkout` 明确使用共享 checkout。省略 `--repo` 会使用该线程的临时目录作为工作目录。创建 worktree 和 launch 都先落盘。若项目唯一登记了与直接子模块 URL 匹配的本地仓库，TP 会离线物化该子模块固定提交。来源缺失、URL 重复、固定提交缺失或已有非空目录时跳过。嵌套子模块按任务需要另行处理。重试相同的 `--request-id` 会找到原线程，同一个 ID 的输入须一致。
+- **查看和交付**　在项目目录运行 `tp context`，可查看任务、记忆、线程、Next 和 Inbox。从其他目录运行 `tp context <slug>`。`tp board <slug> --json` 只读观察运行状态。完整报告同步到 `threads/<id>.md`，也能从 `tp thread show <slug> <id> --json` 或 `tp thread attach <slug> <id> --json` 的 `report` 字段读取。`thread ack` 确认当前报告，`thread next --line N` 可转发一项后续动作。
 - **后台和 PR**　`tp open` 启动一份常驻 ticker。即使 Tern 窗口关闭或没有任何前端在线，ticker 仍会按运行记录和回执同步报告、轮询 PR、转发 PR 跟进、发送完工提醒、处理 Inbox 和例行任务，只在查看 Tern 启动的会话时才询问 Tern。已批准的例行命令在项目锁外执行，可以回调本项目的 `tp`。命令要启动长期运行的后台子进程时，须把子进程的 stdout 和 stderr 重定向到文件或 `/dev/null`（例如 `server >log 2>&1 &`），否则 ticker 会一直等待输出管道关闭直到超时。命令已发出但结果未及记账时，Inbox 显示一次 `uncertain` 待核对，`tp routine list` 的 `pending` 按 Inbox 中每条未处理的 `uncertain` 记录逐条列出（同一例行任务可有多条），即使该例行任务随后被停用或删除；`tp inbox done` 处理其中一条只移除对应项。“不会自动重跑”指同一次领取（同一计划时点）的命令不会再执行；下一个计划时点照常运行。命令留下的后台子进程不会阻挡后续计划。自有 PR 根据 head 分支及仓库校验。被审 PR 通过 `--reviews URL` 或报告首段的 `Reviewed-PR:` 独立跟踪。`tp ticker tick <slug>` 可强制执行一轮。
 - **结案与回收**　Agent 退出、报告和 `library/` 归档后，手动结案和 ticker 都会回收符合条件的托管 Git worktree、`agent/scratch/threads/<id>`，以及发布工作区下名为 `<id>` 或 `<id>-*` 的子目录。正式报告、Library、发布工作区根和其他目录保留。分支及已提交内容保留。未提交改动、未跟踪和忽略文件随 worktree 移除，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前按简报给出的路径写入 `cleanup.json`，内容为 `{"keep":[{"path":".","why":"保留原因"}]}`。
 - **预览与重试**　`tp thread show <slug> <id> --json` 可查看工作树、`scratch` 和 `release_work` 的回收记录。`tp thread cleanup <slug> <id> --dry-run` 预览三个目标，去掉 `--dry-run` 执行。现场无需继续保留时，可显式加 `--ignore-keep` 跳过保留声明，其余检查照常执行。
 - **回收条件与锁**　TP 核查数据根下所有已登记项目（含已归档项目，以及 `PROJECT.md` 缺失但 `.state/project.json` 仍在的项目）的仓库和线程引用。归档未完成、Agent 退出未经确认、路径或挂载点无法核实、存在依赖或保留声明时，回收项会显示阻塞原因。同一数据根内的项目若共用一个发布工作区且线程 ID 相同，TP 保留归属不明的子目录。普通项目记录只取该项目的 `.state/.project.lock`。新建项目、登记仓库、新建线程和最终回收先取数据根的 `.working-copy.lock`，再取项目锁。预览只使用已存在的锁文件。
-- **项目巡检**　`tp gc <slug> --dry-run` 预览已结案线程的残留资源、线程索引中已无记录的 scratch 和可回收的旧运行目录。去掉 `--dry-run` 执行，加 `--json` 获取分类数量、路径、状态和估算字节数。`--ignore-keep` 的作用与单线程清理相同。运行目录只回收超过 14 天、归属已归档线程且确认退出的历史启动，当前启动与协调者记录保留。
+- **项目巡检**　`tp gc <slug> --dry-run` 预览已结案线程的残留资源、线程索引中已无记录的 scratch 和可回收的旧运行目录。去掉 `--dry-run` 执行，加 `--json` 获取分类数量、路径、状态和估算字节数。超期历史 run 的对应视图记录也会进入 `views` 分类，遇到风险或视图锁时保留 run 以便重试。`--ignore-keep` 只跳过保留声明。回收范围是超过 14 天、归属已归档线程且确认退出的历史启动。当前启动及协调员记录保留。
 - **与旧版 TP 混用**　旧版只认根锁，且旧版 `tp new --repo` 完全不取锁。让旧版写同一数据根之前，先用新版运行 `tp legacy-writers on`。它在根锁内写入 `.legacy-writers`，再逐个排空在途的项目锁，返回后所有新版写入都先取根锁，与旧版串行。开启期间，资源回收与巡检都会报告阻塞原因。旧版 CLI、ticker 和可写前端全部升级或停止后，运行 `tp legacy-writers off` 恢复项目间并行和回收。
-- **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。复审线程（`reviewer`、`reviewer-*` 或关联了被审 PR）归入 `Review`，`research` 和 `research-*` 档位归入 `Research`，其余归入 `Work`。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
+- **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。显式 `--role worker|reviewer|researcher` 优先，未指定时从关联复审或档位推导。角色决定看板标签颜色与归档类别 `Work`、`Review`、`Research`。报告首段的 `Reviewed-PR:` 也可使其归入 `Review`。工作树已确认消失后，只要线程目录和报告仍能核实，仍可归档结案。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
 
 ### 研究线程待复查
 
@@ -201,25 +218,25 @@ tp thread recheck chipos-fullstack t-0001 --ref BUMP_COMMIT
 
 Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协调者确认后显式结案。
 
-关闭 Tern 窗格、关闭窗口或退出 Tern 都只断开视图，协调员和 Worker 继续运行（见下文「Tern 前端：附着视图」）。执行进程本身意外退出后运行 `tp recover <slug>`，例如 `bin/tp recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。旧版由 Tern 窗格直接承载的启动仍按原方式恢复。
+关闭 Tern 窗格、关闭窗口或退出 Tern 都只断开视图，协调员和 Worker 继续运行（见下文「Tern 前端：附着视图」）。执行进程本身意外退出后运行 `tp recover <slug>`，例如 `bin/tp recover chipos-fullstack`。TP 会重连已退出的协调员和未结案线程的原 Provider 会话，并接续排队消息。仍在运行的会话可以继续使用。命令报告各会话的启动状态，单个会话报错时继续恢复其他会话。仍在运行的旧 Tern 窗格留在原通道。已退出且留有可恢复会话 ID 的旧启动可以交接，步骤见「活跃旧启动交接」。
 
 ### Tern 前端：附着视图
 
 协调员和 Worker 一律由独立执行进程承载（运行记录在 `.state/runs/<launchId>/`）。选择 Tern 前端时（`--frontend tern` 或根级偏好），`tp open`、`tp thread start` 和 `tp thread restart` 在启动确认后为它打开一个 Tern 原生聊天视图。视图窗格运行 `bin/acp-attach.ts`：重放并跟随该启动的会话记录（保留期轮转替换文件后从新文件重读并按序号去重；视图错过、已被裁掉的事件以一行提示标明断点）。原生输入、插话、审批和 Stop 与 `tp thread prompt`、`tp interaction answer`、`tp thread stop` 走同一个项目写入：先在项目写锁内核对项目格式不高于本版 TP、该启动仍是线程或协调员当前运行中的启动，否则拒绝且不写任何文件。Agent 支持插话时视图向 Tern 声明 `_meta.steering`，轮次进行中的原生输入以插话注入同一轮，并回复 Agent 给出的结果；原生审批与 CLI 审批竞争同一个决定，Stop 只中断当前轮次。一个请求在别处被决定后，视图会撤回它；迟到的原生答复不会送达 Agent。视图里取消或关掉请求只影响该视图，请求仍等待其他连接作答。视图里切换模型或模式会被拒绝，改用 `tp`。
 
-关闭窗格或退出 Tern 只结束视图。之后用 `tp thread attach <slug> <id> --frontend cli` 或 `tp board` 观察，用 `tp interaction answer` 审批，用 `tp thread prompt` 追问。再次打开 Tern 后用 `tp thread attach <slug> <id> --frontend tern` 打开同一个 `launchId` 的视图并补读期间的输出。同一端点的附着按启动串行，并发附着共用一个窗格。附着失败时执行继续，命令以非零退出并打印重试命令。可用 `tp coordinator attach` 直接附着已有协调员。
+关闭窗格或退出 Tern 只结束视图。之后用 `tp thread attach <slug> <id> --frontend cli` 或 `tp board <slug>` 观察，用 `tp interaction answer` 审批，用 `tp thread prompt` 追问。再次打开 Tern 后用 `tp thread attach <slug> <id> --frontend tern` 打开同一个 `launchId` 的视图并补读期间的输出。同一端点的附着按启动串行，并发附着共用一个窗格。附着失败时执行继续，命令以非零退出并打印重试命令。可用 `tp coordinator attach <slug> --frontend tern` 直接附着已有协调员。
 
-独立执行进程的状态只看 `.state/runs/`，不需要 Tern：没有视图记录时，派工、投递、ticker、看板都不询问 Tern；留有视图记录（`.state/views/tern/…/view.json`，例如交接前附着过或 Tern 已关）时，ticker、派工与投递仍不询问 Tern（ticker 为 0 次）；Tern 前端启用时，要显示视图位置的 `tp board`、`tp thread show|list` 和 `tp thread attach --frontend cli` 各询问一次（Tern 离线只影响显示的 block，不影响状态），`tp thread resolve` 会检查并关闭既有视图。显式 `--frontend tern` 的 `open`、`thread start|attach|restart|focus` 才会开窗格或聚焦。
+独立执行状态来自 `.state/runs/`。CLI 派工、投递和 ticker 可在所有宿主离线时继续。带视图的读取按端点查询已登记的绑定，`tp board <slug> --frontend cli` 跳过独立视图查询。`tp dashboard <slug> --json` 还探测已登记端点，列出实时操作子集和错误归属。手动结案会尝试清理既有视图。
 
-用 `tp frontend add NAME --adapter tern --settings '{"socket":"/absolute/path/daemon.sock","config_dir":"/absolute/path/config"}'` 登记 Tern 前端。每个连接字段依次取项目的 `.state/tern.json`、旧 `project.json`、所选前端设置和 Tern 默认值。不同 daemon 各有一条 `.state/views/tern/<launchId>/<endpointKey>/view.json`，指向同一 daemon 的别名共用一个视图。`tp board` 和 `tp thread show` 显示首选 Tern 前端的视图。
+用 `tp frontend add NAME --adapter tern --settings '{"socket":"/absolute/path/daemon.sock","config_dir":"/absolute/path/config"}'` 登记 Tern 前端。每个连接字段依次取项目的 `.state/tern.json`、旧 `project.json`、所选前端设置和 Tern 默认值。不同 daemon 各有一条 `.state/views/tern/<launchId>/<endpointKey>/view.json`，指向同一 daemon 的别名共用一个视图。macOS 默认配置目录为 `~/Library/Application Support/Tern`，Linux 使用 `$XDG_CONFIG_HOME/tern` 或 `~/.config/tern`。`tp board <slug>` 和 `tp thread show <slug> <id>` 的兼容 `block` 使用首选 Tern 端点，`tp dashboard <slug> --frontend TERN_ID --json` 可指定另一个 Tern 端点的 `block`，同时列出所有已绑定视图。
 
-用 `tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]` 查看当前启动的登记视图，宿主离线时也能读取绑定。`tp view close <slug> <id|coordinator> [--frontend ID]` 关闭视图，执行进程继续运行。对 Tern，这也会关闭视图的分屏和画中画。省略 `--frontend` 时，关闭该启动在各登记端点的视图。
+用 `tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]` 查看当前启动的登记视图。指定 owner 和 `--launch-id ID` 可查看仍有运行记录的历史启动。Herdr 命名 session 离线时，显式查询会保留符合该前端登记的绑定并显示端点诊断。`tp view close <slug> <id|coordinator> [--frontend ID]` 关闭视图，执行进程继续运行。对 Tern，这也会关闭视图的分屏和画中画。省略 `--frontend` 时，关闭该启动在各登记端点的视图。
 
-`tp thread focus <slug> <id> [--frontend ID]` 聚焦该启动的 Tern 视图，CLI 前端明确报错并列出它支持的操作。显式结案或暂挂线程时，TP 关闭它的视图及该标签页内的分屏和画中画。Tern 未运行时跳过。Ticker 自动结案时结束执行、归档并检查工作树能否回收，之后仍可用 `tp thread resolve` 清理留在前端的视图。用 `tp dashboard install [<slug>] [--frontend ID]` 将看板安装到指定的前端，省略参数时沿用启用的首选 Tern 前端。
+`tp thread focus <slug> <id> [--frontend ID]` 聚焦已有视图，省略前端时选择启用的首选 Tern 端点，Herdr 需显式指定前端 ID。Paseo 在宿主工作区的终端列表选择视图。显式结案或暂挂线程时，TP 关闭它的视图及该标签页内的分屏和画中画。Tern 未运行时跳过。Ticker 自动结案时结束执行、归档并检查工作树能否回收，之后仍可用 `tp thread resolve` 清理留在前端的视图。用 `tp dashboard install [<slug>] [--frontend ID]` 将看板安装到指定的前端，省略参数时沿用启用的首选 Tern 前端。
 
 ### Paseo 看板与交互终端
 
-启动本机 Paseo（`>=0.13.2 <0.17.0`）后，登记连接并安装看板。Paseo 的插件开关（`pluginsEnabled`）控制看板何时加载。从 Paseo 侧栏打开 **TP Projects**，即可查看线程、活动、Inbox 和待决审批，在同一页发送消息、停止当前轮次或打开 TP 终端。
+启动本机 Paseo（`>=0.13.2 <0.17.0` 的正式版本）后，登记连接并安装看板。探针按 daemon 权限和功能报告可用操作。Paseo 的插件开关（`pluginsEnabled`）控制看板何时加载。从 Paseo 侧栏打开 **TP Projects**，即可查看线程、活动、Inbox、额度和待决审批。已附着启动可发送消息、停止当前轮次，支持终端的端点可打开 TP 终端。
 
 ```sh
 tp frontend add paseo-local --adapter paseo --settings '{"url":"http://localhost:6767"}'
@@ -230,9 +247,9 @@ tp coordinator attach <slug> --frontend paseo-local
 
 将活动 workspace 的 ID 写入前端的 `workspace` 设置，可将 TP 终端统一放在该 workspace。用 `paseo workspace ls --json` 查看 ID，用 `tp frontend add ... --update` 更新配置。省略 `workspace` 时，Paseo 按启动的工作目录查找活动 workspace。设置支持回环 HTTP 或 WebSocket 地址，`server_url` 等同于 `url`，可选 `machine` 用于核对 daemon 的 server ID。带密码的本机 daemon 可使用匹配的 Paseo 本地凭据或环境变量 `PASEO_PASSWORD`。
 
-看板打开终端后，可在相应 workspace 的终端列表选择对应 TP 终端。用 `tp view close <slug> <id|coordinator> --frontend paseo-local` 关闭该终端，独立 runner 继续工作。创建回执不明时，同一命令可清理待确认记录及名称匹配的终端。无法核对 daemon 实例时，TP 会在 60 秒后重新检查清单，并在对应终端仍缺失时允许重试。`tp board` 和 `tp context` 在 JSON 的 `live.views` 中列出可见绑定，`viewErrors` 记录宿主诊断。`--frontend cli` 跳过独立启动的宿主位置查询。
+看板打开终端后，可在相应 workspace 的终端列表选择对应 TP 终端。用 `tp view close <slug> <id|coordinator> --frontend paseo-local` 关闭该终端，独立 runner 继续工作。创建回执不明时，同一命令可清理待确认记录及名称匹配的终端。无法核对 daemon 实例时，TP 会在 60 秒后重新检查清单，并在对应终端仍缺失时允许重试。`tp board <slug> --json` 和 `tp context <slug> --json` 在各线程的 `live.views` 及 `coordinator.views` 中列出可见绑定，`viewErrors` 记录宿主诊断。`--frontend cli` 跳过独立启动的宿主位置查询。
 
-重启或结案时，TP 也检查旧启动的待确认视图。若 daemon 当时离线或视图尚未出现在清单中，TP 会保留记录。视图出现后可用 `tp view close <slug> <id|coordinator> --frontend paseo-local --launch-id OLD_ID` 按原启动清理。
+重启或结案时，TP 也检查旧启动的待确认视图。若 daemon 当时离线或视图尚未出现在清单中，TP 会保留记录。用 `tp view close <slug> <id|coordinator> --frontend paseo-local --launch-id OLD_ID` 按原启动清理。如果原 daemon 明确确认没有曾待创建的原生视图 agent，也会清理该旧启动的待确认记录和桥接指针。
 
 `tp view tui <slug> <id|coordinator>` 可直接在终端使用同一界面。普通输入发送消息，`/stop` 停止当前轮次，`/answer ID VALUE` 回答审批或表单，`/quit` 退出视图。`/cursor` 显示可传给 `--cursor` 的断点。游标过旧时，TUI 重绘快照并按顺序重播保留的事件。Paseo 终端通过 `--launch-id ID` 绑定已有启动，启动更换后显示提示并转为只读。直接运行未绑定的 TUI 时，它会跟随新启动。`tp coordinator attach` 和 `tp view tui` 只读取或附着已有启动。自行接入视图时，为 `prompt`、`stop` 和 `interaction answer` 传入快照中的 `--launch-id`，由项目锁内的核对拒绝旧视图的写入。
 
@@ -248,15 +265,15 @@ tp view native <slug> <id|coordinator> --frontend paseo-local --json
 paseo agent open <viewId> --host 127.0.0.1:6767
 ```
 
-`install-native` 注册随 TP 发布的固定桥命令，遇到同名但配置不同的 provider 会拒绝使用。`view native` 只附着当前独立启动，使用 Paseo home 下独立的视图目录。`frontend list --json` 中的 `nativeChat` 列出此端点通过门禁的能力。实测覆盖文本输入与流式输出、保留历史的重放以及工具调用状态更新。
+`install-native` 注册随 TP 发布的固定桥命令，遇到同名但配置不同的 provider 会拒绝使用。`view native` 只附着当前独立启动，使用 Paseo home 下独立的视图目录。`frontend list --json` 中的 `nativeChat` 列出此端点通过门禁的能力。原生门禁开放文本、保留历史重放与工具调用状态更新。若 Node 升级或 TP 仓库移动后报 `differs from TP's fixed configuration`，在所选 Paseo daemon 的自定义 provider 配置中删除 `providers.tp-view-acp`，保存并让 daemon 重新加载配置。再用新位置的 TP 执行 `tp frontend install-native paseo-local`，确认 `tp frontend list --json` 恢复 `nativeChat` 后重新附着。
 
-关闭窗口、归档 Paseo 视图 agent 或停用 daemon 只影响视图。Paseo 的停止按钮和生命周期关闭使用同一种 ACP 取消消息，桥会拦截两者。用 **TP Projects** 的停止按钮或 `tp thread stop <slug> <id> --launch-id ID --turn TURN` 停止指定轮次。
+关闭窗口、归档 Paseo 视图 agent 或停用 daemon 只影响视图。Paseo 的停止按钮和生命周期关闭使用同一种 ACP 取消消息，桥会拦截两者。TP 轮次继续运行时，Paseo 原生输入框会保持已有前台轮次并拒绝发送新消息。可在 **TP Projects**、共享终端或 CLI 继续操作。要立即停止该轮，使用 **TP Projects** 的停止按钮或 `tp thread stop <slug> <id> --launch-id ID --turn TURN`。
 
 `tp-view-acp` 的 Auto Accept 初始值为关闭。即使 Paseo 在本地开启该选项，原生桥也不会发布审批或表单请求，宿主回复无法形成 TP 决策。审批、表单与活动轮次的追问由 **TP Projects**、交互终端或 TP CLI 处理。Tern 原生审批和这些入口共用 TP 的原子决策记录。
 
 ### Herdr 看板与交互终端
 
-启动本机 Herdr 0.9.5 session，登记端点并链接 TP 插件。安装复用已有链接，使用 TP 的 Node 运行时。安装完成后，从 Herdr 的 action menu 选择 **TP Projects**。看板支持切换项目、查看线程和活动、处理 Inbox、回答审批和表单，并打开相应启动的共享 TUI。
+启动本机 Herdr 0.9.5（协议 22）的命名 session，登记端点并链接 TP 插件。安装复用已有链接，使用 TP 的 Node 运行时。安装完成后，从 Herdr 的 action menu 选择 **TP Projects**。看板支持切换项目、查看线程和活动、处理 Inbox、查询额度、回答审批和表单。支持 pane 管理的端点可打开相应启动的共享 TUI。TP 只聚焦或关闭自己登记并核对过的 pane。
 
 ```sh
 tp frontend add herdr-local --adapter herdr --settings '{"session":"default"}'
@@ -272,17 +289,17 @@ tp thread focus <slug> <id> --frontend herdr-local
 
 ### 无 Tern 时用 CLI 派工
 
-`tp open <slug> --frontend cli` 与 `tp thread start … --frontend cli` 不经 Tern：每个协调员或线程的启动由独立的本地执行进程持有，运行记录位于 `projects/<slug>/.state/runs/<launchId>/`（启动意图、`runtime.json`、消息队列、`events.jsonl` 会话记录和 `runner.log`）。发起命令的 CLI 退出后执行进程继续运行；macOS Worker 仍经 Safehouse 启动。省略 `--frontend` 时取数据根 `config.json` 的 `defaults.frontend`（新数据根为 `cli`，含旧 Tern 项目的根为 `tern`）；`tp open` 在偏好不可用时回退到 CLI 并报告原因，显式指定不可用的前端则在任何启动前报错。
+`tp open <slug> --frontend cli` 与 `tp thread start … --frontend cli` 不经 Tern：每个协调员或线程的启动由独立的本地执行进程持有，运行记录位于 `projects/<slug>/.state/runs/<launchId>/`（启动意图、`runtime.json`、消息队列、`events.jsonl` 会话记录和 `runner.log`）。发起命令的 CLI 退出后执行进程继续运行；macOS Worker 仍经 Safehouse 启动。省略 `--frontend` 时取数据根 `config.json` 的 `defaults.frontend`（新数据根为 `cli`，含旧 Tern 项目的根为 `tern`）；`tp open` 在偏好不可用时回退到 CLI 并报告原因，显式指定不可用的前端会在启动前报错。`thread start` 要求首选前端可用，需要脱离宿主派工时显式用 `--frontend cli`。
 
-同一 `--request-id` 的重复或并发派工返回同一线程和启动；内容不同则报错。`tp thread show|attach <slug> <id> --json` 与 `tp board` 读出启动 ID、真实运行状态和报告，`tp recover <slug> --json` 对每个目标给出 `launchId`、状态与处理结果：`running`、`started`/`confirmed`（补起或确认未确认的启动）、`restarted`，或证据不足时的 `needs_reconcile`（保留并发名额，不会再派第二个 Worker）。
+同一 `--request-id` 的重复或并发派工返回同一线程和启动；内容不同则报错。`tp thread show <slug> <id> --json` 与 `tp thread attach <slug> <id> --json` 提供真实运行状态与完整报告，`tp board <slug> --json` 提供状态和活动摘要，`tp recover <slug> --json` 对每个目标给出 `launchId`、状态与处理结果：`running`、`started`/`confirmed`（补起或确认未确认的启动）、`restarted`，或证据不足时的 `needs_reconcile`（保留并发名额，不会再派第二个 Worker）。
 
-Codex、Claude Code 和 Antigravity 的执行进程在 `runtime.json` 记录会话 ID（`session`）及客户端回报的模型、模式与思考配置（`session_config`，会话中由前端改动时随之更新）。`tp recover`、`tp open` 和 `tp thread restart` 恢复原会话后等待会话就绪（最长 15 秒；仍未打开时不结束该启动，也不另起执行进程，命令以非零退出码报出 `launchId` 和复查命令，`recover` 记为 `needs_reconcile`；之后再运行 `tp recover` 会继续等同一启动，打开了记为 `running`，仍未打开则再次记为 `needs_reconcile`；研究复查同样如此）：客户端返回其他会话 ID，或恢复的会话未保持原档位（本次启动显式设置的项除外；Antigravity 会重新应用 profile 档位），执行进程拒绝该会话并结束，命令以非零退出码报出原因和 `--fresh` 提示，不会另建会话；适配器提前崩溃时同样报出其退出码。原启动状态不明（`uncertain`/`unknown`）时 `restart` 拒绝并说明下一步；已结束却没有可恢复的会话时，`restart` 和 `tp open` 都要求加 `--fresh`（即使默认协调员 profile 已改变）。`thread restart --fresh` 对空闲线程直接关闭原启动并新开会话；轮次进行中时报错，可等本轮结束、先 `thread stop`，或加 `--revoke` 立即结束原启动。`tp open --fresh` 或换 profile 同样不打断进行中的轮次。按空闲关闭原启动时，由执行进程自己确认没有排队、已领取或进行中的消息才退出，否则拒绝并继续运行，命令报忙碌且不建新启动；命令等不到答复而撤回请求时，撤回与执行进程受理只有一方生效，撤回成功则执行进程照常处理之后的消息；执行进程已受理、正在退出时，`thread prompt` 等新消息一律拒绝（提示等它退出后重试或运行 `tp recover`），执行进程若改为拒绝关闭则恢复可投递。研究复查只在客户端确认原会话本身不存在或已过期（ACP `-32002`，带 `data.uri` 而无 `data.sessionId` 的文件等资源缺失除外；或明确指向该会话的“unknown session”“session not found”“session has expired”“session does not exist”“no such session”“Session is missing from storage”等，该说法须在句末、后接会话 ID 或说明查找位置；“Session is missing a required token”“Unknown session attribute”“No such session attribute”这类参数或属性错误不算，含糊错误一律保留原会话）时回退到新会话，回退的新会话未能打开而重试时仍记录原会话来源；临时服务错误等其他恢复失败以非零退出码报出原因，可对同一提交重试复查，或加 `--fresh`。`--fresh` 新开的会话在启动记录和线程的 `launch.fresh_from` 中保留来源启动与会话 ID；研究复查恢复失败时仍按原语义回退到新会话，并同样记录来源。
+Codex、Claude Code 和 Antigravity 的执行进程在 `runtime.json` 记录会话 ID（`session`）及客户端回报的模型、模式与思考配置（`session_config`）。附着视图通过 `tp thread restart <slug> <id> --profile NAME` 应用新档位。`tp recover`、`tp open` 和 `tp thread restart` 恢复原会话后等待会话就绪（最长 15 秒；仍未打开时不结束该启动，也不另起执行进程，命令以非零退出码报出 `launchId` 和复查命令，`recover` 记为 `needs_reconcile`；之后再运行 `tp recover` 会继续等同一启动，打开了记为 `running`，仍未打开则再次记为 `needs_reconcile`；研究复查同样如此）：客户端返回其他会话 ID，或恢复的会话未保持原档位（本次启动显式设置的项除外；Antigravity 会重新应用 profile 档位），执行进程拒绝该会话并结束，命令以非零退出码报出原因和 `--fresh` 提示，不会另建会话；适配器提前崩溃时同样报出其退出码。原启动状态不明（`uncertain`/`unknown`）时 `restart` 拒绝并说明下一步；已结束却没有可恢复的会话时，`restart` 和 `tp open` 都要求加 `--fresh`（即使默认协调员 profile 已改变）。`thread restart --fresh` 对空闲线程直接关闭原启动并新开会话；轮次进行中时报错，可等本轮结束、先 `thread stop`，或加 `--revoke` 立即结束原启动。`tp open --fresh` 或换 profile 同样不打断进行中的轮次。按空闲关闭原启动时，由执行进程自己确认没有排队、已领取或进行中的消息才退出，否则拒绝并继续运行，命令报忙碌且不建新启动；命令等不到答复而撤回请求时，撤回与执行进程受理只有一方生效，撤回成功则执行进程照常处理之后的消息；执行进程已受理、正在退出时，`thread prompt` 等新消息一律拒绝（提示等它退出后重试或运行 `tp recover`），执行进程若改为拒绝关闭则恢复可投递。研究复查只在客户端确认原会话本身不存在或已过期（ACP `-32002`，带 `data.uri` 而无 `data.sessionId` 的文件等资源缺失除外；或明确指向该会话的“unknown session”“session not found”“session has expired”“session does not exist”“no such session”“Session is missing from storage”等，该说法须在句末、后接会话 ID 或说明查找位置；“Session is missing a required token”“Unknown session attribute”“No such session attribute”这类参数或属性错误不算，含糊错误一律保留原会话）时回退到新会话，回退的新会话未能打开而重试时仍记录原会话来源；临时服务错误等其他恢复失败以非零退出码报出原因，可对同一提交重试复查，或加 `--fresh`。`--fresh` 新开的会话在启动记录和线程的 `launch.fresh_from` 中保留来源启动与会话 ID；研究复查恢复失败时仍按原语义回退到新会话，并同样记录来源。
 
-`tp thread prompt <slug> <id> --request-id ID --text TEXT --json` 返回该请求 ID 的投递记录；投递键属于线程，正常 `restart` 后沿用，重试相同内容返回原记录，同一 ID 配不同内容报错。`tp thread delivery <slug> <id> [--request-id ID] --json` 查询记录，状态为 `queued`（排队）、`delivering`（执行进程已领取并先落盘，正交给 ACP）、`accepted`（客户端已接收）、`uncertain`（执行进程在交付后、记账前退出且记录中找不到回复，待核对）或 `failed`（确定未送达）；整轮结束另记在 `completed`（`stopReason` 或 `error`）。执行进程退出后按 `events.jsonl` 中同一请求的回复对账：有回复即恢复为已接收及其结果，否则保持待核对，**不会自动重发**。客户端声明支持插话时，轮次进行中的追问以 `_session/steering` 投递，代理确认注入才算接收；未被接收的插话在本轮结束后作为普通消息发送；不支持插话时 `tp thread prompt` 直接报错。
+`tp thread prompt <slug> <id> --request-id ID --text TEXT --json` 返回该请求 ID 的投递记录；投递键属于线程，正常 `restart` 后沿用，重试相同内容返回原记录，同一 ID 配不同内容报错。`tp thread delivery <slug> <id> [--request-id ID] --json` 查询记录，状态为 `queued`（排队）、`delivering`（执行进程已领取并先落盘，正交给 ACP）、`accepted`（客户端已接收）、`uncertain`（执行进程在交付后、记账前退出且记录中找不到回复，待核对）或 `failed`（确定未送达）；整轮结束另记在 `completed`（`stopReason` 或 `error`）。执行进程退出后按 `events.jsonl` 中同一请求的回复对账：有回复即恢复为已接收及其结果。完整日志能确认未交给 ACP 时记为 `failed`。已发送但无回复，或者日志不足以判断时记为 `uncertain`，需人工核对。TP 不会自动重发。客户端声明支持插话时，轮次进行中的追问以 `_session/steering` 投递，代理确认注入才算接收；未被接收的插话在本轮结束后作为普通消息发送；不支持插话时 `tp thread prompt` 直接报错。
 
-`tp thread events <slug> <id> [--cursor CURSOR] --json` 与 `tp thread attach … --cursor CURSOR` 按游标补读执行事件：游标为 `<launchId>:<seq>`，返回其后按序的事件和新游标。游标来自较早的启动（`reset.reason: "launch"`，先给出新的 `launchId`）或早于保留范围（`reset.reason: "stale"`；`events.jsonl` 超过 8 MiB 时只保留较新的一半）时，返回完整快照（线程状态与报告）、当前启动保留的全部事件和新游标；旧启动的迟到事件不会混入新启动。
+`tp thread events <slug> <id> [--cursor CURSOR] --json` 与 `tp thread attach … --cursor CURSOR` 按游标补读执行事件：游标为 `<launchId>:<seq>`，返回其后按序的事件和新游标。游标来自较早的启动（`reset.reason: "launch"`，先给出新的 `launchId`）或游标序号越过最新事件、早于保留范围（`reset.reason: "stale"`，`events.jsonl` 超过 8 MiB 时只保留较新的一半）时，返回完整快照（线程状态与报告）、当前启动保留的全部事件和新游标；旧启动的迟到事件不会混入新启动。
 
-无前端附着时，Worker 的权限审批和结构化提问（ACP 表单 `elicitation/create`）保持待处理，记录在启动目录的 `interactions/` 下。启动处于 `blocked` 时，`tp board`、`tp thread show` 和 `tp thread attach`（文本与 `--json` 的 `live.interactions`）列出同一批仍可回答的请求：原交互 ID、选项，或表单字段的类型、可选值与必填项；已退出或失联的启动不再列出。用 `tp interaction answer <slug> <interaction-id> --option ID` 或 `--text TEXT`（单字段表单直接填值，多字段传 JSON 对象）作答。回答在项目写锁内提交，遵循旧根锁协议，并按请求给出的选项和 ACP v1 表单约束（类型、可选值、必填、`minimum`/`maximum`、长度、`pattern`、`format`（实际公历日期、RFC 3339 必带时区）、按十进制精确计算的 `multipleOf`、选项数量等）校验；只把选中的选项或校验后的字段交给 Agent，不扩大 Worker 的宿主文件或终端访问。第一个决定生效且不再改变，其他连接迟到的原生答复不会再送达 Agent；重复相同决定返回原结果，相反决定、已取消、已过期、其他启动及其他项目的交互 ID 返回明确错误。执行进程对 Agent 输入的写入成功完成后才记为 `answered`，写入失败（例如 Agent 已关闭输入，`EPIPE`）记为 `failed`；Agent 先撤回请求或该轮已被中断时记为 `withdrawn`；已停止轮次在途的新请求立即答复 cancelled，不再挂起；执行进程在交付前消失时，重试与 `tp interaction show <slug> <interaction-id>` 报告 `uncertain`。`tp thread stop <slug> <id> [--turn TURN]` 只中断当前活动轮次（或仅中断指定轮次，不匹配时不做任何事并报错）：受理时即把该轮未决请求记为已取消，执行进程先发 `session/cancel` 再答复 cancelled，绝不再向该轮发出批准；断开连接不会取消，下一条消息继续使用原会话。
+无前端附着时，Worker 的权限审批和结构化提问（ACP 表单 `elicitation/create`）保持待处理，记录在启动目录的 `interactions/` 下。启动处于 `blocked` 时，各入口会列出同一批仍可回答的请求，包括交互 ID、选项或表单约束。JSON 路径分别是 `tp board <slug> --json` 的 `threads[i].live.interactions` 与 `coordinator.interactions`，`tp thread show <slug> <id> --json` 的 `live.interactions`，以及 `tp thread attach <slug> <id> --json` 的 `thread.live.interactions`。协调员附着回执使用根级 `interactions`。运行已结束或失联时，这些路径不会再列出待决请求。用 `tp interaction answer <slug> <interaction-id> --option ID` 或 `--text TEXT`（单字段表单直接填值，多字段传 JSON 对象）作答。回答在项目写锁内提交，遵循旧根锁协议，并按请求给出的选项和 ACP v1 表单约束（类型、可选值、必填、`minimum`/`maximum`、长度、`pattern`、`format`（实际公历日期、RFC 3339 必带时区）、按十进制精确计算的 `multipleOf`、选项数量等）校验；只把选中的选项或校验后的字段交给 Agent，不扩大 Worker 的宿主文件或终端访问。第一个决定生效且不再改变，其他连接迟到的原生答复不会再送达 Agent；重复相同决定返回原结果，相反决定、已取消、已过期、其他启动及其他项目的交互 ID 返回明确错误。执行进程对 Agent 输入的写入成功完成后才记为 `answered`，写入失败（例如 Agent 已关闭输入，`EPIPE`）记为 `failed`；Agent 先撤回请求或该轮已被中断时记为 `withdrawn`；已停止轮次在途的新请求立即答复 cancelled，不再挂起；执行进程在交付前消失时，重试与 `tp interaction show <slug> <interaction-id>` 报告 `uncertain`。`tp thread stop <slug> <id> [--turn TURN]` 只中断当前活动轮次（或仅中断指定轮次，不匹配时不做任何事并报错）：受理时即把该轮未决请求记为已取消，执行进程先发 `session/cancel` 再答复 cancelled，绝不再向该轮发出批准；断开连接不会取消，下一条消息继续使用原会话。
 
 恢复已核实的 worktree 时，detached HEAD 可以留在当前提交，工作区改动随原会话保留。单独恢复时仍可用 `tp open <slug>` 或 `tp thread restart <slug> <id>`。这两个命令的 `--fresh` 会新开对话。远程主机、OVNFS 和 Paseo 历史会话接管属于后续阶段。
 
@@ -291,13 +308,13 @@ Codex、Claude Code 和 Antigravity 的执行进程在 `runtime.json` 记录会�
 旧版项目的 `.state/project.json` 只有 `backend: "tern"`，IDE、发布和 Docker 授权靠仓库目录名推断。迁移按数据根进行，建议先用复制出的隔离数据根演练：
 
 - `tp migrate preview [<slug> ...] [--json]` 只读文件，不改数据、不启动进程。它列出外来目录、旧项目准备写入的 `repos.id`、`[[resources]]` 和 `[[workflows]]`、同名仓库等阻塞项、Tern 端点差异、线程 ID 与工作树/PR/报告/Library 路径、每个启动按 `queued`/`delivering`/`uncertain`/`failed`/`accepted` 统计的回执和不明文件，以及仍需原 Tern 桥承载的活跃启动与待决审批（留给活跃交接）。
-- `tp migrate apply [<slug> ...] [--json]` 在运行中的 ticker 已是当前版本时才执行。每个项目先核对旧规则与新声明给出的授权指纹完全一致，再在 `.state/migration/` 留存原文件快照和步骤记录，追加声明、把端点写入 `.state/tern.json`，最后写入 `owner`/`schemaVersion: 2` 并去掉 `backend`。旧版 TP 不再打开迁移后的项目。中断后重跑会接着完成，不会重复追加：登记尚未写成 v2 时，重跑先核对现场（见下条）；登记已写成 v2、只差账本收尾时（`migrate-after-registration`），重跑直接补完账本，期间新版写入的改动保留，之后的回滚仍会因这些改动而拒绝。历史启动目录 `.state/panes/` 原样保留，不会重新投递引导消息。有阻塞项的项目保持原样。
+- `tp migrate apply [<slug> ...] [--json]` 可以在 ticker 停止时执行。如果有常驻 ticker，其项目格式必须与当前版本一致。每个项目先核对旧规则与新声明给出的授权指纹完全一致，再在 `.state/migration/` 留存原文件快照和步骤记录，追加声明、把端点写入 `.state/tern.json`，最后写入 `owner`/`schemaVersion: 2` 并去掉 `backend`。旧版 TP 不再打开迁移后的项目。中断后重跑会接着完成，不会重复追加：登记尚未写成 v2 时，重跑先核对现场（见下条）；登记已写成 v2、只差账本收尾时（`migrate-after-registration`），重跑直接补完账本，期间新版写入的改动保留，之后的回滚仍会因这些改动而拒绝。历史启动目录 `.state/panes/` 原样保留，不会重新投递引导消息。有阻塞项的项目保持原样。若预览的 `frontend.planned` 有值，根 `config.json` 的 `defaults.frontend` 会先单独写入，即使后面的项目被阻塞。自动化读取 `projects[].outcome` 区分 `migrated`、`blocked`、`error` 等结果。逐项目结果只有 `error` 会使 CLI 返回非零。
 - `tp migrate rollback <slug>` 校验快照后恢复原文件。迁移在写任何登记文件之前，就把每个文件的快照指纹和计划写入的内容及指纹记入 `.state/migration/record.json`；`apply` 重跑和 `rollback` 在改动任何文件前都核对现场：每个文件只能是原快照或迁移计划写入的内容，出现第三种内容（例如迁移中断后用 `tp set` 改过 `goal`）就拒绝并保留该改动。下列任一情况也拒绝回滚、登记逐字节不变，并列出待对账对象：迁移后新建了 `.state/runs/` 启动；任一启动（含旧窗格 `.state/panes/`）出现快照之后新增的排队、投递回执或交互记录（例如 `tp coordinator prompt` 排进旧启动的消息、旧窗格中兼容执行进程记下的待决审批）；仍有启动持有启动锁且处于 `starting`/`working`/`blocked`。回滚中途中断时可直接重跑：每个文件只要是迁移写入的内容或原快照即可继续。
 - `apply` 拿到数据根锁后会再次检查 `.legacy-writers`，等锁期间有人运行 `tp legacy-writers on` 也不会迁移。`tp legacy-writers on|off` 可在尚未创建的数据根上直接运行。
 
 #### 活跃旧启动交接
 
-迁移只改登记，不动正在运行的旧启动。`tp migrate preview` 的 `handoff` 列出协调员和未结案、未暂挂线程中仍由 Tern 窗格承载的旧启动（`ui: "acp"`）及其状态。按状态分批处理，任何一步都不会让同一会话出现两个执行者：
+迁移项目登记时保留正在运行的旧启动。数据根的前端偏好按 `frontend.planned` 单独处理。`tp migrate preview` 的 `handoff` 列出协调员和未结案、未暂挂线程中仍由 Tern 窗格承载的旧启动（`ui: "acp"`）及其状态。按状态分批处理，任何一步都不会让同一会话出现两个执行者：
 
 | 旧启动状态 | 做法 | 结果 |
 |---|---|---|
@@ -310,13 +327,13 @@ Codex、Claude Code 和 Antigravity 的执行进程在 `runtime.json` 记录会�
 
 两类旧执行进程能交接的内容不同。兼容执行进程把审批和提问落盘在 `interactions/`，并在 `runtime.json` 记录 `session_config`，交接后均可查、可带上。发布版 c4df246 执行进程只记录 `session` 与 `startup_mode`，没有 `session_config`；它的审批和提问只在内存中、由 Tern 原卡片作答，不写 `interactions/`，`tp interaction show` 查不到，必须在原窗格回答。交接只保证原会话 ID，以及会话自身保存的配置；c4df246 没有记录的历史审批和档位不会出现在交接后的记录里，需要时在交接前于原窗格核对。`tp doctor <slug>` 对每个待交接的旧启动给出执行进程类型和下一步。
 
-交接后的启动可从任一已登记前端接续：`tp thread attach <slug> <id> --frontend cli` 或 `--frontend tern`。原启动目录 `.state/panes/<id>/` 保留其回执、事件和交互记录，`tp interaction show <slug> <interaction-id>` 仍可查到旧请求及其决定。全部交接后 `preview` 的 `handoff` 为空。之后没有视图记录的启动，派工、投递、ticker、看板、结案与回收都不再询问 Tern；留有视图记录时 ticker、派工与投递仍为 0 次，看板、`thread show|list|attach` 按需询问一次视图位置，结案检查并关闭既有视图（见「Tern 前端：附着视图」）。
+交接后的启动可从任一已登记前端接续：`tp thread attach <slug> <id> --frontend cli` 或 `--frontend tern`。原启动目录 `.state/panes/<id>/` 保留其回执、事件和交互记录，`tp interaction show <slug> <interaction-id>` 仍可查到旧请求及其决定。全部交接后 `preview` 的 `handoff` 为空。普通派工、投递、ticker 与回收仍按 TP 本机记录运行。看板可以探测当前宿主，附着和显式结案可以操作已登记视图。Paseo 与 Herdr 提供的是同一启动的附着视图，旧宿主会话仍按上表在原 Tern 窗格交接。
 
 #### 回退手册
 
 按数据状态回退，不要直接换回旧二进制：
 
-1. **尚无新版启动、收据或交互，也无进行中的轮次**（`preview` 中该项目没有 `.state/runs/` 启动，迁移后没有新的排队、回执或审批，登记文件未被改动）：停止该根的写入（`tp ticker stop`，关闭可写前端），运行 `tp migrate rollback <slug>`，再用旧版 TP 打开。不满足时 `rollback` 拒绝并列出原因。
+1. **尚无新版启动、收据或交互，也无进行中的轮次**（相对于迁移快照没有新增 `.state/runs/` 启动、排队、回执或审批，登记文件未被改动）：停止该根的写入（`tp ticker stop`，关闭可写前端），运行 `tp migrate rollback <slug>`，再用旧版 TP 打开。回退恢复项目的 `PROJECT.md`、`.state/project.json` 和 `.state/tern.json` 快照。若需要恢复迁移前的根偏好，按备份单独核对 `config.json`。不满足回退条件时，`rollback` 会列出原因。
 2. **已有新版启动或未决记录**：停止扩大切换范围，留在本版（能读写 `schemaVersion: 2` 的兼容版本）。若仍有旧版 TP 写同一数据根，先运行 `tp legacy-writers on`。用 `tp thread delivery`、`tp interaction show|answer` 和 `tp recover <slug>` 对账：处理待决审批、等投递 `completed` 或明确标记待核对，再结案或交接。全部处理完、旧版全部升级或停止后运行 `tp legacy-writers off`。
 3. **旧二进制防覆盖**：c4df246 及更早的 TP 只打开 `backend: "tern"` 的项目，对迁移后的项目报 `belongs to another project backend` 并退出，不写任何文件。它对未迁移的旧项目仍可写，因此混用期间保持 `tp legacy-writers on`。回滚或恢复失败时两侧记录都保留，并给出可见错误。
 
@@ -333,6 +350,8 @@ Codex、Claude Code 和 Antigravity 的执行进程在 `runtime.json` 记录会�
 ## 验证
 
 - `mise exec -- npm run typecheck` 以 `tsconfig.json` 的严格配置运行 `tsc --noEmit`（只允许可擦除的 TypeScript 语法）。
+- Paseo UI 使用独立的锁文件。运行 `npm --prefix paseo-plugin ci` 和 `npm --prefix paseo-plugin run typecheck` 验证插件。
+- `test/dashboard-contract.test.ts` 使用版本 1 样例检查 Paseo、Herdr、CLI 兼容字段与帮助。Tern 用实机 Luau 加载相同样例。`test/multi-frontend.test.ts` 用模拟宿主 RPC 验证独立版本规则和同一启动的并发与离线隔离。验证范围见[前端契约](docs/frontends.md#json-版本-1)。
 - `mise exec -- npm test` 检查项目文件与 CLI 入口，其中 `test/active-handoff.test.ts` 在隔离数据根演练工作中、等待审批、空闲、已结束和未确认退出五类旧启动的交接；用 `git archive c4df246` 导出的真实旧执行进程演练交接竞争（`tp open` 期间原窗格开始新一轮提问也不被打断，退出后才交接）；已有新版启动时的回滚拒绝、`legacy-writers` 开关下的对账和 c4df246 旧二进制的防覆盖（含静止 `runs/` 在内全根逐文件哈希不变）；以及留有视图记录时 ticker 零 Tern 调用。缺少 c4df246 提交时这些用例跳过，导出或解包失败则判失败。`test/legacy-migration.test.ts` 覆盖迁移各阶段中断重跑与回滚，以及新 run、旧启动排队消息、旧窗格待决审批、进行中轮次四种回滚阻塞和早期中断后的改动保护。
 - 宿主机一键复跑真实 Tern、Safehouse 与迁移回退验收：`mise exec -- env TP_REAL_TERN=1 node --test test/workflow.test.ts test/real-tern-attach.test.ts test/safehouse.test.ts test/worker-grants.test.ts test/active-handoff.test.ts test/legacy-migration.test.ts`（Safehouse 用例需 macOS 上已安装 `safehouse`，其他平台自动跳过）。
 - `mise exec -- npm run test:tern` 用隔离的 Tern daemon（独立 `TERN_CONFIG_DIR`、socket 与数据根）、Tern 内置 Agent 界面和 ACP 模拟器验证：工作中和待审批时关闭窗格并退出 Tern 后 Worker 不中止，CLI 观察、追问并审批；重新附着后视图补齐输出且 `launchId` 不变，`tern new` 回复丢失时仍只记一个视图；原生输入与插话（进行中轮次内注入并完成）；原生审批与 CLI 竞争只生效一次，迟到原生答复被丢弃；四个并发附着只开一个窗格；结案关闭视图及其分屏和画中画，Tern 留下的分屏使结案失败、重试完成。另一例验证 #7 之前由 Tern 窗格承载的旧启动仍可观察、追问和结案。设 `TP_REAL_TERN_EVIDENCE=<file>` 记录各步启动 ID、审批结果与最终报告。

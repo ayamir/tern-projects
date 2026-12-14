@@ -78,7 +78,7 @@ function complete(stopReason = "end_turn") {
   pending = undefined;
 }
 
-function askPermission(threeChoices = false) {
+function askPermission(extendedOptions = false) {
   const id = `permission-${++counter}`;
   const toolCall = { toolCallId: id, title: "Write fixture output", kind: "execute", status: "pending" };
   pending = { id, toolCall };
@@ -86,7 +86,10 @@ function askPermission(threeChoices = false) {
   emit({ id, method: "session/request_permission", params: { sessionId, toolCall, options: [
     { optionId: "allow", kind: "allow_once", name: "Allow once" },
     { optionId: "reject", kind: "reject_once", name: "Deny" },
-    ...(threeChoices ? [{ optionId: "reject-always", kind: "reject_always", name: "Always deny" }] : []),
+    ...(extendedOptions ? [
+      { optionId: "reject-always", kind: "reject_always", name: "Always deny" },
+      { optionId: "allow-always", kind: "allow_always", name: "Always allow" },
+    ] : []),
   ] } });
 }
 
