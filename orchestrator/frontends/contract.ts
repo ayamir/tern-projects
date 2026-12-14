@@ -50,6 +50,8 @@ export interface FrontendDescriptor<S> {
 export interface ViewQuery {
   // Read durable bindings, including ones whose host is currently offline.
   recorded?: boolean;
+  // Explicit close can reconcile a recorded create whose receipt was lost.
+  includePending?: boolean;
 }
 
 export interface AttachedView {

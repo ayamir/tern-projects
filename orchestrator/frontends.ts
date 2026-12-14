@@ -85,15 +85,17 @@ function candidates(root: string, config: RootConfig, adapter: string): [string,
   return choices;
 }
 
-// An enabled, valid frontend using this descriptor. The legacy executor and migration use
-// this offline lookup without importing the composition entry point.
-export function active<S>(root: string, descriptor: FrontendDescriptor<S>, config = configAt(root)): FrontendEntry<S> | undefined {
+// Offline lookup also supplies the endpoint for older view records that stored only its key.
+export function* configuredEntries<S>(root: string, descriptor: FrontendDescriptor<S>, config = configAt(root)): Generator<FrontendEntry<S>> {
   for (const [id, raw] of candidates(root, config, descriptor.id)) {
-    try {
-      const entry = decode(id, raw, descriptor);
-      if (entry.enabled) return entry;
-    } catch { /* An invalid entry only affects that ID. */ }
+    try { yield decode(id, raw, descriptor); }
+    catch { /* An invalid entry only affects that ID. */ }
   }
+}
+
+// The legacy executor and migration use this offline lookup.
+export function active<S>(root: string, descriptor: FrontendDescriptor<S>, config = configAt(root)): FrontendEntry<S> | undefined {
+  for (const entry of configuredEntries(root, descriptor, config)) if (entry.enabled) return entry;
 }
 
 function update<T>(root: string, change: (frontends: Registered, config: RootConfig) => { entry: T; changed: boolean }): T {

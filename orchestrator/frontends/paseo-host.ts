@@ -1,9 +1,9 @@
-// The local 0.13.2 WebSocket protocol. Each operation opens a short-lived session.
+// The local Paseo WebSocket protocol. Each operation opens a short-lived session.
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { readJson, readText, sha256 } from "../lib.ts";
-import { PASEO_URL, PASEO_VERSION, paseoUrl, type PaseoSettings } from "./paseo-settings.ts";
+import { PASEO_RANGE, PASEO_URL, paseoUrl, supportsPaseoVersion, type PaseoSettings } from "./paseo-settings.ts";
 import type { Operation } from "./contract.ts";
 
 export const endpoint = (settings: PaseoSettings): string => settings.url === undefined ? PASEO_URL : paseoUrl(settings.url);
@@ -94,10 +94,11 @@ export async function withPaseo<T>(settings: PaseoSettings, action: (host: Paseo
       type: "hello", clientType: "cli", clientId: "tp-" + randomUUID(), protocolVersion: 1,
       capabilities: { hello_rejection: true, explicit_event_subscriptions: true }, ...(auth && { auth }),
     }));
-    if (info.version !== PASEO_VERSION || info.protocolVersion !== 1) {
-      const version = typeof info.version === "string" ? info.version : "unknown";
-      throw new PaseoUnavailable("Paseo " + PASEO_VERSION + " is required (daemon version " + version + ")");
+    const version = typeof info.version === "string" ? info.version : "unknown";
+    if (!supportsPaseoVersion(version)) {
+      throw new PaseoUnavailable("Paseo " + PASEO_RANGE + " is required (daemon version " + version + ")");
     }
+    if (info.protocolVersion !== 1) throw new PaseoUnavailable("Paseo daemon must use WebSocket protocol 1");
     if (typeof info.serverId !== "string" || !info.serverId || (settings.machine !== undefined && settings.machine !== info.serverId)) {
       throw new PaseoUnavailable("Paseo daemon does not match the configured machine");
     }
@@ -114,7 +115,7 @@ export async function withPaseo<T>(settings: PaseoSettings, action: (host: Paseo
     const instance = pid?.serverId === info.serverId && typeof pid.startedAt === "string" && Number.isSafeInteger(pid.pid)
       ? String(pid.pid) + ":" + pid.startedAt : undefined;
     return await action({
-      serverId: info.serverId, version: info.version, instance, permissions, operations,
+      serverId: info.serverId, version, instance, permissions, operations,
       request(type, response, fields = {}, timeout = 5_000) {
         const requestId = randomUUID();
         return exchange(ws, timeout, (frame) => {

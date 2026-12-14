@@ -8,19 +8,20 @@ const commands = "Type a prompt or use /stop, /answer ID VALUE, /decline ID, /cu
 
 // An agent or a report can contain terminal controls. Render its content as text.
 const clean = (text: string) => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-const line = (text: string) => clean(text).trimEnd() + "\n";
+type Output = { text: string; chunk?: true };
 
-function transcript({ direction, message }: TranscriptEvent): string {
+function transcript({ direction, message }: TranscriptEvent): Output | undefined {
   if (direction === "out" && (message.method === "session/prompt" || message.method === "_session/steering")) {
     const text = (message.params as Partial<PromptParams> | undefined)?.prompt
       ?.filter((part) => part.type === "text").map((part) => part.text).join("\n");
-    return text ? "\nYou: " + text + "\n" : "";
+    if (text) return { text: "You: " + text };
   }
-  if (direction !== "in" || message.method !== "session/update") return "";
+  if (direction !== "in" || message.method !== "session/update") return;
   const update = (message.params as SessionUpdate | undefined)?.update;
-  if (update?.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") return update.content.text;
-  if (update?.sessionUpdate === "tool_call" && typeof update.title === "string") return "\nTool: " + update.title + "\n";
-  return "";
+  if (update?.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") {
+    return { text: update.content.text, chunk: true };
+  }
+  if (update?.sessionUpdate === "tool_call" && typeof update.title === "string") return { text: "Tool: " + update.title };
 }
 
 function pending({ id, kind, title, message, options, schema, mode }: Interaction): string {
@@ -33,30 +34,68 @@ function pending({ id, kind, title, message, options, schema, mode }: Interactio
     + "\n  " + JSON.stringify(schema);
 }
 
-export async function runTui(connection: TerminalConnection, resume?: string): Promise<void> {
+export async function runTui(connection: TerminalConnection, { cursor: resume, launchId }: { cursor?: string; launchId?: string } = {}): Promise<void> {
   const output = process.stdout;
   const tty = Boolean(output.isTTY && process.stdin.isTTY);
   const input = createInterface({ input: process.stdin, output, terminal: tty, prompt: "TP> " });
   const closed = once(input, "close");
-  let cursor = resume, frame: TerminalSnapshot | undefined, lastError: string | undefined;
-  const show = (text: string) => {
-    if (tty) {
-      moveCursor(output, 0, -input.getCursorPos().rows);
-      cursorTo(output, 0);
-      clearScreenDown(output);
-    }
-    if (text) output.write(line(text));
-    if (tty) input.prompt(true);
+  let cursor = resume, frame: TerminalSnapshot | undefined, lastError: string | undefined, replaced: string | undefined;
+  let midLine = false, promptShown = false;
+  const hidePrompt = () => {
+    if (!promptShown) return;
+    moveCursor(output, 0, -input.getCursorPos().rows);
+    cursorTo(output, 0);
+    clearScreenDown(output);
+    promptShown = false;
   };
+  const endLine = () => {
+    if (midLine) output.write("\n");
+    midLine = false;
+  };
+  const drawPrompt = () => {
+    if (!tty || promptShown) return;
+    endLine();
+    input.prompt(true);
+    promptShown = true;
+  };
+  const render = (parts: Output[]) => {
+    if (!parts.length) return;
+    hidePrompt();
+    for (const part of parts) {
+      const text = clean(part.text);
+      if (part.chunk) {
+        if (!text) continue;
+        output.write(text);
+        midLine = !text.endsWith("\n");
+      } else {
+        endLine();
+        output.write(text.trimEnd() + "\n");
+      }
+    }
+    // Leave partial output on its line between polls. A keystroke can bring the prompt
+    // back when the user wants to type, without splitting every batch of streamed tokens.
+    if (!midLine) drawPrompt();
+  };
+  const show = (text: string) => render([{ text }]);
   const status = (snapshot: TerminalSnapshot) =>
     snapshot.project + "/" + snapshot.owner + " · " + snapshot.title + " · " + snapshot.state + " · launch " + (snapshot.launchId || "none")
       + (snapshot.notice ? "\n" + snapshot.notice : "");
 
   const refresh = (force = false) => {
+    if (replaced) {
+      if (force) show(replaced);
+      return;
+    }
     try {
       const next = connection.read(cursor);
       const { snapshot, events } = next;
-      const parts: string[] = [];
+      if (launchId !== undefined && snapshot.launchId !== launchId) {
+        replaced = "Launch changed from " + launchId + " to " + (snapshot.launchId || "none") + ". This view is read-only. Open a new view for the current launch.";
+        show(replaced);
+        return;
+      }
+      const parts: Output[] = [];
+      const add = (text: string) => parts.push({ text });
       if (events.reset) {
         if (tty) {
           if (events.reset.reason === "launch" && input.line) {
@@ -65,24 +104,30 @@ export async function runTui(connection: TerminalConnection, resume?: string): P
           }
           cursorTo(output, 0, 0);
           clearScreenDown(output);
+          midLine = promptShown = false;
         }
-        parts.push(events.reset.reason === "launch" ? "Launch changed. Replaying the current launch."
+        add(events.reset.reason === "launch" ? "Launch changed. Replaying the current launch."
           : "Cursor is stale. Replaying retained events.");
       }
-      if (lastError) parts.push("Reconnected at " + events.cursor);
-      if (!frame || events.reset || force || status(frame) !== status(snapshot)) parts.push(status(snapshot));
-      if ((!frame || events.reset) && snapshot.report?.trim()) parts.push(snapshot.report.trim());
-      if (!frame) parts.push(commands);
-      const text = events.events.map(transcript).join("").trimEnd();
-      if (text) parts.push(text);
+      if (lastError) add("Reconnected at " + events.cursor);
+      if (!frame || events.reset) {
+        add(status(snapshot));
+        if (snapshot.report?.trim()) add(snapshot.report.trim());
+      }
+      if (!frame) add(commands);
+      for (const event of events.events) {
+        const part = transcript(event);
+        if (part) parts.push(part);
+      }
+      if (frame && !events.reset && (force || status(frame) !== status(snapshot))) add(status(snapshot));
       if (snapshot.interactions.length && (force || events.reset ||
         JSON.stringify(frame?.interactions.map(({ id }) => id)) !== JSON.stringify(snapshot.interactions.map(({ id }) => id)))) {
-        parts.push(...snapshot.interactions.map(pending));
-      } else if (frame?.interactions.length && !snapshot.interactions.length && !events.reset) parts.push("No pending interactions.");
+        for (const request of snapshot.interactions) add(pending(request));
+      } else if (frame?.interactions.length && !snapshot.interactions.length && !events.reset) add("No pending interactions.");
       frame = snapshot;
       cursor = events.cursor;
       lastError = undefined;
-      if (parts.length) show(parts.join("\n"));
+      render(parts);
     } catch (error) {
       const message = (error as Error).message;
       if (message !== lastError) show("Waiting for TP snapshot · " + message);
@@ -91,13 +136,15 @@ export async function runTui(connection: TerminalConnection, resume?: string): P
   };
 
   input.on("line", (value) => {
+    promptShown = false;
     const text = value.trim();
     try {
-      if (!text) return;
+      if (!text) return drawPrompt();
       if (text === "/quit") return input.close();
       if (text === "/help") return show(commands);
       if (text === "/cursor") return show("Cursor " + (cursor ?? "unavailable"));
       if (text === "/refresh") return refresh(true);
+      if (replaced) return show(replaced);
       if (!frame?.launchId || lastError) throw new Error("Wait for an attached TP launch before sending an action");
       const { launchId, turn, interactions } = frame;
       if (text === "/stop") {
@@ -125,12 +172,13 @@ export async function runTui(connection: TerminalConnection, resume?: string): P
     }
   });
   input.on("SIGINT", () => input.close());
+  if (tty) process.stdin.prependListener("keypress", drawPrompt);
   refresh();
-  if (tty) input.prompt(true);
   const timer = setInterval(refresh, 400);
   try { await closed; }
   finally {
     clearInterval(timer);
+    if (tty) process.stdin.off("keypress", drawPrompt);
     process.stdin.destroy();
   }
 }

@@ -2,9 +2,14 @@ import type { FrontendDescriptor, FrontendSettings } from "./contract.ts";
 
 export type PaseoSettings = { url?: string; workspace?: string; machine?: string };
 
-export const PASEO_VERSION = "0.13.2";
+export const PASEO_RANGE = ">=0.13.2 <0.17.0";
 export const PASEO_URL = "ws://127.0.0.1:6767/ws";
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
+
+export function supportsPaseoVersion(version: string): boolean {
+  const match = /^0\.(13|14|15|16)\.(0|[1-9]\d*)(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/.exec(version);
+  return match?.[0] === version && (match[1] !== "13" || Number(match[2]) >= 2);
+}
 
 export function paseoUrl(value: unknown): string {
   if (typeof value !== "string" || /\s/.test(value) || !/^(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?(?:\/(?:ws\/?)?)?$/i.test(value)) {

@@ -64,7 +64,7 @@ tp dashboard install [<slug>] [--frontend ID]
 tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]
 tp view close <slug> <id|coordinator> [--frontend ID] [--json]
 tp view snapshot <slug> <id|coordinator> --json
-tp view tui <slug> <id|coordinator> [--cursor CURSOR]
+tp view tui <slug> <id|coordinator> [--cursor CURSOR] [--launch-id ID]
 tp quota --json
 tp profile choose <slug> <name> [name ...]
 tp coordinator attach <slug> [--frontend ID] [--launch-id ID] [--json]
@@ -233,7 +233,7 @@ async function viewCommand(project: Project, action: string, ownerId: string | u
   const views = [];
   for (const adapter of selected ? [selected.adapter] : adapters) {
     if (!adapter.listViews || (action === "close" && !adapter.closeView)) continue;
-    for (const view of (await adapter.listViews(selected?.context, targets, { recorded: true })).views) {
+    for (const view of (await adapter.listViews(selected?.context, targets, { recorded: true, includePending: action === "close" })).views) {
       if (action === "close") await adapter.closeView?.(view, { withAttachments: true });
       views.push(view);
     }
@@ -573,7 +573,9 @@ async function main() {
         else console.log([data.title, data.state, data.launchId, data.notice].filter(Boolean).join(" · "));
         return;
       }
-      return runTui(terminalConnection(project, target), args.cursor);
+      const launchId = args["launch-id"];
+      if (launchId !== undefined && !runs.runIdPattern.test(launchId)) throw new Error("--launch-id must be an independent launch ID");
+      return runTui(terminalConnection(project, target), { cursor: args.cursor, launchId });
     }
     if (!((action === "list" && rest.length >= 2 && rest.length <= 3) || (action === "close" && rest.length === 3))) {
       throw new Error("use tp view list <slug> [<id>|coordinator] or tp view close|snapshot|tui <slug> <id|coordinator>");

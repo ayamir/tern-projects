@@ -2,5 +2,5 @@
   "id": "tp-dashboard",
   "name": "TP Projects",
   "media": [],
-  "requirements": { "paseo": "=0.13.2" }
+  "requirements": { "paseo": ">=0.13.2 <0.17.0" }
 }

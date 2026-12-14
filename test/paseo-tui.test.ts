@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { paseoDescriptor } from "../orchestrator/frontends/paseo-settings.ts";
+import { endpointKey } from "../orchestrator/frontends/paseo-host.ts";
+import { PASEO_RANGE, paseoDescriptor } from "../orchestrator/frontends/paseo-settings.ts";
 import { write as inboxWrite } from "../orchestrator/inbox.ts";
 import { readJson, readText, writeAtomic, writeJson } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
@@ -62,14 +63,18 @@ test("Paseo settings are offline and its loopback aliases and negotiated capabil
   register(s, "wrong-machine", { url: host.url, machine: "other" });
   assert.deepEqual(host.calls, [], "registration must never probe the host");
   const list = () => s.background(["frontend", "list", "--json"]).then(parse<FrontendListing[]>);
-  const [first, alias, mismatch] = (await list()).filter((item) => item.adapter === "paseo");
-  assert.equal(first.version, "0.13.2");
-  assert.deepEqual(first.settings, alias.settings);
-  assert.equal(first.available, true);
-  assert.ok(first.operations.includes("terminal-view"));
-  assert.ok(first.operations.includes("install-plugin"));
-  assert.ok(!first.operations.includes("focus") && !first.operations.includes("native-chat"));
-  assert.match(mismatch.reason ?? "", /does not match.*machine/);
+  for (const version of ["0.13.2", "0.16.2"]) {
+    host.version = version;
+    const [first, alias, mismatch] = (await list()).filter((item) => item.adapter === "paseo");
+    assert.equal(first.version, version);
+    assert.deepEqual(first.settings, alias.settings);
+    assert.equal(first.available, true);
+    assert.ok(first.operations.includes("terminal-view"));
+    assert.ok(first.operations.includes("install-plugin"));
+    assert.ok(!first.operations.includes("focus") && !first.operations.includes("native-chat"));
+    assert.match(mismatch.reason ?? "", /does not match.*machine/);
+  }
+  assert.equal(readJson<{ requirements: { paseo: string } }>(join(base, "paseo-plugin", "paseo-plugin.json"))?.requirements.paseo, PASEO_RANGE);
   host.pluginsEnabled = false;
   const disabled = (await list()).find(({ id }) => id === "paseo")!;
   assert.ok(disabled.operations.includes("install-plugin"));
@@ -77,8 +82,12 @@ test("Paseo settings are offline and its loopback aliases and negotiated capabil
   host.pluginsEnabled = true;
   host.permissions = ["workspace.read"];
   assert.deepEqual((await list()).find(({ id }) => id === "paseo")?.operations, ["list-views"]);
-  host.version = "0.13.1";
-  assert.match((await list()).find(({ id }) => id === "paseo")?.reason ?? "", /0\.13\.2 is required.*0\.13\.1/);
+  for (const version of ["0.13.1", "0.16.2-beta.1", "0.17.0"]) {
+    host.version = version;
+    const failed = (await list()).find(({ id }) => id === "paseo")!;
+    assert.equal(failed.available, false);
+    assert.equal(failed.reason, "Paseo " + PASEO_RANGE + " is required (daemon version " + version + ")");
+  }
   host.version = "0.13.2";
   const doctor = await s.background(["doctor"]);
   assert.match(doctor.stdout, /paseo · available · adapter paseo 0\.13\.2/);
@@ -88,6 +97,8 @@ test("Paseo settings are offline and its loopback aliases and negotiated capabil
 
 test("Paseo aliases attach once, project boards show the terminal, and install and close dispatch to the registered daemon", async (context) => {
   const s = fixture(context), host = await mockPaseo(context);
+  host.version = "0.16.2";
+  host.inventoryExtras.push({ id: "unrelated", name: "An older terminal without a workspace or cwd" });
   s.env.PASEO_HOME = join(s.temp, "paseo-home");
   const source = s.repo("repo");
   s.tp(["new", slug, "--repo", source]);
@@ -105,7 +116,7 @@ test("Paseo aliases attach once, project boards show the terminal, and install a
   assert.equal(host.calls.filter((call) => call === "create_terminal_request").length, 1);
   const terminal = host.terminals.get(view.viewId)!;
   assert.equal(terminal.command, process.execPath);
-  assert.deepEqual(terminal.args, [tp, "--root", s.root, "view", "tui", slug, thread.id]);
+  assert.deepEqual(terminal.args, [tp, "--root", s.root, "view", "tui", slug, thread.id, "--launch-id", launchId(thread)]);
   assert.equal(terminal.cwd, source);
   assert.equal(terminal.workspaceId, "workspace-1");
   assert.ok(existsSync(join(s.root, slug, ".state", "views", "paseo", launchId(thread), view.endpointKey, "view.json")));
@@ -236,6 +247,109 @@ test("a replaced launch rolls back only the Paseo terminal that this attach crea
   }
 });
 
+test("unconfirmed Paseo creation without a PID receipt can be closed or expire", async (context) => {
+  const s = fixture(context), host = await mockPaseo(context);
+  s.env.PASEO_HOME = join(s.temp, "empty-paseo-home");
+  const source = s.repo("repo");
+  s.tp(["new", slug, "--repo", source]);
+  register(s, "paseo", { url: host.url });
+  const thread = s.json<ThreadRecord>(startArgs(slug, source, "no-pid"), { input: "Fixture task." });
+  await waitState(s, thread.id, "idle");
+  const dir = join(s.root, slug, ".state", "views", "paseo", launchId(thread), endpointKey(host.url));
+  const creation = join(dir, "creation.json");
+  const close = (explicit: boolean) => s.background(["view", "close", slug, thread.id, ...(explicit ? ["--frontend", "paseo"] : []), "--json"]);
+  const attachNormally = async () => {
+    host.beforeCreate = async (terminal) => terminal;
+    const receipt = parse<Attached>(await s.background(attach(thread.id)));
+    assert.equal(receipt.view.reused, false);
+    assert.equal(existsSync(creation), false);
+    parse<ViewRef[]>(await close(true));
+  };
+  const lostBeforeCreate = async () => {
+    host.beforeCreate = async (_terminal, peer) => {
+      peer.terminate();
+      return new Promise<never>(() => {});
+    };
+    const first = await s.background(attach(thread.id));
+    assert.equal(first.status, 1);
+    assert.match(first.stdout, /view close paseo-case t-0001 --frontend paseo/);
+    assert.equal(existsSync(join(dir, "view.json")), false);
+    return readJson<{ name: string; serverId: string; instance?: string; createdAt?: number }>(creation)!;
+  };
+  const attempt = await lostBeforeCreate();
+  assert.equal(attempt.instance, undefined);
+  assert.equal(typeof attempt.createdAt, "number");
+  await host.disconnected();
+  await host.start();
+  assert.match((await s.background(attach(thread.id))).stdout, /Previous Paseo create is still unconfirmed.*view close/);
+  const [closed] = parse<ViewRef[]>(await close(true));
+  assert.equal(closed.locator.name, attempt.name);
+  assert.deepEqual(host.killed, []);
+  await attachNormally();
+
+  // Earlier releases recorded only the attempt name and daemon ID.
+  const earlier = await lostBeforeCreate();
+  writeJson(creation, { name: earlier.name, serverId: earlier.serverId });
+  const [legacy] = parse<ViewRef[]>(await close(false));
+  assert.equal(legacy.locator.name, earlier.name);
+  assert.equal(existsSync(creation), false);
+  for (const legacy of [false, true]) {
+    const { name, serverId } = await lostBeforeCreate();
+    const aged = Date.now() - 61_000;
+    writeJson(creation, { name, serverId, ...(legacy ? {} : { createdAt: aged }) });
+    if (legacy) utimesSync(creation, new Date(aged), new Date(aged));
+    await attachNormally();
+  }
+
+  const complete = Promise.withResolvers<void>();
+  host.beforeCreate = async (terminal, peer) => {
+    peer.terminate();
+    await complete.promise;
+    return terminal;
+  };
+  try {
+    assert.equal((await s.background(attach(thread.id))).status, 1);
+    assert.equal(host.terminals.size, 0);
+  } finally { complete.resolve(); }
+  await eventually(() => host.terminals.size === 1);
+  const [late] = host.terminals.values();
+  const other = { ...late, id: randomUUID(), name: late.name.slice(0, -36) + randomUUID() };
+  host.terminals.set(other.id, other);
+  parse<ViewRef[]>(await close(true));
+  assert.deepEqual([...host.terminals.keys()], [other.id]);
+  assert.equal(host.killed.at(-1), late.id);
+  assert.equal(existsSync(creation), false);
+});
+
+test("Paseo rejects a mismatched workspace and clears stale bindings without touching a replacement daemon's terminal", async (context) => {
+  const s = fixture(context), host = await mockPaseo(context);
+  const source = s.repo("repo");
+  s.tp(["new", slug, "--repo", source]);
+  host.workspaces.set("expected", source);
+  register(s, "paseo", { url: host.url, workspace: "expected", machine: host.serverId });
+  const thread = s.json<ThreadRecord>(startArgs(slug, source, "workspace"), { input: "Fixture task." });
+  await waitState(s, thread.id, "idle");
+  const close = () => s.background(["view", "close", slug, thread.id, "--frontend", "paseo", "--json"]).then(parse<ViewRef[]>);
+  host.beforeCreate = async (terminal) => ({ ...terminal, workspaceId: "different" });
+  for (let i = 0; i < 2; i++) {
+    const result = await s.background(attach(thread.id));
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /Paseo returned a different terminal/);
+    assert.deepEqual(s.json(["view", "list", slug, thread.id]), []);
+  }
+  assert.equal(host.calls.filter((call) => call === "create_terminal_request").length, 1);
+  const [wrong] = host.terminals.keys();
+  await close();
+  assert.deepEqual(host.killed, [wrong]);
+  host.beforeCreate = async (terminal) => terminal;
+  const { view } = parse<Attached>(await s.background(attach(thread.id)));
+  host.serverId = "replacement-paseo";
+  assert.equal((await close())[0].viewId, view.viewId);
+  assert.ok(host.terminals.has(view.viewId));
+  assert.deepEqual(host.killed, [wrong]);
+  assert.deepEqual(s.json(["view", "list", slug, thread.id]), []);
+});
+
 test("Paseo disconnect and restart leave the runner, Safehouse grant, worktree and occupied slot intact", async (context) => {
   const s = fixture(context), host = await mockPaseo(context);
   const source = s.repo("repo");
@@ -299,8 +413,8 @@ test("the shared TUI renders the first snapshot, replays ordered events and rese
   const thread = s.json<ThreadRecord>(startArgs(slug, source, "tui"), { input: "Fixture task." });
   const id = thread.id, first = launchId(thread);
   await waitState(s, id, "idle");
-  const openTui = (cursor?: string) => terminalProcess(context, process.execPath,
-    [tp, "--root", s.root, "view", "tui", slug, id, ...(cursor ? ["--cursor", cursor] : [])], s.env);
+  const openTui = (...args: string[]) => terminalProcess(context, process.execPath,
+    [tp, "--root", s.root, "view", "tui", slug, id, ...args], s.env);
   const initial = openTui();
   await eventually(() => initial.output().includes("Fixture done"));
   assert.match(initial.output(), new RegExp(slug + "/" + id + ".*idle.*" + first));
@@ -317,7 +431,7 @@ test("the shared TUI renders the first snapshot, replays ordered events and rese
   await waitState(s, id, "idle");
   prompt("missed while away two", "two");
   await waitState(s, id, "idle");
-  const resumed = openTui(cursor);
+  const resumed = openTui("--cursor", cursor);
   await eventually(() => resumed.output().includes("missed while away two"));
   assert.match(resumed.output(), /You: missed while away one[\s\S]*You: missed while away two/);
   assert.doesNotMatch(resumed.output(), /You: Read /);
@@ -328,15 +442,21 @@ test("the shared TUI renders the first snapshot, replays ordered events and rese
   const retained = readFileSync(events, "utf8").trimEnd().split("\n").slice(-3);
   assert.ok(JSON.parse(retained[0]).seq > Number(cursor.split(":")[1]) + 1);
   writeAtomic(events, retained.join("\n") + "\n");
-  const reset = openTui(cursor);
+  const reset = openTui("--cursor", cursor);
   await eventually(() => reset.output().includes("Cursor is stale. Replaying retained events."));
   assert.match(reset.output(), /Approved in fixture/);
   assert.doesNotMatch(reset.output(), /You: missed while away one/);
 
+  const pinned = openTui("--launch-id", first);
+  await eventually(() => pinned.output().includes(first));
   const restarted = s.json<ThreadRecord>(["thread", "restart", slug, id, "--fresh", "--frontend", "cli"]);
   const next = launchId(restarted);
   assert.notEqual(first, next);
   await eventually(() => reset.output().includes("Launch changed. Replaying the current launch.") && reset.output().includes(next));
+  await eventually(() => pinned.output().includes("This view is read-only.") && pinned.output().includes(next));
+  pinned.send("stale pinned message");
+  await eventually(() => pinned.output().split("This view is read-only.").length === 3);
+  assert.doesNotMatch(pinned.output(), /Prompt queued|Launch changed\. Replaying/);
   await waitState(s, id, "idle");
   assert.match(s.fail(["thread", "prompt", slug, id, "--text", "stale message", "--launch-id", first, "--request-id", "stale"]).stderr,
     /no longer current/);
@@ -349,6 +469,7 @@ test("the shared TUI renders the first snapshot, replays ordered events and rese
   assert.match(s.fail(["thread", "stop", slug, id, "--launch-id", first]).stderr, /no longer current/);
   assert.equal(snapshot(s, id).turn, current.turn);
   await eventually(() => reset.output().includes("You: wait for interrupt"));
+  assert.doesNotMatch(pinned.output(), /You: wait for interrupt/);
   reset.send("/stop");
   await waitState(s, id, "idle");
   await eventually(() => reset.output().includes("Interrupt requested"));
@@ -361,6 +482,33 @@ test("the shared TUI renders the first snapshot, replays ordered events and rese
   reset.send("/answer " + question.id + " json");
   await eventually(() => reset.output().includes("Format json"));
   assert.equal(snapshot(s, id).launchId, next);
+});
+
+test("the shared TUI preserves message chunks and their whitespace across separate polls", async (context) => {
+  const s = fixture(context);
+  const source = s.repo("repo");
+  s.tp(["new", slug, "--repo", source]);
+  const thread = s.json<ThreadRecord>(startArgs(slug, source, "chunks"), { input: "Fixture task." });
+  await waitState(s, thread.id, "idle");
+  const app = terminalProcess(context, process.execPath, [tp, "--root", s.root, "view", "tui", slug, thread.id], s.env);
+  await eventually(() => app.output().includes("Fixture done"));
+  const events = join(s.root, slug, ".state", "runs", launchId(thread), "events.jsonl");
+  let { seq } = JSON.parse(readFileSync(events, "utf8").trimEnd().split("\n").at(-1)!) as { seq: number };
+  const update = (change: object) => appendFileSync(events, JSON.stringify({
+    seq: ++seq, direction: "in", at: new Date().toISOString(),
+    message: { method: "session/update", params: { update: change } },
+  }) + "\n");
+  const chunk = (text: string) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  chunk("\nStream ");
+  await eventually(() => app.output().endsWith("\nStream "));
+  chunk(" keeps\u001b ");
+  await eventually(() => app.output().endsWith("\nStream  keeps "));
+  chunk("both spaces.");
+  await eventually(() => app.output().endsWith("\nStream  keeps both spaces."));
+  update({ sessionUpdate: "tool_call", title: "Boundary" });
+  await eventually(() => app.output().endsWith("\nStream  keeps both spaces.\nTool: Boundary\n"));
+  app.send("/quit");
+  assert.equal((await app.closed)[0], 0);
 });
 
 test("coordinator attach and TUI never open a runner or hand a legacy pane over", async (context) => {

@@ -219,7 +219,7 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 ### Paseo 看板与交互终端
 
-启动本机 Paseo 0.13.2 后，登记连接并安装看板。Paseo 的插件开关（`pluginsEnabled`）控制看板何时加载。从 Paseo 侧栏打开 **TP Projects**，即可查看线程、活动、Inbox 和待决审批，在同一页发送消息、停止当前轮次或打开 TP 终端。
+启动本机 Paseo（`>=0.13.2 <0.17.0`）后，登记连接并安装看板。Paseo 的插件开关（`pluginsEnabled`）控制看板何时加载。从 Paseo 侧栏打开 **TP Projects**，即可查看线程、活动、Inbox 和待决审批，在同一页发送消息、停止当前轮次或打开 TP 终端。
 
 ```sh
 tp frontend add paseo-local --adapter paseo --settings '{"url":"http://localhost:6767"}'
@@ -230,9 +230,9 @@ tp coordinator attach <slug> --frontend paseo-local
 
 将活动 workspace 的 ID 写入前端的 `workspace` 设置，可将 TP 终端统一放在该 workspace。用 `paseo workspace ls --json` 查看 ID，用 `tp frontend add ... --update` 更新配置。省略 `workspace` 时，Paseo 按启动的工作目录查找活动 workspace。设置支持回环 HTTP 或 WebSocket 地址，`server_url` 等同于 `url`，可选 `machine` 用于核对 daemon 的 server ID。带密码的本机 daemon 可使用匹配的 Paseo 本地凭据或环境变量 `PASEO_PASSWORD`。
 
-看板打开终端后，可在相应 workspace 的终端列表选择对应 TP 终端。用 `tp view close <slug> <id|coordinator> --frontend paseo-local` 关闭该终端，独立 runner 继续工作。`tp board` 和 `tp context` 在 JSON 的 `live.views` 中列出可见绑定，`viewErrors` 记录宿主诊断。`--frontend cli` 跳过独立启动的宿主位置查询。
+看板打开终端后，可在相应 workspace 的终端列表选择对应 TP 终端。用 `tp view close <slug> <id|coordinator> --frontend paseo-local` 关闭该终端，独立 runner 继续工作。创建回执不明时，同一命令可清理待确认记录及名称匹配的终端。无法核对 daemon 实例时，TP 会在 60 秒后重新检查清单，并在对应终端仍缺失时允许重试。`tp board` 和 `tp context` 在 JSON 的 `live.views` 中列出可见绑定，`viewErrors` 记录宿主诊断。`--frontend cli` 跳过独立启动的宿主位置查询。
 
-`tp view tui <slug> <id|coordinator>` 可直接在终端使用同一界面。普通输入发送消息，`/stop` 停止当前轮次，`/answer ID VALUE` 回答审批或表单，`/quit` 退出视图。`/cursor` 显示可传给 `--cursor` 的断点。游标过旧或启动更换时，TUI 会重绘快照并按顺序重播保留的事件。`tp coordinator attach` 和 `tp view tui` 只读取或附着已有启动。自行接入视图时，为 `prompt`、`stop` 和 `interaction answer` 传入快照中的 `--launch-id`，由项目锁内的核对拒绝旧视图的写入。
+`tp view tui <slug> <id|coordinator>` 可直接在终端使用同一界面。普通输入发送消息，`/stop` 停止当前轮次，`/answer ID VALUE` 回答审批或表单，`/quit` 退出视图。`/cursor` 显示可传给 `--cursor` 的断点。游标过旧时，TUI 重绘快照并按顺序重播保留的事件。Paseo 终端通过 `--launch-id ID` 绑定已有启动，启动更换后显示提示并转为只读。直接运行未绑定的 TUI 时，它会跟随新启动。`tp coordinator attach` 和 `tp view tui` 只读取或附着已有启动。自行接入视图时，为 `prompt`、`stop` 和 `interaction answer` 传入快照中的 `--launch-id`，由项目锁内的核对拒绝旧视图的写入。
 
 ### 无 Tern 时用 CLI 派工
 

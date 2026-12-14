@@ -21,11 +21,12 @@ interface Request extends Omit<Terminal, "id"> {
   terminalId: string;
   path: string;
   pluginId: string;
+  filter?: { includeBackground?: boolean };
   page?: { cursor?: string };
 }
 interface Installed { id: string; path: string; enabled: boolean; status: string }
 
-// Implements the 0.13.2 hello/session envelopes and only the requests used by this adapter.
+// Implements the shared hello/session envelopes and only the requests used by this adapter.
 export async function mockPaseo(context: TestContext) {
   const calls: string[] = [], terminals = new Map<string, Terminal>(), killed: string[] = [];
   const workspaces = new Map<string, string>();
@@ -46,6 +47,7 @@ export async function mockPaseo(context: TestContext) {
     features: { workspaceTerminals: true, plugins: true, pluginManagement: true },
     permissions: ["daemon.manage", "daemon.read", "workspace.read", "workspace.write"], pluginsEnabled: true,
     async beforeCreate(terminal: Terminal, _peer: WebSocket): Promise<Terminal> { return terminal; },
+    inventoryExtras: [] as { id: string; name: string; cwd?: string; workspaceId?: string }[],
     calls, terminals, workspaces, killed, disconnected,
     get url() { return "ws://127.0.0.1:" + port + "/ws"; },
     get address() { return "127.0.0.1:" + port; },
@@ -82,18 +84,23 @@ export async function mockPaseo(context: TestContext) {
               send("get_daemon_config_response", { config: { pluginsEnabled: daemon.pluginsEnabled }, requestId });
               break;
             case "list_terminals_request":
-              send("list_terminals_response", { terminals: [...terminals.values()].map(({ id, name, cwd, workspaceId }) => ({ id, name, cwd, workspaceId })), requestId });
+              send("list_terminals_response", {
+                terminals: [...daemon.inventoryExtras, ...[...terminals.values()].map(({ id, name, cwd, workspaceId }) => ({ id, name, cwd, workspaceId }))],
+                requestId,
+              });
               break;
             case "fetch_workspaces_request":
+              assert.deepEqual(r.filter, { includeBackground: true });
+              assert.ok(!("includeBackground" in r));
               send("fetch_workspaces_response", { entries: [...workspaces].map(([id, workspaceDirectory]) => ({ id, workspaceDirectory })), pageInfo: { nextCursor: null }, requestId });
               break;
             case "create_terminal_request": {
               assert.equal("agentId" in r, false);
               const { cwd, name, command, args } = r;
               const workspaceId = r.workspaceId ?? "auto-workspace";
-              const terminal = await daemon.beforeCreate({ id: randomUUID(), cwd, name, command, args, workspaceId }, ws);
-              terminals.set(terminal.id, terminal);
-              send("create_terminal_response", { terminal: { id: terminal.id, cwd, name, workspaceId }, error: null, requestId });
+              const item = await daemon.beforeCreate({ id: randomUUID(), cwd, name, command, args, workspaceId }, ws);
+              terminals.set(item.id, item);
+              send("create_terminal_response", { terminal: { id: item.id, cwd: item.cwd, name: item.name, workspaceId: item.workspaceId }, error: null, requestId });
               break;
             }
             case "kill_terminal_request":

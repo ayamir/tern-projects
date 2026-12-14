@@ -1,21 +1,23 @@
 import { randomUUID } from "node:crypto";
-import { cpSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, readJson, sha256, writeJson } from "../lib.ts";
+import { configuredEntries } from "../frontends.ts";
 import { LifecycleBusy, withLifecycleLock } from "../lifecycle-lock.ts";
-import { Project } from "../project.ts";
+import { prefix, Project } from "../project.ts";
 import { assertCurrent, runIdPattern, runPath } from "../runs.ts";
 import { load } from "../thread-records.ts";
 import { endpoint, endpointKey, object, paseoHome, PaseoUnavailable, requirePaseo, withPaseo } from "./paseo-host.ts";
 import { paseoDescriptor, paseoUrl, type PaseoSettings } from "./paseo-settings.ts";
 import type { PaseoHost } from "./paseo-host.ts";
-import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, LaunchTarget, ViewObservation, ViewRef } from "./contract.ts";
+import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, LaunchTarget, ViewObservation, ViewQuery, ViewRef } from "./contract.ts";
 import type { LaunchConfig } from "../types.ts";
 
 const id = paseoDescriptor.id;
 const pluginId = "tp-dashboard";
 const tp = join(REPO, "bin", "tp.ts");
+const CREATE_GRACE_MS = 60_000;
 
 interface Terminal {
   id: string;
@@ -28,6 +30,10 @@ interface Creation {
   name: string;
   serverId: string;
   instance?: string;
+  createdAt?: number;
+  url?: string;
+  frontendId?: string;
+  workspace?: string;
 }
 
 interface Binding {
@@ -66,11 +72,12 @@ function terminal(value: unknown): Terminal {
   return { id, name, cwd, workspaceId };
 }
 
-async function inventory(host: PaseoHost): Promise<Terminal[]> {
+async function inventory(host: PaseoHost, targets: readonly LaunchTarget[]): Promise<Terminal[]> {
   requirePaseo(host, "list-views");
   const { terminals } = await host.request("list_terminals_request", "list_terminals_response");
   if (!Array.isArray(terminals)) throw new Error("Paseo did not return a terminal inventory");
-  return terminals.map(terminal);
+  const prefixes = targets.map(marker);
+  return terminals.map(object).filter(({ name }) => prefixes.some((prefix) => isMarked(name, prefix))).map(terminal);
 }
 
 async function workspaceDirectory(host: PaseoHost, workspaceId: string): Promise<string> {
@@ -78,7 +85,7 @@ async function workspaceDirectory(host: PaseoHost, workspaceId: string): Promise
   let cursor: string | undefined;
   do {
     const { entries, pageInfo } = await host.request("fetch_workspaces_request", "fetch_workspaces_response", {
-      includeBackground: true, page: { limit: 200, cursor },
+      filter: { includeBackground: true }, page: { limit: 200, cursor },
     });
     if (!Array.isArray(entries)) throw new Error("Paseo did not return a workspace inventory");
     const workspace = entries.map(object).find((item) => item.id === workspaceId);
@@ -106,14 +113,13 @@ function readBinding(target: LaunchTarget, key: string, dir: string): Binding | 
     if (launchId !== target.launchId || typeof frontendId !== "string" || typeof url !== "string" || typeof serverId !== "string") return;
     if (paseoUrl(url) !== url || endpointKey(url) !== key) return;
     const view = terminal(saved);
-    if (!isMarked(view, target)) return;
+    if (!isMarked(view.name, marker(target))) return;
     return { launchId, frontendId, url, serverId, terminal: view };
   } catch { /* An invalid association has no authority over a host terminal. */ }
 }
 
-function isMarked(view: Terminal, target: LaunchTarget): boolean {
-  const prefix = marker(target);
-  return view.name.startsWith(prefix) && runIdPattern.test(view.name.slice(prefix.length));
+function isMarked(name: unknown, prefix: string): boolean {
+  return typeof name === "string" && name.startsWith(prefix) && runIdPattern.test(name.slice(prefix.length));
 }
 
 function sameTerminal(a: Terminal, b: Terminal): boolean {
@@ -124,6 +130,22 @@ function viewRef(target: LaunchTarget, key: string, binding: Binding): ViewRef {
   const { url, serverId, frontendId, terminal } = binding;
   return { target, adapter: id, frontendId, endpointKey: key, viewId: terminal.id,
     locator: { url, machine: serverId, workspace: terminal.workspaceId, terminal: terminal.id, name: terminal.name } };
+}
+
+function readCreation(target: LaunchTarget, path: string): Creation | undefined {
+  const record = readJson<Creation>(path);
+  if (record && typeof record.serverId === "string" && isMarked(record.name, marker(target))) return record;
+}
+
+function pendingRef(target: LaunchTarget, key: string, attempt: Creation, ctx?: HostContext<PaseoSettings>): ViewRef | undefined {
+  // An earlier TP stored neither the URL nor the frontend ID in its creation record.
+  const fallback = ctx ? { id: ctx.frontendId, settings: ctx.settings }
+    : attempt.url === undefined ? [...configuredEntries(target.root, paseoDescriptor)].find(({ settings }) => endpointKey(endpoint(settings)) === key)
+    : undefined;
+  const url = attempt.url ?? (fallback && endpoint(fallback.settings));
+  if (!url || endpointKey(url) !== key) return;
+  return { target, adapter: id, frontendId: attempt.frontendId ?? fallback?.id ?? id, endpointKey: key, viewId: attempt.name,
+    locator: { url, machine: attempt.serverId, name: attempt.name, state: "creating" } };
 }
 
 // Poll for the kernel lock without blocking another async caller of this adapter.
@@ -143,8 +165,9 @@ async function serialized<T>(dir: string, file: string, action: () => Promise<T>
   }
 }
 
-async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: readonly LaunchTarget[], recorded: boolean): Promise<ViewObservation> {
+async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: readonly LaunchTarget[], { recorded, includePending }: ViewQuery): Promise<ViewObservation> {
   const selected = ctx && endpointKey(endpoint(ctx.settings));
+  const pending: ViewRef[] = [];
   const groups = new Map<string, { target: LaunchTarget; binding: Binding }[]>();
   for (const target of targets) {
     if (!runIdPattern.test(target.launchId)) continue;
@@ -157,7 +180,13 @@ async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: r
     }
     for (const key of keys) {
       if (selected && key !== selected) continue;
-      const binding = readBinding(target, key, join(dir, key));
+      const endpointDir = join(dir, key);
+      if (recorded && includePending) {
+        const attempt = readCreation(target, join(endpointDir, "creation.json"));
+        const ref = attempt && pendingRef(target, key, attempt, ctx);
+        if (ref) pending.push(ref);
+      }
+      const binding = readBinding(target, key, endpointDir);
       if (!binding) continue;
       const group = groups.get(key) ?? [];
       group.push({ target, binding });
@@ -170,7 +199,7 @@ async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: r
     if (recorded) return { views: refs(() => true) };
     try {
       return await withPaseo(ctx?.settings ?? { url: group[0].binding.url }, async (host) => {
-        const shown = await inventory(host);
+        const shown = await inventory(host, group.map(({ target }) => target));
         return { views: refs((binding) => binding.serverId === host.serverId && shown.some((view) => sameTerminal(view, binding.terminal))) };
       });
     } catch (error) {
@@ -178,7 +207,7 @@ async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: r
     }
   }));
   const errors = batches.flatMap(({ error }) => error ? [error] : []);
-  return { views: batches.flatMap(({ views }) => views), ...(errors.length && { error: errors.join("; ") }) };
+  return { views: [...batches.flatMap(({ views }) => views), ...pending], ...(errors.length && { error: errors.join("; ") }) };
 }
 
 class CreationRejected extends Error {}
@@ -186,6 +215,8 @@ class CreationRejected extends Error {}
 async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget): Promise<AttachedView> {
   const project = projectFor(target, ctx), url = endpoint(ctx.settings), key = endpointKey(url);
   const dir = join(location(project, target.launchId), key), pending = join(dir, "creation.json");
+  const recover = "reconcile with: " + prefix(target.root) + " view close " + target.project + " " + owner(target) + " --frontend " + ctx.frontendId;
+  const different = () => new CreationRejected("Paseo returned a different terminal; " + recover);
   project.lock(() => {
     current(project, target);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -197,23 +228,33 @@ async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget)
     try {
       binding = await withPaseo(ctx.settings, async (host) => {
         requirePaseo(host, "attach-view");
-        const existing = (await inventory(host)).filter((view) => isMarked(view, target));
+        const existing = await inventory(host, [target]);
+        const previous = readCreation(target, pending);
         if (existing.length > 1) throw new Error("Several Paseo terminals match this launch; close the duplicate terminals in Paseo");
         const bind = (terminal: Terminal): Binding => ({ launchId: target.launchId, frontendId: ctx.frontendId, url, serverId: host.serverId, terminal });
-        if (existing.length) return bind(existing[0]);
-
-        const previous = readJson<Creation>(pending);
-        const { instance } = host;
-        if (previous?.serverId === host.serverId && !(previous.instance && instance && previous.instance !== instance)) {
-          throw new Error("Previous Paseo create is still unconfirmed; retry after the terminal appears or after a full restart of the local daemon");
+        if (existing.length) {
+          const view = existing[0];
+          if (previous?.serverId === host.serverId && previous.name === view.name && previous.workspace && view.workspaceId !== previous.workspace) {
+            throw different();
+          }
+          return bind(view);
         }
+
+        const { instance } = host;
+        if (previous?.serverId === host.serverId) {
+          const since = typeof previous.createdAt === "number" ? previous.createdAt : statSync(pending).mtimeMs;
+          const retry = previous.instance && instance ? previous.instance !== instance : Date.now() - since >= CREATE_GRACE_MS;
+          if (!retry) throw new Error("Previous Paseo create is still unconfirmed; " + recover);
+        }
+        if (previous) rmSync(pending, { force: true });
         const { workspace } = ctx.settings;
         const cwd = workspace ? await workspaceDirectory(host, workspace) : config.cwd;
-        created = { name: marker(target) + randomUUID(), serverId: host.serverId, instance };
+        created = { name: marker(target) + randomUUID(), serverId: host.serverId, instance,
+          createdAt: Date.now(), url, frontendId: ctx.frontendId, workspace };
         writeJson(pending, created, true);
         const result = await host.request("create_terminal_request", "create_terminal_response", {
           cwd, workspaceId: workspace, name: created.name, command: process.execPath,
-          args: [tp, "--root", target.root, "view", "tui", target.project, owner(target)],
+          args: [tp, "--root", target.root, "view", "tui", target.project, owner(target), "--launch-id", target.launchId],
         });
         if (result.terminal === null && typeof result.error === "string") {
           rmSync(pending, { force: true });
@@ -221,7 +262,7 @@ async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget)
           throw new CreationRejected(result.error + hint);
         }
         const view = terminal(result.terminal);
-        if (view.name !== created.name || (workspace && view.workspaceId !== workspace)) throw new Error("Paseo returned a different terminal");
+        if (view.name !== created.name || (workspace && view.workspaceId !== workspace)) throw different();
         return bind(view);
       });
     } catch (error) {
@@ -231,10 +272,11 @@ async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget)
       const attempt = created;
       const found = await withPaseo(ctx.settings, async (host) => {
         if (host.serverId !== attempt.serverId) return;
-        const matches = (await inventory(host)).filter((view) => isMarked(view, target));
+        const matches = await inventory(host, [target]);
         return matches.find((view) => view.name === attempt.name) ?? (matches.length === 1 ? matches[0] : undefined);
       }).catch(() => undefined);
-      if (!found) throw new Error("Paseo terminal creation was unconfirmed: " + (error as Error).message);
+      if (!found) throw new Error("Paseo terminal creation was unconfirmed: " + (error as Error).message + "; " + recover);
+      if (attempt.workspace && found.workspaceId !== attempt.workspace) throw different();
       if (found.name !== attempt.name) created = undefined;
       binding = { launchId: target.launchId, frontendId: ctx.frontendId, url, serverId: attempt.serverId, terminal: found };
     }
@@ -250,7 +292,7 @@ async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget)
         try {
           await withPaseo(ctx.settings, async (host) => {
             if (host.serverId !== attempt.serverId) return;
-            const live = (await inventory(host)).find((view) => view.name === attempt.name && sameTerminal(view, binding.terminal));
+            const live = (await inventory(host, [target])).find((view) => view.name === attempt.name && sameTerminal(view, binding.terminal));
             if (live) await kill(host, live);
           });
           rmSync(pending, { force: true });
@@ -265,21 +307,36 @@ async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget)
 async function closeView(view: ViewRef, { skipOffline }: CloseViewOptions): Promise<void> {
   if (view.adapter !== id || !/^[a-f0-9]{16}$/.test(view.endpointKey)) throw new Error("invalid Paseo view reference");
   const project = projectFor(view.target), dir = join(location(project, view.target.launchId), view.endpointKey);
-  if (!readBinding(view.target, view.endpointKey, dir)) return;
+  const pending = view.locator.state === "creating";
+  const file = join(dir, pending ? "creation.json" : "view.json");
   project.assertWritable();
   await serialized(dir, ".view.lock", async () => {
-    const binding = readBinding(view.target, view.endpointKey, dir);
-    if (!binding || binding.terminal.id !== view.viewId || binding.terminal.name !== view.locator.name) return;
+    const attempt = pending ? readCreation(view.target, file) : undefined;
+    const binding = pending ? undefined : readBinding(view.target, view.endpointKey, dir);
+    const record = attempt ?? binding;
+    if (!record) return;
+    if (attempt && (attempt.name !== view.viewId || attempt.serverId !== view.locator.machine)) return;
+    if (binding && (binding.terminal.id !== view.viewId || binding.terminal.name !== view.locator.name || binding.serverId !== view.locator.machine)) return;
+    const url = record.url ?? view.locator.url;
+    if (endpointKey(url) !== view.endpointKey) throw new Error("invalid Paseo endpoint for this view");
     try {
-      await withPaseo({ url: binding.url, machine: binding.serverId }, async (host) => {
-        const matching = (await inventory(host)).find((terminal) => sameTerminal(terminal, binding.terminal));
-        if (matching) await kill(host, matching);
+      await withPaseo({ url }, async (host) => {
+        // A replacement daemon cannot confirm the old terminal's identity.
+        if (host.serverId !== record.serverId) return;
+        requirePaseo(host, "close-view");
+        const shown = await inventory(host, [view.target]);
+        const matches = shown.filter((terminal) => attempt ? terminal.name === attempt.name
+          : binding && sameTerminal(terminal, binding.terminal));
+        if (matches.length > 1) throw new Error("Several Paseo terminals match this view; close the duplicate terminals in Paseo");
+        // Paseo can also return [] when inventory fails. Treat a successful empty reply
+        // as absence because this API does not distinguish the two cases.
+        if (matches.length) await kill(host, matches[0]);
       });
     } catch (error) {
       if (skipOffline && error instanceof PaseoUnavailable) return;
       throw error;
     }
-    project.lock(() => rmSync(join(dir, "view.json"), { force: true }));
+    project.lock(() => rmSync(file, { force: true }));
   });
 }
 
@@ -332,12 +389,12 @@ export const paseoAdapter = {
       });
     } catch (error) { return { available: false, reason: (error as Error).message }; }
   },
-  listViews(ctx, targets, { recorded = false } = {}) {
-    return listViews(ctx, targets, recorded);
+  listViews(ctx, targets, query = {}) {
+    return listViews(ctx, targets, query);
   },
   attachView,
   focusView() {
-    throw new Error("Paseo 0.13.2 exposes workspace navigation; select the TP terminal in the workspace");
+    throw new Error("Select the TP terminal in the Paseo workspace");
   },
   closeView,
   installPlugin,
