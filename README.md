@@ -254,6 +254,22 @@ paseo agent open <viewId> --host 127.0.0.1:6767
 
 `tp-view-acp` 的 Auto Accept 初始值为关闭。即使 Paseo 在本地开启该选项，原生桥也不会发布审批或表单请求，宿主回复无法形成 TP 决策。审批、表单与活动轮次的追问由 **TP Projects**、交互终端或 TP CLI 处理。Tern 原生审批和这些入口共用 TP 的原子决策记录。
 
+### Herdr 看板与交互终端
+
+启动本机 Herdr 0.9.5 session，登记端点并链接 TP 插件。安装复用已有链接，使用 TP 的 Node 运行时。安装完成后，从 Herdr 的 action menu 选择 **TP Projects**。看板支持切换项目、查看线程和活动、处理 Inbox、回答审批和表单，并打开相应启动的共享 TUI。
+
+```sh
+tp frontend add herdr-local --adapter herdr --settings '{"session":"default"}'
+tp dashboard install --frontend herdr-local
+tp thread attach <slug> <id> --frontend herdr-local
+tp coordinator attach <slug> --frontend herdr-local
+tp thread focus <slug> <id> --frontend herdr-local
+```
+
+用 `herdr session list --json` 查看 session 和 Unix socket。显式 `socket` 优先于 `session`。两者都省略时，TP 使用当前 Herdr 窗格的 socket 或默认 session。指向同一 socket 的前端 ID 共用视图。用 `herdr workspace list` 查看 workspace ID。可选的 `workspace` 设置决定新标签页的放置位置，省略时由 Herdr 选择当前 workspace。每个端点的看板使用最近一次安装所指定的数据根，也可用 `tp dashboard install <slug> --frontend herdr-local` 指定初始项目。
+
+每个启动在该端点上有独立的绑定 ID。手动关窗或 `tp view close <slug> <id|coordinator> --frontend herdr-local` 只分离视图，独立 runner、工作树和待决交互保持原样。再次 attach 可接着处理同一启动。创建回执丢失时，TP 用绑定标记恢复已出现的窗格。仍待确认时，可用同一条 `view close` 命令显式清理。清理旧启动时加 `--launch-id OLD_ID`。Herdr 重启后，TP 核对 socket 实例、终端实例和绑定标记，旧窗格 ID 即使被复用也可安全重新附着。用 `tp view list <slug> [<id>|coordinator] --frontend herdr-local --json` 查看视图，离线时仍可读取登记的绑定。
+
 ### 无 Tern 时用 CLI 派工
 
 `tp open <slug> --frontend cli` 与 `tp thread start … --frontend cli` 不经 Tern：每个协调员或线程的启动由独立的本地执行进程持有，运行记录位于 `projects/<slug>/.state/runs/<launchId>/`（启动意图、`runtime.json`、消息队列、`events.jsonl` 会话记录和 `runner.log`）。发起命令的 CLI 退出后执行进程继续运行；macOS Worker 仍经 Safehouse 启动。省略 `--frontend` 时取数据根 `config.json` 的 `defaults.frontend`（新数据根为 `cli`，含旧 Tern 项目的根为 `tern`）；`tp open` 在偏好不可用时回退到 CLI 并报告原因，显式指定不可用的前端则在任何启动前报错。

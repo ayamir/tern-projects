@@ -65,7 +65,7 @@ export async function mockPaseo(context: TestContext) {
     terminals.clear();
   };
   const daemon = {
-    version: "0.13.2", serverId: "test-paseo",
+    version: "0.13.2", serverId: "test-paseo", online: true,
     features: { workspaceTerminals: true, plugins: true, pluginManagement: true },
     permissions: ["daemon.manage", "daemon.read", "workspace.read", "workspace.write"], pluginsEnabled: true,
     async beforeCreate(terminal: Terminal, _peer: WebSocket): Promise<Terminal> { return terminal; },
@@ -87,6 +87,7 @@ export async function mockPaseo(context: TestContext) {
       http.on("connection", () => { connections++; });
       peers = new WebSocketServer({ server: http, path: "/ws" });
       peers.on("connection", (ws) => {
+        if (!daemon.online) { ws.terminate(); return; }
         const send = (type: string, payload: Record<string, unknown>) => {
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
         };

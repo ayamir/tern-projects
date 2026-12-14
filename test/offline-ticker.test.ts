@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.ts";
+import { quote, readJson, readText, sha256, writeJson } from "../orchestrator/lib.ts";
 import { Project, type ProjectState } from "../orchestrator/project.ts";
 import type { ActivityRecord } from "../orchestrator/activity.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
@@ -19,6 +19,8 @@ import type { ThreadRow } from "../orchestrator/thread-records.ts";
 import type { PendingRoutine, TickerState } from "../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
 import { approveRoutine } from "../orchestrator/ticker.ts";
+import { mockHerdr } from "./fixtures/herdr.ts";
+import { mockPaseo } from "./fixtures/paseo.ts";
 import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 type Run = ReturnType<typeof fixture>;
@@ -38,14 +40,14 @@ async function idleThread(run: Run, slug: string, source: string, requestId = "f
 
 function recordTernCalls(run: Run) {
   const log = join(run.temp, "tern-calls"), program = join(run.tools, "tern");
-  const layout = join(run.temp, "tern-inventory.json");
+  const layout = join(run.temp, "tern-inventory.json"), offline = join(run.temp, "tern-offline");
   writeFileSync(log, "");
   writeFileSync(program, `#!${process.execPath}
 const fs = require("node:fs");
 const file = ${JSON.stringify(layout)};
 const [command, ...args] = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, "tern " + process.argv.slice(2).join(" ") + "\\n");
-if (!fs.existsSync(file)) process.exit(1);
+if (fs.existsSync(${JSON.stringify(offline)}) || !fs.existsSync(file)) process.exit(1);
 const view = JSON.parse(fs.readFileSync(file, "utf8"));
 if (command === "inspect") console.log(JSON.stringify(view));
 else if (command === "close") {
@@ -61,6 +63,7 @@ else if (command === "close") {
   run.env.TP_TERN = program;
   return {
     calls: () => readFileSync(log, "utf8").trimEnd().split("\n").filter(Boolean),
+    offline: (down: boolean) => down ? writeFileSync(offline, "") : rmSync(offline, { force: true }),
     setInventory: (view: TernView) => writeJson(layout, view),
     inventory: () => readJson<TernView>(layout)!,
   };
@@ -175,7 +178,7 @@ test("#12: offline, progress 100 and a report give one confirmed reminder; refre
   assert.equal(completions().length, 1);
 });
 
-test("#12: offline PR follow-up reaches the worker and a merged PR resolves the thread; a gh outage leaves other projects working", async (context) => {
+test("#12: PR status, reports, quota and reclamation advance with Tern, Paseo and Herdr offline", async (context) => {
   const run = fixture(context);
   const { root, tp, json, repo, tools, temp } = run;
   const source = repo("pr-repo");
@@ -221,7 +224,7 @@ esac
   assert.equal(json(["thread", "show", "alpha", thread.id]).pr_unknown, false);
   assert.equal(json(["thread", "show", "alpha", thread.id]).pr_followups.length, 0);
 
-  // Polling and merged-PR resolution must stay offline even with a recorded Tern view.
+  // Polling and merged-PR resolution must stay offline even with all three views recorded.
   const tern = recordTernCalls(run);
   const endpoint = { socket: "", configDir: "" };
   const project = Project.open(root, "alpha"), launchId = thread.launch!.id;
@@ -237,12 +240,23 @@ esac
     ] }],
   };
   tern.setInventory(inventory);
+  const paseo = await mockPaseo(context), herdr = await mockHerdr(context, run);
+  for (const [adapter, settings] of [["paseo", { url: paseo.url }], ["herdr", { socket: herdr.socket }]] as const) {
+    tp(["frontend", "add", adapter, "--adapter", adapter, "--settings", JSON.stringify(settings)]);
+    const attached = await run.background(["thread", "attach", "alpha", thread.id, "--frontend", adapter, "--json"]);
+    assert.equal(attached.status, 0, attached.stdout + attached.stderr);
+    assert.equal(JSON.parse(attached.stdout).view.adapter, adapter);
+  }
+  const connections = [paseo.connections, herdr.connections];
+  paseo.online = herdr.online = false;
+  tern.offline(true);
+  assert.equal(readText(herdr.cliLog), "");
   const scratch = project.agentPath("scratch", "threads", thread.id);
   assert.ok(existsSync(thread.cwd) && existsSync(scratch));
   writeJson(state, { ...pull, state: "MERGED", statusCheckRollup: [] });
   tp(["report", "--thread", `alpha/${thread.id}`, "--percent", "100", "--activity", "Done"]);
   tp(["ticker", "tick", "alpha"]);
-  const merged = json<ThreadRecord>(["thread", "show", "alpha", thread.id]);
+  const merged = json<ThreadRecord>(["thread", "show", "alpha", thread.id, "--frontend", "cli"]);
   assert.equal(merged.status, "resolved");
   assert.equal(merged.resolved_reason, "merged");
   assert.equal(merged.cleanup?.gone, true, JSON.stringify(merged.cleanup));
@@ -250,12 +264,28 @@ esac
   assert.equal(existsSync(thread.cwd), false);
   assert.equal(existsSync(scratch), false);
   tp(["gc", "alpha", "--dry-run", "--json"]);
+  run.env.CLAUDE_CONFIG_DIR = temp;
+  const quotaClient = join(temp, "offline-quota");
+  const usage = { status: "SUCCESS", command: { data: { groups: [{ buckets: [{ window: "weekly", remaining_fraction: 0.8 }] }] } } };
+  writeFileSync(quotaClient, `#!/bin/sh\nprintf '%s\\n' ${quote(JSON.stringify(usage))}\n`, { mode: 0o755 });
+  run.env.TP_ANTIGRAVITY = quotaClient;
+  const quota = json<QuotaSnapshot>(["quota"]);
+  assert.equal(quota.sources.find(({ id }) => id === "antigravity")?.subscriptions[0]?.windows[0]?.remaining, 80);
+  assert.match(readFileSync(join(root, "alpha", "threads", `${thread.id}.md`), "utf8"), /Approved in fixture/);
   assert.deepEqual(tern.calls(), []);
+  assert.deepEqual([paseo.connections, herdr.connections], connections);
+  assert.equal(readText(herdr.cliLog), "");
   assert.deepEqual(tern.inventory(), inventory);
   assert.equal(readFileSync(join(root, "alpha", "library", "Work", thread.id, "result.txt"), "utf8"), "fixture output\n");
 
   const resolve = ["thread", "resolve", "alpha", thread.id];
-  assert.equal(json<ThreadRecord>(resolve).resolved_reason, "merged");
+  paseo.online = herdr.online = true;
+  tern.offline(false);
+  const detached = await run.background([...resolve, "--json"]);
+  assert.equal(detached.status, 0, detached.stdout + detached.stderr);
+  assert.equal((JSON.parse(detached.stdout) as ThreadRecord).resolved_reason, "merged");
+  assert.equal(paseo.terminals.size, 0);
+  assert.equal(herdr.panes.size, 0);
   assert.deepEqual(tern.calls().filter((call) => call.startsWith("tern close ")), ["tern close 44", "tern close 43", "tern close 42"]);
   assert.deepEqual(tern.inventory().panes, [{ pane: 45 }]);
   assert.deepEqual(tern.inventory().sessions[0].tabs, [inventory.sessions[0].tabs[1]]);

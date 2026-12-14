@@ -16,8 +16,9 @@ import * as interactions from "../orchestrator/interactions.ts";
 import { readJson, sha256, writeJson } from "../orchestrator/lib.ts";
 import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { commands } from "../paseo-plugin/server/commands.ts";
-import { mockPaseo } from "./fixtures/paseo.ts";
-import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
+import { mockHerdr } from "./fixtures/herdr.ts";
+import { mockPaseo, terminalProcess } from "./fixtures/paseo.ts";
+import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage, SessionResult, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
 import type { ViewRef } from "../orchestrator/frontends/contract.ts";
@@ -366,6 +367,72 @@ test("CLI, native Tern and the Paseo dashboard commit at most one of three confl
   assert.equal(delivered.length, 1);
   const result = delivered[0].message.result as { action: string; content?: { format?: string } };
   assert.equal(result.content?.format ?? result.action, won);
+});
+
+test("CLI, native Tern and the Herdr TUI share one atomic approval and a nudge leaves other panes alone", async (context) => {
+  const s = setup(context);
+  const { root, tp, json, background, repo, show, ternd, tern } = s;
+  const host = await mockHerdr(context, s);
+  const source = repo("herdr-tern-repo"), project = "three-views";
+  tp(["new", project, "--repo", source]);
+  tp(["set", project, "nudge", "true"]);
+  const opened = json<{ coordinator: { launchId: string } }>(["open", project, "--frontend", "cli", "--no-ticker"]);
+  tp(["frontend", "add", "herdr", "--adapter", "herdr", "--settings", JSON.stringify({ socket: host.socket })]);
+  const thread = json<ThreadRecord>([...startArgs(project, source, "permission"), "--frontend", "tern"], { input: "Fixture task." });
+  const launch = thread.launch!.id;
+  await eventually(() => show(project, thread.id).live.state === "idle");
+  const native = openView(context, root, project, launch);
+  await native.load(show(project, thread.id).live.session);
+  const receipt = await background(["thread", "attach", project, thread.id, "--frontend", "herdr", "--json"]);
+  assert.equal(receipt.status, 0, receipt.stderr);
+  const { view } = JSON.parse(receipt.stdout) as { view: ViewRef };
+  assert.equal(view.target.launchId, launch);
+  const app = terminalProcess(context, process.execPath, [join(base, "herdr-plugin", "index.ts"), "view"], {
+    ...s.env, ...host.panes.get(view.locator.pane)!.env, HERDR_SOCKET_PATH: host.socket,
+  });
+  tp(["thread", "prompt", project, thread.id, "--launch-id", launch, "--text", "race for permission"]);
+  const asked = await eventually(() => native.requests("session/request_permission")[0]);
+  const request = String(asked.id).slice("tp-interaction-".length);
+  await eventually(() => app.output().includes(request));
+  const cli = await withLifecycleLock({ root: join(root, project, ".state") }, async () => {
+    const answer = background(["interaction", "answer", project, request, "--launch-id", launch, "--option", "reject", "--json"]);
+    native.send({ id: asked.id, result: { outcome: { outcome: "selected", optionId: "allow" } } });
+    app.send(`/answer ${request} reject-always`);
+    await sleep(150);
+    return { answer };
+  }, ".project.lock");
+  const cliReply = await cli.answer;
+  const decision = await eventually(() => {
+    const item = json<interactions.Interaction>(["interaction", "show", project, request]);
+    return item.state === "answered" && item;
+  });
+  const won = decision.decision?.option;
+  assert.ok(won === "allow" || won === "reject" || won === "reject-always");
+  if (won === "reject") assert.equal(cliReply.status, 0);
+  else assert.match(cliReply.stderr, /already answered/);
+  if (won === "reject-always") await eventually(() => /Interaction (decided|answered)/.test(app.output()));
+  else await eventually(() => /already answered|no longer pending/.test(app.output()));
+  const events = json<{ events: { direction: string; message: AcpMessage }[] }>(["thread", "events", project, thread.id, "--frontend", "cli"]);
+  const delivered = events.events.filter(({ direction, message }) => direction === "out" && /^permission-/.test(String(message.id)) && message.result);
+  assert.equal(delivered.length, 1);
+  assert.equal((delivered[0].message.result as { outcome: { optionId: string } }).outcome.optionId, won);
+
+  const other = host.unrelated(source);
+  const draft = { ...other, terminal_title: "OMP · half-typed draft" };
+  host.panes.set(other.pane_id, draft);
+  tern("new", "fixture", "unrelated", "draft in another pane");
+  const ternPanes = ternd.read().panes, herdrPanes = structuredClone([...host.panes]), hostCalls = host.calls.length;
+  tp(["report", "--thread", `${project}/${thread.id}`, "--percent", "100", "--activity", "Done"]);
+  tp(["ticker", "tick", project]);
+  const sent = join(root, project, ".state", "runs", opened.coordinator.launchId, "sent");
+  const nudge = await eventually(() => existsSync(sent) && readdirSync(sent).map((name) => readJson<Delivery>(join(sent, name)))
+    .find((item) => item?.key.startsWith("inbox:") && item.completed));
+  assert.match(nudge.text, new RegExp(`\\[tp inbox\\] ${thread.id} completed`));
+  assert.deepEqual(ternd.read().panes, ternPanes);
+  assert.deepEqual([...host.panes], herdrPanes);
+  assert.equal(host.calls.length, hostCalls);
+  app.send("/quit");
+  await app.closed;
 });
 
 test("#7 A4: focus is a Tern display operation; the CLI refuses it clearly, and the dashboard installs into the registered Tern", async (context) => {
