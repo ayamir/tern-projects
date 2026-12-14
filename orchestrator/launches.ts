@@ -57,6 +57,13 @@ export const location = (project: Project, launch: LaunchRecord): string => runs
 // For records that kept only a launch ID.
 export const locationOf = (project: Project, id: string): string => existsSync(runs.runPath(project, id)) ? runs.runPath(project, id) : panePath(project, id);
 
+// Call in the same project commit as the write addressed to this owner.
+export function requireExpected(launch: LaunchRecord | null | undefined, expectedLaunchId?: string): void {
+  if (expectedLaunchId !== undefined && launch?.id !== expectedLaunchId) {
+    throw new Error(`launch ${expectedLaunchId} is no longer current (current launch: ${launch?.id ?? "none"}); refresh the view`);
+  }
+}
+
 // Each observer reuses one inventory for the legacy executors it encounters. A blocked launch
 // lists its answerable requests at its own execution path.
 export function observer(project: Project): Observer {

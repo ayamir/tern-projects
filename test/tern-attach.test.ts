@@ -14,6 +14,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import * as interactions from "../orchestrator/interactions.ts";
 import { readJson, sha256, writeJson } from "../orchestrator/lib.ts";
+import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
+import { commands } from "../paseo-plugin/server/commands.ts";
+import { mockPaseo } from "./fixtures/paseo.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage, SessionResult, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
@@ -22,6 +25,7 @@ import type { ProjectState } from "../orchestrator/project.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { ViewRecord } from "../orchestrator/tern.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
+import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 
 // The stand-in's state file: its panes, session layout and the blocks it was asked to focus.
 interface FakeTernState {
@@ -37,6 +41,7 @@ interface FakeTernState {
 // A view's ACP agent driven as Tern's ACP client.
 interface OpenedView {
   frames: AcpMessage[];
+  errors: () => string;
   send: (frame: AcpMessage) => boolean;
   reply: (id: AcpMessage["id"]) => Promise<AcpMessage>;
   closed: Promise<unknown[]>;
@@ -145,7 +150,9 @@ function openView(context: TestContext, root: string, slug: string, launchId: st
   const [agent] = readJson<{ agents: { custom: { id: string; args: string[] }[] } }>(native)!.agents.custom;
   assert.equal(agent.id, `tp-launch-${launchId}`);
   assert.equal(agent.args[0], "--node");
-  const child = spawn(process.execPath, agent.args.slice(1), { stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(process.execPath, agent.args.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
   const frames: AcpMessage[] = [];
   createInterface({ input: child.stdout }).on("line", (line) => frames.push(JSON.parse(line)));
   const closed = once(child, "close");
@@ -153,7 +160,7 @@ function openView(context: TestContext, root: string, slug: string, launchId: st
   const send = (frame: AcpMessage) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
   const reply = (id: AcpMessage["id"]) => eventually(() => frames.find((frame) => frame.id === id && !frame.method));
   return {
-    frames, send, reply, closed, close: () => child.stdin.end(),
+    frames, send, reply, closed, close: () => child.stdin.end(), errors: () => stderr,
     async load(sessionId) {
       send({ id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
       this.initialized = (await reply(1)).result as { agentCapabilities: { loadSession?: boolean }; _meta?: unknown };
@@ -306,6 +313,59 @@ test("#7 A3: a native approval and a CLI answer race to one decision; the late n
   assert.deepEqual([settled.state, settled.decision.option], ["answered", won]);
   // The agent received that one decision only.
   assert.match(show("race", thread.id).report, won === "allow" ? /Approved in fixture/ : /Denied in fixture/);
+});
+
+test("CLI, native Tern and the Paseo dashboard commit at most one of three conflicting answers", async (context) => {
+  const { root, tp, json, background, repo, show } = setup(context);
+  const host = await mockPaseo(context);
+  const source = repo("three-frontends-repo"), project = "three-frontends";
+  tp(["new", project, "--repo", source]);
+  tp(["frontend", "add", "paseo", "--adapter", "paseo", "--settings", JSON.stringify({ url: host.url })]);
+  const thread = json<ThreadRecord>([...startArgs(project, source, "form"), "--frontend", "tern"], { input: "Fixture task." });
+  const launchId = thread.launch!.id;
+  await eventually(() => show(project, thread.id).live.state === "idle");
+  const native = openView(context, root, project, launchId);
+  await native.load(show(project, thread.id).live.session);
+  const attached = await background(["thread", "attach", project, thread.id, "--frontend", "paseo", "--json"]);
+  assert.equal(attached.status, 0, attached.stderr);
+  assert.equal(JSON.parse(attached.stdout).view.target.launchId, launchId);
+  const plugin = commands({ node: process.execPath, tp: join(import.meta.dirname, "..", "bin", "tp.ts"), root, frontend: "paseo" });
+  const target = { project, owner: thread.id, launchId };
+  await plugin.prompt(target, "ask structured");
+  const asked = await eventually(() => native.requests("elicitation/create")[0]);
+  const id = String(asked.id).slice("tp-interaction-".length);
+  const cliFrame = json<TerminalSnapshot>(["view", "snapshot", project, thread.id]);
+  const paseoFrame = await plugin.snapshot(target) as TerminalSnapshot;
+  assert.equal(cliFrame.launchId, launchId);
+  assert.equal(paseoFrame.launchId, launchId);
+  assert.equal(cliFrame.interactions[0].id, id);
+  assert.equal(paseoFrame.interactions[0].id, id);
+
+  const submit = withLifecycleLock({ root: join(root, project, ".state") }, async () => {
+    const cli = background(["interaction", "answer", project, id, "--launch-id", launchId, "--option", "decline", "--json"]);
+    const paseo = plugin.answer({ ...target, id, kind: "text", value: "json" }).then(() => "", (error: Error) => error.message);
+    native.send({ id: asked.id, result: { action: "accept", content: { format: "yaml" } } });
+    // Let the three connections reach the project lock before any can decide.
+    await sleep(150);
+    return { cli, paseo };
+  }, ".project.lock");
+  const { cli, paseo } = await submit;
+  const results = await Promise.all([cli, paseo]);
+  await eventually(() => json<TerminalSnapshot>(["view", "snapshot", project, thread.id]).state === "idle");
+  const decision = json<interactions.Interaction>(["interaction", "show", project, id]);
+  assert.equal(decision.state, "answered");
+  const won = decision.decision?.content?.format ?? decision.decision?.action;
+  assert.ok(won === "json" || won === "yaml" || won === "decline");
+  if (won === "decline") assert.equal(results[0].status, 0);
+  else assert.match(results[0].stderr, /already answered/);
+  if (won === "json") assert.equal(results[1], "");
+  else assert.match(results[1], /already answered/);
+  if (won !== "yaml") await eventually(() => /already answered/.test(native.errors()));
+  const delivered = json<{ events: { direction: string; message: AcpMessage }[] }>(["thread", "events", project, thread.id]).events
+    .filter(({ direction, message }) => direction === "out" && /^elicit-/.test(String(message.id)) && message.result);
+  assert.equal(delivered.length, 1);
+  const result = delivered[0].message.result as { action: string; content?: { format?: string } };
+  assert.equal(result.content?.format ?? result.action, won);
 });
 
 test("#7 A4: focus is a Tern display operation; the CLI refuses it clearly, and the dashboard installs into the registered Tern", async (context) => {

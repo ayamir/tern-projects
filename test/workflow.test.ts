@@ -688,6 +688,7 @@ test("Tern's built-in chat controls for Claude and Codex", {
     }
   };
   const accessible = (name: RegExp) => findNamed(ctl("a11y"), name);
+  const allowOnce = /^Allow once(?: enter)?$/;
   const clickNamed = (name: RegExp) => {
     const node = accessible(name);
     assert.ok(node, `missing native control ${name}`);
@@ -730,12 +731,13 @@ test("Tern's built-in chat controls for Claude and Codex", {
     assert.equal(runtime()!.ui, "acp");
     type(`Read ${JSON.stringify(join(cwd, "brief.md"))} and perform the task.`);
     ctl("key", "Enter");
-    await eventually(() => state() === "blocked" && accessible(/^Allow once$/) && accessible(/^Deny escape$/));
+    await eventually(() => state() === "blocked" && accessible(allowOnce) && accessible(/^Deny escape$/));
     return { cwd, state };
   }
 
   const claude = await launch("claude", "Claude Code", "Manual");
-  clickNamed(/^Choose enter\b/);
+  const choose = /^Choose enter\b/;
+  clickNamed(accessible(choose) ? choose : allowOnce);
   await eventually(() => claude.state() === "idle");
   assert.equal(readFileSync(join(claude.cwd, "library", "result.txt"), "utf8"), "Claude fixture output\n");
   type("消息第一行");
@@ -770,6 +772,9 @@ test("Tern's built-in chat controls for Claude and Codex", {
   clickNamed(/^Another model$/);
   ctl("key", "Enter");
   await ready(codex.state, ".sf-dock", "Another model");
-  ctl("key", "Shift+Tab");
+  clickNamed(/^Mode: Workspace access\b/);
+  await eventually(() => accessible(/^Plan$/));
+  clickNamed(/^Plan$/);
+  ctl("key", "Enter");
   await ready(codex.state, ".sf-dock", "Plan");
 });

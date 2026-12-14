@@ -165,10 +165,19 @@ export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<R
   return results.map(({ launch, ...result }) => result);
 }
 
-export function prompt(project: Project, text: string, key?: string, options?: { steer?: boolean }): void {
+export function prompt(project: Project, text: string, key?: string, options?: { steer?: boolean; expectedLaunchId?: string }): void {
   return project.lock(() => {
     const record = project.coordinator();
+    launches.requireExpected(record?.launch, options?.expectedLaunchId);
     if (!record) throw new Error("open the coordinator first");
     launches.queue(project, record.launch, text, key, options);
+  });
+}
+
+export function stop(project: Project, { turn, expectedLaunchId }: { turn?: string; expectedLaunchId?: string } = {}): void {
+  project.lock(() => {
+    const launch = project.coordinator()?.launch;
+    launches.requireExpected(launch, expectedLaunchId);
+    launches.interrupt(project, launch, turn);
   });
 }

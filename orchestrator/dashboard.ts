@@ -35,8 +35,8 @@ function pullRequest(url: string | undefined, state?: string, review?: string): 
 
 type BoardSource = (project: Project) => ReturnType<typeof board>;
 
-function projectSnapshot(project: Project, display: BoardSource): DashboardProject {
-  const data = display(project);
+async function projectSnapshot(project: Project, display: BoardSource): Promise<DashboardProject> {
+  const data = await display(project);
   const { state, profile, block } = data.coordinator;
   return {
     slug: project.slug, name: project.displayName(data.settings), status: data.status, repos: data.settings.repos,
@@ -56,15 +56,15 @@ function projectSnapshot(project: Project, display: BoardSource): DashboardProje
   };
 }
 
-export function snapshot(root: string, slug?: string, display: BoardSource = board): { project: DashboardProject; updated: string } | { projects: DashboardProject[]; updated: string } {
-  if (slug !== undefined) return { project: projectSnapshot(Project.open(root, slug), display), updated: now() };
+export async function snapshot(root: string, slug?: string, display: BoardSource = board): Promise<{ project: DashboardProject; updated: string } | { projects: DashboardProject[]; updated: string }> {
+  if (slug !== undefined) return { project: await projectSnapshot(Project.open(root, slug), display), updated: now() };
 
   const projects: DashboardProject[] = [];
   for (const slug of listSlugs(root)) {
     try {
       const project = Project.open(root, slug);
       if (project.status === "archived") continue;
-      projects.push(projectSnapshot(project, display));
+      projects.push(await projectSnapshot(project, display));
     } catch (error) {
       projects.push({ slug, name: slug, error: (error as Error).message, threads: [], inbox: [], activity: [] });
     }

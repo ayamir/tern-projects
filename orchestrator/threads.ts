@@ -75,6 +75,7 @@ export interface AnswerFlags {
   option?: string;
   text?: string;
   reply?: Parameters<typeof interactions.fromReply>[1];
+  expectedLaunchId?: string;
 }
 
 interface LaunchOptions {
@@ -590,9 +591,12 @@ export async function recheck(project: Project, id: string, ref: string, fresh?:
   return attempt.thread;
 }
 
-export function prompt(project: Project, id: string, text: string, key: string = randomUUID(), { observer = launches.observer(project), steer = false }: { observer?: Observer; steer?: boolean } = {}): Delivery | null {
+export function prompt(project: Project, id: string, text: string, key: string = randomUUID(), {
+  observer = launches.observer(project), steer = false, expectedLaunchId,
+}: { observer?: Observer; steer?: boolean; expectedLaunchId?: string } = {}): Delivery | null {
   return project.lock(() => {
     const thread = load(project, id);
+    launches.requireExpected(thread.launch, expectedLaunchId);
     if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
     if (!isOpen(thread)) throw new Error("thread is resolved");
     // A retried request returns its original delivery record, whatever the launch's state now.
@@ -613,6 +617,14 @@ export function prompt(project: Project, id: string, text: string, key: string =
     }
     observer.queue(thread.launch!, text, key, { steer });
     return queue.delivery(location!, key);
+  });
+}
+
+export function stop(project: Project, id: string, { turn, expectedLaunchId }: { turn?: string; expectedLaunchId?: string } = {}): void {
+  project.lock(() => {
+    const { launch } = load(project, id);
+    launches.requireExpected(launch, expectedLaunchId);
+    launches.interrupt(project, launch, turn);
   });
 }
 
@@ -663,6 +675,7 @@ export function answer(project: Project, id: string, flags: AnswerFlags) {
   return project.lock(() => {
     const found = findInteraction(project, id);
     if (found.earlier) throw new Error(`interaction ${id} belongs to an earlier launch and can no longer be answered`);
+    launches.requireExpected(found.launch, flags.expectedLaunchId);
     const { location, thread } = found;
     let record = found.record;
     const decision = interactions.check(record, flags.reply ? interactions.fromReply(record, flags.reply) : interactions.fromFlags(record, flags));

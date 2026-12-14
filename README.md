@@ -207,15 +207,32 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 协调员和 Worker 一律由独立执行进程承载（运行记录在 `.state/runs/<launchId>/`）。选择 Tern 前端时（`--frontend tern` 或根级偏好），`tp open`、`tp thread start` 和 `tp thread restart` 在启动确认后为它打开一个 Tern 原生聊天视图。视图窗格运行 `bin/acp-attach.ts`：重放并跟随该启动的会话记录（保留期轮转替换文件后从新文件重读并按序号去重；视图错过、已被裁掉的事件以一行提示标明断点）。原生输入、插话、审批和 Stop 与 `tp thread prompt`、`tp interaction answer`、`tp thread stop` 走同一个项目写入：先在项目写锁内核对项目格式不高于本版 TP、该启动仍是线程或协调员当前运行中的启动，否则拒绝且不写任何文件。Agent 支持插话时视图向 Tern 声明 `_meta.steering`，轮次进行中的原生输入以插话注入同一轮，并回复 Agent 给出的结果；原生审批与 CLI 审批竞争同一个决定，Stop 只中断当前轮次。一个请求在别处被决定后，视图会撤回它；迟到的原生答复不会送达 Agent。视图里取消或关掉请求只影响该视图，请求仍等待其他连接作答。视图里切换模型或模式会被拒绝，改用 `tp`。
 
-关闭窗格或退出 Tern 只结束视图。之后用 `tp thread attach <slug> <id> --frontend cli` 或 `tp board` 观察，用 `tp interaction answer` 审批，用 `tp thread prompt` 追问。再次打开 Tern 后运行 `tp thread attach <slug> <id> --frontend tern`：为同一个 `launchId` 打开新视图（已有视图则复用），补上期间的状态和输出，不派新 Worker。同一端点的附着按启动串行，并发附着只得到一个窗格。附着失败时启动继续运行，命令以非零退出并打印可直接重跑的完整命令（线程为 `tp thread attach <slug> <id> --frontend ID`，协调员为 `tp open <slug> --frontend ID`）。
+关闭窗格或退出 Tern 只结束视图。之后用 `tp thread attach <slug> <id> --frontend cli` 或 `tp board` 观察，用 `tp interaction answer` 审批，用 `tp thread prompt` 追问。再次打开 Tern 后用 `tp thread attach <slug> <id> --frontend tern` 打开同一个 `launchId` 的视图并补读期间的输出。同一端点的附着按启动串行，并发附着共用一个窗格。附着失败时执行继续，命令以非零退出并打印重试命令。可用 `tp coordinator attach` 直接附着已有协调员。
 
 独立执行进程的状态只看 `.state/runs/`，不需要 Tern：没有视图记录时，派工、投递、ticker、看板都不询问 Tern；留有视图记录（`.state/views/tern/…/view.json`，例如交接前附着过或 Tern 已关）时，ticker、派工与投递仍不询问 Tern（ticker 为 0 次）；Tern 前端启用时，要显示视图位置的 `tp board`、`tp thread show|list` 和 `tp thread attach --frontend cli` 各询问一次（Tern 离线只影响显示的 block，不影响状态），`tp thread resolve` 会检查并关闭既有视图。显式 `--frontend tern` 的 `open`、`thread start|attach|restart|focus` 才会开窗格或聚焦。
 
 用 `tp frontend add NAME --adapter tern --settings '{"socket":"/absolute/path/daemon.sock","config_dir":"/absolute/path/config"}'` 登记 Tern 前端。每个连接字段依次取项目的 `.state/tern.json`、旧 `project.json`、所选前端设置和 Tern 默认值。不同 daemon 各有一条 `.state/views/tern/<launchId>/<endpointKey>/view.json`，指向同一 daemon 的别名共用一个视图。`tp board` 和 `tp thread show` 显示首选 Tern 前端的视图。
 
-用 `tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]` 查看当前启动的登记视图，宿主离线时也能读取绑定。`tp view close <slug> <id|coordinator> [--frontend ID]` 关闭指定启动的视图及其分屏和画中画，执行进程继续运行。省略 `--frontend` 时，关闭该启动在各登记端点的视图。
+用 `tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]` 查看当前启动的登记视图，宿主离线时也能读取绑定。`tp view close <slug> <id|coordinator> [--frontend ID]` 关闭视图，执行进程继续运行。对 Tern，这也会关闭视图的分屏和画中画。省略 `--frontend` 时，关闭该启动在各登记端点的视图。
 
 `tp thread focus <slug> <id> [--frontend ID]` 聚焦该启动的 Tern 视图，CLI 前端明确报错并列出它支持的操作。显式结案或暂挂线程时，TP 关闭它的视图及该标签页内的分屏和画中画。Tern 未运行时跳过。Ticker 自动结案时结束执行、归档并检查工作树能否回收，之后仍可用 `tp thread resolve` 清理留在前端的视图。用 `tp dashboard install [<slug>] [--frontend ID]` 将看板安装到指定的前端，省略参数时沿用启用的首选 Tern 前端。
+
+### Paseo 看板与交互终端
+
+启动本机 Paseo（`>=0.13.2 <0.17.0`）后，登记连接并安装看板。Paseo 的插件开关（`pluginsEnabled`）控制看板何时加载。从 Paseo 侧栏打开 **TP Projects**，即可查看线程、活动、Inbox 和待决审批，在同一页发送消息、停止当前轮次或打开 TP 终端。
+
+```sh
+tp frontend add paseo-local --adapter paseo --settings '{"url":"http://localhost:6767"}'
+tp dashboard install --frontend paseo-local
+tp thread attach <slug> <id> --frontend paseo-local
+tp coordinator attach <slug> --frontend paseo-local
+```
+
+将活动 workspace 的 ID 写入前端的 `workspace` 设置，可将 TP 终端统一放在该 workspace。用 `paseo workspace ls --json` 查看 ID，用 `tp frontend add ... --update` 更新配置。省略 `workspace` 时，Paseo 按启动的工作目录查找活动 workspace。设置支持回环 HTTP 或 WebSocket 地址，`server_url` 等同于 `url`，可选 `machine` 用于核对 daemon 的 server ID。带密码的本机 daemon 可使用匹配的 Paseo 本地凭据或环境变量 `PASEO_PASSWORD`。
+
+看板打开终端后，可在相应 workspace 的终端列表选择对应 TP 终端。用 `tp view close <slug> <id|coordinator> --frontend paseo-local` 关闭该终端，独立 runner 继续工作。创建回执不明时，同一命令可清理待确认记录及名称匹配的终端。无法核对 daemon 实例时，TP 会在 60 秒后重新检查清单，并在对应终端仍缺失时允许重试。`tp board` 和 `tp context` 在 JSON 的 `live.views` 中列出可见绑定，`viewErrors` 记录宿主诊断。`--frontend cli` 跳过独立启动的宿主位置查询。
+
+`tp view tui <slug> <id|coordinator>` 可直接在终端使用同一界面。普通输入发送消息，`/stop` 停止当前轮次，`/answer ID VALUE` 回答审批或表单，`/quit` 退出视图。`/cursor` 显示可传给 `--cursor` 的断点。游标过旧时，TUI 重绘快照并按顺序重播保留的事件。Paseo 终端通过 `--launch-id ID` 绑定已有启动，启动更换后显示提示并转为只读。直接运行未绑定的 TUI 时，它会跟随新启动。`tp coordinator attach` 和 `tp view tui` 只读取或附着已有启动。自行接入视图时，为 `prompt`、`stop` 和 `interaction answer` 传入快照中的 `--launch-id`，由项目锁内的核对拒绝旧视图的写入。
 
 ### 无 Tern 时用 CLI 派工
 
