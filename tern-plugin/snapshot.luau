@@ -595,8 +595,9 @@ end
 function snapshot.focus_block(project, row)
 	if not row or type(row.block) ~= "number" then return nil end
 	if not project.ternFrontend then return row.block end
-	for _, endpoint in project.frontends or {} do
-		if endpoint.id == project.ternFrontend and endpoint.available and table.find(endpoint.operations, "focus") then
+	for _, endpoint in type(project.frontends) == "table" and project.frontends or {} do
+		if type(endpoint) == "table" and endpoint.id == project.ternFrontend and endpoint.available
+			and type(endpoint.operations) == "table" and table.find(endpoint.operations, "focus") then
 			return row.block
 		end
 	end

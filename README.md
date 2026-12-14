@@ -200,7 +200,7 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 - **结案与回收**　Agent 退出、报告和 `library/` 归档后，手动结案和 ticker 都会回收符合条件的托管 Git worktree、`agent/scratch/threads/<id>`，以及发布工作区下名为 `<id>` 或 `<id>-*` 的子目录。正式报告、Library、发布工作区根和其他目录保留。分支及已提交内容保留。未提交改动、未跟踪和忽略文件随 worktree 移除，仅由 worktree 私有 Git 元数据引用的历史也会失去这些引用。需要保留现场时，在结案前按简报给出的路径写入 `cleanup.json`，内容为 `{"keep":[{"path":".","why":"保留原因"}]}`。
 - **预览与重试**　`tp thread show <slug> <id> --json` 可查看工作树、`scratch` 和 `release_work` 的回收记录。`tp thread cleanup <slug> <id> --dry-run` 预览三个目标，去掉 `--dry-run` 执行。现场无需继续保留时，可显式加 `--ignore-keep` 跳过保留声明，其余检查照常执行。
 - **回收条件与锁**　TP 核查数据根下所有已登记项目（含已归档项目，以及 `PROJECT.md` 缺失但 `.state/project.json` 仍在的项目）的仓库和线程引用。归档未完成、Agent 退出未经确认、路径或挂载点无法核实、存在依赖或保留声明时，回收项会显示阻塞原因。同一数据根内的项目若共用一个发布工作区且线程 ID 相同，TP 保留归属不明的子目录。普通项目记录只取该项目的 `.state/.project.lock`。新建项目、登记仓库、新建线程和最终回收先取数据根的 `.working-copy.lock`，再取项目锁。预览只使用已存在的锁文件。
-- **项目巡检**　`tp gc <slug> --dry-run` 预览已结案线程的残留资源、线程索引中已无记录的 scratch 和可回收的旧运行目录。去掉 `--dry-run` 执行，加 `--json` 获取分类数量、路径、状态和估算字节数。超期历史 run 的对应视图记录也会进入 `views` 分类，遇到风险或视图锁时保留 run 以便重试。`--ignore-keep` 只跳过保留声明。回收范围是超过 14 天、归属已归档线程且确认退出的历史启动。当前启动及协调员记录保留。
+- **项目巡检**　`tp gc <slug> --dry-run` 预览已结案线程的残留资源、线程索引中已无记录的 scratch 和可回收的旧运行目录。去掉 `--dry-run` 执行，加 `--json` 获取分类数量、路径、状态和估算字节数。超期历史 run 的对应视图记录也会进入 `views` 分类，遇到风险或视图锁时保留 run 以便重试。已被早期 GC 清掉的 run 如留有视图目录，确认无当前启动引用后也可回收。`--ignore-keep` 只跳过保留声明。历史启动须超过 14 天、归属已归档线程且确认退出才能回收。当前启动及协调员记录保留。
 - **与旧版 TP 混用**　旧版只认根锁，且旧版 `tp new --repo` 完全不取锁。让旧版写同一数据根之前，先用新版运行 `tp legacy-writers on`。它在根锁内写入 `.legacy-writers`，再逐个排空在途的项目锁，返回后所有新版写入都先取根锁，与旧版串行。开启期间，资源回收与巡检都会报告阻塞原因。旧版 CLI、ticker 和可写前端全部升级或停止后，运行 `tp legacy-writers off` 恢复项目间并行和回收。
 - **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。显式 `--role worker|reviewer|researcher` 优先，未指定时从关联复审或档位推导。角色决定看板标签颜色与归档类别 `Work`、`Review`、`Research`。报告首段的 `Reviewed-PR:` 也可使其归入 `Review`。工作树已确认消失后，只要线程目录和报告仍能核实，仍可归档结案。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
 
@@ -228,7 +228,7 @@ Ticker 和 `tp recover` 跳过待复查线程。已登记跟踪的线程由协�
 
 独立执行状态来自 `.state/runs/`。CLI 派工、投递和 ticker 可在所有宿主离线时继续。带视图的读取按端点查询已登记的绑定，`tp board <slug> --frontend cli` 跳过独立视图查询。`tp dashboard <slug> --json` 还探测已登记端点，列出实时操作子集和错误归属。手动结案会尝试清理既有视图。
 
-用 `tp frontend add NAME --adapter tern --settings '{"socket":"/absolute/path/daemon.sock","config_dir":"/absolute/path/config"}'` 登记 Tern 前端。每个连接字段依次取项目的 `.state/tern.json`、旧 `project.json`、所选前端设置和 Tern 默认值。不同 daemon 各有一条 `.state/views/tern/<launchId>/<endpointKey>/view.json`，指向同一 daemon 的别名共用一个视图。macOS 默认配置目录为 `~/Library/Application Support/Tern`，Linux 使用 `$XDG_CONFIG_HOME/tern` 或 `~/.config/tern`。`tp board <slug>` 和 `tp thread show <slug> <id>` 的兼容 `block` 使用首选 Tern 端点，`tp dashboard <slug> --frontend TERN_ID --json` 可指定另一个 Tern 端点的 `block`，同时列出所有已绑定视图。
+用 `tp frontend add NAME --adapter tern --settings '{"socket":"/absolute/path/daemon.sock","config_dir":"/absolute/path/config"}'` 登记 Tern 前端。每个连接字段依次取项目的 `.state/tern.json`、旧 `project.json`、所选前端设置和 Tern 默认值。不同 daemon 各有一条 `.state/views/tern/<launchId>/<endpointKey>/view.json`，指向同一 daemon 的别名共用一个视图。更新旧端点键时移除旧 `view.json`，保留正在使用的 `tern/settings.json` 与 `.view.lock`，随该历史 run 回收。macOS 默认配置目录为 `~/Library/Application Support/Tern`，Linux 使用 `$XDG_CONFIG_HOME/tern` 或 `~/.config/tern`。`tp board <slug>` 和 `tp thread show <slug> <id>` 的兼容 `block` 使用首选 Tern 端点，`tp dashboard <slug> --frontend TERN_ID --json` 可指定另一个 Tern 端点的 `block`，同时列出所有已绑定视图。
 
 用 `tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]` 查看当前启动的登记视图。指定 owner 和 `--launch-id ID` 可查看仍有运行记录的历史启动。Herdr 命名 session 离线时，显式查询会保留符合该前端登记的绑定并显示端点诊断。`tp view close <slug> <id|coordinator> [--frontend ID]` 关闭视图，执行进程继续运行。对 Tern，这也会关闭视图的分屏和画中画。省略 `--frontend` 时，关闭该启动在各登记端点的视图。
 
@@ -249,7 +249,7 @@ tp coordinator attach <slug> --frontend paseo-local
 
 看板打开终端后，可在相应 workspace 的终端列表选择对应 TP 终端。用 `tp view close <slug> <id|coordinator> --frontend paseo-local` 关闭该终端，独立 runner 继续工作。创建回执不明时，同一命令可清理待确认记录及名称匹配的终端。无法核对 daemon 实例时，TP 会在 60 秒后重新检查清单，并在对应终端仍缺失时允许重试。`tp board <slug> --json` 和 `tp context <slug> --json` 在各线程的 `live.views` 及 `coordinator.views` 中列出可见绑定，`viewErrors` 记录宿主诊断。`--frontend cli` 跳过独立启动的宿主位置查询。
 
-重启或结案时，TP 也检查旧启动的待确认视图。若 daemon 当时离线或视图尚未出现在清单中，TP 会保留记录。用 `tp view close <slug> <id|coordinator> --frontend paseo-local --launch-id OLD_ID` 按原启动清理。如果原 daemon 明确确认没有曾待创建的原生视图 agent，也会清理该旧启动的待确认记录和桥接指针。
+重启或结案时，TP 也检查旧启动的待确认视图。若 daemon 当时离线或视图尚未出现在清单中，TP 会保留记录。用 `tp view close <slug> <id|coordinator> --frontend paseo-local --launch-id OLD_ID` 按原启动清理。如果原 daemon 确认该原生视图 agent 不存在，或返回身份匹配且已归档的 agent，也会清理该旧启动的待确认记录和桥接指针。
 
 `tp view tui <slug> <id|coordinator>` 可直接在终端使用同一界面。普通输入发送消息，`/stop` 停止当前轮次，`/answer ID VALUE` 回答审批或表单，`/quit` 退出视图。`/cursor` 显示可传给 `--cursor` 的断点。游标过旧时，TUI 重绘快照并按顺序重播保留的事件。Paseo 终端通过 `--launch-id ID` 绑定已有启动，启动更换后显示提示并转为只读。直接运行未绑定的 TUI 时，它会跟随新启动。`tp coordinator attach` 和 `tp view tui` 只读取或附着已有启动。自行接入视图时，为 `prompt`、`stop` 和 `interaction answer` 传入快照中的 `--launch-id`，由项目锁内的核对拒绝旧视图的写入。
 

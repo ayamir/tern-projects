@@ -251,7 +251,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     const request = readJson<{ turn?: string }>(interrupt);
     if (!request) return;
     rmSync(interrupt, { force: true });
-    if (request.turn !== currentTurn()) return;
+    if (request.turn === undefined || request.turn !== currentTurn() || request.turn === cancelledTurn) return;
     cancelledTurn = request.turn;
     if (client) {
       // ACP: after session/cancel the client answers the turn's pending requests as cancelled.
@@ -266,9 +266,12 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   // of an interrupted turn is answered as cancelled whatever was decided.
   function settleDialog(rpc: Rpc, decision: Decision): void {
     const dialog = dialogs.get(rpc)!;
-    dialogs.delete(rpc);
-    settled.add(rpc);
     const final = interactions.decide(location, dialog.id, decision);
+    // Stop can publish its interrupt while we read or claim the decision. Recheck before
+    // writing the reply. Taking the interrupt can settle this dialog itself.
+    takeInterrupt();
+    if (!dialogs.delete(rpc)) return;
+    settled.add(rpc);
     let checked: Decision;
     try { checked = interactions.check(dialog.record, final!); } catch { checked = { outcome: "cancelled" }; }
     const interrupted = !checked.outcome && dialog.record.turn !== undefined && dialog.record.turn === cancelledTurn;

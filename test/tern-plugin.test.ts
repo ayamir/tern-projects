@@ -140,6 +140,12 @@ test("tern-plugin locales have identical key sets and placeholders", () => {
     assert.ok(zhValue !== undefined, `missing zh-Hans key: ${key}`);
     assert.deepEqual(placeholders(zhValue), placeholders(enValue), `placeholder mismatch for ${key}`);
   }
+  for (const file of readdirSync(PLUGIN_DIR).filter((name) => name.endsWith(".luau"))) {
+    const source = readFileSync(join(PLUGIN_DIR, file), "utf8");
+    for (const [, key] of source.matchAll(/\b(?:t|translate)\s*\(\s*["']([\w.-]+)["']\s*(?=[,)])/g)) {
+      assert.ok(en.has(key), `${file} uses an untranslated key: ${key}`);
+    }
+  }
 });
 
 test("tern-plugin manifest references existing entrypoints and styles", () => {
@@ -959,6 +965,18 @@ do
 
 	local req1 = table.remove(host_vm.pending_procs, 1)
 	req1.cb({ status = 0, stdout = make_project_payload("tern-projects", "Tern Projects", 88, 99), stderr = "", timed_out = false })
+	do
+		local original = state.data
+		local partial = real_tern.json.decode(make_project_payload("tern-projects", "Tern Projects", 88, 99)).project
+		partial.ternFrontend = "tern"
+		partial.frontends = { { id = "tern", available = true, nativeChat = { "text", {} } }, { operations = {} }, false }
+		partial.viewErrors = { { frontendId = "tern" }, { message = "Endpoint offline" }, "invalid" }
+		partial.coordinator.views = { {}, { frontendId = "tern", kind = "native-chat" }, "invalid" }
+		partial.coordinator.interactions = { {}, { title = "Approval missing its kind" }, false }
+		state.data = partial
+		assert_eq(type(board_def.view(state).main), "table", "overview tolerates partial endpoint and launch details")
+		state.data = original
+	end
 
 	-- Explicit open chipos-fullstack locks board on chipos-fullstack
 	quick_vm.open_routes[1]({ origin = "cli", path = plugin_data .. "/open-board/chipos-fullstack" }, quick_cx)

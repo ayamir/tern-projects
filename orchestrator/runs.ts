@@ -181,9 +181,10 @@ export function interrupt(project: Project, launch: LaunchRecord, turn?: string)
   const state = live(project, launch);
   if (!state.turn || !["working", "blocked"].includes(state.state)) throw new Error(`there is no active turn (${state.state})`);
   if (turn !== undefined && turn !== state.turn) throw new Error(`turn ${turn} is not the active turn ${state.turn}`);
-  // Accepting the stop decides the turn's open requests, so a later answer cannot approve them.
-  cancelTurn(runPath(project, launch.id), state.turn);
-  interruptTurn(runPath(project, launch.id), state.turn);
+  const location = runPath(project, launch.id);
+  // Publish the interrupt before its decisions can be relayed to the agent.
+  interruptTurn(location, state.turn);
+  cancelTurn(location, state.turn);
 }
 
 // A view acts on a launch only while it is still its owner's current, running launch: callers

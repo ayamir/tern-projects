@@ -16,6 +16,8 @@ interface Item { path: string; thread?: string; status: Status; bytes?: number; 
 interface Summary { items: Item[]; counts: Record<Status, number>; bytes: number }
 
 const runRetention = 14 * 24 * 60 * 60 * 1000;
+const adapterName = /^[a-z][a-z0-9-]{0,31}$/;
+const endpointName = /^[a-f0-9]{16}$/;
 
 function endedRunOwner(path: string, id: string, threads: Map<string, ThreadRecord>, current: Set<string>, cutoff: number): ThreadRecord {
   if (current.has(id)) throw new Error("a thread or the coordinator still references this launch");
@@ -48,21 +50,20 @@ function scan(root: string, valid: RegExp, add: (result: DirectoryCleanup) => vo
 
 const summaryOf = (): Summary => ({ items: [], counts: { removed: 0, "would-remove": 0, blocked: 0, error: 0 }, bytes: 0 });
 
-function reclaimViews(root: string, launchId: string, preview: boolean, authorize: (path: string) => void): DirectoryCleanup[] {
-  let adapters: string[];
-  try { adapters = names(root).filter((name) => /^[a-z][a-z0-9-]{0,31}$/.test(name)); }
-  catch (error) { return [{ path: root, blocked: problem(error) }]; }
-  return adapters.flatMap((adapter): DirectoryCleanup[] => {
-    const parent = join(root, adapter), path = join(parent, launchId);
-    try {
-      if (!canonicalDirectory(parent) || !canonicalDirectory(path)) return [];
-      const endpoints = names(path).filter((name) => /^[a-f0-9]{16}$/.test(name) && pathExists(join(path, name))?.isDirectory());
-      const remove = (index: number): DirectoryCleanup => index === endpoints.length
-        ? reclaimDirectory(parent, path, preview, () => authorize(path))
-        : withLifecycleLock({ root: join(path, endpoints[index]) }, () => remove(index + 1), ".view.lock", { readOnly: true });
-      return [remove(0)];
-    } catch (error) { return [{ path, blocked: problem(error) }]; }
-  });
+function reclaimView(parent: string, launchId: string, preview: boolean, authorize: (path: string) => void): DirectoryCleanup {
+  const path = join(parent, launchId);
+  try {
+    if (!canonicalDirectory(parent) || !canonicalDirectory(path)) return { path, gone: true };
+    const endpoints = names(path).map((name) => {
+      const endpoint = join(path, name);
+      if (!endpointName.test(name) || !canonicalDirectory(endpoint)) throw new Error(`invalid endpoint directory: ${endpoint}`);
+      return endpoint;
+    });
+    const remove = (index: number): DirectoryCleanup => index === endpoints.length
+      ? reclaimDirectory(parent, path, preview, () => authorize(path))
+      : withLifecycleLock({ root: endpoints[index] }, () => remove(index + 1), ".view.lock", { readOnly: true });
+    return remove(0);
+  } catch (error) { return { path, blocked: problem(error) }; }
 }
 
 export function collect(project: Project, { preview = false, ignoreKeep = false } = {}) {
@@ -105,7 +106,13 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
     const coordinator = project.coordinator()?.launch?.id;
     if (coordinator) current.add(coordinator);
     const cutoff = Date.now() - runRetention;
-    for (const id of scan(runRoot, runIdPattern, (result) => add("runs", result))) {
+    const runIds = new Set(scan(runRoot, runIdPattern, (result) => add("runs", result)));
+    let viewRootBlocked = false;
+    const adapters = scan(viewRoot, adapterName, (result) => {
+      viewRootBlocked = true;
+      add("views", result);
+    }).map((name) => join(viewRoot, name));
+    for (const id of runIds) {
       const path = join(runRoot, id);
       let thread: string | undefined;
       const authorizeRun = () => {
@@ -121,12 +128,25 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
         add("runs", planned, thread);
         continue;
       }
-      const views = reclaimViews(viewRoot, id, preview, authorize);
+      const views = adapters.map((adapter) => reclaimView(adapter, id, preview, authorize))
+        .filter(({ gone, bytes }) => !gone || bytes !== undefined);
       for (const result of views) add("views", result, thread);
       // Keep the run's ownership evidence for the next GC when a binding cannot be reclaimed.
-      const result = views.some(({ blocked, error }) => blocked || error) ? { path, blocked: "view record cleanup is pending" }
+      const result = viewRootBlocked || views.some(({ blocked, error }) => blocked || error) ? { path, blocked: "view record cleanup is pending" }
         : preview ? planned : reclaimDirectory(runRoot, path, false, authorizeRun);
       add("runs", result, thread);
+    }
+    // Earlier GC only removed runs. Recheck the run path under the project lock before
+    // reclaiming a view that no launch or historical run can still claim.
+    for (const adapter of adapters) {
+      for (const id of scan(adapter, runIdPattern, (result) => add("views", result))) {
+        if (runIds.has(id)) continue;
+        add("views", reclaimView(adapter, id, preview, (path) => {
+          canonicalDirectory(runRoot);
+          if (current.has(id) || pathExists(join(runRoot, id))) throw new Error("a thread, coordinator or run record still references this launch");
+          authorize(path);
+        }));
+      }
     }
     return { project: project.slug, dryRun: preview, categories: summaries };
   }, { root: true, readOnly: preview });

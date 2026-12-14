@@ -80,8 +80,9 @@ function interrupt(project: Project, launch: LaunchRecord, turn?: string): void 
   const { live: state } = live(project, launch, inspect(project));
   if (!state.turn || !["working", "blocked"].includes(state.state)) throw new Error(`there is no active turn (${state.state})`);
   if (turn !== undefined && turn !== state.turn) throw new Error(`turn ${turn} is not the active turn ${state.turn}`);
-  cancelTurn(panePath(project, launch.id), state.turn);
-  interruptTurn(panePath(project, launch.id), state.turn);
+  const location = panePath(project, launch.id);
+  interruptTurn(location, state.turn);
+  cancelTurn(location, state.turn);
 }
 
 const olderExecutorError = (id: string): Error & { older: boolean } => Object.assign(new Error(`launch ${id} runs an older executor that cannot be ended only when idle, `

@@ -49,6 +49,11 @@ export interface FrontendSelection {
   probe?: Extract<Probe, { available: true }>;
 }
 
+interface ProbeCache {
+  scope(frontend: FrontendSelection): string;
+  results: Map<string, Promise<Probe>>;
+}
+
 const validId = (id: string): boolean => /^[a-z][a-z0-9-]{0,31}$/.test(id);
 const configFile = (root: string): string => join(root, "config.json");
 const entryObject = (value: unknown): value is FrontendConfigEntry => !!value && typeof value === "object" && !Array.isArray(value);
@@ -184,6 +189,15 @@ export function createRegistry(adapters: readonly Adapter[]) {
     if (!status.available) return status;
     return { ...status, operations: status.operations.filter((operation) => frontend.adapter.operations.includes(operation)) };
   };
+  const listedProbe = (frontend: FrontendSelection, cache?: ProbeCache): Promise<Probe> => {
+    if (!cache) return probe(frontend);
+    const key = JSON.stringify([frontend.context.root, frontend.id, frontend.adapter.id, cache.scope(frontend)]);
+    const saved = cache.results.get(key);
+    if (saved) return saved;
+    const result = probe(frontend);
+    cache.results.set(key, result);
+    return result;
+  };
   const usable = async (frontend: FrontendSelection): Promise<FrontendSelection> => {
     const status = await probe(frontend);
     if (!status.available) throw new Error(status.reason);
@@ -202,7 +216,7 @@ export function createRegistry(adapters: readonly Adapter[]) {
     configured(root: string, id: string, project?: string, { allowDisabled = false } = {}): FrontendSelection {
       return configured(root, id, registered(configAt(root))[id], project, allowDisabled);
     },
-    async list(root: string, project?: string): Promise<FrontendListing[]> {
+    async list(root: string, project?: string, cache?: ProbeCache): Promise<FrontendListing[]> {
       const config = configAt(root);
       const preferred = defaultFrontend(root, config);
       return Promise.all(Object.entries(registered(config)).map(async ([id, raw]) => {
@@ -210,7 +224,7 @@ export function createRegistry(adapters: readonly Adapter[]) {
         const base = { id, adapter, enabled: !entryObject(raw) || raw.enabled !== false, default: id === preferred };
         try {
           const frontend = configured(root, id, raw, project, true);
-          const status: Probe = base.enabled ? await probe(frontend) : { available: false, reason: `frontend ${id} is disabled` };
+          const status: Probe = base.enabled ? await listedProbe(frontend, cache) : { available: false, reason: `frontend ${id} is disabled` };
           return { ...base, ...(!status.available && { reason: status.reason }), available: status.available, settings: frontend.context.settings,
             ...(status.endpointKey && { endpointKey: status.endpointKey }), ...(status.version && { version: status.version }),
             ...(status.available && status.nativeChat && { nativeChat: status.nativeChat }),

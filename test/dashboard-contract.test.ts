@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { dashboardLines, quotaLines } from "../herdr-plugin/index.ts";
 import { board as paseoBoard, dashboard, quota } from "../paseo-plugin/shared/dashboard.ts";
 import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
+import { quote, writeJson } from "../orchestrator/lib.ts";
 import example from "./fixtures/dashboard/v1.json" with { type: "json" };
 import { fixture, eventually, startArgs } from "./fixtures/runs.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
@@ -72,6 +74,35 @@ test("board, context, thread show, attach and dashboard keep their CLI JSON path
   assert.deepEqual(index.projects, [projected.project]);
   assert.equal(index.snapshotVersion, SNAPSHOT_VERSION);
   assert.equal(typeof index.updated, "string");
+});
+
+test("dashboard probes a shared canonical endpoint once and keeps project-specific Tern overrides", (context) => {
+  const s = fixture(context), log = join(s.temp, "tern-calls.txt");
+  const shared = join(s.temp, "shared.sock"), alias = join(s.temp, "alias.sock"), dedicated = join(s.temp, "dedicated.sock");
+  writeFileSync(shared, "");
+  symlinkSync(shared, alias);
+  writeFileSync(join(s.tools, "tern"), `#!/bin/sh
+printf '%s:%s\\n' "$1" "$TERN_DAEMON_SOCKET" >> ${quote(log)}
+case "$1" in
+  --version) printf '%s\\n' 'tern 0.9.54 (fixture)';;
+  inspect) printf '%s\\n' '{"panes":[],"sessions":[]}';;
+  *) exit 1;;
+esac
+`, { mode: 0o755 });
+  for (const slug of ["alpha", "beta", "gamma", "delta"]) s.tp(["new", slug]);
+  s.tp(["frontend", "add", "tern", "--adapter", "tern", "--update", "--settings", JSON.stringify({ socket: shared })]);
+  writeJson(join(s.root, "gamma", ".state", "tern.json"), { socket: alias });
+  writeJson(join(s.root, "delta", ".state", "tern.json"), { socket: dedicated });
+
+  const { projects } = s.json<{ projects: DashboardProject[] }>(["dashboard"]);
+  const statuses = new Map(projects.map(({ slug, frontends }) => [slug, frontends.find(({ id }) => id === "tern")!]));
+  assert.deepEqual(statuses.get("alpha"), statuses.get("beta"));
+  assert.deepEqual(statuses.get("alpha"), statuses.get("gamma"));
+  assert.notEqual(statuses.get("alpha")?.endpointKey, statuses.get("delta")?.endpointKey);
+  assert.ok([...statuses.values()].every(({ available }) => available));
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["--version:", `inspect:${shared}`, "--version:", `inspect:${dedicated}`]);
+  s.tp(["dashboard", "beta", "--json"]);
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n").slice(-2), ["--version:", `inspect:${shared}`]);
 });
 
 test("help documents the public frontend commands and README always gives board a project slug", (context) => {

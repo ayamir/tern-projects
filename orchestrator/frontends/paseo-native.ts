@@ -68,11 +68,12 @@ export function nativeRef(target: LaunchTarget, key: string, binding: NativeBind
       ...(binding.workspace && { workspace: binding.workspace }), ...(pending && { state: "creating" }) } };
 }
 
-function matchingAgent(value: unknown, binding: NativeBinding): NativeBinding | undefined {
+function matchingAgent(value: unknown, binding: NativeBinding, { archived = false } = {}): NativeBinding | undefined {
   const agent = object(value);
+  const expectedState = archived ? typeof agent.archivedAt === "string" && agent.archivedAt.length > 0 : !agent.archivedAt;
   if (agent.id !== binding.agentId || agent.provider !== provider || agent.cwd !== binding.cwd ||
       object(agent.labels)[label] !== binding.marker || (binding.workspace !== undefined && binding.workspace !== agent.workspaceId) ||
-      agent.archivedAt) return;
+      !expectedState) return;
   return { ...binding, workspace: typeof agent.workspaceId === "string" && agent.workspaceId ? agent.workspaceId : undefined };
 }
 
@@ -113,12 +114,12 @@ export async function closeNative(view: ViewRef, { skipOffline }: CloseViewOptio
   await serialized(dir, async () => {
     const binding = readNative(view.target, view.endpointKey, dir, pending);
     if (!binding || binding.agentId !== view.viewId || binding.serverId !== view.locator.machine) return;
-    let found = false, absent = false;
+    let found = false, inactiveConfirmed = false;
     try {
       await withPaseo({ url: binding.url }, async (host) => {
         if (host.serverId !== binding.serverId) return;
         const agent = await fetchAgent(host, binding);
-        absent = agent === null;
+        inactiveConfirmed = agent === null || Boolean(matchingAgent(agent, binding, { archived: true }));
         const live = matchingAgent(agent, binding);
         if (live) {
           await archive(host, live);
@@ -134,7 +135,7 @@ export async function closeNative(view: ViewRef, { skipOffline }: CloseViewOptio
       if (pending && !found) {
         const { owner, launchId } = view.target;
         const current = owner.kind === "thread" ? load(project, owner.id).launch : project.coordinator()?.launch;
-        if (!absent || current?.id === launchId) {
+        if (!inactiveConfirmed || current?.id === launchId) {
           throw new Error("Paseo view agent creation is still unconfirmed; retry after checking the daemon");
         }
       }

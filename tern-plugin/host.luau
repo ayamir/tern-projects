@@ -453,14 +453,29 @@ end
 
 local function launch_detail(launch)
 	local lines = {}
-	for _, view in launch.views or {} do
-		table.insert(lines, view.frontendId .. " · " .. translate("view." .. view.kind) .. " " .. view.viewId)
+	for _, view in type(launch.views) == "table" and launch.views or {} do
+		if type(view) == "table" and type(view.frontendId) == "string" and type(view.viewId) == "string" and type(view.kind) == "string" then
+			table.insert(lines, view.frontendId .. " · " .. translate("view." .. view.kind, { default = view.kind }) .. " " .. view.viewId)
+		end
 	end
-	for _, request in launch.interactions or {} do
-		local kind = translate("interaction." .. request.kind)
-		table.insert(lines, kind .. " · " .. (request.title or request.message or request.id))
+	for _, request in type(launch.interactions) == "table" and launch.interactions or {} do
+		if type(request) == "table" then
+			local description = request.title or request.message or request.id
+			if type(description) == "string" then
+				local kind = type(request.kind) == "string" and translate("interaction." .. request.kind, { default = request.kind })
+				table.insert(lines, kind and (kind .. " · " .. description) or description)
+			end
+		end
 	end
 	return table.concat(lines, "\n")
+end
+
+local function labels(values)
+	local parts = {}
+	for _, value in type(values) == "table" and values or {} do
+		if type(value) == "string" then table.insert(parts, value) end
+	end
+	return table.concat(parts, ", ")
 end
 
 local function board_view(project, nodes)
@@ -491,11 +506,14 @@ local function board_view(project, nodes)
 		table.insert(nodes, ui.text({ ui.span(coordinator_detail, "muted") }))
 	end
 	local shown = {}
-	for _, issue in project.viewErrors or {} do
-		shown[issue.message] = true
-		local source = issue.frontendId or issue.adapter
-		if issue.endpointKey then source ..= " (" .. issue.endpointKey .. ")" end
-		table.insert(nodes, ui.text({ ui.span(source .. " · " .. issue.message, "warning") }))
+	for _, issue in type(project.viewErrors) == "table" and project.viewErrors or {} do
+		if type(issue) == "table" and type(issue.message) == "string" then
+			shown[issue.message] = true
+			local source = tostring(issue.frontendId or issue.adapter or "")
+			if type(issue.endpointKey) == "string" then source ..= " (" .. issue.endpointKey .. ")" end
+			local message = source ~= "" and (source .. " · " .. issue.message) or issue.message
+			table.insert(nodes, ui.text({ ui.span(message, "warning") }))
+		end
 	end
 	if project.warning and not shown[project.warning] then
 		table.insert(nodes, ui.text({ ui.span(project.warning, "warning") }))
@@ -556,17 +574,23 @@ local function board_view(project, nodes)
 	table.insert(nodes, ui.table({
 		{ id = "summary", head = translate("column.message"), grow = 1, priority = 3 },
 	}, inbox, { empty = translate("board.empty_inbox") }))
-	local endpoints = project.frontends or {}
-	if #endpoints > 0 then table.insert(nodes, section(translate("board.frontends"), #endpoints)) end
+	local endpoints = type(project.frontends) == "table" and project.frontends or {}
+	local endpoint_rows, count = {}, 0
 	for _, endpoint in endpoints do
-		local status = endpoint.available and table.concat(endpoint.operations, ", ") or endpoint.reason
-		if endpoint.nativeChat then status = status .. " · " .. table.concat(endpoint.nativeChat, ", ") end
-		local name = endpoint.id .. (endpoint.version and " · " .. endpoint.version or "")
-		table.insert(nodes, ui.text({ ui.span(name, "strong"), ui.span(" · " .. (status or ""), "muted") }))
-		if endpoint.nativeChatError then
-			table.insert(nodes, ui.text({ ui.span(endpoint.nativeChatError, "warning") }))
+		if type(endpoint) == "table" and type(endpoint.id) == "string" then
+			count += 1
+			local status = endpoint.available and labels(endpoint.operations) or tostring(endpoint.reason or "")
+			local native = labels(endpoint.nativeChat)
+			if native ~= "" then status = status == "" and native or status .. " · " .. native end
+			local name = endpoint.id .. (type(endpoint.version) == "string" and " · " .. endpoint.version or "")
+			table.insert(endpoint_rows, ui.text({ ui.span(name, "strong"), ui.span(status == "" and "" or " · " .. status, "muted") }))
+			if type(endpoint.nativeChatError) == "string" then
+				table.insert(endpoint_rows, ui.text({ ui.span(endpoint.nativeChatError, "warning") }))
+			end
 		end
 	end
+	if count > 0 then table.insert(nodes, section(translate("board.frontends"), count)) end
+	for _, row in endpoint_rows do table.insert(nodes, row) end
 end
 
 tern.block.define("board", {

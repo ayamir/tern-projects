@@ -172,6 +172,7 @@ export function attach(project: Project, target: LaunchTarget, frontendId: strin
         writeJson(file, record, true);
         for (const old of superseded) {
           unlinkSync(old.file);
+          // A live pane can still use its old tern/settings.json. GC reclaims that directory with the run.
           try { rmdirSync(dirname(old.file)); }
           catch (error) {
             if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;

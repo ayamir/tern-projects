@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -498,11 +498,13 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   const views = () => json<ViewRef[]>(["view", "list", "m5", thread.id]);
   const aaView = views().find(({ frontendId }) => frontendId === "aa")!;
 
-  // Simulate a record from the previous key scheme and select the same daemon through a symlinked socket.
+  // An older binding used this whole directory as its pane's configuration parent.
   const saved = join(root, "m5", ".state", "views", "tern", thread.launch.id);
   const oldDir = join(saved, sha256(`\0${aa}`).slice(0, 16));
-  mkdirSync(oldDir);
-  renameSync(join(saved, aaView.endpointKey, "view.json"), join(oldDir, "view.json"));
+  renameSync(join(saved, aaView.endpointKey), oldDir);
+  const oldSettings = join(oldDir, "tern", "settings.json");
+  const oldConfig = readFileSync(oldSettings);
+  assert.ok(existsSync(join(oldDir, ".view.lock")));
   const alias = join(temp, "aa-link");
   symlinkSync(aa, alias);
   const settings = JSON.stringify({ socket: join(alias, "daemon.sock"), config_dir: join(temp, "other-plugin-config") });
@@ -514,7 +516,9 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   assert.equal(registered.length, 2);
   assert.equal(registered.find(({ frontendId }) => frontendId === "aa-link")?.endpointKey, aaView.endpointKey);
   assert.notEqual(registered.find(({ frontendId }) => frontendId === "bb")?.endpointKey, aaView.endpointKey);
-  assert.equal(existsSync(oldDir), false);
+  assert.equal(existsSync(join(oldDir, "view.json")), false);
+  assert.ok(existsSync(join(oldDir, ".view.lock")));
+  assert.deepEqual(readFileSync(oldSettings), oldConfig);
   assert.equal(panes(aa, thread.launch.id).length, 1);
 
   // Install dispatches to the selected frontend even though aa is preferred.

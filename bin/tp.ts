@@ -32,7 +32,7 @@ import * as interactions from "../orchestrator/interactions.ts";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.ts";
 import type { SessionUpdate } from "../orchestrator/acp-client.ts";
 import type { FrontendListing, FrontendSelection } from "../orchestrator/frontends.ts";
-import type { FrontendAdapter, FrontendSettings, LaunchTarget, Owner } from "../orchestrator/frontends/contract.ts";
+import type { FrontendAdapter, FrontendSettings, LaunchTarget, Owner, Probe } from "../orchestrator/frontends/contract.ts";
 import type { AfterRunClose } from "../orchestrator/launches.ts";
 import type { MigrationPreview } from "../orchestrator/migrate.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
@@ -615,12 +615,20 @@ async function main() {
   if (command === "dashboard") {
     if (rest.length <= 1 && rest[0] !== "install" && args.json) {
       const endpoint = dashboardEndpoint(root, args.frontend, rest[0]);
+      const probes = {
+        results: new Map<string, Promise<Probe>>(),
+        // Tern can override the registry per project. The other adapters resolve the same
+        // registered settings for every project, including a Herdr session name.
+        scope: ({ adapter, context }: FrontendSelection) => adapter === ternAdapter && context.project
+          ? endpointKey(connection(Project.open(root, context.project), context.settings))
+          : JSON.stringify(context.settings),
+      };
       nice(await dashboard.snapshot(root, rest[0], (project) => {
         const tern = endpoint ? endpointKey(connection(project, endpoint.context.settings)) : undefined;
         return presentation.board(project, { views: recordedViewSources, tern: tern === undefined ? null
           : { endpointKey: tern, legacy: tern === endpointKey(connection(project)) } });
       }, async (project) => ({
-        frontends: (await frontends.list(root, project.slug)).map(({ settings: _settings, ...capabilities }) => capabilities),
+        frontends: (await frontends.list(root, project.slug, probes)).map(({ settings: _settings, ...capabilities }) => capabilities),
         ternFrontend: endpoint?.id,
       })));
     }

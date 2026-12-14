@@ -293,6 +293,9 @@ test("gc previews without writing lock files, and reclaims resolved and orphaned
   const views = (adapter: string, launch = oldRun.launch) => project.path(".state", "views", adapter, launch);
   const endpoint = "f00df00df00df00d";
   for (const adapter of ["tern", "paseo", "herdr"]) put(join(views(adapter), endpoint, "view.json"));
+  const oldTernKey = join(views("tern"), "abcdabcdabcdabcd");
+  put(join(oldTernKey, ".view.lock"));
+  put(join(oldTernKey, "tern", "settings.json"));
   const currentView = put(join(views("tern", active.launch), endpoint, "view.json"));
   const recentView = put(join(views("paseo", recent.launch), endpoint, "view.json"));
   const outside = put(join(temp, "outside-views", "proof"));
@@ -325,6 +328,39 @@ test("gc previews without writing lock files, and reclaims resolved and orphaned
   for (const path of [scratch(project), release, orphan, oldRun.path, views("herdr"), views("paseo"), views("tern")]) assert.equal(existsSync(path), false, path);
   for (const path of [...retained, coordinator.path, active.path, deferred.path, uncertain.path, recent.path, currentView, recentView, outside]) assert.ok(existsSync(path), path);
   assert.match(tp(["gc", "alpha", "--dry-run"]), /orphan_scratch.*0/);
+});
+
+test("gc safely reclaims orphan views after older GC removed their run", (context) => {
+  const { project, json, temp } = projectFixture(context);
+  const runs = project.path(".state", "runs"), adapter = project.path(".state", "views", "tern");
+  const endpoint = "f00df00df00df00d";
+  const [orphan, current, locked, linked, unknown, retained] = Array.from({ length: 6 }, () => randomUUID());
+  const binding = (id: string) => put(join(adapter, id, endpoint, "view.json"));
+  for (const id of [orphan, current, locked, retained]) binding(id);
+  project.setCoordinator({ launch: { id: current, ui: "run", confirmed: true } });
+  put(join(runs, retained, "launch.json"));
+  const sentinel = put(join(temp, "external", "proof"));
+  mkdirSync(join(adapter, linked));
+  symlinkSync(dirname(sentinel), join(adapter, linked, endpoint));
+  put(join(adapter, unknown, "manual-directory", "proof"));
+  const lockDir = join(adapter, locked, endpoint);
+  const before = tree(temp);
+  const inspect = (report: GcReport, id: string) => report.categories.views.items.find(({ path }) => path === join(adapter, id));
+  const preview = json<GcReport>(["gc", "alpha", "--dry-run"]);
+  assert.deepEqual(tree(temp), before);
+  assert.equal(inspect(preview, orphan)?.status, "would-remove");
+  assert.match(inspect(preview, current)?.reason ?? "", /still references this launch/);
+  assert.match(inspect(preview, linked)?.reason ?? "", /symbolic links/);
+  assert.match(inspect(preview, unknown)?.reason ?? "", /invalid endpoint directory/);
+  assert.equal(inspect(preview, retained), undefined);
+
+  const applied = withLifecycleLock({ root: lockDir }, () => json<GcReport>(["gc", "alpha"]), ".view.lock");
+  assert.equal(inspect(applied, orphan)?.status, "removed");
+  assert.equal(inspect(applied, locked)?.status, "blocked");
+  assert.equal(inspect(json<GcReport>(["gc", "alpha"]), locked)?.status, "removed");
+  for (const id of [orphan, locked]) assert.equal(existsSync(join(adapter, id)), false);
+  for (const id of [current, retained, linked, unknown]) assert.ok(existsSync(join(adapter, id)));
+  assert.equal(readFileSync(sentinel, "utf8"), "test data");
 });
 
 test("an older release launch with an exit record remains protected while it holds its lock", async (context) => {

@@ -14,7 +14,7 @@ TP 用数据根、项目、owner 和 `launchId` 标识一个启动。owner 是�
 | Paseo 原生 ACP | 精确版本 `0.13.2` 与 `0.16.2`，并通过 `native_chat`、本机 daemon PID 回执和固定 provider 配置核验。 | `tp frontend install-native paseo-local` 后运行 `tp view native billing t-0001 --frontend paseo-local`。开放文本、历史重放和工具更新。审批、表单、插话和指定轮次 Stop 使用 TP 的看板、TUI 或 CLI。 |
 | Herdr | daemon `0.9.5`、协议 `22`，按命名 session 或绝对本机 socket 连接。 | `tp dashboard install billing --frontend herdr-local`。从动作菜单打开 **TP Projects**。可用操作按插件管理和 pane 清单探测决定。受管终端可输入、回答表单、停止轮次、聚焦和分离。 |
 
-Paseo 与 Herdr 的登记示例见 [README](../README.md)。Tern 按字段依次读取项目 `.state/tern.json`、旧 `.state/project.json`、所选前端设置与平台默认值。登记多个 Tern 实例时，可给每个实例指定 `socket` 和 `config_dir`。`tp frontend list --json` 的 `operations` 记录探测通过的操作，`nativeChat` 细分通过门禁的原生子能力。不可用的端点返回空操作列表和 `reason`，Paseo 终端可用而原生门禁关闭时另有 `nativeChatError`。
+Paseo 与 Herdr 的登记示例见 [README](../README.md)。Tern 按字段依次读取项目 `.state/tern.json`、旧 `.state/project.json`、所选前端设置与平台默认值。登记多个 Tern 实例时，可给每个实例指定 `socket` 和 `config_dir`。一次 `tp dashboard --json` 共享同一登记端点的探测结果，Tern 的项目专属端点照常独立探测。`tp frontend list --json` 的 `operations` 记录探测通过的操作，`nativeChat` 细分通过门禁的原生子能力。不可用的端点返回空操作列表和 `reason`，Paseo 终端可用而原生门禁关闭时另有 `nativeChatError`。
 
 ## 对同一次启动操作
 
@@ -28,7 +28,7 @@ tp view list billing t-0001 --json
 
 协调员使用 `tp coordinator attach billing --frontend ID`。要核对启动，请从 `tp thread show billing t-0001 --frontend cli --json` 取 `launch.id`。关闭其中一个端点的视图可以用 `tp view close billing t-0001 --frontend ID --launch-id ID`。离线的 Herdr 命名 session 仍能返回按 frontend ID 与已记 session 匹配的登记绑定。`view close` 需要宿主在线确认关闭。全部宿主离线时，用 CLI 观察、追问或处理审批，ticker 继续同步报告、Inbox、PR 跟进和例行工作。旧版 Tern 窗格内仍在执行的启动需先完成[旧启动交接](../README.md#活跃旧启动交接)。
 
-`--launch-id` 把 `prompt`、`stop` 和 `interaction answer` 限定在已观察到的启动。特定轮次的中断另带 `--turn TURN`。`tp view close` 分离视图，`tp thread stop` 中断轮次，`tp thread resolve` 结束整个线程并归档。项目级 `tp gc billing --dry-run --json` 预览历史 run 和相应视图目录的回收。GC 根据归档归属、14 天保留期、退出证据、锁、挂载与引用检查本地目录，宿主窗格由 `view close` 或宿主操作处理。
+`--launch-id` 把 `prompt`、`stop` 和 `interaction answer` 限定在已观察到的启动。特定轮次的中断另带 `--turn TURN`。`tp view close` 分离视图，`tp thread stop` 中断轮次，`tp thread resolve` 结束整个线程并归档。项目级 `tp gc billing --dry-run --json` 预览历史 run 和视图目录的回收。GC 根据归档归属、14 天保留期、退出证据、锁、挂载与引用检查历史 run。早期 GC 留下的视图目录在确认没有 run 或当前启动引用并通过路径与锁检查后也可回收。Tern 端点键更新时移除旧 `view.json`，供原窗格使用的 `.view.lock` 和 `tern/settings.json` 随 run 到期后回收。宿主窗格由 `view close` 或宿主操作处理。
 
 ## JSON 版本 1
 
