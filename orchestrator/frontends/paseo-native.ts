@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { REPO, readJson, writeJson } from "../lib.ts";
 import { current, location, nativeIntent, nativeMarker, nativePointer, owner, prepare, projectFor, readNative, serialized, writeView } from "./paseo-bindings.ts";
 import { endpoint, endpointKey, object, paseoHome, PaseoUnavailable, withPaseo } from "./paseo-host.ts";
+import { load } from "../thread-records.ts";
 import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, LaunchTarget, NativeChatCapability, ViewRef } from "./contract.ts";
 import type { NativeBinding } from "./paseo-bindings.ts";
 import type { PaseoHost } from "./paseo-host.ts";
@@ -67,19 +68,23 @@ export function nativeRef(target: LaunchTarget, key: string, binding: NativeBind
       ...(binding.workspace && { workspace: binding.workspace }), ...(pending && { state: "creating" }) } };
 }
 
-function matchingAgent(value: unknown, binding: NativeBinding): NativeBinding | undefined {
+function matchingAgent(value: unknown, binding: NativeBinding, { archived = false } = {}): NativeBinding | undefined {
   const agent = object(value);
+  const expectedState = archived ? typeof agent.archivedAt === "string" && agent.archivedAt.length > 0 : !agent.archivedAt;
   if (agent.id !== binding.agentId || agent.provider !== provider || agent.cwd !== binding.cwd ||
       object(agent.labels)[label] !== binding.marker || (binding.workspace !== undefined && binding.workspace !== agent.workspaceId) ||
-      agent.archivedAt) return;
+      !expectedState) return;
   return { ...binding, workspace: typeof agent.workspaceId === "string" && agent.workspaceId ? agent.workspaceId : undefined };
 }
 
-export async function findNative(host: PaseoHost, binding: NativeBinding): Promise<NativeBinding | undefined> {
-  if (binding.serverId !== host.serverId) return;
+async function fetchAgent(host: PaseoHost, binding: NativeBinding): Promise<unknown> {
   const { agent, error } = await host.request("fetch_agent_request", "fetch_agent_response", { agentId: binding.agentId });
   if (error || (agent === undefined)) throw new Error("Paseo could not confirm view agent " + binding.agentId);
-  return matchingAgent(agent, binding);
+  return agent;
+}
+
+export async function findNative(host: PaseoHost, binding: NativeBinding): Promise<NativeBinding | undefined> {
+  if (binding.serverId === host.serverId) return matchingAgent(await fetchAgent(host, binding), binding);
 }
 
 async function archive(host: PaseoHost, binding: NativeBinding): Promise<void> {
@@ -109,10 +114,13 @@ export async function closeNative(view: ViewRef, { skipOffline }: CloseViewOptio
   await serialized(dir, async () => {
     const binding = readNative(view.target, view.endpointKey, dir, pending);
     if (!binding || binding.agentId !== view.viewId || binding.serverId !== view.locator.machine) return;
-    let found = false;
+    let found = false, inactiveConfirmed = false;
     try {
       await withPaseo({ url: binding.url }, async (host) => {
-        const live = await findNative(host, binding);
+        if (host.serverId !== binding.serverId) return;
+        const agent = await fetchAgent(host, binding);
+        inactiveConfirmed = agent === null || Boolean(matchingAgent(agent, binding, { archived: true }));
+        const live = matchingAgent(agent, binding);
         if (live) {
           await archive(host, live);
           found = true;
@@ -122,11 +130,15 @@ export async function closeNative(view: ViewRef, { skipOffline }: CloseViewOptio
       if (skipOffline && error instanceof PaseoUnavailable) return;
       throw error;
     }
-    if (pending && !found) {
-      if (skipOffline) return;
-      throw new Error("Paseo view agent creation is still unconfirmed; retry after checking the daemon");
-    }
+    if (pending && !found && skipOffline) return;
     project.lock(() => {
+      if (pending && !found) {
+        const { owner, launchId } = view.target;
+        const current = owner.kind === "thread" ? load(project, owner.id).launch : project.coordinator()?.launch;
+        if (!inactiveConfirmed || current?.id === launchId) {
+          throw new Error("Paseo view agent creation is still unconfirmed; retry after checking the daemon");
+        }
+      }
       removePointer(binding, dir);
       if (pending) rmSync(nativeIntent(dir), { force: true });
       else writeView(dir, "native");
@@ -221,10 +233,10 @@ async function attach(ctx: HostContext<PaseoSettings>, target: LaunchTarget): Pr
             await archive(host, live);
             return true;
           });
-          if (archived) {
+          if (archived) project.lock(() => {
             removePointer(binding, dir);
             rmSync(pending, { force: true });
-          }
+          });
         } catch { /* Keep the intent for lifecycle reconciliation. */ }
       }
       throw error;

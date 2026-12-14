@@ -1,11 +1,15 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { canonicalSocket, herdrEndpointKey, herdrPluginId, herdrPluginSource, hostAt, record } from "../orchestrator/frontends/herdr-host.ts";
+import { readJson } from "../orchestrator/lib.ts";
+import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
+import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
+import type { QuotaSnapshot } from "../orchestrator/quota.ts";
 import { commands, dataRoot, projectName, viewCommand } from "./commands.ts";
 
 function plain(value: string): string {
@@ -21,16 +25,84 @@ function interaction(request: Interaction): string {
 }
 
 const help = [
-  "projects · project SLUG · board",
+  "projects · project SLUG · board · quota",
   "view OWNER · pending OWNER · answer OWNER REQUEST VALUE · prompt OWNER TEXT",
   "activity THREAD · note THREAD TEXT · inbox · done ITEM · quit",
   "OWNER is a thread ID or coordinator. Enter /decline as VALUE to decline a question.",
 ].join("\n");
 
+function envelope(data: unknown): Record<string, unknown> {
+  const output = record(data);
+  if (output.snapshotVersion !== undefined && output.snapshotVersion !== SNAPSHOT_VERSION) throw new Error("Unsupported TP snapshot version");
+  return output;
+}
+
+export function dashboardLines(data: unknown): string[] {
+  const board = record(envelope(data).project) as Partial<DashboardProject>;
+  if (typeof board.slug !== "string" || typeof board.name !== "string" || !Array.isArray(board.threads) ||
+      !Array.isArray(board.activity) || !Array.isArray(board.inbox)) throw new Error("Invalid TP dashboard data");
+  if (board.error) return [`${board.name} · ${board.error}`];
+  const lines = [`${board.name} · ${board.status ?? "active"}`];
+  if (board.goal) lines.push(board.goal);
+  const details = (launch: DashboardProject["threads"][number] | NonNullable<DashboardProject["coordinator"]>) => {
+    for (const view of launch.views ?? []) lines.push(`  ${view.frontendId} · ${view.kind} · ${view.viewId}`);
+    for (const request of launch.interactions ?? []) {
+      lines.push(`  ${request.kind === "permission" ? "Approval" : "Question"} ${request.id} · ${request.title ?? request.message ?? "Waiting for input"}`);
+    }
+    if (launch.error) lines.push(`  ${launch.error}`);
+  };
+  if (board.coordinator) {
+    lines.push(`coordinator · ${board.coordinator.profile} · ${board.coordinator.state}`);
+    details(board.coordinator);
+  }
+  const issues = board.viewErrors ?? [];
+  for (const { adapter, frontendId, endpointKey, message } of issues) {
+    lines.push(`${frontendId ?? adapter}${endpointKey ? ` (${endpointKey})` : ""} · ${message}`);
+  }
+  if (board.warning && board.warning !== board.coordinator?.error && !issues.some(({ message }) => message === board.warning)) lines.push(board.warning);
+  for (const thread of [...board.threads, ...board.resolvedThreads ?? []]) {
+    const progress = thread.progress ? ` · ${thread.progress.percent}% ${thread.progress.activity}` : "";
+    const pr = thread.pr ? ` · PR ${thread.pr.state ?? ""}` : "";
+    lines.push(`${thread.id} · ${thread.title} · ${thread.role} · ${thread.group} · ${thread.state}${progress}${pr}`);
+    details(thread);
+  }
+  if (board.activity.length) {
+    lines.push("\nActivity");
+    for (const card of board.activity.slice(0, 5)) lines.push(`${card.id} · ${card.question ?? card.latest?.text ?? card.title}`);
+  }
+  if (board.inbox.length) {
+    lines.push("\nInbox");
+    for (const { id, summary } of board.inbox) lines.push(`${id} · ${summary}`);
+  }
+  if (board.frontends?.length) lines.push("\nFrontends");
+  for (const endpoint of board.frontends ?? []) {
+    const status = endpoint.available ? endpoint.operations.join(", ") : endpoint.reason;
+    lines.push([endpoint.id, endpoint.version, status, endpoint.nativeChat?.join(", "), endpoint.nativeChatError].filter(Boolean).join(" · "));
+  }
+  return lines;
+}
+
+export function quotaLines(data: unknown): string[] {
+  const { sources } = envelope(data) as Partial<QuotaSnapshot>;
+  if (!Array.isArray(sources)) throw new Error("Invalid TP quota data");
+  const lines: string[] = [];
+  for (const source of sources) {
+    lines.push([source.id, source.error].filter(Boolean).join(" · "));
+    for (const subscription of source.subscriptions) {
+      lines.push("  " + [subscription.name ?? subscription.provider, subscription.plan, subscription.error].filter(Boolean).join(" · "));
+      for (const window of subscription.windows) {
+        const resets = window.resetsAt ? ` · resets ${window.resetsAt}` : "";
+        lines.push(`    ${window.name} · ${window.unlimited ? "Unlimited" : window.remaining + "% left"}${resets}`);
+      }
+    }
+  }
+  return lines.length ? lines : ["No subscription quotas available."];
+}
+
 async function dashboard(socket: string): Promise<void> {
   const configDir = process.env.HERDR_PLUGIN_CONFIG_DIR;
   if (!configDir || !isAbsolute(configDir)) throw new Error("Herdr did not provide a plugin configuration directory");
-  const { root, frontend, project } = record(JSON.parse(readFileSync(join(configDir, `tp-${herdrEndpointKey(socket)}.json`), "utf8")));
+  const { root, frontend, project } = record(readJson(join(configDir, `tp-${herdrEndpointKey(socket)}.json`)));
   if (typeof frontend !== "string") throw new Error("Install TP Projects for this session with tp dashboard install --frontend ID");
   const installation = { root: dataRoot(root), frontend, project: project === undefined ? undefined : projectName(project) };
   const tp = commands(installation);
@@ -41,22 +113,7 @@ async function dashboard(socket: string): Promise<void> {
     if (projects.length === 1 && !selected) selected = projects[0].slug;
   }
   async function showBoard(slug: string) {
-    const board = await tp.board(slug);
-    print(`${board.settings.name || slug} · ${board.status ?? "active"}`);
-    print(`coordinator · ${board.coordinator.profile} · ${board.coordinator.state}`);
-    for (const thread of board.threads) {
-      const progress = thread.progress ? ` · ${thread.progress.percent}% ${thread.progress.activity}` : "";
-      const pr = thread.pr ? ` · PR ${thread.pr_state ?? ""}` : "";
-      print(`${thread.id} · ${thread.title} · ${thread.group} · ${thread.live.state}${progress}${pr}`);
-    }
-    if (board.activity.length) {
-      print("\nActivity");
-      for (const card of board.activity.slice(0, 5)) print(`${card.id} · ${card.question ?? card.latest?.text ?? card.title}`);
-    }
-    if (board.inbox.length) {
-      print("\nInbox");
-      for (const { id, summary } of board.inbox) print(`${id} · ${summary}`);
-    }
+    print(dashboardLines(await tp.board(slug)).join("\n"));
   }
 
   const input = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
@@ -78,6 +135,7 @@ async function dashboard(socket: string): Promise<void> {
           await showBoard(slug);
           selected = slug;
         } else if (action === "help") print(help);
+        else if (action === "quota") print(quotaLines(await tp.quota()).join("\n"));
         else if (!selected) print("Use project SLUG to select a project.");
         else if (action === "board" || !action) await showBoard(selected);
         else if (action === "view") {
@@ -136,8 +194,10 @@ async function main() {
   }
 }
 
-try { await main(); }
-catch (error) {
-  console.error(plain((error as Error).message));
-  process.exitCode = 1;
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try { await main(); }
+  catch (error) {
+    console.error(plain((error as Error).message));
+    process.exitCode = 1;
+  }
 }

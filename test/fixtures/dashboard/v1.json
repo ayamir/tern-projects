@@ -1,0 +1,511 @@
+{
+  "coexisting": {
+    "snapshotVersion": 1,
+    "updated": "2026-12-14T10:15:00.000Z",
+    "project": {
+      "slug": "billing",
+      "name": "Billing",
+      "goal": "Ship invoices",
+      "status": "active",
+      "repos": [
+        {
+          "id": "billing",
+          "path": "/work/billing"
+        }
+      ],
+      "ternFrontend": "tern",
+      "coordinator": {
+        "state": "blocked",
+        "profile": "codex",
+        "block": 10,
+        "interactions": [
+          {
+            "id": "10000000-0000-4000-8000-000000000002",
+            "kind": "input",
+            "mode": "form",
+            "message": "Choose an output format",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "format": {
+                  "type": "string",
+                  "enum": [
+                    "json",
+                    "csv"
+                  ]
+                }
+              },
+              "required": [
+                "format"
+              ]
+            }
+          }
+        ],
+        "views": [
+          {
+            "adapter": "tern",
+            "frontendId": "tern",
+            "endpointKey": "aaaaaaaaaaaaaaaa",
+            "viewId": "10",
+            "kind": "native-chat"
+          }
+        ]
+      },
+      "threads": [
+        {
+          "id": "t-0001",
+          "title": "Audit invoices",
+          "profile": "review",
+          "role": "reviewer",
+          "group": "waiting-on-you",
+          "state": "blocked",
+          "block": 21,
+          "progress": {
+            "percent": 55,
+            "activity": "Waiting for approval"
+          },
+          "pr": {
+            "url": "https://github.com/example/billing/pull/17",
+            "state": "OPEN",
+            "review": "REVIEW_REQUIRED"
+          },
+          "interactions": [
+            {
+              "id": "10000000-0000-4000-8000-000000000001",
+              "kind": "permission",
+              "title": "Read invoice records",
+              "options": [
+                {
+                  "optionId": "allow",
+                  "name": "Allow once",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "reject",
+                  "name": "Deny",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          ],
+          "views": [
+            {
+              "adapter": "tern",
+              "frontendId": "tern",
+              "endpointKey": "aaaaaaaaaaaaaaaa",
+              "viewId": "21",
+              "kind": "native-chat"
+            },
+            {
+              "adapter": "paseo",
+              "frontendId": "paseo",
+              "endpointKey": "bbbbbbbbbbbbbbbb",
+              "viewId": "terminal-3",
+              "kind": "terminal"
+            },
+            {
+              "adapter": "paseo",
+              "frontendId": "paseo",
+              "endpointKey": "bbbbbbbbbbbbbbbb",
+              "viewId": "agent-4",
+              "kind": "native-chat"
+            },
+            {
+              "adapter": "herdr",
+              "frontendId": "herdr",
+              "endpointKey": "cccccccccccccccc",
+              "viewId": "pane-1",
+              "kind": "terminal"
+            }
+          ]
+        },
+        {
+          "id": "t-0002",
+          "title": "Track tax rules",
+          "role": "researcher",
+          "group": "deferred",
+          "state": "deferred",
+          "interactions": [],
+          "views": [],
+          "research": {
+            "github": "https://github.com/example/billing/issues/12",
+            "lastChecked": "083a0aa100000000"
+          }
+        }
+      ],
+      "resolvedThreads": [
+        {
+          "id": "t-0003",
+          "title": "Draft the checklist",
+          "role": "worker",
+          "group": "resolved",
+          "state": "exited",
+          "interactions": [],
+          "views": []
+        }
+      ],
+      "activity": [
+        {
+          "id": "t-0001",
+          "title": "Audit invoices",
+          "role": "reviewer",
+          "status": "open",
+          "pinned": true,
+          "count": 2,
+          "question": "Review the rounding policy",
+          "focus": "Tax",
+          "updated": "2026-12-14T10:15:00.000Z",
+          "latest": {
+            "kind": "conclusion",
+            "at": "2026-12-14T10:15:00.000Z",
+            "text": "The ledger matches the invoice."
+          }
+        }
+      ],
+      "inbox": [
+        {
+          "id": "20261214-1",
+          "summary": "Review is ready",
+          "body": "Compare the tax totals to the original invoice."
+        }
+      ],
+      "viewErrors": [],
+      "frontends": [
+        {
+          "id": "cli",
+          "adapter": "cli",
+          "available": true,
+          "enabled": true,
+          "default": true,
+          "endpointKey": "cli",
+          "operations": [
+            "board",
+            "snapshot",
+            "context"
+          ]
+        },
+        {
+          "id": "tern",
+          "adapter": "tern",
+          "available": true,
+          "enabled": true,
+          "default": false,
+          "endpointKey": "aaaaaaaaaaaaaaaa",
+          "operations": [
+            "board",
+            "snapshot",
+            "dashboard",
+            "focus",
+            "native-chat",
+            "attach-view",
+            "list-views",
+            "close-view",
+            "install-plugin"
+          ],
+          "version": "0.9.54"
+        },
+        {
+          "id": "paseo",
+          "adapter": "paseo",
+          "available": true,
+          "enabled": true,
+          "default": false,
+          "endpointKey": "bbbbbbbbbbbbbbbb",
+          "operations": [
+            "dashboard",
+            "attach-view",
+            "list-views",
+            "close-view",
+            "install-plugin",
+            "terminal-view",
+            "native-chat"
+          ],
+          "version": "0.16.2",
+          "nativeChat": [
+            "text",
+            "history",
+            "tool-updates"
+          ]
+        },
+        {
+          "id": "herdr",
+          "adapter": "herdr",
+          "available": true,
+          "enabled": true,
+          "default": false,
+          "endpointKey": "cccccccccccccccc",
+          "operations": [
+            "list-views",
+            "focus",
+            "close-view",
+            "install-plugin",
+            "dashboard",
+            "attach-view",
+            "terminal-view"
+          ],
+          "version": "0.9.5"
+        }
+      ]
+    }
+  },
+  "oneOffline": {
+    "snapshotVersion": 1,
+    "updated": "2026-12-14T10:15:00.000Z",
+    "project": {
+      "slug": "billing",
+      "name": "Billing",
+      "goal": "Ship invoices",
+      "status": "paused",
+      "repos": [
+        {
+          "id": "billing",
+          "path": "/work/billing"
+        }
+      ],
+      "ternFrontend": "tern",
+      "coordinator": {
+        "state": "blocked",
+        "profile": "codex",
+        "interactions": [
+          {
+            "id": "10000000-0000-4000-8000-000000000002",
+            "kind": "input",
+            "mode": "form",
+            "message": "Choose an output format",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "format": {
+                  "type": "string",
+                  "enum": [
+                    "json",
+                    "csv"
+                  ]
+                }
+              },
+              "required": [
+                "format"
+              ]
+            }
+          }
+        ],
+        "views": []
+      },
+      "threads": [
+        {
+          "id": "t-0001",
+          "title": "Audit invoices",
+          "profile": "review",
+          "role": "reviewer",
+          "group": "waiting-on-you",
+          "state": "blocked",
+          "progress": {
+            "percent": 55,
+            "activity": "Waiting for approval"
+          },
+          "pr": {
+            "url": "https://github.com/example/billing/pull/17",
+            "state": "OPEN",
+            "review": "REVIEW_REQUIRED"
+          },
+          "interactions": [
+            {
+              "id": "10000000-0000-4000-8000-000000000001",
+              "kind": "permission",
+              "title": "Read invoice records",
+              "options": [
+                {
+                  "optionId": "allow",
+                  "name": "Allow once",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "reject",
+                  "name": "Deny",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          ],
+          "views": [
+            {
+              "adapter": "paseo",
+              "frontendId": "paseo",
+              "endpointKey": "bbbbbbbbbbbbbbbb",
+              "viewId": "terminal-3",
+              "kind": "terminal"
+            },
+            {
+              "adapter": "paseo",
+              "frontendId": "paseo",
+              "endpointKey": "bbbbbbbbbbbbbbbb",
+              "viewId": "agent-4",
+              "kind": "native-chat"
+            },
+            {
+              "adapter": "herdr",
+              "frontendId": "herdr",
+              "endpointKey": "cccccccccccccccc",
+              "viewId": "pane-1",
+              "kind": "terminal"
+            }
+          ]
+        },
+        {
+          "id": "t-0002",
+          "title": "Track tax rules",
+          "role": "researcher",
+          "group": "deferred",
+          "state": "deferred",
+          "interactions": [],
+          "views": [],
+          "research": {
+            "github": "https://github.com/example/billing/issues/12",
+            "lastChecked": "083a0aa100000000"
+          }
+        }
+      ],
+      "resolvedThreads": [
+        {
+          "id": "t-0003",
+          "title": "Draft the checklist",
+          "role": "worker",
+          "group": "resolved",
+          "state": "exited",
+          "interactions": [],
+          "views": []
+        }
+      ],
+      "activity": [
+        {
+          "id": "t-0001",
+          "title": "Audit invoices",
+          "role": "reviewer",
+          "status": "open",
+          "pinned": true,
+          "count": 2,
+          "question": "Review the rounding policy",
+          "focus": "Tax",
+          "updated": "2026-12-14T10:15:00.000Z",
+          "latest": {
+            "kind": "conclusion",
+            "at": "2026-12-14T10:15:00.000Z",
+            "text": "The ledger matches the invoice."
+          }
+        }
+      ],
+      "inbox": [
+        {
+          "id": "20261214-1",
+          "summary": "Review is ready",
+          "body": "Compare the tax totals to the original invoice."
+        }
+      ],
+      "viewErrors": [
+        {
+          "adapter": "tern",
+          "frontendId": "tern",
+          "endpointKey": "aaaaaaaaaaaaaaaa",
+          "message": "tern inspect failed for the selected daemon"
+        }
+      ],
+      "frontends": [
+        {
+          "id": "cli",
+          "adapter": "cli",
+          "available": true,
+          "enabled": true,
+          "default": true,
+          "endpointKey": "cli",
+          "operations": [
+            "board",
+            "snapshot",
+            "context"
+          ]
+        },
+        {
+          "id": "tern",
+          "adapter": "tern",
+          "available": false,
+          "enabled": true,
+          "default": false,
+          "endpointKey": "aaaaaaaaaaaaaaaa",
+          "operations": [],
+          "version": "0.9.54",
+          "reason": "tern inspect failed for the selected daemon"
+        },
+        {
+          "id": "paseo",
+          "adapter": "paseo",
+          "available": true,
+          "enabled": true,
+          "default": false,
+          "endpointKey": "bbbbbbbbbbbbbbbb",
+          "operations": [
+            "dashboard",
+            "attach-view",
+            "list-views",
+            "close-view",
+            "install-plugin",
+            "terminal-view"
+          ],
+          "version": "0.15.9",
+          "nativeChatError": "Native ACP is gated to Paseo 0.13.2 or 0.16.2"
+        },
+        {
+          "id": "herdr",
+          "adapter": "herdr",
+          "available": true,
+          "enabled": true,
+          "default": false,
+          "endpointKey": "cccccccccccccccc",
+          "operations": [
+            "list-views",
+            "focus",
+            "close-view",
+            "install-plugin",
+            "dashboard",
+            "attach-view",
+            "terminal-view"
+          ],
+          "version": "0.9.5"
+        }
+      ],
+      "ternError": "tern inspect failed for the selected daemon",
+      "warning": "tern inspect failed for the selected daemon"
+    }
+  },
+  "quota": {
+    "snapshotVersion": 1,
+    "updated": "2026-12-14T10:15:00.000Z",
+    "sources": [
+      {
+        "id": "codex",
+        "subscriptions": [
+          {
+            "provider": "codex",
+            "name": "Team",
+            "plan": "Pro",
+            "windows": [
+              {
+                "name": "5 hours",
+                "remaining": 64,
+                "resetsAt": "2026-12-14T15:00:00.000Z"
+              },
+              {
+                "name": "Weekly",
+                "remaining": 100,
+                "unlimited": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "claude",
+        "subscriptions": [],
+        "error": "unavailable"
+      }
+    ]
+  }
+}

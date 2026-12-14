@@ -5,7 +5,7 @@ import * as runs from "../runs.ts";
 import * as snapshot from "../snapshot.ts";
 import * as records from "../thread-records.ts";
 import { reportText } from "../threads.ts";
-import type { AttachedView, LaunchTarget, Owner, ViewObservation, ViewRef } from "./contract.ts";
+import type { AttachedView, LaunchTarget, Owner, ViewIssue, ViewObservation, ViewRef } from "./contract.ts";
 import type { Project } from "../project.ts";
 import type { Board, EventPage } from "../snapshot.ts";
 import type { BoardGroup, ThreadRow } from "../thread-records.ts";
@@ -23,14 +23,17 @@ interface LegacyBoard extends Board {
   viewErrors?: readonly ViewError[];
 }
 
-interface ViewError { adapter: string; message: string }
+export interface ViewError extends ViewIssue { adapter: string }
 
 const ownerKey = (owner: Owner): string => owner.kind === "thread" ? owner.id : owner.kind;
 
 export interface ViewSource {
   adapter: string;
+  frontendId?: string;
   read(targets: readonly LaunchTarget[]): ViewObservation | Promise<ViewObservation>;
 }
+
+export interface TernScope { endpointKey: string; legacy: boolean }
 
 export function launchTarget(project: Project, owner: Owner, launch: LaunchRecord): LaunchTarget {
   return { root: project.root, project: project.slug, owner, launchId: launch.id };
@@ -52,27 +55,41 @@ export function attachReceipt({ view, reused, receipt }: AttachedView) {
   return { ...(receipt ?? view), reused, ...(block !== undefined && { block }) };
 }
 
-function projection(project: Project, sources: readonly ViewSource[]) {
+function projection(project: Project, sources: readonly ViewSource[], tern?: TernScope | null) {
   const execution = launches.observer(project);
   const targets: LaunchTarget[] = [];
   const blocks = new Map<string, number>();
   const viewRefs = new Map<string, ViewRef[]>();
   const viewErrors: ViewError[] = [];
+  const seenErrors = new Set<string>();
+  function issue({ adapter, frontendId }: ViewSource, { message, endpointKey, frontendId: origin }: ViewIssue) {
+    const id = frontendId ?? origin;
+    const key = JSON.stringify([adapter, id, endpointKey, message]);
+    if (seenErrors.has(key)) return;
+    seenErrors.add(key);
+    viewErrors.push({ adapter, message, ...(id && { frontendId: id }), ...(endpointKey && { endpointKey }) });
+  }
   return {
     observe(launch: LaunchRecord | null | undefined, owner: Owner): LiveState {
       const { live, pane } = execution.observe(launch);
-      if (pane) blocks.set(ownerKey(owner), pane.block);
+      if (pane && (tern === undefined || tern?.legacy)) blocks.set(ownerKey(owner), pane.block);
       if (runs.owns(launch)) targets.push(launchTarget(project, owner, launch));
       return live;
     },
     async collect() {
-      if (!targets.length) return;
-      for (const { adapter, result } of await Promise.all(sources.map(async (source) => ({ adapter: source.adapter, result: await source.read(targets) })))) {
-        if (result.error) viewErrors.push({ adapter, message: result.error });
+      const results = targets.length ? await Promise.allSettled(sources.map(async (source) => source.read(targets))) : [];
+      for (const [index, observation] of results.entries()) {
+        const source = sources[index];
+        if (observation.status === "rejected") {
+          issue(source, { message: (observation.reason as Error).message });
+          continue;
+        }
+        const result = observation.value;
+        for (const error of result.issues ?? (result.error ? [{ message: result.error }] : [])) issue(source, error);
         for (const view of result.views) {
           const key = ownerKey(view.target.owner);
           const block = ternBlock(view);
-          if (block !== undefined) blocks.set(key, block);
+          if (block !== undefined && (tern === undefined || tern?.endpointKey === view.endpointKey)) blocks.set(key, block);
           const refs = viewRefs.get(key) ?? [];
           refs.push(view);
           viewRefs.set(key, refs);
@@ -86,15 +103,18 @@ function projection(project: Project, sources: readonly ViewSource[]) {
       return { ...live, ...(block !== undefined && { block }), ...(views && { views }) };
     },
     get ternError() {
-      if (sources.some(({ adapter }) => adapter === "tern")) return execution.legacyProbe?.error ?? viewErrors.find(({ adapter }) => adapter === "tern")?.message;
+      if (tern === null || !sources.some(({ adapter }) => adapter === "tern")) return;
+      const error = viewErrors.find(({ adapter, endpointKey }) => adapter === "tern" &&
+        (tern === undefined || endpointKey === tern.endpointKey || endpointKey === undefined));
+      return ((tern === undefined || tern.legacy) ? execution.legacyProbe?.error : undefined) ?? error?.message;
     },
     viewErrors,
   };
 }
 
 // The shared read model is built from execution first. Views only supply display coordinates.
-export async function board(project: Project, { seen = false, views = [] }: { seen?: boolean; views?: readonly ViewSource[] } = {}): Promise<LegacyBoard> {
-  const projected = projection(project, views);
+export async function board(project: Project, { seen = false, views = [], tern }: { seen?: boolean; views?: readonly ViewSource[]; tern?: TernScope | null } = {}): Promise<LegacyBoard> {
+  const projected = projection(project, views, tern);
   const data = snapshot.board(project, { seen, observe: projected.observe });
   await projected.collect();
   const coordinator = projected.display(data.coordinator, { kind: "coordinator" });
@@ -125,7 +145,8 @@ export function renderBoard(data: LegacyBoard, details = false): string {
     `Coordinator: ${data.coordinator.profile} · ${data.coordinator.state}${data.coordinator.block ? ` · block ${data.coordinator.block}` : ""}${otherViews(data.coordinator)}`,
     ...(data.coordinator.interactions ?? []).map((request) => `  ${interactions.line(request as interactions.Interaction)}`),
     ...(data.ternError ? [`Tern: ${data.ternError}`] : []),
-    ...(data.viewErrors ?? []).filter(({ adapter }) => adapter !== "tern").map(({ adapter, message }) => adapter + ": " + message),
+    ...(data.viewErrors ?? []).filter(({ adapter, message }) => adapter !== "tern" || message !== data.ternError)
+      .map(({ adapter, frontendId, message }) => (frontendId ?? adapter) + ": " + message),
   ];
   if (details) lines.push(
     `Commands: ${data.command}`,

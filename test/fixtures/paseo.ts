@@ -69,7 +69,7 @@ export async function mockPaseo(context: TestContext) {
     features: { workspaceTerminals: true, plugins: true, pluginManagement: true },
     permissions: ["daemon.manage", "daemon.read", "workspace.read", "workspace.write"], pluginsEnabled: true,
     async beforeCreate(terminal: Terminal, _peer: WebSocket): Promise<Terminal> { return terminal; },
-    async beforeAgentCreate(agent: Agent, _peer: WebSocket): Promise<Agent> { return agent; },
+    async beforeAgentCreate(agent: Agent, _peer: WebSocket): Promise<Agent | null> { return agent; },
     async beforeArchive(_agent: Agent): Promise<void> {},
     inventoryExtras: [] as { id: string; name: string; cwd?: string; workspaceId?: string }[],
     calls, terminals, workspaces, killed, disconnected, agents, archived, agentCreates, providers,
@@ -128,6 +128,10 @@ export async function mockPaseo(context: TestContext) {
               agentCreates.push(create);
               const view = agents.get(agentId) ?? await daemon.beforeAgentCreate({ id: agentId, provider: config.provider, cwd: config.cwd,
                 title: config.title, labels, workspaceId: "native-workspace" }, ws);
+              if (!view) {
+                send("agent.create.response", { agent: null, error: "Fixture rejected view creation", requestId });
+                break;
+              }
               agents.set(agentId, view);
               send("agent.create.response", { agent: view, error: null, requestId });
               break;

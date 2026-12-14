@@ -23,6 +23,7 @@ interface Binding {
   socket: string;
   server: string;
   bindingId: string;
+  session?: string;
   workspace?: string;
   state: "creating" | "attached";
   pane?: PaneAddress;
@@ -51,7 +52,8 @@ function samePane(a: PaneAddress, b: PaneAddress): boolean {
 }
 
 function matching(binding: Binding, shown: HerdrPane[], markerRequired = true): HerdrPane | undefined {
-  const matches = shown.filter((pane) => (!binding.workspace || binding.workspace === pane.workspace) &&
+  // A create receipt can identify the exact pane even if the host placed it in the wrong workspace.
+  const matches = shown.filter((pane) => (!binding.workspace || binding.workspace === pane.workspace || (binding.pane && !markerRequired)) &&
     (binding.pane ? samePane(pane, binding.pane) && (!markerRequired || pane.title === title(binding)) : pane.title === title(binding)));
   if (matches.length > 1) throw new Error("Multiple Herdr panes claim this TP view binding");
   return matches[0];
@@ -70,7 +72,14 @@ async function listViews(ctx: HostContext<HerdrSettings> | undefined, targets: r
   const first = targets[0];
   if (!first) return { views: [] };
   const project = projectFor(first, ctx);
-  const selected = ctx && herdrEndpointKey(await endpoint(ctx.settings));
+  let selected: string | undefined, lookupError: string | undefined;
+  if (ctx) {
+    try { selected = herdrEndpointKey(await endpoint(ctx.settings)); }
+    catch (error) {
+      lookupError = (error as Error).message;
+      if (!recorded) return { views: [], error: lookupError };
+    }
+  }
   const groups = new Map<string, { target: LaunchTarget; binding: Binding }[]>();
   for (const target of targets) {
     if (target.root !== first.root || target.project !== first.project || !runIdPattern.test(target.launchId)) {
@@ -81,6 +90,7 @@ async function listViews(ctx: HostContext<HerdrSettings> | undefined, targets: r
       if (!endpointPattern.test(key) || (selected && key !== selected)) continue;
       const binding = savedBinding(target, key, join(dir, key));
       if (!binding) continue;
+      if (lookupError && (binding.frontendId !== ctx?.frontendId || (binding.session !== undefined && binding.session !== ctx?.settings.session))) continue;
       const batch = groups.get(binding.socket) ?? [];
       batch.push({ target, binding });
       groups.set(binding.socket, batch);
@@ -89,7 +99,7 @@ async function listViews(ctx: HostContext<HerdrSettings> | undefined, targets: r
   const batches = await Promise.all([...groups].map(async ([socket, batch]): Promise<ViewObservation> => {
     const saved = () => batch.filter(({ binding }) => includePending || binding.state === "attached")
       .map(({ target, binding }) => viewRef(target, binding));
-    if (recorded && !verify) return { views: saved() };
+    if (recorded && (!verify || lookupError)) return { views: saved() };
     try {
       const host = hostAt(socket);
       const onServer = batch.filter(({ binding }) => binding.server === host.instance);
@@ -101,11 +111,15 @@ async function listViews(ctx: HostContext<HerdrSettings> | undefined, targets: r
       }) };
     } catch (error) {
       if (recorded && error instanceof HerdrUnavailable) return { views: saved() };
-      return { views: [], error: (error as Error).message };
+      const message = (error as Error).message;
+      return { views: [], error: message, issues: [...new Set(batch.map(({ binding }) => binding.frontendId))]
+        .map((frontendId) => ({ message, frontendId, endpointKey: herdrEndpointKey(socket) })) };
     }
   }));
+  const views = batches.flatMap(({ views }) => views);
+  if (lookupError) return { views, error: lookupError };
   const errors = batches.flatMap(({ error }) => error ? [error] : []);
-  return { views: batches.flatMap(({ views }) => views), ...(errors.length && { error: errors.join(" · ") }) };
+  return { views, ...(errors.length && { error: errors.join(" · "), issues: batches.flatMap(({ issues }) => issues ?? []) }) };
 }
 
 function readdirSyncIfPresent(dir: string): string[] {
@@ -165,7 +179,7 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
       const shown = await panes(host);
       const existing = matching(previous, shown);
       if (existing) {
-        const binding = { ...previous, frontendId: ctx.frontendId, state: "attached", pane: existing } as const;
+        const binding = { ...previous, frontendId: ctx.frontendId, session: ctx.settings.session, state: "attached", pane: existing } as const;
         saveCurrent(binding);
         if (!await operate(host, binding, "focus")) throw new Error("The Herdr view closed during attach. Retry to open a new view.");
         return { view: viewRef(target, binding, existing), reused: true };
@@ -179,7 +193,7 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
     }
     const attempt: Binding = {
       launchId: target.launchId, owner: owner(target), frontendId: ctx.frontendId, socket, server: host.instance,
-      bindingId: randomUUID(), workspace: ctx.settings.workspace, state: "creating",
+      bindingId: randomUUID(), session: ctx.settings.session, workspace: ctx.settings.workspace, state: "creating",
     };
     saveCurrent(attempt);
     let failure: unknown;
@@ -193,13 +207,23 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
         },
       });
       attempt.pane = pluginPane(result, "plugin_pane_opened", "view");
-      if (attempt.workspace && attempt.workspace !== attempt.pane.workspace) throw new Error("Herdr opened the view in a different workspace");
     } catch (error) {
       if (error instanceof HerdrRpcError) {
         project.lock(() => rmSync(file, { force: true }));
         throw error;
       }
       failure = error;
+    }
+    if (attempt.pane && attempt.workspace && attempt.workspace !== attempt.pane.workspace) {
+      const error = "Herdr opened the view in a different workspace";
+      // Keep the receipt until the close succeeds, so a retry can identify the exact pane.
+      try { project.lock(() => writeJson(file, attempt, true)); }
+      catch { /* The in-memory receipt still authorizes closing this pane. */ }
+      try {
+        await operate(host, attempt, "close");
+        project.lock(() => rmSync(file, { force: true }));
+      } catch { throw new Error(`${error}. ${reconcile}`); }
+      throw new Error(error);
     }
     let found: HerdrPane | undefined;
     try { found = await findCreated(host, attempt); }
@@ -311,8 +335,11 @@ export function herdrTuiBinding(target: LaunchTarget, bindingId: string): { titl
 export const herdrAdapter = {
   ...herdrDescriptor,
   async probe(ctx) {
+    let key: string | undefined;
     try {
-      const socket = await endpoint(ctx.settings), host = hostAt(socket);
+      const socket = await endpoint(ctx.settings);
+      key = herdrEndpointKey(socket);
+      const host = hostAt(socket);
       const version = await supportedVersion(host);
       const [inventory, plugin] = await Promise.allSettled([panes(host), installedPlugin(host)]);
       const operations: Operation[] = [];
@@ -323,8 +350,8 @@ export const herdrAdapter = {
         if (inventory.status === "fulfilled" && pluginEntrypoint(plugin.value, "view")) operations.push("attach-view", "terminal-view");
       }
       if (!operations.length) return { available: false, reason: "Herdr did not provide pane inventory or plugin management" };
-      return { available: true, endpointKey: herdrEndpointKey(socket), version, operations };
-    } catch (error) { return { available: false, reason: (error as Error).message }; }
+      return { available: true, endpointKey: key, version, operations };
+    } catch (error) { return { available: false, reason: (error as Error).message, endpointKey: key }; }
   },
   listViews(ctx, targets, query = {}) { return listViews(ctx, targets, query); },
   attachView,

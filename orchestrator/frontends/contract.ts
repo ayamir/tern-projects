@@ -34,14 +34,17 @@ export type ViewRef = Readonly<{
 export interface ViewObservation {
   readonly views: readonly ViewRef[];
   readonly error?: string;
+  readonly issues?: readonly ViewIssue[];
 }
+
+export interface ViewIssue { message: string; frontendId?: string; endpointKey?: string }
 
 export type NativeChatCapability = "text" | "history" | "tool-updates";
 
 export type Probe =
   | { available: true; endpointKey: string; operations: readonly Operation[]; version?: string;
       nativeChat?: readonly NativeChatCapability[]; nativeChatError?: string }
-  | { available: false; reason: string };
+  | { available: false; reason: string; endpointKey?: string; version?: string };
 
 export interface FrontendDescriptor<S> {
   readonly id: string;

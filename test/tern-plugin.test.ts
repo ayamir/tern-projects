@@ -7,6 +7,7 @@ import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import contract from "./fixtures/dashboard/v1.json" with { type: "json" };
 
 const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
 const PLUGIN_DIR = join(REPO, "tern-plugin");
@@ -139,6 +140,12 @@ test("tern-plugin locales have identical key sets and placeholders", () => {
     assert.ok(zhValue !== undefined, `missing zh-Hans key: ${key}`);
     assert.deepEqual(placeholders(zhValue), placeholders(enValue), `placeholder mismatch for ${key}`);
   }
+  for (const file of readdirSync(PLUGIN_DIR).filter((name) => name.endsWith(".luau"))) {
+    const source = readFileSync(join(PLUGIN_DIR, file), "utf8");
+    for (const [, key] of source.matchAll(/\b(?:t|translate)\s*\(\s*["']([\w.-]+)["']\s*(?=[,)])/g)) {
+      assert.ok(en.has(key), `${file} uses an untranslated key: ${key}`);
+    }
+  }
 });
 
 test("tern-plugin manifest references existing entrypoints and styles", () => {
@@ -153,6 +160,41 @@ test("tern-plugin manifest references existing entrypoints and styles", () => {
   for (const file of [host, windowEntry, ...styles]) {
     assert.ok(existsSync(join(PLUGIN_DIR, file)), `missing plugin asset: ${file}`);
   }
+});
+
+test("real Luau dashboard and quota projections accept the versioned frontend contract", { skip: !TERN_BIN }, async (context) => {
+  const harness = realpathSync(mkdtempSync(join(tmpdir(), "tp-luau-dto-")));
+  context.after(() => rmSync(harness, { recursive: true, force: true }));
+  const module = readFileSync(join(PLUGIN_DIR, "snapshot.luau"), "utf8");
+  writeFileSync(join(harness, "snapshot.luau"), module);
+  writeFileSync(join(harness, "plugin.toml"), `schema = 1\nid = "tp-dashboard-contract"\nname = "TP dashboard contract"\nversion = "0.1.0"\nhost = "runner.luau"\n`);
+  const resultPath = join(harness, "result.json");
+  writeFileSync(join(harness, "runner.luau"), `
+local snapshot = require("./snapshot")
+local fixture = tern.json.decode([====[${JSON.stringify(contract)}]====])
+local coexisting = assert(snapshot.dashboard_project(fixture.coexisting))
+local one_offline = assert(snapshot.dashboard_project(fixture.oneOffline))
+assert(snapshot.focus_block(coexisting, coexisting.threads[1]) == 21)
+assert(snapshot.focus_block(one_offline, { block = 21 }) == nil)
+assert(coexisting.threads[1].role == "reviewer" and coexisting.threads[1].group == "waiting-on-you")
+assert(#coexisting.threads[1].views == 4 and #one_offline.threads[1].views == 3)
+assert(one_offline.viewErrors[1].frontendId == "tern" and one_offline.viewErrors[1].message == one_offline.ternError)
+assert(one_offline.warning == one_offline.ternError)
+assert(coexisting.coordinator.interactions[1].schema.properties.format.enum[2] == "csv")
+assert(coexisting.threads[1].interactions[1].options[2].optionId == "reject")
+assert(coexisting.activity[1].pinned and coexisting.inbox[1].summary == "Review is ready")
+assert(fixture.coexisting.snapshotVersion == 1 and fixture.quota.snapshotVersion == 1)
+assert(snapshot.quota_data(fixture.quota).sources[1].subscriptions[1].windows[1].remaining == 64)
+assert(snapshot.dashboard_project({ snapshotVersion = 2, project = coexisting }) == nil)
+assert(snapshot.quota_data({ snapshotVersion = 2, sources = {} }) == nil)
+assert(snapshot.dashboard_project({ project = coexisting }) == coexisting)
+tern.fs.write(${JSON.stringify(resultPath)}, tern.json.encode({ ok = true }))
+`);
+  const { env } = await withIsolatedTernDaemon(context, "tp-dashboard-contract", harness);
+  const reload = spawnSync(TERN_BIN!, ["plugin", "reload", "--json"], { env, encoding: "utf8", timeout: 15_000 });
+  assert.equal(reload.status, 0, reload.stderr || reload.stdout);
+  assert.ok(existsSync(resultPath), reload.stdout + reload.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(resultPath, "utf8")), { ok: true });
 });
 
 test("tern-plugin loads cleanly in a real Tern daemon", { skip: !TERN_BIN }, async (context) => {
@@ -923,6 +965,18 @@ do
 
 	local req1 = table.remove(host_vm.pending_procs, 1)
 	req1.cb({ status = 0, stdout = make_project_payload("tern-projects", "Tern Projects", 88, 99), stderr = "", timed_out = false })
+	do
+		local original = state.data
+		local partial = real_tern.json.decode(make_project_payload("tern-projects", "Tern Projects", 88, 99)).project
+		partial.ternFrontend = "tern"
+		partial.frontends = { { id = "tern", available = true, nativeChat = { "text", {} } }, { operations = {} }, false }
+		partial.viewErrors = { { frontendId = "tern" }, { message = "Endpoint offline" }, "invalid" }
+		partial.coordinator.views = { {}, { frontendId = "tern", kind = "native-chat" }, "invalid" }
+		partial.coordinator.interactions = { {}, { title = "Approval missing its kind" }, false }
+		state.data = partial
+		assert_eq(type(board_def.view(state).main), "table", "overview tolerates partial endpoint and launch details")
+		state.data = original
+	end
 
 	-- Explicit open chipos-fullstack locks board on chipos-fullstack
 	quick_vm.open_routes[1]({ origin = "cli", path = plugin_data .. "/open-board/chipos-fullstack" }, quick_cx)

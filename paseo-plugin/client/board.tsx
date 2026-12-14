@@ -2,17 +2,17 @@ import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import type { DashboardLaunch, Interaction, TerminalSnapshot } from "../shared/dashboard.ts";
 import {
-  answerRpc, boardRpc, doneRpc, noteRpc, projectsRpc, promptRpc, snapshotRpc, stopRpc, terminalRpc,
-  type Interaction, type TerminalSnapshot,
-} from "../shared/dashboard.ts";
+  answerRpc, boardRpc, doneRpc, noteRpc, projectsRpc, promptRpc, quotaRpc, snapshotRpc, stopRpc, terminalRpc,
+} from "../shared/rpc.ts";
 
 type Theme = PluginScreenProps["theme"];
 const panel = (theme: Theme) => ({ backgroundColor: theme.colors.surface1, borderRadius: 10, padding: 14, gap: 8 });
 const row = { flexDirection: "row", flexWrap: "wrap", gap: 8 } as const;
 const query = "tp-dashboard";
 const poll = 3_000;
-const tabs = ["Threads", "Inbox", "Activity"] as const;
+const tabs = ["Threads", "Inbox", "Activity", "Quota"] as const;
 const groups = [
   ["waiting-on-you", "Needs input"], ["ready-for-review", "Ready for review"], ["landing", "Landing"],
   ["working", "Working"], ["idle", "Idle"], ["deferred", "Deferred"], ["resolved", "Resolved"],
@@ -75,7 +75,21 @@ function InteractionCard({ theme, request, disabled, answer }: {
   );
 }
 
-function LaunchPanel({ data, screen }: { data: TerminalSnapshot; screen: PluginScreenProps }) {
+function LaunchSummary({ data, theme }: { data: DashboardLaunch; theme: Theme }) {
+  const secondary = { color: theme.colors.foreground, opacity: 0.7 };
+  return <>
+    {data.error && <Text selectable style={secondary}>{data.error}</Text>}
+    {data.views.map(({ frontendId, endpointKey, kind, viewId }) =>
+      <Text key={`${frontendId}/${endpointKey}/${kind}/${viewId}`} style={secondary}>
+        {frontendId} · {kind === "native-chat" ? "Native chat" : "Terminal"} · {viewId}
+      </Text>)}
+    {data.interactions.map((request) => <Text key={request.id} style={secondary}>
+      {request.kind === "permission" ? "Approval" : "Question"} · {request.title ?? request.message ?? request.id}
+    </Text>)}
+  </>;
+}
+
+function LaunchPanel({ data, screen, canOpenTerminal }: { data: TerminalSnapshot; screen: PluginScreenProps; canOpenTerminal: boolean }) {
   const { theme, navigation } = screen;
   const terminal = useRpc(terminalRpc);
   const prompt = useRpc(promptRpc);
@@ -96,7 +110,7 @@ function LaunchPanel({ data, screen }: { data: TerminalSnapshot; screen: PluginS
         <Text selectable style={{ color: theme.colors.foreground, opacity: 0.7 }}>{owner} · {state}{launchId ? " · " + launchId : ""}</Text>
         {data.notice && <Text style={{ color: theme.colors.foreground }}>{data.notice}</Text>}
         <View style={row}>
-          <Button theme={theme} label="Open terminal" primary disabled={disabled} onPress={() => action.mutate(async () => {
+          <Button theme={theme} label="Open terminal" primary disabled={disabled || !canOpenTerminal} onPress={() => action.mutate(async () => {
             const view = await terminal(launch);
             navigation?.openWorkspace({ workspaceId: view.workspace, serverId: view.machine });
             return "Select the terminal " + view.name + " in workspace " + view.workspace + ".";
@@ -138,6 +152,7 @@ export function BoardScreen(screen: PluginScreenProps) {
   const [tab, selectTab] = useState<(typeof tabs)[number]>("Threads");
   const projectsRpcCall = useRpc(projectsRpc);
   const boardRpcCall = useRpc(boardRpc);
+  const quotaRpcCall = useRpc(quotaRpc);
   const read = useRpc(snapshotRpc);
   const done = useRpc(doneRpc);
   const activity = useAction();
@@ -146,10 +161,11 @@ export function BoardScreen(screen: PluginScreenProps) {
   const board = useQuery({ queryKey: [query, "board", slug], queryFn: () => boardRpcCall({ project: slug }), enabled: !!slug, refetchInterval: poll });
   const detail = useQuery({ queryKey: [query, "launch", slug, owner], queryFn: () => read({ project: slug, owner: owner ?? "" }),
     enabled: !!slug && !!owner, refetchInterval: poll });
+  const quota = useQuery({ queryKey: [query, "quota"], queryFn: () => quotaRpcCall({}), enabled: tab === "Quota", staleTime: 60_000 });
   const data = board.data;
   const fg = { color: theme.colors.foreground } as const;
   const secondary = { ...fg, opacity: 0.7 };
-  const error = projects.error ?? board.error ?? detail.error ?? activity.error;
+  const error = projects.error ?? board.error ?? detail.error ?? activity.error ?? (tab === "Quota" ? quota.error : null);
 
   return (
     <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ gap: 14, padding: layout.compact ? 12 : 22 }}>
@@ -162,9 +178,17 @@ export function BoardScreen(screen: PluginScreenProps) {
       {projects.data?.length === 0 && <Text style={secondary}>No projects in this TP root.</Text>}
       {data && <>
         <View>
-          <Text style={{ ...fg, fontSize: 26, fontWeight: "700" }}>{data.settings.name || data.slug}</Text>
-          {data.settings.goal && <Text style={secondary}>{data.settings.goal}</Text>}
+          <Text style={{ ...fg, fontSize: 26, fontWeight: "700" }}>{data.name}</Text>
+          <Text style={secondary}>{data.status ?? "active"}</Text>
+          {data.goal && <Text style={secondary}>{data.goal}</Text>}
         </View>
+        {data.error && <Text selectable accessibilityRole="alert" style={fg}>{data.error}</Text>}
+        {data.warning && data.warning !== data.coordinator?.error && !data.viewErrors.some(({ message }) => message === data.warning) &&
+          <Text selectable accessibilityRole="alert" style={fg}>{data.warning}</Text>}
+        {data.viewErrors.map(({ adapter, frontendId, endpointKey, message }) => <Text selectable accessibilityRole="alert"
+          key={`${adapter}/${frontendId}/${endpointKey}/${message}`} style={fg}>
+          {frontendId ?? adapter}{endpointKey ? ` (${endpointKey})` : ""} · {message}
+        </Text>)}
         <View style={row}>
           {tabs.map((item) => <Button key={item} theme={theme} label={item} primary={tab === item}
             onPress={() => { selectTab(item); selectOwner(undefined); }} />)}
@@ -172,21 +196,24 @@ export function BoardScreen(screen: PluginScreenProps) {
         {tab === "Threads" && (owner ? <>
           <View style={row}><Button theme={theme} label="Back to threads" onPress={() => selectOwner(undefined)} /></View>
           {detail.isLoading && <Text style={secondary}>Loading launch…</Text>}
-          {detail.data && <LaunchPanel key={slug + "/" + owner + "/" + detail.data.launchId} data={detail.data} screen={screen} />}
+          {detail.data && <LaunchPanel key={slug + "/" + owner + "/" + detail.data.launchId} data={detail.data} screen={screen}
+            canOpenTerminal={data.frontends.some(({ id, available, operations }) => id === data.localFrontend && available && operations.includes("terminal-view"))} />}
         </> : <>
-          <Pressable style={panel(theme)} accessibilityRole="button" onPress={() => selectOwner("coordinator")}>
+          {data.coordinator && <Pressable style={panel(theme)} accessibilityRole="button" onPress={() => selectOwner("coordinator")}>
             <Text style={{ ...fg, fontWeight: "700" }}>Coordinator</Text>
             <Text style={secondary}>{data.coordinator.profile} · {data.coordinator.state}</Text>
-          </Pressable>
+            <LaunchSummary data={data.coordinator} theme={theme} />
+          </Pressable>}
           {groups.map(([group, label]) => {
-            const threads = data.threads.filter((thread) => thread.group === group);
+            const threads = group === "resolved" ? data.resolvedThreads : data.threads.filter((thread) => thread.group === group);
             if (!threads.length) return null;
             return <View key={group} style={{ gap: 8 }}>
               <Text style={{ ...fg, fontWeight: "700" }}>{label}</Text>
               {threads.map((thread) => <Pressable key={thread.id} style={panel(theme)} accessibilityRole="button" onPress={() => selectOwner(thread.id)}>
                 <Text style={{ ...fg, fontWeight: "600" }}>{thread.title}</Text>
-                <Text style={secondary}>{[thread.id, thread.profile, thread.live.state].filter(Boolean).join(" · ")}</Text>
+                <Text style={secondary}>{[thread.id, thread.role, thread.profile, thread.state].filter(Boolean).join(" · ")}</Text>
                 {thread.progress && <Text style={secondary}>{thread.progress.percent}% · {thread.progress.activity}</Text>}
+                <LaunchSummary data={thread} theme={theme} />
               </Pressable>)}
             </View>;
           })}
@@ -205,6 +232,27 @@ export function BoardScreen(screen: PluginScreenProps) {
           {item.latest && <Text style={secondary}>{item.latest.text}</Text>}
         </Pressable>) : <Text style={secondary}>No thread activity yet.</Text>)}
       </>}
+      {tab === "Quota" && <>
+        {quota.isLoading && <Text style={secondary}>Reading subscription quotas…</Text>}
+        {quota.data?.sources.length === 0 && <Text style={secondary}>No subscription quotas available.</Text>}
+        {quota.data?.sources.map((source) => <View key={source.id} style={panel(theme)}>
+          <Text style={{ ...fg, fontWeight: "700" }}>{source.id}</Text>
+          {source.error && <Text style={secondary}>{source.error}</Text>}
+          {source.subscriptions.map((subscription, index) => <View key={index}>
+            <Text style={fg}>{[subscription.name ?? subscription.provider, subscription.plan, subscription.error].filter(Boolean).join(" · ")}</Text>
+            {subscription.windows.map((window, windowIndex) => <Text key={windowIndex} style={secondary}>
+              {window.name} · {window.unlimited ? "Unlimited" : window.remaining + "% left"}{window.resetsAt ? " · resets " + window.resetsAt : ""}
+            </Text>)}
+          </View>)}
+        </View>)}
+      </>}
+      {data?.frontends.length ? <View style={panel(theme)}>
+        <Text style={{ ...fg, fontWeight: "700" }}>Frontends</Text>
+        {data.frontends.map((endpoint) => <Text key={endpoint.id} selectable style={secondary}>
+          {[endpoint.id, endpoint.version, endpoint.available ? endpoint.operations.join(", ") : endpoint.reason,
+            endpoint.nativeChat?.join(", "), endpoint.nativeChatError].filter(Boolean).join(" · ")}
+        </Text>)}
+      </View> : null}
     </ScrollView>
   );
 }

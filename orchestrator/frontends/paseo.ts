@@ -161,6 +161,11 @@ async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: r
     }
   }
   const batches = await Promise.all([...groups].map(async ([key, group]): Promise<ViewObservation> => {
+    const failed = (message: string) => {
+      const error = group[0].binding.url + " · " + message;
+      return { error, issues: [...new Set(group.map(({ binding }) => binding.frontendId))]
+        .map((frontendId) => ({ message: error, frontendId, endpointKey: key })) };
+    };
     if (recorded) return { views: group.map(({ target, binding }) => "terminal" in binding ? viewRef(target, key, binding) : nativeRef(target, key, binding)) };
     try {
       return await withPaseo(ctx?.settings ?? { url: group[0].binding.url }, async (host) => {
@@ -176,14 +181,15 @@ async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: r
         ]);
         const errors = results.flatMap((result) => result.status === "rejected" ? [(result.reason as Error).message] : []);
         return { views: results.flatMap((result) => result.status === "fulfilled" ? result.value : []),
-          ...(errors.length && { error: group[0].binding.url + " · " + errors.join("; ") }) };
+          ...(errors.length && failed(errors.join("; "))) };
       });
     } catch (error) {
-      return { views: [], error: group[0].binding.url + " · " + (error as Error).message };
+      return { views: [], ...failed((error as Error).message) };
     }
   }));
   const errors = batches.flatMap(({ error }) => error ? [error] : []);
-  return { views: [...batches.flatMap(({ views }) => views), ...pending], ...(errors.length && { error: errors.join("; ") }) };
+  return { views: [...batches.flatMap(({ views }) => views), ...pending],
+    ...(errors.length && { error: errors.join("; "), issues: batches.flatMap(({ issues }) => issues ?? []) }) };
 }
 
 class CreationRejected extends Error {}
@@ -357,6 +363,7 @@ async function installPlugin(ctx: HostContext<PaseoSettings>) {
 export const paseoAdapter = {
   ...paseoDescriptor,
   async probe(ctx) {
+    const key = endpointKey(endpoint(ctx.settings));
     try {
       return await withPaseo(ctx.settings, async (host) => {
         let { operations } = host;
@@ -364,14 +371,14 @@ export const paseoAdapter = {
           const { config } = await host.request("get_daemon_config_request", "get_daemon_config_response");
           if (object(config).pluginsEnabled === false) operations = operations.filter((operation) => operation !== "dashboard");
         }
-        const status = { available: true, endpointKey: endpointKey(endpoint(ctx.settings)), operations, version: host.version } as const;
+        const status = { available: true, endpointKey: key, operations, version: host.version } as const;
         if (ctx.settings.native_chat !== true) return status;
         try {
           await validateProvider(host);
           return { ...status, operations: [...operations, "native-chat" as const], nativeChat: nativeCapabilities };
         } catch (error) { return { ...status, nativeChatError: (error as Error).message }; }
       });
-    } catch (error) { return { available: false, reason: (error as Error).message }; }
+    } catch (error) { return { available: false, reason: (error as Error).message, endpointKey: key }; }
   },
   listViews(ctx, targets, query = {}) {
     return listViews(ctx, targets, query);

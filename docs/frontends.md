@@ -1,0 +1,48 @@
+# 前端接入与看板契约
+
+TP 用数据根、项目、owner 和 `launchId` 标识一个启动。owner 是线程 ID 或 `coordinator`。独立启动的执行进程持有 Provider 的 ACP 会话，启动记录和 `events.jsonl` 在 `.state/runs/<launchId>/`。各宿主的显示绑定在 `.state/views/<adapter>/<launchId>/<endpointKey>/`。同一启动可同时接 CLI、Tern 原生对话、Paseo 终端及原生 ACP、Herdr 受管 pane。每次审批或表单都经过 TP 的项目写锁，互相冲突的决定只有一个可以生效。
+
+## 选择端点
+
+新根默认使用 `cli`。有旧 Tern 项目的根会延续 Tern 偏好，也可在根 `config.json` 中设置 `defaults.frontend`。`tp open`、`tp thread restart` 和附着命令可在隐式偏好不可用时回退到 CLI。`tp thread start` 要求首选或显式选择的前端可用。显式指定的前端不可用时，启动命令会在派工前失败。已启动后开视图失败时，命令会打印重试入口，执行继续。
+
+| 前端 | 版本和端点 | 安装及实际操作 |
+| --- | --- | --- |
+| CLI | TP 自带，适用于无宿主环境 | `tp open billing --frontend cli`。CLI 可管理启动和审批。`tp view tui billing t-0001` 在当前终端打开共享交互视图。 |
+| Tern | 所选 `tern` 可执行文件能通过 `inspect --json` 读取 daemon 的 pane 和 session 清单即通过探测。`version` 来自 `tern --version`。原生对话分别在 `0.9.41` 和 `0.9.54` 上验收。 | `tp dashboard install billing --frontend tern`。常规附着开原生对话，可聚焦、关闭、发消息、插话、审批和 Stop。切换档位通过 TP CLI。结构化表单可在 CLI 或共享 TUI 回答。 |
+| Paseo 终端和看板 | 本机 loopback daemon 的正式版本 `>=0.13.2 <0.17.0`。终端和插件能力还取决于 daemon 通告的功能、权限及插件开关。 | `tp dashboard install billing --frontend paseo-local`。看板有 Inbox、活动、额度、审批/表单、输入和 Stop。常规附着开共享 TUI，在 Paseo workspace 的终端列表选中。 |
+| Paseo 原生 ACP | 精确版本 `0.13.2` 与 `0.16.2`，并通过 `native_chat`、本机 daemon PID 回执和固定 provider 配置核验。 | `tp frontend install-native paseo-local` 后运行 `tp view native billing t-0001 --frontend paseo-local`。开放文本、历史重放和工具更新。审批、表单、插话和指定轮次 Stop 使用 TP 的看板、TUI 或 CLI。 |
+| Herdr | daemon `0.9.5`、协议 `22`，按命名 session 或绝对本机 socket 连接。 | `tp dashboard install billing --frontend herdr-local`。从动作菜单打开 **TP Projects**。可用操作按插件管理和 pane 清单探测决定。受管终端可输入、回答表单、停止轮次、聚焦和分离。 |
+
+Paseo 与 Herdr 的登记示例见 [README](../README.md)。Tern 按字段依次读取项目 `.state/tern.json`、旧 `.state/project.json`、所选前端设置与平台默认值。登记多个 Tern 实例时，可给每个实例指定 `socket` 和 `config_dir`。一次 `tp dashboard --json` 共享同一登记端点的探测结果，Tern 的项目专属端点照常独立探测。`tp frontend list --json` 的 `operations` 记录探测通过的操作，`nativeChat` 细分通过门禁的原生子能力。不可用的端点返回空操作列表和 `reason`，Paseo 终端可用而原生门禁关闭时另有 `nativeChatError`。
+
+## 对同一次启动操作
+
+```sh
+tp thread attach billing t-0001 --frontend tern
+tp thread attach billing t-0001 --frontend paseo-local
+tp view native billing t-0001 --frontend paseo-local
+tp thread attach billing t-0001 --frontend herdr-local
+tp view list billing t-0001 --json
+```
+
+协调员使用 `tp coordinator attach billing --frontend ID`。要核对启动，请从 `tp thread show billing t-0001 --frontend cli --json` 取 `launch.id`。关闭其中一个端点的视图可以用 `tp view close billing t-0001 --frontend ID --launch-id ID`。离线的 Herdr 命名 session 仍能返回按 frontend ID 与已记 session 匹配的登记绑定。`view close` 需要宿主在线确认关闭。全部宿主离线时，用 CLI 观察、追问或处理审批，ticker 继续同步报告、Inbox、PR 跟进和例行工作。旧版 Tern 窗格内仍在执行的启动需先完成[旧启动交接](../README.md#活跃旧启动交接)。
+
+`--launch-id` 把 `prompt`、`stop` 和 `interaction answer` 限定在已观察到的启动。特定轮次的中断另带 `--turn TURN`。`tp view close` 分离视图，`tp thread stop` 中断轮次，`tp thread resolve` 结束整个线程并归档。项目级 `tp gc billing --dry-run --json` 预览历史 run 和视图目录的回收。GC 根据归档归属、14 天保留期、退出证据、锁、挂载与引用检查历史 run。早期 GC 留下的视图目录在确认没有 run 或当前启动引用并通过路径与锁检查后也可回收。Tern 端点键更新时移除旧 `view.json`，供原窗格使用的 `.view.lock` 和 `tern/settings.json` 随 run 到期后回收。宿主窗格由 `view close` 或宿主操作处理。
+
+## JSON 版本 1
+
+| 读取命令 | 兼容字段与取值路径 |
+| --- | --- |
+| `tp board billing --json` | 根级 `snapshotVersion`、`settings`、`status`、`activity`、`inbox`。线程审批位于 `threads[i].live.interactions`，协调员审批位于 `coordinator.interactions`。视图位于同级 `views`，Tern 历史字段为 `block`。有视图错误时返回 `viewErrors`，Tern 旧兼容入口为 `ternError`。 |
+| `tp context billing --json` | 同一组项目字段。上下文还会为非完成通知记录已读回执。 |
+| `tp thread show billing t-0001 --json` | `live.interactions`、`report`、`grant_status`。 |
+| `tp thread attach billing t-0001 --frontend cli --json` | `thread.live.interactions` 和根级 `report`。`tp coordinator attach billing --frontend cli --json` 的待决请求在根级 `interactions`。 |
+| `tp dashboard billing --json` | 三端共用的 `{ snapshotVersion, project, updated }`。省略项目时返回 `projects` 列表。详情包含状态、仓库、线程角色和分组、协调员、活动、Inbox、`interactions`、`views` 与前端诊断。 |
+| `tp quota --json` | 三端按需读取 `{ snapshotVersion, sources, updated }`。`sources[].subscriptions[].windows` 包含剩余百分比、重置时间或不限量标记。Provider 读取失败时保留对应来源的 `error`。 |
+
+看板保留 `project.threads` 的未结案列表。`resolvedThreads` 提供既有的结案线程浏览。概览的待决审批是 `project.threads[i].interactions` 和 `project.coordinator.interactions`，用于识别请求。回答前读取当前启动的详情。`views` 列出 `adapter`、`frontendId`、`endpointKey`、`viewId` 和 `kind`（`terminal` 或 `native-chat`）。`project.frontends` 报告逐端点探测结果，`project.viewErrors` 用 `adapter`、可解析的 `frontendId`/`endpointKey` 和 `message` 标记视图查询故障。`warning` 保留旧插件使用的 Tern 或协调员诊断。`dashboard --frontend TERN_ID` 只选择兼容 `block` 所属的端点，跨端视图和探测状态仍可读。
+
+`snapshotVersion` 约束公共 JSON 的语义。版本 1 允许增加字段，历史未标版本的看板与额度包按版本 1 解析。项目登记用独立的 `schemaVersion`。新增或修改字段时，用同一份 [JSON 样例](../test/fixtures/dashboard/v1.json) 跑 Paseo RPC、Herdr 终端投影和 Tern 的 Luau 解析。配置探测与视图观察应容忍单端不可达。执行模块继续只依赖启动和投递记录。
+
+`npm test` 中的三宿主用例使用模拟宿主 RPC 与真实 TP runner、桥接和共享 TUI。`npm run test:tern` 另外运行本机 Tern daemon、原生 ACP 界面和 Luau 插件。Provider 由测试模拟器驱动。

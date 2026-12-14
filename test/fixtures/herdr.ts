@@ -37,7 +37,8 @@ export async function mockHerdr(context: TestContext, { temp, tools }: { temp: s
 const fs = require("node:fs");
 const args = process.argv.slice(2).join(" ");
 fs.appendFileSync(${JSON.stringify(cliLog)}, args + "\\n");
-if (args === "session list --json") console.log(JSON.stringify({ sessions: [{ name: "fixture", socket_path: ${JSON.stringify(socket)} }] }));
+const socket = ${JSON.stringify(socket)};
+if (args === "session list --json") console.log(JSON.stringify({ sessions: fs.existsSync(socket) ? [{ name: "fixture", socket_path: socket }] : [] }));
 else if (args === "plugin config-dir tp-dashboard") console.log(${JSON.stringify(config)});
 else process.exit(1);
 `, { mode: 0o755 });
@@ -45,7 +46,7 @@ else process.exit(1);
   let server: ReturnType<typeof createServer> | undefined;
   let next = 0;
   const host = {
-    socket, config, cliLog, calls, panes, focused, closed, connections: 0, version: "0.9.5", online: true,
+    socket, config, cliLog, calls, panes, focused, closed, connections: 0, version: "0.9.5", protocol: 22, online: true,
     inventory: true, pluginManagement: true, plugin: { root: pluginSource, enabled: true } as { root: string; enabled: boolean } | undefined,
     beforeRequest(_request: Request) {},
     async create(pane: Pane): Promise<{ drop?: boolean; skip?: boolean }> {
@@ -93,7 +94,7 @@ else process.exit(1);
           };
           const pluginPane = (pane: Pane) => ({ plugin_id: "tp-dashboard", entrypoint: "view", pane });
           switch (method) {
-            case "ping": return send({ type: "pong", version: host.version, protocol: 22 });
+            case "ping": return send({ type: "pong", version: host.version, protocol: host.protocol });
             case "pane.list": return host.inventory ? send({ type: "pane_list", panes: [...panes.values()] }) : refuse("unsupported");
             case "plugin.list": return host.pluginManagement ? send({ type: "plugin_list", plugins: installed ? [installed] : [] }) : refuse("unsupported");
             case "plugin.link":

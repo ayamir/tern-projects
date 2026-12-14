@@ -31,7 +31,7 @@ local function list(state, nodes, thread_cell)
 	local offset = (page - 1) * page_size
 	local blocks = {}
 	for _, thread in state.data.threads do
-		blocks[thread.id] = thread.block
+		blocks[thread.id] = snapshot.focus_block(state.data, thread)
 	end
 	local rows = {}
 	for index = offset + 1, math.min(offset + page_size, #items) do

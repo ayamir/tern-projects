@@ -1,7 +1,7 @@
 // The Tern CLI and layout shared by attached views and the legacy pane executor.
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { active } from "../frontends.ts";
 import { readJson, sha256, sh, writeJson } from "../lib.ts";
 import { ternDescriptor, type TernSettings } from "./tern-settings.ts";
@@ -42,10 +42,13 @@ function canonicalPath(path: string): string {
   }
 }
 
+export function defaultConfigDir(platform = process.platform, home = homedir(), xdg = process.env.XDG_CONFIG_HOME): string {
+  return platform === "darwin" ? join(home, "Library", "Application Support", "Tern")
+    : join(xdg && isAbsolute(xdg) ? xdg : join(home, ".config"), "tern");
+}
+
 export function endpointKey({ socket, configDir }: TernEndpoint): string {
-  const config = configDir || (process.platform === "darwin" ? join(homedir(), "Library", "Application Support", "Tern") : "");
-  const address = socket || (config && join(config, "daemon.sock"));
-  return sha256(address ? canonicalPath(address) : "").slice(0, 16);
+  return sha256(canonicalPath(socket || join(configDir || defaultConfigDir(), "daemon.sock"))).slice(0, 16);
 }
 
 // Pins the Tern endpoint a project was created from, as legacy project.json records did.
@@ -66,8 +69,8 @@ export function command(project: Project | undefined, args: string[], endpoint: 
 }
 
 export function inspect(project?: Project, endpoint?: TernEndpoint): TernView {
-  const view = JSON.parse(command(project, ["inspect", "--json"], endpoint)) as TernView;
-  if (!Array.isArray(view.panes) || !Array.isArray(view.sessions)) throw new Error("Tern did not return pane inventory");
+  const view = JSON.parse(command(project, ["inspect", "--json"], endpoint)) as TernView | null;
+  if (!Array.isArray(view?.panes) || !Array.isArray(view.sessions)) throw new Error("Tern did not return pane inventory");
   return view;
 }
 

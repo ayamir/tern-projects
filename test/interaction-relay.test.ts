@@ -25,13 +25,20 @@ const agent = fileURLToPath(new URL("fixtures/recording-acp.ts", import.meta.url
 
 // The runner with a native frontend on its stdin (a Tern pane whose key input goes nowhere), or
 // headless, as an independent launch whose own client takes prompts from the queue.
-function relay(context: Pick<TestContext, "after">, env: Record<string, string> = {}, { headless = false }: { headless?: boolean } = {}) {
+function relay(context: Pick<TestContext, "after">, env: Record<string, string> = {},
+    { headless = false, preload }: { headless?: boolean; preload?: string } = {}) {
   const location = realpathSync(mkdtempSync(join(tmpdir(), "tp-relay-")));
   const config = join(location, "launch.json");
   for (const folder of ["queue", "sent"]) mkdirSync(join(location, folder));
   writeFileSync(config, JSON.stringify({ id: "relay", cwd: location, identity: dirIdentity(location), profile: "codex",
     adapter: { command: process.execPath, args: [agent] }, ...(headless ? { executor: "run" } : { tern: { command: "/usr/bin/true" } }) }));
-  const child = spawn(process.execPath, [runner, config, "tp-launch-relay"], { cwd: location, env: { ...process.env, ...env, ...(!headless && { TERN_PANE: "1" }) }, stdio: ["pipe", "pipe", "inherit"] });
+  const nodeOptions: string[] = [];
+  if (preload) {
+    const file = join(location, "preload.mjs");
+    writeFileSync(file, preload);
+    nodeOptions.push("--import", file);
+  }
+  const child = spawn(process.execPath, [...nodeOptions, runner, config, "tp-launch-relay"], { cwd: location, env: { ...process.env, ...env, ...(!headless && { TERN_PANE: "1" }) }, stdio: ["pipe", "pipe", "inherit"] });
   const closed = once(child, "close");
   const toFrontend: AcpMessage[] = [];
   createInterface({ input: child.stdout }).on("line", (line) => toFrontend.push(JSON.parse(line)));
@@ -162,9 +169,9 @@ test("#6 M2: a question the agent sends after the stop of its turn is answered a
   await eventually(() => runtime().state === "idle");
   queuePrompt(location, "late form", "late");
   const { turn } = await eventually(() => runtime().state === "working" && runtime().turn && runtime()) as RuntimeRecord;
-  // thread stop --turn: the turn's open requests are cancelled, then the interrupt is recorded.
-  interactions.cancelTurn(location, turn);
+  // thread stop --turn publishes the interrupt before deciding the turn's pending requests.
   interruptTurn(location, turn);
+  interactions.cancelTurn(location, turn);
   // The agent's question crosses the cancel; the runner answers it as cancelled and the turn ends.
   await eventually(() => runtime().state === "idle");
   const [late] = interactions.list(location);
@@ -180,6 +187,45 @@ test("#6 M2: a question the agent sends after the stop of its turn is answered a
   assert.notEqual(next.turn, turn);
   assert.equal(runtime().session, "fixture");
   assert.equal(received().length, 1);
+});
+
+test("a stop published between the runner's interrupt check and decision read sends cancel first", async (context) => {
+  const { location, wire, runtime } = relay(context, {}, { headless: true, preload: `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+const interrupt = join(process.cwd(), "interrupt.json"), read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  try { return read(file, ...args); }
+  catch (error) {
+    if (file === interrupt && error.code === "ENOENT" && fs.existsSync("arm-interrupt-read")) {
+      fs.unlinkSync("arm-interrupt-read");
+      fs.writeFileSync("interrupt-read", "");
+      const lock = new Int32Array(new SharedArrayBuffer(4)), deadline = Date.now() + 45_000;
+      while (!fs.existsSync("release-interrupt-read")) {
+        if (Date.now() >= deadline) throw new Error("timed out waiting to release the interrupt read");
+        Atomics.wait(lock, 0, 0, 10);
+      }
+    }
+    throw error;
+  }
+};
+syncBuiltinESMExports();
+` });
+  await eventually(() => runtime().state === "idle");
+  queuePrompt(location, "form", "race");
+  await eventually(() => runtime().state === "blocked");
+  const { turn } = runtime();
+  assert.ok(turn);
+  writeFileSync(join(location, "arm-interrupt-read"), "");
+  try {
+    await eventually(() => existsSync(join(location, "interrupt-read")));
+    interruptTurn(location, turn);
+    interactions.cancelTurn(location, turn);
+  } finally { writeFileSync(join(location, "release-interrupt-read"), ""); }
+  await eventually(() => runtime().state === "idle" && wire().some(({ id, result }) => id === "form" && result));
+  assert.deepEqual(wire().filter(({ method, id }) => method === "session/cancel" || id === "form").map(({ method, result }) => method ?? result),
+    ["session/cancel", { action: "cancel" }]);
 });
 
 test("#6 M2: a question arriving before the runner polled the recorded stop takes that stop first and is cancelled", async (context) => {

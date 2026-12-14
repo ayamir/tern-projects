@@ -33,7 +33,8 @@ export function commands({ node, tp, root, frontend }: Installation) {
   }
   return {
     projects: () => cli("list"),
-    board: (project: string) => cli("board", project, "--frontend", "cli"),
+    board: (project: string) => cli("dashboard", project),
+    quota: () => cli("quota"),
     snapshot: ({ project, owner }: Address) => cli("view", "snapshot", project, owner),
     terminal: (launch: Launch) => cli(...target("attach", launch), "--frontend", frontend),
     prompt: (launch: Launch, text: string) => cli(...target("prompt", launch), "--text=" + text),

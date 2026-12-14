@@ -3,10 +3,10 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { ActivityCard } from "../orchestrator/activity.ts";
+import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 import type { InboxItem } from "../orchestrator/inbox.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
-import type { Board } from "../orchestrator/snapshot.ts";
 
 export interface Installation { root: string; frontend: string; project?: string }
 const execute = promisify(execFile);
@@ -61,7 +61,8 @@ export function commands(installation: Installation) {
   ];
   return {
     projects: () => cli<{ slug: string; name: string; status: string }[]>("list"),
-    board: (project: string) => cli<Board>("board", projectName(project), "--frontend", "cli"),
+    board: (project: string) => cli<{ project: DashboardProject }>("dashboard", projectName(project)),
+    quota: () => cli<unknown>("quota"),
     snapshot,
     activity: (project: string, thread: string) => cli<ActivityCard>("activity", "show", projectName(project), threadId(thread)),
     inbox: (project: string) => cli<InboxItem[]>("inbox", "list", projectName(project)),
