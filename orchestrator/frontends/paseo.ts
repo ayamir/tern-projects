@@ -1,18 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { cpSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { REPO, readJson, sha256, writeJson } from "../lib.ts";
 import { configuredEntries } from "../frontends.ts";
-import { LifecycleBusy, withLifecycleLock } from "../lifecycle-lock.ts";
-import { prefix, Project } from "../project.ts";
-import { assertCurrent, runIdPattern, runPath } from "../runs.ts";
-import { load } from "../thread-records.ts";
+import { prefix } from "../project.ts";
+import { runIdPattern } from "../runs.ts";
+import { current, endpointPattern, location, owner, prepare, projectFor, readNative, serialized, viewFile, writeView } from "./paseo-bindings.ts";
 import { endpoint, endpointKey, object, paseoHome, PaseoUnavailable, requirePaseo, withPaseo } from "./paseo-host.ts";
+import { closeNative, findNative, nativeCapabilities, nativeChat, nativeRef, validateProvider } from "./paseo-native.ts";
 import { paseoDescriptor, paseoUrl, type PaseoSettings } from "./paseo-settings.ts";
+import type { NativeBinding } from "./paseo-bindings.ts";
 import type { PaseoHost } from "./paseo-host.ts";
 import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, LaunchTarget, ViewObservation, ViewQuery, ViewRef } from "./contract.ts";
-import type { LaunchConfig } from "../types.ts";
 
 const id = paseoDescriptor.id;
 const pluginId = "tp-dashboard";
@@ -44,25 +43,8 @@ interface Binding {
   terminal: Terminal;
 }
 
-function projectFor(target: LaunchTarget, ctx?: HostContext<PaseoSettings>): Project {
-  if (!runIdPattern.test(target.launchId)) throw new Error("invalid launch ID");
-  if (ctx && (target.root !== ctx.root || (ctx.project !== undefined && target.project !== ctx.project))) {
-    throw new Error("Paseo frontend context does not match the launch target");
-  }
-  return Project.open(target.root, target.project);
-}
-
-const owner = (target: LaunchTarget) => target.owner.kind === "thread" ? target.owner.id : "coordinator";
 const marker = (target: LaunchTarget) =>
   "TP " + target.project + "/" + owner(target) + " " + sha256(target.root + "\0" + target.launchId).slice(0, 16) + " ";
-const location = (project: Project, launchId: string) => project.path(".state", "views", id, launchId);
-
-function current(project: Project, target: LaunchTarget): LaunchConfig {
-  assertCurrent(project, target.launchId);
-  const record = target.owner.kind === "thread" ? load(project, target.owner.id) : project.coordinator();
-  if (record?.launch?.id !== target.launchId) throw new Error("launch does not belong to this view target");
-  return readJson<LaunchConfig>(runPath(project, target.launchId, "launch.json"))!;
-}
 
 function terminal(value: unknown): Terminal {
   const { id, name, cwd, workspaceId } = object(value);
@@ -109,7 +91,7 @@ async function kill(host: PaseoHost, view: Terminal): Promise<void> {
 
 function readBinding(target: LaunchTarget, key: string, dir: string): Binding | undefined {
   try {
-    const { launchId, frontendId, url, serverId, terminal: saved } = object(readJson(join(dir, "view.json")));
+    const { launchId, frontendId, url, serverId, terminal: saved } = object(readJson(viewFile(dir)));
     if (launchId !== target.launchId || typeof frontendId !== "string" || typeof url !== "string" || typeof serverId !== "string") return;
     if (paseoUrl(url) !== url || endpointKey(url) !== key) return;
     const view = terminal(saved);
@@ -148,32 +130,15 @@ function pendingRef(target: LaunchTarget, key: string, attempt: Creation, ctx?: 
     locator: { url, machine: attempt.serverId, name: attempt.name, state: "creating" } };
 }
 
-// Poll for the kernel lock without blocking another async caller of this adapter.
-async function serialized<T>(dir: string, file: string, action: () => Promise<T>): Promise<T> {
-  const deadline = Date.now() + 20_000;
-  for (;;) {
-    let acquired = false;
-    try {
-      return await withLifecycleLock({ root: dir }, () => {
-        acquired = true;
-        return action();
-      }, file);
-    } catch (error) {
-      if (acquired || !(error instanceof LifecycleBusy) || Date.now() >= deadline) throw error;
-      await sleep(50);
-    }
-  }
-}
-
 async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: readonly LaunchTarget[], { recorded, includePending }: ViewQuery): Promise<ViewObservation> {
   const selected = ctx && endpointKey(endpoint(ctx.settings));
   const pending: ViewRef[] = [];
-  const groups = new Map<string, { target: LaunchTarget; binding: Binding }[]>();
+  const groups = new Map<string, { target: LaunchTarget; binding: Binding | NativeBinding }[]>();
   for (const target of targets) {
     if (!runIdPattern.test(target.launchId)) continue;
     const dir = location(projectFor(target, ctx), target.launchId);
     let keys: string[];
-    try { keys = readdirSync(dir).filter((name) => /^[a-f0-9]{16}$/.test(name)).sort(); }
+    try { keys = readdirSync(dir).filter((name) => endpointPattern.test(name)).sort(); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
@@ -185,22 +150,33 @@ async function listViews(ctx: HostContext<PaseoSettings> | undefined, targets: r
         const attempt = readCreation(target, join(endpointDir, "creation.json"));
         const ref = attempt && pendingRef(target, key, attempt, ctx);
         if (ref) pending.push(ref);
+        const native = readNative(target, key, endpointDir, true);
+        if (native) pending.push(nativeRef(target, key, native, true));
       }
-      const binding = readBinding(target, key, endpointDir);
-      if (!binding) continue;
       const group = groups.get(key) ?? [];
-      group.push({ target, binding });
-      groups.set(key, group);
+      for (const binding of [readBinding(target, key, endpointDir), readNative(target, key, endpointDir)]) {
+        if (binding) group.push({ target, binding });
+      }
+      if (group.length) groups.set(key, group);
     }
   }
   const batches = await Promise.all([...groups].map(async ([key, group]): Promise<ViewObservation> => {
-    const refs = (keep: (binding: Binding) => boolean) => group.filter(({ binding }) => keep(binding))
-      .map(({ target, binding }) => viewRef(target, key, binding));
-    if (recorded) return { views: refs(() => true) };
+    if (recorded) return { views: group.map(({ target, binding }) => "terminal" in binding ? viewRef(target, key, binding) : nativeRef(target, key, binding)) };
     try {
       return await withPaseo(ctx?.settings ?? { url: group[0].binding.url }, async (host) => {
-        const shown = await inventory(host, group.map(({ target }) => target));
-        return { views: refs((binding) => binding.serverId === host.serverId && shown.some((view) => sameTerminal(view, binding.terminal))) };
+        const terminals = group.filter((item) => "terminal" in item.binding);
+        const results = await Promise.allSettled([
+          terminals.length ? inventory(host, terminals.map(({ target }) => target)).then((shown) => terminals.flatMap(({ target, binding }) => {
+            if ("terminal" in binding && binding.serverId === host.serverId && shown.some((view) => sameTerminal(view, binding.terminal))) {
+              return [viewRef(target, key, binding)];
+            }
+            return [];
+          })) : [],
+          ...group.map(async ({ target, binding }) => !("terminal" in binding) && await findNative(host, binding) ? [nativeRef(target, key, binding)] : []),
+        ]);
+        const errors = results.flatMap((result) => result.status === "rejected" ? [(result.reason as Error).message] : []);
+        return { views: results.flatMap((result) => result.status === "fulfilled" ? result.value : []),
+          ...(errors.length && { error: group[0].binding.url + " · " + errors.join("; ") }) };
       });
     } catch (error) {
       return { views: [], error: group[0].binding.url + " · " + (error as Error).message };
@@ -217,11 +193,8 @@ async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget)
   const dir = join(location(project, target.launchId), key), pending = join(dir, "creation.json");
   const recover = "reconcile with: " + prefix(target.root) + " view close " + target.project + " " + owner(target) + " --frontend " + ctx.frontendId;
   const different = () => new CreationRejected("Paseo returned a different terminal; " + recover);
-  project.lock(() => {
-    current(project, target);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  });
-  return serialized(dir, ".view.lock", async () => {
+  prepare(project, target, dir);
+  return serialized(dir, async () => {
     const config = project.lock(() => current(project, target));
     let created: Creation | undefined;
     let binding: Binding;
@@ -283,7 +256,7 @@ async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget)
     try {
       project.lock(() => {
         current(project, target);
-        writeJson(join(dir, "view.json"), binding, true);
+        writeView(dir, "terminal", binding);
         rmSync(pending, { force: true });
       });
     } catch (error) {
@@ -304,13 +277,15 @@ async function attachView(ctx: HostContext<PaseoSettings>, target: LaunchTarget)
   });
 }
 
-async function closeView(view: ViewRef, { skipOffline }: CloseViewOptions): Promise<void> {
-  if (view.adapter !== id || !/^[a-f0-9]{16}$/.test(view.endpointKey)) throw new Error("invalid Paseo view reference");
+async function closeView(view: ViewRef, options: CloseViewOptions): Promise<void> {
+  if (view.adapter !== id || !endpointPattern.test(view.endpointKey)) throw new Error("invalid Paseo view reference");
+  if (view.locator.agent) return closeNative(view, options);
+  const { skipOffline } = options;
   const project = projectFor(view.target), dir = join(location(project, view.target.launchId), view.endpointKey);
   const pending = view.locator.state === "creating";
-  const file = join(dir, pending ? "creation.json" : "view.json");
+  const file = join(dir, "creation.json");
   project.assertWritable();
-  await serialized(dir, ".view.lock", async () => {
+  await serialized(dir, async () => {
     const attempt = pending ? readCreation(view.target, file) : undefined;
     const binding = pending ? undefined : readBinding(view.target, view.endpointKey, dir);
     const record = attempt ?? binding;
@@ -319,10 +294,11 @@ async function closeView(view: ViewRef, { skipOffline }: CloseViewOptions): Prom
     if (binding && (binding.terminal.id !== view.viewId || binding.terminal.name !== view.locator.name || binding.serverId !== view.locator.machine)) return;
     const url = record.url ?? view.locator.url;
     if (endpointKey(url) !== view.endpointKey) throw new Error("invalid Paseo endpoint for this view");
+    let found: boolean;
     try {
-      await withPaseo({ url }, async (host) => {
+      found = await withPaseo({ url }, async (host) => {
         // A replacement daemon cannot confirm the old terminal's identity.
-        if (host.serverId !== record.serverId) return;
+        if (host.serverId !== record.serverId) return false;
         requirePaseo(host, "close-view");
         const shown = await inventory(host, [view.target]);
         const matches = shown.filter((terminal) => attempt ? terminal.name === attempt.name
@@ -331,19 +307,22 @@ async function closeView(view: ViewRef, { skipOffline }: CloseViewOptions): Prom
         // Paseo can also return [] when inventory fails. Treat a successful empty reply
         // as absence because this API does not distinguish the two cases.
         if (matches.length) await kill(host, matches[0]);
+        return matches.length > 0;
       });
     } catch (error) {
       if (skipOffline && error instanceof PaseoUnavailable) return;
       throw error;
     }
-    project.lock(() => rmSync(file, { force: true }));
+    // Automatic cleanup can run before an unacknowledged create reaches the host inventory.
+    if (attempt && skipOffline && !found) return;
+    project.lock(() => pending ? rmSync(file, { force: true }) : writeView(dir, "terminal"));
   });
 }
 
 async function installPlugin(ctx: HostContext<PaseoSettings>) {
   const dir = join(paseoHome(), "tp-plugins", endpointKey(endpoint(ctx.settings)));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return serialized(dir, ".install.lock", () => withPaseo(ctx.settings, async (host) => {
+  return serialized(dir, () => withPaseo(ctx.settings, async (host) => {
     requirePaseo(host, "install-plugin");
     const { plugins } = await host.request("plugin.list.request", "plugin.list.response");
     if (!Array.isArray(plugins)) throw new Error("Paseo did not return its installed plugins");
@@ -372,7 +351,7 @@ async function installPlugin(ctx: HostContext<PaseoSettings>) {
     }
     if (result?.status !== "running" || result.id !== pluginId) throw new Error("Paseo did not start the TP dashboard: " + String(result?.error ?? result?.status));
     return { message: "Open TP Projects in the Paseo sidebar. To place terminals in a specific active workspace, set its ID as the frontend's workspace setting." };
-  }));
+  }), ".install.lock");
 }
 
 export const paseoAdapter = {
@@ -385,7 +364,12 @@ export const paseoAdapter = {
           const { config } = await host.request("get_daemon_config_request", "get_daemon_config_response");
           if (object(config).pluginsEnabled === false) operations = operations.filter((operation) => operation !== "dashboard");
         }
-        return { available: true, endpointKey: endpointKey(endpoint(ctx.settings)), operations, version: host.version } as const;
+        const status = { available: true, endpointKey: endpointKey(endpoint(ctx.settings)), operations, version: host.version } as const;
+        if (ctx.settings.native_chat !== true) return status;
+        try {
+          await validateProvider(host);
+          return { ...status, operations: [...operations, "native-chat" as const], nativeChat: nativeCapabilities };
+        } catch (error) { return { ...status, nativeChatError: (error as Error).message }; }
       });
     } catch (error) { return { available: false, reason: (error as Error).message }; }
   },
@@ -398,4 +382,5 @@ export const paseoAdapter = {
   },
   closeView,
   installPlugin,
+  nativeChat,
 } satisfies FrontendAdapter<PaseoSettings>;

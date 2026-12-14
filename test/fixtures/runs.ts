@@ -46,7 +46,7 @@ exec "$@"
   for (const [name, extra, env = "", client = "codex"] of [["acp-complete", " --auto-complete"], ["acp-wait", ""],
     ["acp-nosteer", "", "export TP_FIXTURE_NO_STEERING=1\n"], ["acp-claude", " --auto-complete", "", "claude"], ["agy", " --auto-complete", "", "antigravity"]]) {
     writeFileSync(join(tools, name), `#!/bin/sh
-export TP_FIXTURE_CLI=${quote(join(base, "bin", "tp"))}
+export TP_FIXTURE_CLI=${quote(command)}
 ${env}exec ${quote(process.execPath)} ${quote(acpFixture)} ${client}${extra}
 `, { mode: 0o755 });
   }
@@ -112,7 +112,7 @@ ${env}exec ${quote(process.execPath)} ${quote(acpFixture)} ${client}${extra}
   const adapter = (client: string, extra: Record<string, string> = {}): Record<string, string> => {
     const name = `acp-${client}-${Object.keys(extra).join("-").toLowerCase()}`;
     writeFileSync(join(tools, name), `#!/bin/sh
-export TP_FIXTURE_CLI=${quote(join(base, "bin", "tp"))}
+export TP_FIXTURE_CLI=${quote(command)}
 ${Object.entries(extra).map(([key, value]) => `export ${key}=${quote(value)}\n`).join("")}exec ${quote(process.execPath)} ${quote(acpFixture)} ${client} --auto-complete
 `, { mode: 0o755 });
     return { [client === "antigravity" ? "TP_ANTIGRAVITY" : `TP_${client.toUpperCase()}_ACP`]: join(tools, name) };

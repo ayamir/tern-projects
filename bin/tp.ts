@@ -61,8 +61,9 @@ tp context [<slug>] [--frontend ID] [--json]
 tp board <slug> [--frontend ID] [--json]
 tp dashboard [<slug>] --json
 tp dashboard install [<slug>] [--frontend ID]
-tp view list <slug> [<id>|coordinator] [--frontend ID] [--json]
-tp view close <slug> <id|coordinator> [--frontend ID] [--json]
+tp view list <slug> [<id>|coordinator] [--frontend ID] [--launch-id ID] [--json]
+tp view close <slug> <id|coordinator> [--frontend ID] [--launch-id ID] [--json]
+tp view native <slug> <id|coordinator> --frontend ID [--launch-id ID] [--json]
 tp view snapshot <slug> <id|coordinator> --json
 tp view tui <slug> <id|coordinator> [--cursor CURSOR] [--launch-id ID]
 tp quota --json
@@ -108,6 +109,7 @@ tp ticker tick <slug>
 tp frontend list [--json]
 tp frontend add <id> --adapter ${adapters.map(({ id }) => id).join("|")} [--settings JSON] [--update]
 tp frontend enable|disable <id>
+tp frontend install-native <id>
 tp doctor [slug] [--profile NAME]
 tp migrate preview|apply [<slug> ...] [--json]
 tp migrate rollback <slug> [--json]
@@ -154,8 +156,8 @@ migration, no turn is running and the registration files hold no other edits;
 otherwise stay on this version and reconcile with thread delivery, interaction
 show|answer and recover. tp doctor reports both.`;
 
-const frontendLine = ({ id, adapter, available, reason, operations, default: preferred, version }: FrontendListing) =>
-  `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${version ? ` ${version}` : ""}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
+const frontendLine = ({ id, adapter, available, reason, operations, default: preferred, version, nativeChat, nativeChatError }: FrontendListing) =>
+  `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${version ? ` ${version}` : ""}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}${nativeChat ? ` (${nativeChat.join(", ")})` : ""}${nativeChatError ? ` · native ACP: ${nativeChatError}` : ""}`;
 
 const viewSources = ({ adapter, context }: FrontendSelection): presentation.ViewSource[] =>
   adapter.listViews ? [{ adapter: adapter.id, read: (targets) => adapter.listViews!(context, targets) }] : [];
@@ -207,28 +209,54 @@ const detach: AfterRunClose = (project, launch, { withAttachments = false }) => 
 async function closePaseoViews(): Promise<void> {
   // Lifecycle callbacks can run inside project.lock. Paseo RPCs run after those commits.
   for (const { target, withAttachments } of pendingPaseoCloses) {
-    try {
-      const { views } = await paseoAdapter.listViews(undefined, [target], { recorded: true });
-      for (const view of views) await paseoAdapter.closeView(view, { withAttachments, skipOffline: true });
-    } catch (error) {
-      if (!withAttachments) continue;
+    const failed = (error: unknown) => {
+      if (!withAttachments) return;
       console.error("Paseo view cleanup: " + (error as Error).message);
       process.exitCode = 1;
-    }
+    };
+    try {
+      const { views } = await paseoAdapter.listViews(undefined, [target], { recorded: true, includePending: true });
+      for (const view of views) await paseoAdapter.closeView(view, { withAttachments, skipOffline: true }).catch(failed);
+    } catch (error) { failed(error); }
   }
+}
+
+async function attachNative(project: Project, owner: Owner, args: Args) {
+  const launch = owner.kind === "thread" ? threads.load(project, owner.id).launch : project.coordinator()?.launch;
+  launches.requireExpected(launch, args["launch-id"]);
+  if (!runs.owns(launch)) throw new Error("An independent launch is required for a native view");
+  const frontend = requireOne(args.frontend, "--frontend ID");
+  const selected = await frontends.select(project.root, frontend, { project: project.slug, operation: "native-chat" });
+  const attach = selected.adapter.nativeChat?.attach;
+  if (!attach) throw new Error(`Use the regular attach command for the ${frontend} frontend`);
+  const receipt = await attach(selected.context, presentation.launchTarget(project, owner, launch));
+  if (args.json) nice(presentation.attachReceipt(receipt));
+  else console.log(presentation.viewLabel(receipt.view));
+}
+
+function historicalViewTarget(project: Project, ownerId: string | undefined, launchId: string): LaunchTarget {
+  if (!ownerId || !runs.runIdPattern.test(launchId)) throw new Error("--launch-id requires an owner and an independent launch ID");
+  const config = readJson<{ id?: string; executor?: string; binding?: { thread?: string; coordinator?: string } }>(runs.runPath(project, launchId, "launch.json"));
+  const owner: Owner = ownerId === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: ownerId };
+  const matches = owner.kind === "thread" ? config?.binding?.thread === owner.id : config?.binding?.coordinator === project.slug;
+  if (!matches || config?.id !== launchId || config.executor !== "run") throw new Error("launch does not belong to this view target");
+  return { root: project.root, project: project.slug, owner, launchId };
 }
 
 async function viewCommand(project: Project, action: string, ownerId: string | undefined, args: Args) {
   const selected = args.frontend === undefined ? undefined : frontends.configured(project.root, args.frontend, project.slug, { allowDisabled: true });
   if (selected) requireOperation(selected, action === "close" ? "close-view" : "list-views");
   const targets: LaunchTarget[] = [];
-  if (!ownerId || ownerId === "coordinator") {
-    const launch = project.coordinator()?.launch;
-    if (runs.owns(launch)) targets.push(presentation.launchTarget(project, { kind: "coordinator" }, launch));
-  }
-  const items = !ownerId ? threads.list(project) : ownerId === "coordinator" ? [] : [threads.load(project, ownerId)];
-  for (const { id, launch } of items) {
-    if (runs.owns(launch)) targets.push(presentation.launchTarget(project, { kind: "thread", id }, launch));
+  if (args["launch-id"] !== undefined) targets.push(historicalViewTarget(project, ownerId, args["launch-id"]));
+  else {
+    if (!ownerId || ownerId === "coordinator") {
+      const launch = project.coordinator()?.launch;
+      if (runs.owns(launch)) targets.push(presentation.launchTarget(project, { kind: "coordinator" }, launch));
+    }
+    const items = !ownerId ? threads.list(project) : ownerId === "coordinator" ? [] : [threads.load(project, ownerId)];
+    for (const { id, launch } of items) {
+      if (runs.owns(launch)) targets.push(presentation.launchTarget(project, { kind: "thread", id }, launch));
+    }
   }
   const views = [];
   for (const adapter of selected ? [selected.adapter] : adapters) {
@@ -519,8 +547,13 @@ async function main() {
     } else if (action === "add" && rest.length === 2) {
       const settings: unknown = args.settings === undefined ? undefined : JSON.parse(args.settings);
       nice(frontends.register(root, id, requireOne(args.adapter, "--adapter"), { replace: args.update, settings }));
+    } else if (action === "install-native" && rest.length === 2) {
+      const selected = frontends.configured(root, id);
+      const install = selected.adapter.nativeChat?.install;
+      if (!install) throw new Error(`frontend ${id} has no native provider to register`);
+      console.log((await install(selected.context)).message);
     } else if (["enable", "disable"].includes(action) && rest.length === 2) nice(setEnabled(root, id, action === "enable"));
-    else throw new Error("use tp frontend list, add <id> --adapter ADAPTER, enable <id> or disable <id>");
+    else throw new Error("use tp frontend list, add <id> --adapter ADAPTER, enable|disable <id> or install-native <id>");
     return;
   }
   if (command === "migrate") {
@@ -564,6 +597,10 @@ async function main() {
   }
   if (command === "view") {
     const [action, slug, owner] = rest;
+    if (action === "native" && rest.length === 3) {
+      const target: Owner = owner === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: owner };
+      return attachNative(openProject(slug), target, args);
+    }
     if ((action === "snapshot" || action === "tui") && rest.length === 3) {
       const project = openProject(slug);
       const target: Owner = owner === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: owner };
@@ -578,7 +615,7 @@ async function main() {
       return runTui(terminalConnection(project, target), { cursor: args.cursor, launchId });
     }
     if (!((action === "list" && rest.length >= 2 && rest.length <= 3) || (action === "close" && rest.length === 3))) {
-      throw new Error("use tp view list <slug> [<id>|coordinator] or tp view close|snapshot|tui <slug> <id|coordinator>");
+      throw new Error("use tp view list <slug> [<id>|coordinator] or tp view close|native|snapshot|tui <slug> <id|coordinator>");
     }
     return viewCommand(openProject(slug), action, owner, args);
   }

@@ -15,12 +15,32 @@ export interface Terminal {
   args: string[];
 }
 
+interface AgentCreate {
+  agentId: string;
+  idempotencyKey: string;
+  config: { provider: string; cwd: string; title: string; providerOptions: { auto_accept: boolean }; mcpServers: object };
+  labels: Record<string, string>;
+  autoArchive: boolean;
+}
+
+export interface Agent {
+  id: string;
+  provider: string;
+  cwd: string;
+  title: string;
+  workspaceId: string;
+  labels: Record<string, string>;
+  archivedAt?: string;
+}
+
 interface Request extends Omit<Terminal, "id"> {
   type: string;
   requestId: string;
   terminalId: string;
   path: string;
   pluginId: string;
+  agentId: string;
+  config: unknown;
   filter?: { includeBackground?: boolean };
   page?: { cursor?: string };
 }
@@ -30,6 +50,8 @@ interface Installed { id: string; path: string; enabled: boolean; status: string
 export async function mockPaseo(context: TestContext) {
   const calls: string[] = [], terminals = new Map<string, Terminal>(), killed: string[] = [];
   const workspaces = new Map<string, string>();
+  const agents = new Map<string, Agent>(), archived: string[] = [], agentCreates: AgentCreate[] = [];
+  const providers: Record<string, unknown> = {};
   let installed: Installed | undefined;
   let http: ReturnType<typeof createServer> | undefined, peers: WebSocketServer | undefined;
   let port = 0, instance = 0, connections = 0;
@@ -47,8 +69,10 @@ export async function mockPaseo(context: TestContext) {
     features: { workspaceTerminals: true, plugins: true, pluginManagement: true },
     permissions: ["daemon.manage", "daemon.read", "workspace.read", "workspace.write"], pluginsEnabled: true,
     async beforeCreate(terminal: Terminal, _peer: WebSocket): Promise<Terminal> { return terminal; },
+    async beforeAgentCreate(agent: Agent, _peer: WebSocket): Promise<Agent> { return agent; },
+    async beforeArchive(_agent: Agent): Promise<void> {},
     inventoryExtras: [] as { id: string; name: string; cwd?: string; workspaceId?: string }[],
-    calls, terminals, workspaces, killed, disconnected,
+    calls, terminals, workspaces, killed, disconnected, agents, archived, agentCreates, providers,
     get url() { return "ws://127.0.0.1:" + port + "/ws"; },
     get address() { return "127.0.0.1:" + port; },
     get installed() { return installed; },
@@ -81,8 +105,49 @@ export async function mockPaseo(context: TestContext) {
           calls.push(r.type);
           switch (r.type) {
             case "get_daemon_config_request":
-              send("get_daemon_config_response", { config: { pluginsEnabled: daemon.pluginsEnabled }, requestId });
+              send("get_daemon_config_response", { config: { pluginsEnabled: daemon.pluginsEnabled, providers }, requestId });
               break;
+            case "set_daemon_config_request": {
+              const patch = r.config as { providers: Record<string, unknown> };
+              Object.assign(providers, patch.providers);
+              send("set_daemon_config_response", { config: { providers }, requestId });
+              break;
+            }
+            case "agent.create.request": {
+              const create = r as unknown as AgentCreate;
+              const { agentId, idempotencyKey, config, labels, autoArchive } = create;
+              assert.ok(/^[a-f0-9-]{36}$/.test(agentId));
+              assert.ok(idempotencyKey);
+              assert.equal(autoArchive, false);
+              for (const key of ["worktree", "worktreeName", "workspaceId", "callerAgentId", "initialPrompt", "env"]) assert.ok(!(key in r));
+              assert.deepEqual(config.providerOptions, { auto_accept: false });
+              assert.deepEqual(config.mcpServers, {});
+              const previous = agentCreates.find((attempt) => attempt.idempotencyKey === idempotencyKey);
+              if (previous) assert.equal(previous.agentId, agentId);
+              agentCreates.push(create);
+              const view = agents.get(agentId) ?? await daemon.beforeAgentCreate({ id: agentId, provider: config.provider, cwd: config.cwd,
+                title: config.title, labels, workspaceId: "native-workspace" }, ws);
+              agents.set(agentId, view);
+              send("agent.create.response", { agent: view, error: null, requestId });
+              break;
+            }
+            case "fetch_agent_request": {
+              send("fetch_agent_response", { agent: agents.get(r.agentId) ?? null, error: null, requestId });
+              break;
+            }
+            case "refresh_agent_request":
+              assert.ok(agents.has(r.agentId));
+              send("status", { status: "agent_refreshed", agentId: r.agentId, timelineSize: 0, requestId });
+              break;
+            case "archive_agent_request": {
+              const agent = agents.get(r.agentId);
+              assert.ok(agent);
+              await daemon.beforeArchive(agent);
+              agent.archivedAt = new Date().toISOString();
+              archived.push(agent.id);
+              send("agent_archived", { agentId: agent.id, archivedAt: agent.archivedAt, requestId });
+              break;
+            }
             case "list_terminals_request":
               send("list_terminals_response", {
                 terminals: [...daemon.inventoryExtras, ...[...terminals.values()].map(({ id, name, cwd, workspaceId }) => ({ id, name, cwd, workspaceId }))],

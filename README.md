@@ -232,7 +232,27 @@ tp coordinator attach <slug> --frontend paseo-local
 
 看板打开终端后，可在相应 workspace 的终端列表选择对应 TP 终端。用 `tp view close <slug> <id|coordinator> --frontend paseo-local` 关闭该终端，独立 runner 继续工作。创建回执不明时，同一命令可清理待确认记录及名称匹配的终端。无法核对 daemon 实例时，TP 会在 60 秒后重新检查清单，并在对应终端仍缺失时允许重试。`tp board` 和 `tp context` 在 JSON 的 `live.views` 中列出可见绑定，`viewErrors` 记录宿主诊断。`--frontend cli` 跳过独立启动的宿主位置查询。
 
+重启或结案时，TP 也检查旧启动的待确认视图。若 daemon 当时离线或视图尚未出现在清单中，TP 会保留记录。视图出现后可用 `tp view close <slug> <id|coordinator> --frontend paseo-local --launch-id OLD_ID` 按原启动清理。
+
 `tp view tui <slug> <id|coordinator>` 可直接在终端使用同一界面。普通输入发送消息，`/stop` 停止当前轮次，`/answer ID VALUE` 回答审批或表单，`/quit` 退出视图。`/cursor` 显示可传给 `--cursor` 的断点。游标过旧时，TUI 重绘快照并按顺序重播保留的事件。Paseo 终端通过 `--launch-id ID` 绑定已有启动，启动更换后显示提示并转为只读。直接运行未绑定的 TUI 时，它会跟随新启动。`tp coordinator attach` 和 `tp view tui` 只读取或附着已有启动。自行接入视图时，为 `prompt`、`stop` 和 `interaction answer` 传入快照中的 `--launch-id`，由项目锁内的核对拒绝旧视图的写入。
+
+#### Paseo 原生聊天
+
+原生聊天默认关闭。TP 为通过原生 ACP daemon 验证的 Paseo 0.13.2 和 0.16.2 开放显式启用。TP 核对回环端点、本地 `PASEO_HOME` 下的 daemon PID 回执和固定 `tp-view-acp` provider。标准 `thread attach`、`coordinator attach` 和看板的终端按钮继续打开交互终端。
+
+```sh
+tp frontend add paseo-local --adapter paseo --settings '{"url":"http://localhost:6767","native_chat":true}' --update
+tp frontend install-native paseo-local
+tp frontend list --json
+tp view native <slug> <id|coordinator> --frontend paseo-local --json
+paseo agent open <viewId> --host 127.0.0.1:6767
+```
+
+`install-native` 注册随 TP 发布的固定桥命令，遇到同名但配置不同的 provider 会拒绝使用。`view native` 只附着当前独立启动，使用 Paseo home 下独立的视图目录。`frontend list --json` 中的 `nativeChat` 列出此端点通过门禁的能力。实测覆盖文本输入与流式输出、保留历史的重放以及工具调用状态更新。
+
+关闭窗口、归档 Paseo 视图 agent 或停用 daemon 只影响视图。Paseo 的停止按钮和生命周期关闭使用同一种 ACP 取消消息，桥会拦截两者。用 **TP Projects** 的停止按钮或 `tp thread stop <slug> <id> --launch-id ID --turn TURN` 停止指定轮次。
+
+`tp-view-acp` 的 Auto Accept 初始值为关闭。即使 Paseo 在本地开启该选项，原生桥也不会发布审批或表单请求，宿主回复无法形成 TP 决策。审批、表单与活动轮次的追问由 **TP Projects**、交互终端或 TP CLI 处理。Tern 原生审批和这些入口共用 TP 的原子决策记录。
 
 ### 无 Tern 时用 CLI 派工
 

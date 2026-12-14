@@ -233,17 +233,56 @@ test("a replaced launch rolls back only the Paseo terminal that this attach crea
     };
     const attaching = s.background(attach(thread.id));
     const terminal = await received.promise;
+    const restarting = s.background(["thread", "restart", slug, thread.id, "--fresh", "--frontend", "cli", "--json"]);
     try {
-      // Completing a restart while create has no reply proves attach did not hold the project lock.
-      const restarted = s.json<ThreadRecord>(["thread", "restart", slug, thread.id, "--fresh", "--frontend", "cli"]);
-      assert.notEqual(launchId(restarted), launchId(thread));
+      // Recording the new launch while create has no reply proves attach released project.lock.
+      await eventually(() => live(s, thread.id).launch?.id !== launchId(thread));
     } finally { gate.resolve(); }
+    parse<ThreadRecord>(await restarting);
     const result = await attaching;
     assert.equal(result.status, 1);
     assert.match((JSON.parse(result.stdout) as Attached).viewError ?? "", /no longer the current launch/);
     assert.equal(host.terminals.has(terminal.id), foreign);
     assert.equal(host.killed.includes(terminal.id), !foreign);
     assert.deepEqual(s.json(["view", "list", slug, thread.id]), []);
+  }
+});
+
+test("restart reconciles pending Paseo terminal creation and an old launch can close a later receipt", async (context) => {
+  const s = fixture(context), host = await mockPaseo(context), source = s.repo("repo");
+  s.tp(["new", slug, "--repo", source]);
+  register(s, "paseo", { url: host.url });
+  for (const late of [false, true]) {
+    const thread = s.json<ThreadRecord>(startArgs(slug, source, `pending-${late}`), { input: "Fixture task." });
+    await waitState(s, thread.id, "idle");
+    const received = Promise.withResolvers<Terminal>(), gate = Promise.withResolvers<void>();
+    host.beforeCreate = async (terminal, peer) => {
+      received.resolve(terminal);
+      peer.terminate();
+      await gate.promise;
+      return terminal;
+    };
+    const attaching = s.background(attach(thread.id));
+    const terminal = await received.promise;
+    const oldLaunch = launchId(thread);
+    const pending = join(s.root, slug, ".state", "views", "paseo", oldLaunch, endpointKey(host.url), "creation.json");
+    try {
+      assert.equal((await attaching).status, 1);
+      assert.ok(existsSync(pending));
+      if (!late) {
+        gate.resolve();
+        await eventually(() => host.terminals.has(terminal.id));
+      }
+      parse<ThreadRecord>(await s.background(["thread", "restart", slug, thread.id, "--fresh", "--frontend", "cli", "--json"]));
+      if (late) {
+        assert.ok(existsSync(pending));
+        gate.resolve();
+        await eventually(() => host.terminals.has(terminal.id));
+        parse(await s.background(["view", "close", slug, thread.id, "--frontend", "paseo", "--launch-id", oldLaunch, "--json"]));
+      }
+      assert.ok(!existsSync(pending) && !host.terminals.has(terminal.id));
+      assert.ok(host.killed.includes(terminal.id));
+    } finally { gate.resolve(); }
   }
 });
 
