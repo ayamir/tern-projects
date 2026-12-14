@@ -36,8 +36,11 @@ export interface ViewObservation {
   readonly error?: string;
 }
 
+export type NativeChatCapability = "text" | "history" | "tool-updates";
+
 export type Probe =
-  | { available: true; endpointKey: string; operations: readonly Operation[]; version?: string }
+  | { available: true; endpointKey: string; operations: readonly Operation[]; version?: string;
+      nativeChat?: readonly NativeChatCapability[]; nativeChatError?: string }
   | { available: false; reason: string };
 
 export interface FrontendDescriptor<S> {
@@ -88,5 +91,7 @@ export interface FrontendAdapter<S> extends FrontendDescriptor<S> {
   diagnose?(ctx: HostContext<S>): readonly string[];
   nativeChat?: {
     bridge(ctx: HostContext<S>, target: LaunchTarget): NativeChatBridge;
+    attach?(ctx: HostContext<S>, target: LaunchTarget): HostResult<AttachedView>;
+    install?(ctx: HostContext<S>): HostResult<PluginInstallation>;
   };
 }

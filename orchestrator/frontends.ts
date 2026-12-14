@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readJson, writeJson } from "./lib.ts";
 import { withLifecycleLock } from "./lifecycle-lock.ts";
 import { listSlugs, type ProjectState } from "./project.ts";
-import type { FrontendAdapter, FrontendDescriptor, FrontendSettings, HostContext, Operation, Probe } from "./frontends/contract.ts";
+import type { FrontendAdapter, FrontendDescriptor, FrontendSettings, HostContext, NativeChatCapability, Operation, Probe } from "./frontends/contract.ts";
 
 interface FrontendConfigEntry {
   adapter?: unknown;
@@ -33,6 +33,8 @@ export interface FrontendListing extends FrontendEntry<FrontendSettings> {
   operations: readonly Operation[];
   reason?: string;
   version?: string;
+  nativeChat?: readonly NativeChatCapability[];
+  nativeChatError?: string;
 }
 
 type Adapter = FrontendAdapter<FrontendSettings>;
@@ -121,7 +123,10 @@ export function setEnabled(root: string, id: string, enabled: boolean): Frontend
 
 export function requireOperation(frontend: FrontendSelection, operation: Operation): void {
   const operations = frontend.probe?.operations ?? frontend.adapter.operations;
-  if (!operations.includes(operation)) throw new Error(`frontend ${frontend.id} does not support ${operation}; it supports ${operations.join(", ")}`);
+  if (!operations.includes(operation)) {
+    const reason = operation === "native-chat" && frontend.probe?.nativeChatError;
+    throw new Error(`frontend ${frontend.id} does not support ${operation}; ${reason || `it supports ${operations.join(", ")}`}`);
+  }
 }
 
 interface SelectOptions {
@@ -207,7 +212,9 @@ export function createRegistry(adapters: readonly Adapter[]) {
           const status = base.enabled ? await probe(frontend) : { available: false as const, reason: `frontend ${id} is disabled` };
           return { ...base, ...(!status.available && { reason: status.reason }), available: status.available, settings: frontend.context.settings,
             ...(status.available && status.version && { version: status.version }),
-            operations: status.available ? status.operations : frontend.adapter.operations };
+            ...(status.available && status.nativeChat && { nativeChat: status.nativeChat }),
+            ...(status.available && status.nativeChatError && { nativeChatError: status.nativeChatError }),
+            operations: status.available ? status.operations : frontend.adapter.operations.filter((operation) => operation !== "native-chat") };
         } catch (error) {
           return { ...base, available: false, settings: {}, operations: [], reason: (error as Error).message };
         }

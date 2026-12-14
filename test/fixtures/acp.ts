@@ -78,7 +78,7 @@ function complete(stopReason = "end_turn") {
   pending = undefined;
 }
 
-function askPermission() {
+function askPermission(threeChoices = false) {
   const id = `permission-${++counter}`;
   const toolCall = { toolCallId: id, title: "Write fixture output", kind: "execute", status: "pending" };
   pending = { id, toolCall };
@@ -86,6 +86,7 @@ function askPermission() {
   emit({ id, method: "session/request_permission", params: { sessionId, toolCall, options: [
     { optionId: "allow", kind: "allow_once", name: "Allow once" },
     { optionId: "reject", kind: "reject_once", name: "Deny" },
+    ...(threeChoices ? [{ optionId: "reject-always", kind: "reject_always", name: "Always deny" }] : []),
   ] } });
 }
 
@@ -207,14 +208,18 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         // Exercise the same progress entry point the generated brief gives a sandboxed worker.
         const projectDir = dirname(dirname(dirname(detail)));
         const tp = process.env.TP_FIXTURE_CLI as string;
-        execFileSync(tp, ["--root", dirname(projectDir), "report", "--thread",
+        execFileSync(process.execPath, [tp, "--root", dirname(projectDir), "report", "--thread",
           `${basename(projectDir)}/${basename(detail)}`, "--percent", "90", "--activity", "Checking"]);
       }
       report(true);
       complete();
     } else if (brief?.[2] === "perform" || text === "wait for permission") askPermission();
+    else if (text === "race for permission") askPermission(true);
     else if (text === "ask structured") askFormat();
-    else if (text !== "wait for interrupt" && text !== "hold for steering") {
+    else if (text === "stream fixture output") {
+      chunk("stream ");
+      setTimeout(() => { chunk("🙂 middle "); chunk("end"); complete(); }, 200);
+    } else if (text !== "wait for interrupt" && text !== "hold for steering") {
       if (text === "ask a question") chunk("Which format?");
       if (text === "Summary") chunk("Question answered");
       complete();

@@ -92,7 +92,7 @@ export async function withPaseo<T>(settings: PaseoSettings, action: (host: Paseo
       if (frame.type === "session" && message.type === "status" && payload.status === "server_info") return payload;
     }, () => send({
       type: "hello", clientType: "cli", clientId: "tp-" + randomUUID(), protocolVersion: 1,
-      capabilities: { hello_rejection: true, explicit_event_subscriptions: true }, ...(auth && { auth }),
+      capabilities: { hello_rejection: true, explicit_event_subscriptions: true, owned_subscriptions: true, all_providers: true }, ...(auth && { auth }),
     }));
     const version = typeof info.version === "string" ? info.version : "unknown";
     if (!supportsPaseoVersion(version)) {

@@ -1,6 +1,6 @@
 import type { FrontendDescriptor, FrontendSettings } from "./contract.ts";
 
-export type PaseoSettings = { url?: string; workspace?: string; machine?: string };
+export type PaseoSettings = { url?: string; workspace?: string; machine?: string; native_chat?: boolean };
 
 export const PASEO_RANGE = ">=0.13.2 <0.17.0";
 export const PASEO_URL = "ws://127.0.0.1:6767/ws";
@@ -25,7 +25,7 @@ export function paseoUrl(value: unknown): string {
 
 export const paseoDescriptor = {
   id: "paseo",
-  operations: ["dashboard", "attach-view", "list-views", "close-view", "install-plugin", "terminal-view"],
+  operations: ["dashboard", "attach-view", "list-views", "close-view", "install-plugin", "terminal-view", "native-chat"],
   settings(raw: FrontendSettings): PaseoSettings {
     const settings: PaseoSettings = {};
     for (const [key, value] of Object.entries(raw)) {
@@ -36,6 +36,9 @@ export const paseoDescriptor = {
       } else if (key === "workspace" || key === "machine") {
         if (typeof value !== "string" || /\s/.test(value) || !identifier.test(value)) throw new Error("Paseo " + key + " must be an identifier");
         settings[key] = value;
+      } else if (key === "native_chat") {
+        if (typeof value !== "boolean") throw new Error("Paseo native_chat must be a boolean");
+        settings.native_chat = value;
       } else {
         throw new Error("setting " + key + " is not supported by the paseo adapter");
       }
