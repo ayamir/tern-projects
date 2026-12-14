@@ -59,6 +59,13 @@ export const ternAdapter = {
     if (view.adapter !== this.id) throw new Error("view belongs to another adapter");
     views.closeView(targetProject(view.target), view, options);
   },
+  closeLaunchBeforeCommit(target, options) {
+    const project = targetProject(target);
+    for (const view of views.listViews(project, [target], undefined, true).views) {
+      try { views.closeView(project, view, options); }
+      catch (error) { if (options.withAttachments) throw error; }
+    }
+  },
   installPlugin,
   diagnose(ctx) {
     const project = hostProject(ctx);

@@ -34,7 +34,9 @@ function pending({ id, kind, title, message, options, schema, mode }: Interactio
     + "\n  " + JSON.stringify(schema);
 }
 
-export async function runTui(connection: TerminalConnection, { cursor: resume, launchId }: { cursor?: string; launchId?: string } = {}): Promise<void> {
+export async function runTui(connection: TerminalConnection, { cursor: resume, launchId, attached }: {
+  cursor?: string; launchId?: string; attached?: () => boolean;
+} = {}): Promise<void> {
   const output = process.stdout;
   const tty = Boolean(output.isTTY && process.stdin.isTTY);
   const input = createInterface({ input: process.stdin, output, terminal: tty, prompt: "TP> " });
@@ -82,6 +84,7 @@ export async function runTui(connection: TerminalConnection, { cursor: resume, l
       + (snapshot.notice ? "\n" + snapshot.notice : "");
 
   const refresh = (force = false) => {
+    if (attached && !attached()) return input.close();
     if (replaced) {
       if (force) show(replaced);
       return;
@@ -136,6 +139,7 @@ export async function runTui(connection: TerminalConnection, { cursor: resume, l
   };
 
   input.on("line", (value) => {
+    if (attached && !attached()) return input.close();
     promptShown = false;
     const text = value.trim();
     try {

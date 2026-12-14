@@ -1,0 +1,334 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { LifecycleBusy } from "../lifecycle-lock.ts";
+import { readJson, writeJson } from "../lib.ts";
+import { Project } from "../project.ts";
+import { runIdPattern } from "../runs.ts";
+import {
+  canonicalSocket, endpoint, herdrEndpointKey, herdrPluginId, herdrPluginSource, herdrProtocol, herdrVersion,
+  HerdrRpcError, HerdrUnavailable, hostAt, installedPlugin, ownPlugin, panes, pluginConfigDir, pluginEntrypoint,
+  pluginPane, socketInstance,
+} from "./herdr-host.ts";
+import { herdrDescriptor, herdrSocket, type HerdrSettings } from "./herdr-settings.ts";
+import { current, endpointPattern, owner, prepare, projectFor, serialized, viewFile } from "./view-bindings.ts";
+import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, LaunchTarget, Operation, ViewObservation, ViewQuery, ViewRef } from "./contract.ts";
+import type { HerdrHost, HerdrPane, PaneAddress } from "./herdr-host.ts";
+
+interface Binding {
+  launchId: string;
+  owner: string;
+  frontendId: string;
+  socket: string;
+  server: string;
+  bindingId: string;
+  workspace?: string;
+  state: "creating" | "attached";
+  pane?: PaneAddress;
+}
+
+const id = herdrDescriptor.id;
+const location = (project: Project, launchId: string) => project.path(".state", "views", id, launchId);
+const title = (binding: Binding) => "TP view " + binding.bindingId;
+const isBindingId = (value: unknown): value is string => typeof value === "string" && value.length === 36 && runIdPattern.test(value);
+
+function savedBinding(target: LaunchTarget, key: string, dir: string): Binding | undefined {
+  const binding = readJson<Binding>(viewFile(dir));
+  if (!binding) return;
+  const { launchId, frontendId, socket, server, bindingId, state, pane } = binding;
+  if (launchId !== target.launchId || binding.owner !== owner(target) || !isBindingId(bindingId) ||
+      typeof frontendId !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(frontendId) ||
+      typeof server !== "string" || !/^\d+:\d+:\d+:\d+$/.test(server) ||
+      !(state === "creating" || (state === "attached" && pane)) || herdrEndpointKey(herdrSocket(socket)) !== key) {
+    throw new Error("invalid Herdr view binding");
+  }
+  return binding;
+}
+
+function samePane(a: PaneAddress, b: PaneAddress): boolean {
+  return a.pane === b.pane && a.terminal === b.terminal && a.workspace === b.workspace && a.tab === b.tab;
+}
+
+function matching(binding: Binding, shown: HerdrPane[], markerRequired = true): HerdrPane | undefined {
+  const matches = shown.filter((pane) => (!binding.workspace || binding.workspace === pane.workspace) &&
+    (binding.pane ? samePane(pane, binding.pane) && (!markerRequired || pane.title === title(binding)) : pane.title === title(binding)));
+  if (matches.length > 1) throw new Error("Multiple Herdr panes claim this TP view binding");
+  return matches[0];
+}
+
+function viewRef(target: LaunchTarget, binding: Binding, pane?: PaneAddress, state = binding.state): ViewRef {
+  const { socket, frontendId, bindingId } = binding;
+  return {
+    target, adapter: id, frontendId, endpointKey: herdrEndpointKey(socket), viewId: bindingId,
+    locator: { socket, state, ...(pane && { ...pane }) },
+  };
+}
+
+async function listViews(ctx: HostContext<HerdrSettings> | undefined, targets: readonly LaunchTarget[],
+    { recorded, includePending, verify }: ViewQuery): Promise<ViewObservation> {
+  const first = targets[0];
+  if (!first) return { views: [] };
+  const project = projectFor(first, ctx);
+  const selected = ctx && herdrEndpointKey(await endpoint(ctx.settings));
+  const groups = new Map<string, { target: LaunchTarget; binding: Binding }[]>();
+  for (const target of targets) {
+    if (target.root !== first.root || target.project !== first.project || !runIdPattern.test(target.launchId)) {
+      throw new Error("Herdr view targets must be valid launches of the same project");
+    }
+    const dir = location(project, target.launchId);
+    for (const key of readdirSyncIfPresent(dir)) {
+      if (!endpointPattern.test(key) || (selected && key !== selected)) continue;
+      const binding = savedBinding(target, key, join(dir, key));
+      if (!binding) continue;
+      const batch = groups.get(binding.socket) ?? [];
+      batch.push({ target, binding });
+      groups.set(binding.socket, batch);
+    }
+  }
+  const batches = await Promise.all([...groups].map(async ([socket, batch]): Promise<ViewObservation> => {
+    const saved = () => batch.filter(({ binding }) => includePending || binding.state === "attached")
+      .map(({ target, binding }) => viewRef(target, binding));
+    if (recorded && !verify) return { views: saved() };
+    try {
+      const host = hostAt(socket);
+      const onServer = batch.filter(({ binding }) => binding.server === host.instance);
+      if (!onServer.length) return { views: [] };
+      const shown = await panes(host);
+      return { views: onServer.flatMap(({ target, binding }) => {
+        const pane = matching(binding, shown);
+        return pane ? [viewRef(target, binding, pane, "attached")] : [];
+      }) };
+    } catch (error) {
+      if (recorded && error instanceof HerdrUnavailable) return { views: saved() };
+      return { views: [], error: (error as Error).message };
+    }
+  }));
+  const errors = batches.flatMap(({ error }) => error ? [error] : []);
+  return { views: batches.flatMap(({ views }) => views), ...(errors.length && { error: errors.join(" · ") }) };
+}
+
+function readdirSyncIfPresent(dir: string): string[] {
+  try { return readdirSync(dir).sort(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function findCreated(host: HerdrHost, binding: Binding): Promise<HerdrPane | undefined> {
+  const deadline = Date.now() + 4_000;
+  do {
+    const pane = matching(binding, await panes(host));
+    if (pane) return pane;
+    await sleep(75);
+  } while (Date.now() < deadline);
+}
+
+async function operate(host: HerdrHost, binding: Binding, action: "focus" | "close"): Promise<PaneAddress | undefined> {
+  if (host.instance !== binding.server) return;
+  return host.guarded(async (request) => {
+    // A verified create receipt can identify a pane before its process starts drawing.
+    const markerRequired = action === "focus" || binding.state === "attached";
+    const found = matching(binding, await panes(host), markerRequired);
+    if (!found) return;
+    try {
+      const result = await request(`plugin.pane.${action}`, { pane_id: found.pane });
+      if (action === "focus") {
+        if (!samePane(found, pluginPane(result, "plugin_pane_focused", "view"))) throw new Error("Herdr focused a different pane");
+      } else if (result.type !== "plugin_pane_closed" || result.pane_id !== found.pane) {
+        throw new Error("Herdr did not confirm closing the TP pane");
+      }
+      return found;
+    } catch (error) {
+      if (error instanceof HerdrRpcError && error.code === "plugin_pane_not_found") return;
+      throw error;
+    }
+  });
+}
+
+async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget): Promise<AttachedView> {
+  const project = projectFor(target, ctx);
+  const socket = await endpoint(ctx.settings), key = herdrEndpointKey(socket);
+  const dir = join(location(project, target.launchId), key), file = viewFile(dir);
+  const reconcile = `Run tp view close ${project.slug} ${owner(target)} --frontend ${ctx.frontendId} --launch-id ${target.launchId} to reconcile it.`;
+  const saveCurrent = (binding: Binding) => project.lock(() => {
+    current(project, target);
+    writeJson(file, binding, true);
+  });
+  prepare(project, target, dir);
+  return serialized(dir, async () => {
+    project.lock(() => current(project, target));
+    const host = hostAt(socket);
+    const previous = savedBinding(target, key, dir);
+    if (previous?.server === host.instance) {
+      const shown = await panes(host);
+      const existing = matching(previous, shown);
+      if (existing) {
+        const binding = { ...previous, frontendId: ctx.frontendId, state: "attached", pane: existing } as const;
+        saveCurrent(binding);
+        if (!await operate(host, binding, "focus")) throw new Error("The Herdr view closed during attach. Retry to open a new view.");
+        return { view: viewRef(target, binding, existing), reused: true };
+      }
+      if (previous.state === "creating" && (!previous.pane || matching(previous, shown, false))) {
+        throw new Error(`Previous Herdr view creation is unconfirmed. ${reconcile}`);
+      }
+    }
+    if (!pluginEntrypoint(await installedPlugin(host), "view")) {
+      throw new Error(`Install the TP plugin first with tp dashboard install --frontend ${ctx.frontendId}`);
+    }
+    const attempt: Binding = {
+      launchId: target.launchId, owner: owner(target), frontendId: ctx.frontendId, socket, server: host.instance,
+      bindingId: randomUUID(), workspace: ctx.settings.workspace, state: "creating",
+    };
+    saveCurrent(attempt);
+    let failure: unknown;
+    try {
+      const result = await host.request("plugin.pane.open", {
+        plugin_id: herdrPluginId, entrypoint: "view", placement: "tab", cwd: herdrPluginSource,
+        workspace_id: attempt.workspace, focus: true,
+        env: {
+          TP_HERDR_ROOT: target.root, TP_HERDR_PROJECT: target.project, TP_HERDR_OWNER: owner(target),
+          TP_HERDR_LAUNCH: target.launchId, TP_HERDR_BINDING: attempt.bindingId,
+        },
+      });
+      attempt.pane = pluginPane(result, "plugin_pane_opened", "view");
+      if (attempt.workspace && attempt.workspace !== attempt.pane.workspace) throw new Error("Herdr opened the view in a different workspace");
+    } catch (error) {
+      if (error instanceof HerdrRpcError) {
+        project.lock(() => rmSync(file, { force: true }));
+        throw error;
+      }
+      failure = error;
+    }
+    let found: HerdrPane | undefined;
+    try { found = await findCreated(host, attempt); }
+    catch (error) { failure ??= error; }
+    if (found) attempt.pane = found;
+    try {
+      saveCurrent(found ? { ...attempt, state: "attached" } : attempt);
+      if (found) return { view: viewRef(target, attempt, found, "attached"), reused: false };
+    } catch (error) {
+      failure = error;
+      if (attempt.pane) {
+        try {
+          // Only this request's receipt or unique marker can authorize rollback.
+          await operate(host, attempt, "close");
+          project.lock(() => rmSync(file, { force: true }));
+        } catch { /* The pending record can be reconciled later. */ }
+      }
+    }
+    const detail = failure instanceof Error ? " " + failure.message : "";
+    throw new Error(`Herdr view creation is unconfirmed.${detail} ${reconcile}`);
+  });
+}
+
+async function focusView(ctx: HostContext<HerdrSettings>, target: LaunchTarget): Promise<ViewRef> {
+  const project = projectFor(target, ctx);
+  const socket = await endpoint(ctx.settings), key = herdrEndpointKey(socket), dir = join(location(project, target.launchId), key);
+  const missing = () => new Error(`No live Herdr view for this launch. Attach it with --frontend ${ctx.frontendId} first.`);
+  if (!savedBinding(target, key, dir)) throw missing();
+  return serialized(dir, async () => {
+    project.lock(() => current(project, target));
+    const binding = savedBinding(target, key, dir);
+    const pane = binding && await operate(hostAt(socket), binding, "focus");
+    if (!pane) throw missing();
+    return viewRef(target, binding, pane, "attached");
+  });
+}
+
+async function closeView(view: ViewRef, { skipOffline, withAttachments }: CloseViewOptions): Promise<void> {
+  if (view.adapter !== id || !endpointPattern.test(view.endpointKey)) throw new Error("invalid Herdr view reference");
+  const { target, endpointKey: key } = view;
+  const project = projectFor(target), dir = join(location(project, target.launchId), key);
+  if (!savedBinding(target, key, dir)) return;
+  project.assertWritable();
+  const bestEffort = skipOffline && !withAttachments;
+  await serialized(dir, async () => {
+    const binding = savedBinding(target, key, dir);
+    if (!binding || binding.bindingId !== view.viewId) return;
+    let closed: PaneAddress | undefined;
+    let replaced = false;
+    try {
+      const host = hostAt(binding.socket);
+      replaced = host.instance !== binding.server;
+      closed = await operate(host, binding, "close");
+    } catch (error) {
+      if (skipOffline && error instanceof HerdrUnavailable) return;
+      throw error;
+    }
+    if (skipOffline && binding.state === "creating" && !replaced && !closed) return;
+    project.lock(() => rmSync(viewFile(dir), { force: true }));
+  }, ".view.lock", bestEffort ? 0 : undefined).catch((error: unknown) => {
+    if (!(bestEffort && error instanceof LifecycleBusy)) throw error;
+  });
+}
+
+async function supportedVersion(host: HerdrHost): Promise<string> {
+  const { type, version, protocol } = await host.request("ping");
+  if (type !== "pong" || version !== herdrVersion || protocol !== herdrProtocol) {
+    throw new Error(`This TP adapter requires a running Herdr ${herdrVersion} server with protocol ${herdrProtocol}`);
+  }
+  return version;
+}
+
+async function installPlugin(ctx: HostContext<HerdrSettings>) {
+  if (ctx.project !== undefined) Project.open(ctx.root, ctx.project);
+  const socket = await endpoint(ctx.settings), dir = await pluginConfigDir(socket);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return serialized(dir, async () => {
+    const host = hostAt(socket);
+    await supportedVersion(host);
+    const installed = await installedPlugin(host);
+    if (installed && !ownPlugin(installed)) throw new Error("Herdr already has a TP dashboard linked to another directory");
+    if (!installed) await host.request("plugin.link", { path: herdrPluginSource, enabled: true });
+    else if (!installed.enabled) await host.request("plugin.enable", { plugin_id: herdrPluginId });
+    const plugin = await installedPlugin(host);
+    if (!pluginEntrypoint(plugin, "view") || !pluginEntrypoint(plugin, "dashboard")) {
+      throw new Error("Herdr did not enable the linked TP dashboard and view entrypoints");
+    }
+    writeJson(join(dir, `tp-${herdrEndpointKey(socket)}.json`), { root: ctx.root, frontend: ctx.frontendId, project: ctx.project }, true);
+    return { message: "TP Projects is linked and enabled. Open TP Projects from Herdr’s action menu. If disabled later, run herdr plugin enable tp-dashboard in that session." };
+  }, ".install.lock");
+}
+
+// The pane process can start after its request times out or the user clears the intent.
+// Checking its own binding keeps a late launch from leaving an active orphan view.
+export function herdrTuiBinding(target: LaunchTarget, bindingId: string): { title: string; attached: () => boolean } {
+  if (!isBindingId(bindingId)) throw new Error("invalid Herdr binding ID");
+  const socket = canonicalSocket(process.env.HERDR_SOCKET_PATH), key = herdrEndpointKey(socket);
+  const dir = join(location(projectFor(target), target.launchId), key);
+  const binding = savedBinding(target, key, dir);
+  if (!binding || binding.bindingId !== bindingId) throw new Error("The Herdr view is no longer registered");
+  const attached = () => {
+    try { return socketInstance(socket) === binding.server && savedBinding(target, key, dir)?.bindingId === bindingId; }
+    catch { return false; }
+  };
+  if (!attached()) throw new Error("The Herdr view is no longer attached to its server");
+  return { title: title(binding), attached };
+}
+
+export const herdrAdapter = {
+  ...herdrDescriptor,
+  async probe(ctx) {
+    try {
+      const socket = await endpoint(ctx.settings), host = hostAt(socket);
+      const version = await supportedVersion(host);
+      const [inventory, plugin] = await Promise.allSettled([panes(host), installedPlugin(host)]);
+      const operations: Operation[] = [];
+      if (inventory.status === "fulfilled") operations.push("list-views", "focus", "close-view");
+      if (plugin.status === "fulfilled") {
+        operations.push("install-plugin");
+        if (pluginEntrypoint(plugin.value, "dashboard")) operations.push("dashboard");
+        if (inventory.status === "fulfilled" && pluginEntrypoint(plugin.value, "view")) operations.push("attach-view", "terminal-view");
+      }
+      if (!operations.length) return { available: false, reason: "Herdr did not provide pane inventory or plugin management" };
+      return { available: true, endpointKey: herdrEndpointKey(socket), version, operations };
+    } catch (error) { return { available: false, reason: (error as Error).message }; }
+  },
+  listViews(ctx, targets, query = {}) { return listViews(ctx, targets, query); },
+  attachView,
+  focusView,
+  closeView,
+  installPlugin,
+} satisfies FrontendAdapter<HerdrSettings>;

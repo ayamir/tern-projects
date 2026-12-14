@@ -1,0 +1,26 @@
+id = "tp-dashboard"
+name = "TP Projects"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Project threads, activity, Inbox and interactive Tern Projects views."
+platforms = ["macos", "linux"]
+
+[[actions]]
+id = "dashboard"
+title = "TP Projects"
+contexts = ["global", "workspace"]
+command = ["./launch", "open"]
+
+[[panes]]
+id = "dashboard"
+title = "TP Projects"
+placement = "popup"
+width = "90%"
+height = "85%"
+command = ["./launch", "dashboard"]
+
+[[panes]]
+id = "view"
+title = "TP conversation"
+placement = "tab"
+command = ["./launch", "view"]

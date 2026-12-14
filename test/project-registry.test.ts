@@ -394,13 +394,13 @@ function reach(modules: string[], { allowLegacyExecutor = false } = {}) {
   return { seen, edges, deferred };
 }
 
-const forbiddenFrontendModule = /^(?:tern|tern-host|tern-pane|paseo|paseo-host|dashboard|presentation|agent-chat)\.ts$/;
+const forbiddenFrontendModule = /^(?:tern|tern-host|tern-pane|paseo|paseo-host|herdr|herdr-host|dashboard|presentation|agent-chat)\.ts$/;
 const assertFrontendBoundary = (seen: Set<string>): void => {
   const frontendDir = join(base, "orchestrator", "frontends");
-  const pluginDir = join(base, "paseo-plugin") + sep;
-  const pureFrontendFiles = new Set(["contract.ts", "tern-settings.ts", "paseo-settings.ts"]);
+  const pluginDirs = ["paseo-plugin", "herdr-plugin"].map((name) => join(base, name) + sep);
+  const pureFrontendFiles = new Set(["contract.ts", "tern-settings.ts", "paseo-settings.ts", "herdr-settings.ts"]);
   assert.deepEqual([...seen].filter((file) => forbiddenFrontendModule.test(basename(file))
-    || file.startsWith(pluginDir)
+    || pluginDirs.some((dir) => file.startsWith(dir))
     || (dirname(file) === frontendDir && !pureFrontendFiles.has(basename(file)))), []);
   for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /["'](?:@stencil-hq\/tern(?:["'/])|@getpaseo\/)/, file);
 };
@@ -454,7 +454,7 @@ test("the static import scan reads declarations from tokens, not from strings, c
 
 test("project registration, read-only snapshots and settings descriptors have no host runtime dependencies", () => {
   const { seen, edges } = reach(["project.ts", "config.ts", "snapshot.ts", "thread-records.ts", "types.ts",
-    "frontends/contract.ts", "frontends/tern-settings.ts", "frontends/paseo-settings.ts"]);
+    "frontends/contract.ts", "frontends/tern-settings.ts", "frontends/paseo-settings.ts", "frontends/herdr-settings.ts"]);
   // snapshot.ts imports runs.ts, which imports prompt-queue.ts over several lines.
   assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
   assertFrontendBoundary(seen);

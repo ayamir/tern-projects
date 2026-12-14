@@ -53,6 +53,8 @@ export interface FrontendDescriptor<S> {
 export interface ViewQuery {
   // Read durable bindings, including ones whose host is currently offline.
   recorded?: boolean;
+  // A user-facing list can verify recorded bindings when the host is reachable.
+  verify?: boolean;
   // Explicit close can reconcile a recorded create whose receipt was lost.
   includePending?: boolean;
 }
@@ -87,6 +89,8 @@ export interface FrontendAdapter<S> extends FrontendDescriptor<S> {
   attachView?(ctx: HostContext<S>, target: LaunchTarget): HostResult<AttachedView>;
   focusView?(ctx: HostContext<S>, target: LaunchTarget): HostResult<ViewRef>;
   closeView?(view: ViewRef, options: CloseViewOptions): HostResult<void>;
+  // Synchronous view cleanup that must succeed before a lifecycle write commits.
+  closeLaunchBeforeCommit?(target: LaunchTarget, options: CloseViewOptions): undefined;
   installPlugin?(ctx: HostContext<S>): HostResult<PluginInstallation>;
   diagnose?(ctx: HostContext<S>): readonly string[];
   nativeChat?: {

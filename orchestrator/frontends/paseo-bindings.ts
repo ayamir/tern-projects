@@ -1,63 +1,18 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { readJson, sha256, writeJson } from "../lib.ts";
-import { LifecycleBusy, withLifecycleLock } from "../lifecycle-lock.ts";
 import { Project } from "../project.ts";
-import { assertCurrent, runIdPattern, runPath } from "../runs.ts";
+import { runIdPattern, runPath } from "../runs.ts";
 import { endpointKey, object } from "./paseo-host.ts";
 import { paseoUrl } from "./paseo-settings.ts";
-import type { HostContext, LaunchTarget, Owner } from "./contract.ts";
-import type { PaseoSettings } from "./paseo-settings.ts";
+import { current, endpointPattern, owner, viewFile } from "./view-bindings.ts";
+import type { LaunchTarget, Owner } from "./contract.ts";
 import type { LaunchConfig } from "../types.ts";
 
-export const endpointPattern = /^[a-f0-9]{16}$/;
-export const owner = (target: LaunchTarget) => target.owner.kind === "thread" ? target.owner.id : "coordinator";
+export { current, endpointPattern, owner, prepare, projectFor, serialized, viewFile } from "./view-bindings.ts";
 export const location = (project: Project, launchId: string) => project.path(".state", "views", "paseo", launchId);
 
-export function projectFor(target: LaunchTarget, ctx?: HostContext<PaseoSettings>): Project {
-  if (!runIdPattern.test(target.launchId)) throw new Error("invalid launch ID");
-  if (ctx && (target.root !== ctx.root || (ctx.project !== undefined && target.project !== ctx.project))) {
-    throw new Error("Paseo frontend context does not match the launch target");
-  }
-  return Project.open(target.root, target.project);
-}
-
-export function current(project: Project, target: LaunchTarget): LaunchConfig {
-  const config = readJson<LaunchConfig>(runPath(project, target.launchId, "launch.json"));
-  const binding = config && object(config.binding);
-  const matches = target.owner.kind === "thread" ? binding?.thread === target.owner.id : binding?.coordinator === project.slug && !binding.thread;
-  if (config?.id !== target.launchId || config.executor !== "run" || !matches) throw new Error("launch does not belong to this view target");
-  assertCurrent(project, target.launchId);
-  return config;
-}
-
-export function prepare(project: Project, target: LaunchTarget, dir: string): void {
-  project.lock(() => {
-    current(project, target);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  });
-}
-
-// Serialize attachments and closes for an endpoint without holding the synchronous project lock.
-export async function serialized<T>(dir: string, action: () => Promise<T>, lock = ".view.lock"): Promise<T> {
-  const deadline = Date.now() + 20_000;
-  for (;;) {
-    let acquired = false;
-    try {
-      return await withLifecycleLock({ root: dir }, () => {
-        acquired = true;
-        return action();
-      }, lock);
-    } catch (error) {
-      if (acquired || !(error instanceof LifecycleBusy) || Date.now() >= deadline) throw error;
-      await sleep(50);
-    }
-  }
-}
-
 export const nativeIntent = (dir: string) => join(dir, "agent-creation.json");
-export const viewFile = (dir: string) => join(dir, "view.json");
 export const nativeMarker = (target: LaunchTarget) => sha256(JSON.stringify([target.root, target.project, target.owner.kind, owner(target), target.launchId]));
 export const nativePointer = (cwd: string, agentId: string) => join(cwd, `.${agentId}.json`);
 
