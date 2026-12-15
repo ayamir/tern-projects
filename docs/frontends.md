@@ -40,6 +40,8 @@ Workspace 创建回执丢失时，TP 用持久化 nonce 核对临时标签。宽
 
 **TP Projects** 在最近一次安装指定的数据根内匹配项目。打开时优先采用触发动作的 Workspace，再检查弹窗上下文，最后查看当前 Herdr 服务的焦点。无匹配或查询失败时显示默认项目，并分别提示原因。安装时指定的项目及弹窗内按 `p` 选定的项目优先。审批、输入和其他浮层或命令执行期间，弹窗保持原项目，提交沿用打开操作时的启动和请求标识。
 
+协调员和线程窗格绑定后会以 `agent: "tp"` 出现在 Herdr 原生 **Agents** 面板，例如 `TP · coordinator` 和 `TP · t-0001`。状态来自 TP 的执行记录，待回应只显示请求类型和数量。回合结束后，Herdr 将未读空闲显示为 `done`，聚焦后显示 `idle`。待回应和完成提醒沿用 Herdr 的 `ui.toast` 和 `ui.sound` 设置。关闭窗格会移除面板条目，TP 执行进程与 Tern、Paseo 的视图可以继续运行。
+
 `--launch-id` 把 `prompt`、`stop` 和 `interaction answer` 限定在已观察到的启动。特定轮次的中断另带 `--turn TURN`。`tp view close` 分离视图，`tp thread stop` 中断轮次，`tp thread resolve` 结束整个线程并归档。项目级 `tp gc billing --dry-run --json` 预览历史 run 和视图目录的回收。GC 根据归档归属、14 天保留期、退出证据、锁、挂载与引用检查历史 run。早期 GC 留下的视图目录在确认没有 run 或当前启动引用并通过路径与锁检查后也可回收。Tern 端点键更新时移除旧 `view.json`，供原窗格使用的 `.view.lock` 和 `tern/settings.json` 随 run 到期后回收。宿主窗格由 `view close` 或宿主操作处理。
 
 ## JSON 版本 1

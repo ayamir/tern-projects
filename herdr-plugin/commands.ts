@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { record } from "../orchestrator/frontends/herdr-host.ts";
 import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
+import type { LaunchTarget } from "../orchestrator/frontends/contract.ts";
 import type { ActivityCard } from "../orchestrator/activity.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
@@ -40,9 +41,17 @@ const text = (value: string) => {
   return value;
 };
 
-export function viewCommand(env: NodeJS.ProcessEnv): string[] {
-  return [entry, "--root", dataRoot(env.TP_HERDR_ROOT), "view", "tui", projectName(env.TP_HERDR_PROJECT), ownerId(env.TP_HERDR_OWNER),
-    "--launch-id", launchId(env.TP_HERDR_LAUNCH), "--herdr-binding", launchId(env.TP_HERDR_BINDING)];
+export function viewInvocation(env: NodeJS.ProcessEnv) {
+  const owner = ownerId(env.TP_HERDR_OWNER);
+  const target: LaunchTarget = {
+    root: dataRoot(env.TP_HERDR_ROOT), project: projectName(env.TP_HERDR_PROJECT), launchId: launchId(env.TP_HERDR_LAUNCH),
+    owner: owner === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: owner },
+  };
+  const bindingId = launchId(env.TP_HERDR_BINDING);
+  return {
+    target, bindingId,
+    args: [entry, "--root", target.root, "view", "tui", target.project, owner, "--launch-id", target.launchId, "--herdr-binding", bindingId],
+  };
 }
 
 function envelope(data: unknown): Record<string, unknown> {

@@ -347,8 +347,11 @@ export function herdrTuiBinding(target: LaunchTarget, bindingId: string): { titl
   const binding = savedBinding(target, key, dir);
   if (!binding || binding.bindingId !== bindingId) throw new Error("The Herdr view is no longer registered");
   const attached = () => {
-    try { return socketInstance(socket) === binding.server && savedBinding(target, key, dir)?.bindingId === bindingId; }
-    catch { return false; }
+    try {
+      const saved = savedBinding(target, key, dir);
+      return saved?.bindingId === bindingId && saved.socket === socket && saved.server === binding.server
+        && socketInstance(socket) === binding.server;
+    } catch (error) { return error instanceof HerdrUnavailable; }
   };
   if (!attached()) throw new Error("The Herdr view is no longer attached to its server");
   return { title: title(binding), attached };
