@@ -51,7 +51,8 @@ async function receiver(context: TestContext, temp: string) {
       assert.ok(Buffer.byteLength(line) < 2048);
       assert.ok(!line.includes(secret) && !line.includes(temp));
       const hint = JSON.parse(line);
-      assert.ok(Object.values(hint).every(value => value === null || ["string", "boolean", "number"].includes(typeof value)));
+      assert.ok(Object.values(hint).every(value => ["string", "boolean", "number"].includes(typeof value)));
+      assert.ok(!("delivery_id" in hint));
       hints.push(hint);
     });
   });
@@ -205,7 +206,7 @@ test("T3 · sent 胜过同名 claimed，排队和孤立认领不计，重试、s
   const steered = prompts.find(e => e.payload.delivery_id === sha256("inside"))!;
   assert.deepEqual([steered.ts, steered.payload.at_ms, steered.payload.steer, steered.round],
     [original.accepted_at, original.at, true, null]);
-  assert.ok(hints.some(h => h.event === "thread.prompted" && h.delivery_id === sha256("inside")));
+  assert.ok(hints.some(h => h.event === "thread.prompted" && h.at_ms === original.at));
   assert.ok(!events.some(e => e.event === "coordinator.turn"));
   assert.ok(existsSync(join(old, "claimed", file)));
   process.kill(state(launch.id)!.pid!, "SIGTERM");

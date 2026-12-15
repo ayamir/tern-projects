@@ -514,8 +514,8 @@ function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pa
       previous: fresh || newRound ? undefined : thread.launch,
     });
     if (hintLaunch && thread.launch && next.launch && thread.launch.id !== next.launch.id) rememberLaunch(next.launch, {
-      previous_launch: thread.launch.id, from_profile: fromProfile && profiles.has(fromProfile) ? fromProfile : null,
-      to_profile: next.profile && profiles.has(next.profile) ? next.profile : null, fresh: !!fresh, reason,
+      previous_launch: thread.launch.id, from_profile: fromProfile && profiles.has(fromProfile) ? fromProfile : undefined,
+      to_profile: next.profile && profiles.has(next.profile) ? next.profile : undefined, fresh: !!fresh, reason,
     });
     return next;
   } catch (error) {

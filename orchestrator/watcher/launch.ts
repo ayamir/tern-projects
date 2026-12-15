@@ -1,10 +1,10 @@
 // Host hints are optional. No codec compilation, file access or network work on the TP path.
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { Socket } from "node:net";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { now, readJson, readText, sha256 } from "../lib.ts";
 import { released } from "../lifecycle-lock.ts";
-import { bootstrapFile, deliveryRpc, promptFiles, type PromptRecord } from "../prompt-queue.ts";
+import { bootstrapFile, promptFiles, type PromptRecord } from "../prompt-queue.ts";
 import { readEvents, type TurnResult } from "../acp-client.ts";
 import { assertDirectory, load } from "../thread-records.ts";
 import { ROLES, threadRole } from "../thread-role.ts";
@@ -15,17 +15,18 @@ import type { CommonFields, TelemetryEvent, TelemetryFact } from "../telemetry/c
 
 type Restart = TelemetryFact<"thread.restarted">["payload"];
 export type RestartReason = Exclude<Restart["reason"], "unknown">;
+type RestartHint = { previous_launch: string; from_profile?: string; to_profile?: string; fresh: boolean; reason: RestartReason };
 type TurnOutcome = "ok" | "failed" | "uncertain" | "cancelled";
-type TurnHint = { event: "coordinator.turn"; launch_id: string; turn_id: string; delivery_id: string } & (
+type TurnHint = { event: "coordinator.turn"; launch_id: string; turn_id: string; sequence: number } & (
   | { stage: "begin" }
-  | { stage: "end"; outcome: TurnOutcome; duration_ms: number | null }
+  | { stage: "end"; outcome: TurnOutcome; duration_ms?: number }
 );
 export type LaunchHint = { project: string; at_ms: number } & (
   | { event: "thread.recorded"; thread_id: string }
   | { event: "launch.observed"; launch_id: string; thread_id?: string; stage: "intent" | "confirmed" | "unconfirmed" | "opened" | "exited" }
   | { event: "thread.started"; launch_id: string; thread_id: string }
-  | ({ event: "thread.restarted"; launch_id: string; thread_id: string } & Restart)
-  | { event: "thread.prompted"; launch_id: string; thread_id: string; delivery_id: string }
+  | ({ event: "thread.restarted"; launch_id: string; thread_id: string } & RestartHint)
+  | { event: "thread.prompted"; launch_id: string; thread_id: string }
   | TurnHint
 );
 
@@ -35,42 +36,53 @@ const hintKeys: Record<LaunchHint["event"], string[]> = {
   "thread.recorded": ["thread_id"],
   "launch.observed": ["thread_id", "launch_id", "stage"],
   "thread.started": ["thread_id", "launch_id"],
-  "thread.prompted": ["thread_id", "launch_id", "delivery_id"],
+  "thread.prompted": ["thread_id", "launch_id"],
   "thread.restarted": ["thread_id", "launch_id", "previous_launch", "from_profile", "to_profile", "fresh", "reason"],
-  "coordinator.turn": ["launch_id", "turn_id", "stage", "delivery_id", "outcome", "duration_ms"],
+  "coordinator.turn": ["launch_id", "turn_id", "stage", "sequence", "outcome", "duration_ms"],
 };
 
 function validHint(hint: LaunchHint): boolean {
   if (!hint || !Object.hasOwn(hintKeys, hint.event) || Object.entries(hint).some(([key, value]) =>
-    (value !== null && typeof value === "object") || (!["event", "project", "at_ms"].includes(key) && !hintKeys[hint.event].includes(key)))) return false;
+    typeof value === "object" || (!["event", "project", "at_ms"].includes(key) && !hintKeys[hint.event].includes(key)))) return false;
   if (typeof hint.project !== "string" || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(hint.project) || !Number.isSafeInteger(hint.at_ms) || hint.at_ms < 0
     || ("launch_id" in hint && !uuid.test(hint.launch_id))
-    || ("thread_id" in hint && hint.thread_id !== undefined && !/^t-[0-9]{4,12}$/.test(hint.thread_id))
-    || ("delivery_id" in hint && !/^[a-f0-9]{64}$/.test(hint.delivery_id))) return false;
+    || ("thread_id" in hint && hint.thread_id !== undefined && !/^t-[0-9]{4,12}$/.test(hint.thread_id))) return false;
   switch (hint.event) {
     case "thread.recorded": return !!hint.thread_id;
-    case "thread.started": return !!hint.thread_id && !!hint.launch_id;
+    case "thread.started":
+    case "thread.prompted": return !!hint.thread_id && !!hint.launch_id;
     case "launch.observed": return !!hint.launch_id && ["intent", "confirmed", "unconfirmed", "opened", "exited"].includes(hint.stage);
-    case "thread.prompted": return !!hint.thread_id && !!hint.launch_id && !!hint.delivery_id;
     case "thread.restarted": return !!hint.thread_id && !!hint.launch_id && uuid.test(hint.previous_launch ?? "")
       && hint.previous_launch !== hint.launch_id && reasons.has(hint.reason) && typeof hint.fresh === "boolean"
-      && [hint.from_profile, hint.to_profile].every(name => name === null || /^[a-z][a-z0-9_-]{0,47}$/i.test(name));
-    case "coordinator.turn": return !!hint.launch_id && !!hint.delivery_id && uuid.test(hint.turn_id)
+      && [hint.from_profile, hint.to_profile].every(name => name === undefined || /^[a-z][a-z0-9_-]{0,47}$/i.test(name));
+    case "coordinator.turn": return !!hint.launch_id && Number.isSafeInteger(hint.sequence) && hint.sequence > 0 && uuid.test(hint.turn_id)
       && ((hint.stage === "begin" && !("duration_ms" in hint) && !("outcome" in hint))
       || (hint.stage === "end" && ["ok", "failed", "cancelled", "uncertain"].includes(hint.outcome)
-        && (hint.duration_ms === null || (Number.isSafeInteger(hint.duration_ms) && hint.duration_ms >= 0))));
+        && (hint.duration_ms === undefined || (Number.isSafeInteger(hint.duration_ms) && hint.duration_ms >= 0))));
     default: return false;
   }
 }
 
+// Match the shared sender's private-directory and endpoint checks, only after the lock stack unwinds.
+function endpoint(path: string) {
+  const dir = dirname(path), parent = lstatSync(dir), uid = process.getuid?.();
+  if (resolve(path) !== path || !parent.isDirectory() || (parent.mode & 0o777) !== 0o700
+    || parent.uid !== uid || realpathSync(dir) !== dir) return;
+  const socket = lstatSync(path, { throwIfNoEntry: false });
+  if (socket?.isSocket() && socket.uid === uid && socket.nlink === 1) return [socket.dev, socket.ino].join(":");
+}
+
 // One-way JSON lines. A short-lived CLI may exit before any of these reach the observer.
 function sendHints(path: string, hints: LaunchHint[]): void {
+  const target = endpoint(path);
+  if (!target) return;
   const socket = new Socket();
   const timeout = setTimeout(() => socket.destroy(), 20).unref();
   socket.on("error", () => socket.destroy());
   socket.once("close", () => clearTimeout(timeout));
   socket.connect(path, () => {
     try {
+      if (endpoint(path) !== target) return void socket.destroy();
       for (const hint of hints) {
         const line = JSON.stringify(hint) + "\n";
         if (Buffer.byteLength(line) <= 2048 && !socket.write(line)) break;
@@ -92,7 +104,10 @@ export function createLaunchEmitter(path = process.env.TP_WATCHER_SOCKET, send =
   }
   return (hint: LaunchHint): void => {
     try {
-      if (pending.length < 128 && validHint(hint) && pending.push({ ...hint }) === 1) setImmediate(flush).unref();
+      if (pending.length >= 128 || !validHint(hint)) return;
+      // The transport accepts only present, typed scalars. Omit unavailable fields.
+      const frame = Object.fromEntries(Object.entries(hint).filter(([, value]) => value !== undefined)) as LaunchHint;
+      if (pending.push(frame) === 1) setImmediate(flush).unref();
     } catch { /* Observation must not affect a committed TP operation. */ }
   };
 }
@@ -100,8 +115,8 @@ export function createLaunchEmitter(path = process.env.TP_WATCHER_SOCKET, send =
 export const hintLaunch = createLaunchEmitter();
 // dispatch strips previous before persisting launch.json. Keep only scalar context for the
 // winning settle() in this process. A different process recovering the ID may lack this hint.
-const pending = hintLaunch && new WeakMap<LaunchRecord, Restart | null>();
-export function rememberLaunch(launch: LaunchRecord, restart: Restart | null): void {
+const pending = hintLaunch && new WeakMap<LaunchRecord, RestartHint | null>();
+export function rememberLaunch(launch: LaunchRecord, restart: RestartHint | null): void {
   pending?.set(launch, restart);
 }
 
@@ -240,9 +255,12 @@ function coordinatorTurns(location: string, runtime: RuntimeRecord | null, ended
     && json<RuntimeRecord>(join(location, "runtime.json"))?.turn === runtime.turn) {
     observations.set(active.seq, { id: runtime.turn });
   }
+  // Only a complete prefix lets us match the runner's per-launch turn ordinal.
+  // After rotation, require the live UUID or an already committed begin instead.
+  const ordered = stream[0]?.seq === 1 ? [...turns.values()] : [];
   for (const hint of hints) {
     if (hint.event !== "coordinator.turn") continue;
-    const turn = turns.get(deliveryRpc(hint.delivery_id, "prompt"));
+    const turn = ordered[hint.sequence - 1];
     if (!turn) continue;
     const known = observations.get(turn.seq);
     if (known && known.id !== hint.turn_id) { gap(); continue; }
@@ -257,7 +275,7 @@ function coordinatorTurns(location: string, runtime: RuntimeRecord | null, ended
     const duration = reply ? end?.duration_ms ?? (Date.parse(reply.at) - Date.parse(turn.at)) : null;
     result.push({ turn_id: id, seq: turn.seq, at: turn.at,
       end: reply ? { ...reply, duration: duration !== null && Number.isSafeInteger(duration) && duration >= 0 ? duration : null }
-        : ended || end?.duration_ms === null ? {
+        : ended || (end && end.duration_ms === undefined) ? {
           seq: stream.at(-1)!.seq, at: null, duration: null,
           outcome: turn.cancelled || end?.outcome === "cancelled" ? "cancelled" as const : "uncertain" as const,
         } : null });

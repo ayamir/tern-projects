@@ -65,7 +65,7 @@ interface CancelParams { requestId?: Rpc; [key: string]: unknown }
 // A request sent to the agent, by its JSON-RPC ID, until the agent answers it.
 interface PromptEntry {
   turn: string; session?: string; replaces?: Rpc; replyTo?: Rpc;
-  observation?: { delivery_id: string; start: number };
+  observation?: { sequence: number; start: number };
 }
 // A request for a person, by the agent's JSON-RPC ID.
 interface Dialog {
@@ -186,6 +186,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   let startOptions = false;
   const setups = new Map<Rpc, Setup>();
   const prompts = new Map<Rpc, PromptEntry>();
+  let turnSequence = 0;
   // Pending requests for a person, by the agent's JSON-RPC ID: { session, id (interaction ID), record }.
   const dialogs = new Map<Rpc, Dialog>();
   // Requests already resolved: a late reply from a frontend to one of these never reaches the agent.
@@ -229,7 +230,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     if (!crashAfterSend()) {
       acceptDelivery(location, delivery!.file);
       if (binding?.thread && delivery!.file !== bootstrapFile) observe?.({ event: "thread.prompted", project, thread_id: binding.thread,
-        launch_id: config.id!, delivery_id: delivery!.file.slice(0, -5), at_ms: Date.now() });
+        launch_id: config.id!, at_ms: delivery!.at });
       if (turn) turnDeliveries.set(turn, [...turnDeliveries.get(turn) ?? [], delivery!.file]);
     }
     delivery = undefined;
@@ -249,7 +250,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     const outcome = cancelledTurn === turn || stop === "cancelled" ? "cancelled"
       : message?.error ? "failed" : stop === "end_turn" ? "ok" : "uncertain";
     observe?.({ event: "coordinator.turn", project, launch_id: config.id!, turn_id: turn, stage: "end", outcome,
-      at_ms: Date.now(), duration_ms: finished === undefined ? null : Math.round(finished - observation.start), delivery_id: observation.delivery_id });
+      at_ms: Date.now(), duration_ms: finished === undefined ? undefined : Math.round(finished - observation.start), sequence: observation.sequence });
   }
 
   function recordSteeringDelivery(message: AcpMessage): void {
@@ -553,14 +554,14 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     if (message.method === "session/prompt") {
       const turn = randomUUID();
       const entry: PromptEntry = { turn, session: (message.params as PromptParams).sessionId };
-      if (observe && accepted && binding?.coordinator === project) {
-        entry.observation = { delivery_id: accepted.file.slice(0, -5), start: performance.now() };
+      if (observe && binding?.coordinator === project) {
+        entry.observation = { sequence: ++turnSequence, start: performance.now() };
       }
       prompts.set(message.id, entry);
       if (accepted) confirmDelivery(turn);
       status();
       if (entry.observation) observe?.({ event: "coordinator.turn", project, launch_id: config.id!, turn_id: turn, stage: "begin",
-        at_ms: Date.now(), delivery_id: entry.observation.delivery_id });
+        at_ms: Date.now(), sequence: entry.observation.sequence });
     }
   }
 
