@@ -36,8 +36,10 @@ export function dataRoot(value: unknown): string {
   return value;
 }
 
-const text = (value: string) => {
-  if (!value.trim() || controls.test(value) || Buffer.byteLength(value) > 32_768) throw new Error("Enter text without control characters (up to 32 KiB)");
+const text = (value: string, joiners = true) => {
+  if (!value.trim() || controls.test(joiners ? value.replace(/[\u200c\u200d]/gu, "") : value) || Buffer.byteLength(value) > 32_768) {
+    throw new Error("Enter text without control characters (up to 32 KiB)");
+  }
   return value;
 };
 
@@ -116,7 +118,7 @@ export function commands(installation: Installation, readSignal?: AbortSignal) {
     async stop(project: string, owner: string) {
       const { launchId: launch, turn } = await snapshot(project, owner);
       if (!launch || !turn) throw new Error("This owner has no active turn");
-      return cli<{ state: string }>([...target("stop", project, owner, launch), "--turn=" + text(turn)]);
+      return cli<{ state: string }>([...target("stop", project, owner, launch), "--turn=" + text(turn, false)]);
     },
     async answer(project: string, owner: string, id: string, value: string | AnswerFlags, expectedLaunch?: string) {
       const requestId = interactionId(id);
@@ -131,7 +133,7 @@ export function commands(installation: Installation, readSignal?: AbortSignal) {
         throw new Error("Choose an option listed for this approval");
       }
       return cli<Interaction>(["interaction", "answer", projectName(project), requestId, "--launch-id", launchId(view.launchId),
-        "text" in flags ? "--text=" + text(flags.text) : "--option=" + text(flags.option)]);
+        "text" in flags ? "--text=" + text(flags.text) : "--option=" + text(flags.option, false)]);
     },
   };
 }

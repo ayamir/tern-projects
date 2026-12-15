@@ -101,6 +101,9 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
   // visible only while applies_to_source matches. Other metadata can rename the agent.
   const ownsAgent = (info: NonNullable<Awaited<ReturnType<typeof getAgent>>>) =>
     info.agent === agentName && (info.sessionSource === undefined ? info.stateLabels.blocked === blockedLabel : info.sessionSource === source);
+  const coveredLabel = (info: NonNullable<Awaited<ReturnType<typeof getAgent>>>) =>
+    info.agent === agentName && (info.sessionSource === undefined || info.sessionSource === source)
+    && typeof info.stateLabels.blocked === "string" && info.stateLabels.blocked !== blockedLabel;
   let knownPaneId = paneId, callerVerified = paneId === address.pane;
   const inspect = async (host: HerdrHost, checkAgent: boolean) => {
     let pane = await getPane(host, knownPaneId);
@@ -116,15 +119,20 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
         throw new Error("Herdr pane changed during lookup");
       }
     }
-    if (pane.agent !== undefined ? !ownsAgent(pane) : pane.sessionSource !== undefined) return;
+    let covered = coveredLabel(pane);
+    if (pane.agent !== undefined ? !ownsAgent(pane) && !covered : pane.sessionSource !== undefined) return;
     if (checkAgent || pane.pane !== knownPaneId) {
       const entry = await getAgent(host, pane.pane);
-      if (entry && (entry.terminal !== address.terminal || !ownsAgent(entry))) return;
+      if (entry) {
+        const coveredEntry = coveredLabel(entry);
+        if (entry.terminal !== address.terminal || (!ownsAgent(entry) && !coveredEntry)) return;
+        covered ||= coveredEntry;
+      }
       if (entry?.agent !== pane.agent) throw new Error("Herdr agent changed during lookup");
     }
     if (!stillBound()) return;
     knownPaneId = pane.pane;
-    return pane;
+    return covered ? "covered" as const : pane;
   };
 
   await serialized(dir, async () => {
@@ -162,6 +170,7 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
           if (connected.instance !== binding.server) return;
           const status = await connected.guarded(async (request) => {
             const pane = await inspect(connected, verify);
+            if (pane === "covered") return "covered";
             if (!pane || (!pane.agent && (claimed || sent))) return "lost";
             const latest = observation(project, target, true);
             if (signal.aborted || !latest) return "finished";
@@ -181,6 +190,12 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
           });
           if (status === "lost") return;
           if (status === "finished") break;
+          if (status === "covered") {
+            verify = true;
+            await pause(retryMs, signal);
+            retryMs = backoff(retryMs);
+            continue;
+          }
           verify = status === "verify";
           if (verify) delay = activeMs;
         }
@@ -198,16 +213,19 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
     do {
       try {
         if (!stillBound() || socketInstance(socket) !== binding.server) return;
-        await connected.guarded(async (request) => {
+        const covered = await connected.guarded(async (request) => {
           const pane = await inspect(connected, false);
-          if (pane?.agent === agentName) await releaseAgent(request, { ...authority(pane.pane), seq: nextSeq() });
+          if (pane === "covered") return true;
+          if (pane?.agent === agentName) {
+            await releaseAgent(request, { ...authority(pane.pane), seq: nextSeq() });
+          }
+          return false;
         });
-        return;
-      } catch {
-        if (signal.aborted) return;
-        await pause(retryMs, signal);
-        retryMs = backoff(retryMs);
-      }
+        if (!covered) return;
+      } catch { /* Recheck ownership before retrying a failed release. */ }
+      if (signal.aborted) return;
+      await pause(retryMs, signal);
+      retryMs = backoff(retryMs);
     } while (!signal.aborted);
   }, ".agent-report.lock", 3_000);
 }

@@ -253,7 +253,9 @@ tp coordinator attach <slug> --frontend paseo-local
 
 `tp view tui <slug> <id|coordinator>` 可直接在终端使用同一界面。普通输入发送消息，`/stop` 停止当前轮次，`/answer ID VALUE` 回答审批或表单，`/quit` 退出视图。`/cursor` 显示可传给 `--cursor` 的断点。游标过旧时，TUI 重绘快照并按顺序重播保留的事件。Paseo 终端通过 `--launch-id ID` 绑定已有启动，启动更换后显示提示并转为只读。直接运行未绑定的 TUI 时，它会跟随新启动。`tp coordinator attach` 和 `tp view tui` 只读取或附着已有启动。自行接入视图时，为 `prompt`、`stop` 和 `interaction answer` 传入快照中的 `--launch-id`，由项目锁内的核对拒绝旧视图的写入。
 
-终端会渲染对话中的 Markdown，将连接和启动状态显示在输入区上方。工具调用默认折叠为单行，使用 `/tools` 切换展开。只有一个待决请求时，可用卡片所列的 `/1`、`/2` 等编号，或在有对应选项时用 `/y` 同意、`/n` 拒绝。
+终端渲染 Markdown、代码块、表格和计划进度。工具行实时显示状态、耗时和结果摘要，`/tools` 切换参数、输出和 diff，`/thoughts` 切换思考内容。按 `Alt+↑` / `Alt+↓` 或 `PgUp` / `PgDn` 翻看对话，加按 `Shift` 翻看长审批，输入草稿始终独立。只有一个待决请求时，可用卡片所列的 `/1`、`/2` 等编号，也可在有对应选项时用 `/y` 同意（优先单次授权）、`/n` 拒绝。
+
+交互视图默认在备用屏绘制，退出后恢复原终端画面。宿主占用翻页键时，可用 `/history up` / `/history down` 翻对话，或用 `/approvals up` / `/approvals down` 翻审批。运行 `TP_TUI_RENDERER=classic tp view tui <slug> <id|coordinator>` 可使用主屏滚动历史。管道输入或输出继续使用无 ANSI 的纯文本模式。
 
 #### Paseo 原生聊天
 
