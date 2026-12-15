@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { commands, viewCommand } from "../herdr-plugin/commands.ts";
@@ -380,6 +380,69 @@ test("an older pending mapping starts its grace period when first reconciled", a
   assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 1);
   time += 30_001;
   assert.equal(host.workspaces.get(await open())?.tokens.tp_project, slug);
+});
+
+test("a clock rollback starts a new workspace creation grace period", async (context) => {
+  const { s, host } = await setup(context);
+  const project = Project.open(s.root, slug), connection = hostAt(host.socket), file = workspaceFile(s, host.socket);
+  let time = 1_000_000;
+  const open = () => projectWorkspace(project, connection, () => time);
+  const create = host.createWorkspace;
+  host.createWorkspace = async () => ({ skip: true });
+  await assert.rejects(open, /workspace creation.*unconfirmed/);
+  const prior = readJson<{ nonce: string; createdAt: number }>(file)!;
+  host.createWorkspace = create;
+  time -= 100_000;
+  await assert.rejects(open, /30-second grace period/);
+  assert.deepEqual(readJson(file), { ...prior, createdAt: time });
+  time += 29_999;
+  await assert.rejects(open, /30-second grace period/);
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 1);
+  time++;
+  assert.equal(host.workspaces.get(await open())?.tokens.tp_project, slug);
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 2);
+});
+
+test("a lost workspace receipt reports the specific invalid peer mapping and recovers the original workspace", async (context) => {
+  const { s, host } = await setup(context);
+  s.tp(["new", "beta"]);
+  const file = workspaceFile(s, host.socket, "beta");
+  mkdirSync(join(s.root, "beta", ".state", "herdr-workspaces"), { recursive: true });
+  writeFileSync(file, '{"version":');
+  const project = Project.open(s.root, slug), connection = hostAt(host.socket);
+  const create = host.createWorkspace;
+  host.createWorkspace = async (entry, shell) => {
+    await create(entry, shell);
+    return { drop: true };
+  };
+  const check = (error: Error) => error.message.includes("Cannot verify workspace mapping for beta") && error.message.includes(file);
+  let time = 1_000;
+  const open = () => projectWorkspace(project, connection, () => time);
+  await assert.rejects(open, check);
+  time += 60_000;
+  await assert.rejects(open, check);
+  const [original] = host.workspaces.keys();
+  rmSync(file);
+  assert.equal(await open(), original);
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 1);
+});
+
+test("shared workspace lookup isolates invalid view bindings and identifies the affected project", async (context) => {
+  const { s, host, start } = await setup(context);
+  const beta = "beta", repo = s.repo("beta-repo");
+  s.tp(["new", beta, "--repo", repo]);
+  const other = host.userWorkspace(s.temp, "Other Workspace");
+  const thread = s.json<ThreadRecord>(startArgs(beta, repo, "beta"), { input: "Fixture task." });
+  const { view: betaView } = await attach(s, thread.id, frontend, beta);
+  host.focusedWorkspace = host.userWorkspace(s.temp, "First Workspace").workspace_id;
+  const { view: alphaView } = await attach(s, start("alpha").id);
+  const connection = hostAt(host.socket);
+  const lookup = (id: string) => workspaceProject(s.root, connection, id);
+  assert.equal(await lookup(other.workspace_id), beta);
+  const file = join(s.root, beta, ".state", "views", "herdr", betaView.target.launchId, betaView.endpointKey, "view.json");
+  writeFileSync(file, '{"launchId":');
+  assert.equal(await lookup(alphaView.locator.workspace), slug);
+  await assert.rejects(() => lookup(other.workspace_id), /Cannot verify Herdr view binding for beta: /);
 });
 
 test("a verified workspace still opens views and locates its project beside an invalid mapping", async (context) => {

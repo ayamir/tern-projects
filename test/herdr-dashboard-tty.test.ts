@@ -259,6 +259,20 @@ test("a manual project choice resets selection and invalidates older results eve
   await done;
 });
 
+test("an unlinked workspace notice clears on input to show the board warning", async (context) => {
+  const io = terminalIO(), { tp, board } = dashboardFixture();
+  board.warning = "Coordinator backend offline.";
+  const done = runDashboard({ ...tp, projects: async () => [{ slug: board.slug, name: board.name, status: "active" }] },
+    undefined, io, Promise.resolve(undefined));
+  context.after(async () => { io.send("\x03"); await done; });
+  await eventually(() => io.screen().includes("Workspace is unlinked."));
+  await send(io, "r");
+  await eventually(() => io.screen().includes(board.warning!));
+  assert.doesNotMatch(io.screen(), /Workspace is unlinked/);
+  await send(io, "q");
+  await done;
+});
+
 test("dashboard lookup errors keep the project picker available and are distinct from an unlinked workspace", async (context) => {
   const s = fixture(context), host = await mockHerdr(context, s);
   s.tp(["new", "first"]);
