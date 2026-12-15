@@ -14,6 +14,15 @@ type Category = typeof categories[number];
 type Status = "removed" | "would-remove" | "blocked" | "error";
 interface Item { path: string; thread?: string; status: Status; bytes?: number; reason?: string }
 interface Summary { items: Item[]; counts: Record<Status, number>; bytes: number }
+export interface GcReport { project: string; dryRun: boolean; categories: Record<Category, Summary> }
+
+// Read-only observers, installed explicitly. Each runs after the locks unwind and receives a copy.
+// It cannot change the report, the exit status or anything GC removed.
+const observers = new Set<(report: GcReport) => void>();
+export function observeGc(observer: (report: GcReport) => void): () => void {
+  observers.add(observer);
+  return () => { observers.delete(observer); };
+}
 
 const runRetention = 14 * 24 * 60 * 60 * 1000;
 const adapterName = /^[a-z][a-z0-9-]{0,31}$/;
@@ -66,8 +75,8 @@ function reclaimView(parent: string, launchId: string, preview: boolean, authori
   } catch (error) { return { path, blocked: problem(error) }; }
 }
 
-export function collect(project: Project, { preview = false, ignoreKeep = false } = {}) {
-  return project.lock(() => {
+export function collect(project: Project, { preview = false, ignoreKeep = false } = {}): GcReport {
+  const report: GcReport = project.lock(() => {
     const summaries = Object.fromEntries(categories.map((category) => [category, summaryOf()])) as Record<Category, Summary>;
     const add = (category: Category, { path, bytes, blocked, error }: DirectoryCleanup, thread?: string) => {
       const reason = blocked ?? error;
@@ -150,6 +159,10 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
     }
     return { project: project.slug, dryRun: preview, categories: summaries };
   }, { root: true, readOnly: preview });
+  for (const observer of observers) {
+    try { observer(structuredClone(report)); } catch { /* Observation cannot fail GC. */ }
+  }
+  return report;
 }
 
 export function render(result: ReturnType<typeof collect>): string {

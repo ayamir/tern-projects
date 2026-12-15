@@ -56,7 +56,7 @@ export interface QuotaChoice {
   window?: { name: string; remaining?: number; resetsAt?: string; unlimited?: boolean };
 }
 
-interface RatedWindow { score: number; name: string; remaining?: number; resetsAt?: string; unlimited?: boolean; provider?: string }
+export interface RatedWindow { score: number; name: string; remaining?: number; resetsAt?: string; unlimited?: boolean; provider?: string }
 
 // Provider payloads, as far as this module reads them; every field is validated before use.
 interface ClaudeUsagePeriod { utilization?: number; resets_at?: string }
@@ -288,13 +288,24 @@ export async function quotaSnapshot({ providers = Object.keys(quotaReaders) }: {
   return { sources: await Promise.all(reads), updated: now() };
 }
 
-function windowScore(window: QuotaWindow, profile: { quota_model?: string; model?: string }, now: number): RatedWindow | undefined {
+// A window's period and its model scope ("7 days · Claude Opus" applies only to that model).
+export function windowShape(window: Pick<QuotaWindow, "name">): { duration?: number; scopeModel?: string } {
   const [name, scope] = String(window.name ?? "").toLowerCase().split(/\s*·\s*/, 2);
   const scopeModel = scope?.replace(/^claude\s+/, "").replace(/[^a-z0-9]+/g, "-");
-  const model = String(profile.quota_model ?? profile.model ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-");
-  if (scopeModel && !model.includes(scopeModel)) return;
   const period = /^(\d+)\s*(minutes?|hours?|days?|weeks?)$/.exec(name);
   const duration = period ? Number(period[1]) * durations[period[2].replace(/s$/, "")] : { daily: durations.day, weekly: durations.week }[name];
+  return { duration, scopeModel };
+}
+
+// Antigravity meters Gemini models and third-party (Claude, GPT) models in separate pools.
+export function quotaPool(model: string): "gemini" | "3p" | undefined {
+  return /^gemini(?:-|$)/i.test(model) ? "gemini" : /^(?:claude|gpt)(?:-|$)/i.test(model) ? "3p" : undefined;
+}
+
+function windowScore(window: QuotaWindow, profile: { quota_model?: string; model?: string }, now: number): RatedWindow | undefined {
+  const { duration, scopeModel } = windowShape(window);
+  const model = String(profile.quota_model ?? profile.model ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  if (scopeModel && !model.includes(scopeModel)) return;
   if (!duration) return;
   if (window.unlimited) return { score: Infinity, name: window.name, unlimited: true };
   const { remaining, resetsAt } = window;
@@ -304,10 +315,10 @@ function windowScore(window: QuotaWindow, profile: { quota_model?: string; model
   return { score: remaining / shareLeft, name: window.name, remaining, resetsAt };
 }
 
+// Each account counts its tightest matching window, and the best account wins.
 function targetQuota(target: { quota_provider: string; quota_model?: string }, accounts: QuotaSubscription[], now: number): RatedWindow | undefined {
   let best: RatedWindow | undefined;
-  const model = target.quota_model ?? "";
-  const pool = /^gemini(?:-|$)/i.test(model) ? "gemini" : /^(?:claude|gpt)(?:-|$)/i.test(model) ? "3p" : undefined;
+  const pool = quotaPool(target.quota_model ?? "");
   for (const account of accounts) {
     if (account.provider !== target.quota_provider || account.error) continue;
     let tightest: RatedWindow | undefined;
@@ -321,15 +332,18 @@ function targetQuota(target: { quota_provider: string; quota_model?: string }, a
   return best;
 }
 
+// A profile's rating, as dispatch rates it. A missing quota model falls back to the profile's model.
+export function candidateQuota(profile: QuotaCandidate, accounts: QuotaSubscription[], now: number): RatedWindow | undefined {
+  return targetQuota({ quota_provider: profile.quota_provider, quota_model: profile.quota_model ?? profile.model }, accounts, now);
+}
+
 export async function chooseProfile(candidates: QuotaCandidate[], defaultName: string, readQuota: QuotaReader = quotaSnapshot): Promise<QuotaChoice> {
   const fallback = candidates.find(({ name }) => name === defaultName) ?? candidates[0];
   if (candidates.length === 1) return { profile: fallback.name, reason: "single-candidate" };
   const { sources } = await readQuota({ providers: candidates.map(({ quota_provider }) => quota_provider) });
   const accounts = sources.flatMap(({ subscriptions }) => subscriptions);
   const now = Date.now();
-  const rated = candidates.map((profile) => ({
-    profile, quota: targetQuota({ quota_provider: profile.quota_provider, quota_model: profile.quota_model ?? profile.model }, accounts, now),
-  }));
+  const rated = candidates.map((profile) => ({ profile, quota: candidateQuota(profile, accounts, now) }));
   const available = rated.filter((entry): entry is { profile: QuotaCandidate; quota: RatedWindow } => entry.quota?.score! > 0);
   if (available.length) {
     const selected = available.reduce((best, entry) =>
