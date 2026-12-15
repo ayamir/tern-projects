@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { closeSync, existsSync, openSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { randomUUID } from "node:crypto";
@@ -11,12 +11,17 @@ import { now, readJson, readText, sh, writeJson } from "../orchestrator/lib.ts";
 import { withWorkerSandbox, type SandboxLaunch } from "../orchestrator/safehouse.ts";
 import { headlessClient, unknownSession, type AcpMessage, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
 import {
-  acceptDelivery, acceptShutdown, beginDelivery, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles, type PromptRecord,
+  acceptDelivery, acceptShutdown, beginDelivery, bootstrapFile, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles, type PromptRecord,
 } from "../orchestrator/prompt-queue.ts";
 import { verifyLaunch, type LaunchPlacement } from "../orchestrator/working-copy.ts";
 import * as interactions from "../orchestrator/interactions.ts";
 import type { Decision, InteractionParams } from "../orchestrator/interactions.ts";
 import type { LaunchConfig, RuntimeRecord, SessionConfig } from "../orchestrator/types.ts";
+import { hintLaunch } from "../orchestrator/watcher/launch.ts";
+
+// The host emitter has captured its endpoint. Even helper processes started during
+// sandbox preparation must not inherit it.
+delete process.env.TP_WATCHER_SOCKET;
 
 type Rpc = AcpMessage["id"];
 type Env = Record<string, string | undefined>;
@@ -58,7 +63,10 @@ function invalidSessionParams(method: string, params: unknown): string {
 interface InitializeParams { clientCapabilities?: Record<string, unknown>; [key: string]: unknown }
 interface CancelParams { requestId?: Rpc; [key: string]: unknown }
 // A request sent to the agent, by its JSON-RPC ID, until the agent answers it.
-interface PromptEntry { turn: string; session?: string; replaces?: Rpc; replyTo?: Rpc }
+interface PromptEntry {
+  turn: string; session?: string; replaces?: Rpc; replyTo?: Rpc;
+  observation?: { delivery_id: string; start: number };
+}
 // A request for a person, by the agent's JSON-RPC ID.
 interface Dialog {
   session?: string;
@@ -79,6 +87,9 @@ const config = readJson<LaunchConfig>(process.argv[2])!;
 // Older thread launch records carry the brief but predate the sandbox field.
 const sandboxed = config.sandbox === "safehouse" || Boolean(config.brief);
 const location = dirname(process.argv[2]);
+const binding = config.binding as { coordinator?: string; thread?: string } | undefined;
+const project = basename(resolve(location, "../../.."));
+const observe = config.executor === "run" && config.id && (binding?.thread || binding?.coordinator === project) ? hintLaunch : undefined;
 // An independent launch has no frontend on stdin/stdout; its runner is the ACP client.
 const client = config.executor === "run"
   ? headlessClient({ cwd: config.cwd, resume: config.resume, transcript: join(location, "events.jsonl") }) : undefined;
@@ -114,8 +125,14 @@ function useNativeClaude(params: SessionParams, env: Env): void {
 
 // close_if_idle: this runner refuses an idle-only shutdown request while busy. Runners released
 // before it (c4df246) stop on any request, so TP never sends them one it means to be conditional.
+let opened = false;
 function writeState(state: RuntimeRecord): void {
   writeJson(runtime, { ...state, ui: "acp", pid: process.pid, close_if_idle: true, at: now() }, true);
+  if (observe && (state.ended || (state.opened && !opened))) {
+    opened = true;
+    observe({ event: "launch.observed", project, thread_id: binding?.thread, launch_id: config.id!,
+      stage: state.ended ? "exited" : "opened", at_ms: Date.now() });
+  }
 }
 
 function send(...input: string[]): void {
@@ -131,6 +148,7 @@ async function startAgent(): Promise<void> {
   const { env } = config.adapter;
   const claude = config.profile === "claude";
   const inheritedEnv: Env = { ...process.env, ...env };
+  delete inheritedEnv.TP_WATCHER_SOCKET;
   const localBin = join(homedir(), ".local", "bin");
   const searchPath = (inheritedEnv.PATH ?? "/usr/bin:/bin").split(delimiter);
   if (!searchPath.includes(localBin)) inheritedEnv.PATH = [...searchPath, localBin].join(delimiter);
@@ -210,6 +228,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   function confirmDelivery(turn: string | undefined): void {
     if (!crashAfterSend()) {
       acceptDelivery(location, delivery!.file);
+      if (binding?.thread && delivery!.file !== bootstrapFile) observe?.({ event: "thread.prompted", project, thread_id: binding.thread,
+        launch_id: config.id!, delivery_id: delivery!.file.slice(0, -5), at_ms: Date.now() });
       if (turn) turnDeliveries.set(turn, [...turnDeliveries.get(turn) ?? [], delivery!.file]);
     }
     delivery = undefined;
@@ -221,6 +241,15 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     turnDeliveries.delete(turn);
     if (crashed) return;
     for (const file of files) completeDelivery(location, file, { stopReason: (message.result as TurnResult | undefined)?.stopReason, error: message.error?.message });
+  }
+
+  function observeEnd({ turn, observation }: PromptEntry, message?: AcpMessage, finished?: number): void {
+    if (!observation) return;
+    const stop = (message?.result as TurnResult | undefined)?.stopReason;
+    const outcome = cancelledTurn === turn || stop === "cancelled" ? "cancelled"
+      : message?.error ? "failed" : stop === "end_turn" ? "ok" : "uncertain";
+    observe?.({ event: "coordinator.turn", project, launch_id: config.id!, turn_id: turn, stage: "end", outcome,
+      at_ms: Date.now(), duration_ms: finished === undefined ? null : Math.round(finished - observation.start), delivery_id: observation.delivery_id });
   }
 
   function recordSteeringDelivery(message: AcpMessage): void {
@@ -523,9 +552,15 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     }
     if (message.method === "session/prompt") {
       const turn = randomUUID();
-      prompts.set(message.id, { turn, session: (message.params as PromptParams).sessionId });
+      const entry: PromptEntry = { turn, session: (message.params as PromptParams).sessionId };
+      if (observe && accepted && binding?.coordinator === project) {
+        entry.observation = { delivery_id: accepted.file.slice(0, -5), start: performance.now() };
+      }
+      prompts.set(message.id, entry);
       if (accepted) confirmDelivery(turn);
       status();
+      if (entry.observation) observe?.({ event: "coordinator.turn", project, launch_id: config.id!, turn_id: turn, stage: "begin",
+        at_ms: Date.now(), delivery_id: entry.observation.delivery_id });
     }
   }
 
@@ -607,7 +642,9 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     }
     if (prompt) {
       prompts.delete(message.id);
-      if (![...prompts.values()].some((entry) => entry.turn === prompt.turn)) completeTurn(prompt.turn, message);
+      const last = ![...prompts.values()].some((entry) => entry.turn === prompt.turn);
+      const finished = last && prompt.observation ? performance.now() : undefined;
+      if (last) completeTurn(prompt.turn, message);
       if (![...prompts.values()].some((entry) => entry.session === prompt.session)) {
         for (const [id, { session: owner }] of dialogs) if (owner === prompt.session) endDialog(id, "expired", "its turn ended");
       }
@@ -616,6 +653,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         rewritten = true;
       }
       status();
+      if (finished !== undefined) observeEnd(prompt, message, finished);
     }
     if (rewritten) return JSON.stringify(message);
   }
@@ -729,8 +767,10 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       endDelivery(location, delivery.file, delivery.steerId === undefined ? "failed" : "uncertain", error || "the runner stopped");
     }
     for (const id of dialogs.keys()) endDialog(id, "expired", "the runner stopped");
+    const unfinished = observe && new Map([...prompts.values()].map(entry => [entry.turn, entry]));
     prompts.clear();
     status();
+    unfinished?.forEach(entry => observeEnd(entry));
     exited.resolve();
   });
   const signals = ["SIGHUP", "SIGTERM", "SIGINT"];

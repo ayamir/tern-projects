@@ -4,6 +4,7 @@ import { prefix } from "./project.ts";
 import * as launches from "./launches.ts";
 import * as runs from "./runs.ts";
 import * as threads from "./threads.ts";
+import { hintLaunch } from "./watcher/launch.ts";
 import type { AfterRunClose, ExecutionObservation } from "./launches.ts";
 import type { Project } from "./project.ts";
 import type { CoordinatorRecord, LaunchRecord, ThreadRecord } from "./types.ts";
@@ -97,7 +98,9 @@ function openIntent(project: Project, fresh: boolean, requested?: string, afterR
     previousLocation: resume && record?.launch ? launches.location(project, record.launch) : undefined,
     prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} and follow those instructions.`,
   };
-  return runs.dispatch(project, save, { ...launchOptions, binding: { coordinator: project.slug } });
+  const launch = runs.dispatch(project, save, { ...launchOptions, binding: { coordinator: project.slug } });
+  hintLaunch?.({ event: "launch.observed", project: project.slug, launch_id: launch.id, stage: "intent", at_ms: Date.now() });
+  return launch;
 }
 
 // For each coordinator and open thread launch: its last verifiable state and what recovery did.
@@ -114,7 +117,7 @@ export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<R
         reopen: () => openIntent(project, false, record!.profile ?? "codex", afterRunClose),
       },
       ...threads.list(project).filter((thread) => threads.isOpen(thread) && !threads.isDeferred(thread) && thread.launch).map((thread) => ({
-        id: thread.id, launch: thread.launch, reopen: () => threads.restartIntent(project, thread.id, false, {}, afterRunClose).launch!,
+        id: thread.id, launch: thread.launch, reopen: () => threads.restartIntent(project, thread.id, false, {}, afterRunClose, "recover").launch!,
       })),
     ];
     return targets.map(({ id, launch, reopen }): RecoverResult => {
