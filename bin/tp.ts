@@ -115,6 +115,8 @@ tp routine list <slug>
 tp routine approve <slug> <name>
 tp ticker start|status|stop|run
 tp ticker tick <slug>
+tp watcher status [--project SLUG] [--json]
+tp watcher events <slug> [--event NAME] [--thread ID] [--limit N] [--json]
 tp frontend list [--json]
 tp frontend add <id> --adapter ${adapters.map(({ id }) => id).join("|")} [--settings JSON] [--update]
 tp frontend enable|disable <id>
@@ -547,6 +549,14 @@ function migrationPreview({ ticker, legacyWriters, frontend, foreign, projects }
 }
 
 async function main() {
+  // Keep Watcher and its option table off every existing command's path.
+  const argv = process.argv.slice(2);
+  const commandIndex = argv[0] === "--root" ? 2 : argv[0]?.startsWith("--root=") ? 1 : 0;
+  if (argv[commandIndex] === "watcher") {
+    const { watcher } = await import("../orchestrator/watcher/cli.ts");
+    process.exitCode = watcher(argv.slice(0, commandIndex), argv.slice(commandIndex + 1));
+    return;
+  }
   const { positionals, values: args } = parseArgs({ options, allowPositionals: true, strict: true });
   const [command, ...rest] = positionals;
   const root = rootOf(args.root);
