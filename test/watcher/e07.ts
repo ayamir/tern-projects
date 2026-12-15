@@ -357,6 +357,84 @@ test("W08 新窗口确证只认原阻断账户：其他账户的窗口不触发�
   assert.deepEqual(briefly(usual.steps).slice(2), [[], ["recover-critical"]]);
 });
 
+test("W08 所选窗口以自身余量计级：同池同名的多组额度与组顺序无关，各组各自告警与恢复", async () => {
+  const group = (name: string | undefined, remaining: number, reset = RESET) => win("Weekly", remaining, reset, { pool: "gemini", ...(name && { group: name }) });
+  const gemini = (...steps: QuotaWindow[][]): Step[] => steps.map((windows, i) =>
+    [T0 + i * 5 * MIN, snapshot(T0 + i * 5 * MIN, [{ id: "antigravity", subscriptions: [{ provider: "antigravity", name: "Antigravity", windows }] }])]);
+  const options = { candidates: [neon, { ...neon, name: "neon-2" }] };
+  for (const label of [true, false]) {
+    const [a, b] = label ? ["a", "b"] : [undefined, undefined];
+    const rows = [group(a, 80), group(b, 2)];
+    for (const steps of [[rows, rows], [[...rows].reverse(), [...rows].reverse()], [rows, [...rows].reverse()]]) {
+      const run = await quotaRun(gemini(...steps), options);
+      assert.deepEqual(run.results.map(r => r.readings[0].remaining_pct), [2, 2]);
+      assert.deepEqual(briefly(run.steps), [[], ["open-critical"]]);
+    }
+  }
+  // Two equally tight groups are one choice in any order. A group that is no longer reported freezes.
+  const tied = [group("a", 2), group("b", 2)];
+  assert.deepEqual(briefly((await quotaRun(gemini(tied, [...tied].reverse()), options)).steps), [[], ["open-critical"]]);
+  const low = [group("a", 80, RESET + 60 * MIN), group("b", 2)];
+  const missing = await quotaRun(gemini(low, low, [low[0]], [low[0]], [low[0], group("b", 70)], [low[0], group("b", 70)]), options);
+  assert.deepEqual(briefly(missing.steps), [[], ["open-critical"], [], [], [], ["recover-critical"]]);
+});
+
+test("W08 已开告警按窗口自身读数恢复，不受其他窗口成为最紧影响；旧窗口是否仍在只看同一账户", async () => {
+  const codex = (...steps: [string | undefined, ...QuotaWindow[]][][]): Step[] => steps.map((accounts, i) => [T0 + i * 5 * MIN, snapshot(T0 + i * 5 * MIN, [{
+    id: "codex", subscriptions: accounts.map(([name, ...windows]) => ({ provider: "codex", ...(name && { name }), windows })),
+  }])]);
+  const hours = (remaining: number, minute: number) => win("5 hours", remaining, T0 + minute * MIN), week = win("7 days", 40, T0 + 7 * 24 * 60 * MIN);
+  // The 5 hour window stays the same one while the week becomes the tightest.
+  const own = await quotaRun(codex(...[2, 2, 70, 70].map(remaining => [["A", hours(remaining, 240), week]] as [string, ...QuotaWindow[]][])));
+  assert.deepEqual(own.results.map(r => r.readings[0].window), ["5 hours", "5 hours", "7 days", "7 days"]);
+  assert.deepEqual(briefly(own.steps), [[], ["open-critical"], [], ["recover-critical"]]);
+  // A low reading in between starts the recovery again, also when that window limits nobody: 8% with
+  // 20 minutes left outlasts 40% of a week. Such a reading never opens or escalates an alert.
+  const interrupted = await quotaRun(codex(...[2, 2, 70, 8, 70, 70].map(remaining => [["A", hours(remaining, 45), week]] as [string, ...QuotaWindow[]][])));
+  assert.equal(interrupted.results[3].readings[0].window, "7 days");
+  assert.deepEqual(briefly(interrupted.steps), [[], ["open-critical"], [], [], [], ["recover-critical"]]);
+  const unlimiting = await quotaRun(codex(...[9, 9, 2, 2, 2].map((remaining, i) => [["A", hours(remaining, 240), win("7 days", i < 2 ? 40 : 1, RESET)]] as [string, ...QuotaWindow[]][])));
+  assert.deepEqual(briefly(unlimiting.steps), [[], ["open-warning"], [], ["open-critical"], []], "the week opens its own alert and the hours do not escalate");
+
+  // A resets while B's old window ends moments later: named accounts are told apart.
+  for (const peer of [10.5, 30, 200]) {
+    const run = await quotaRun(codex(...[0, 0, 90].map(remaining => [["A", hours(remaining, remaining ? 310 : 9.9)], ["B", hours(0, peer)]] as [string, ...QuotaWindow[]][])));
+    assert.deepEqual(briefly(run.steps), [[], ["open-critical", "open-critical"], ["recover-critical", "recover-critical"]], `peer resets at ${peer}`);
+  }
+  // B's readings never stand in for A: A gone from the list freezes its window alert, with or
+  // without names, even when both reset at the same time.
+  for (const [a, b] of [["A", "B"], [undefined, undefined]]) {
+    const both = [[a, win("7 days", 2, RESET)], [b, win("7 days", 40, RESET), win("7 days · gpt-6-2-astra", 0, RESET)]] as [string, ...QuotaWindow[]][];
+    const run = await quotaRun(codex(both, both, [both[1]], [both[1]], [both[1]]), { candidates: [astra, { ...astra, name: "astra-2" }] });
+    assert.equal(run.steps.flat().filter(([transition]) => transition === "recover").length, 0);
+  }
+});
+
+test("W08 首次缺重置时间的窗口，取得重置时间后补齐原锚点并保留计数", async () => {
+  const codex = (...steps: QuotaWindow[]) => quotaRun(codexAccounts(...steps.map(window => [[window]])));
+  const reset = T0 + 9 * MIN, next = T0 + 309 * MIN;
+  assert.deepEqual(briefly((await codex(win("5 hours", 2, undefined), win("5 hours", 2, reset), win("5 hours", 90, next))).steps), [[], ["open-critical"], ["recover-critical"]]);
+  const group = await codex(win("5 hours", 0, undefined), win("5 hours", 0, undefined), win("5 hours", 12, T0 + 14 * MIN), win("5 hours", 90, next));
+  assert.deepEqual(briefly(group.steps), [[], ["open-critical", "open-critical"], [], ["recover-critical", "recover-critical"]], "the group's blocking window is completed too");
+});
+
+test("W08 旧快照乱序重放不产生事件，也不计入告警", async () => {
+  const replay = await quotaRun([[T0, codexOnly(T0, 8)], [T0 + 5 * MIN, codexOnly(T0 + 5 * MIN, 30)], [T0 + 10 * MIN, codexOnly(T0, 8)], [T0 + 15 * MIN, codexOnly(T0 + 15 * MIN, 8)]]);
+  assert.deepEqual(replay.results.map(r => r.events.length), [2, 2, 0, 2]);
+  // Late reads the project never saw are replays as well, for a window, the group and a recovery.
+  const late = await quotaRun([[T0, codexOnly(T0, 0)], [T0 + 5 * MIN, codexOnly(T0 + 5 * MIN, 0)], [T0 + 10 * MIN, codexOnly(T0 + 10 * MIN, 30)],
+    [T0 + 15 * MIN, codexOnly(T0 + 7 * MIN, 30)], [T0 + 20 * MIN, codexOnly(T0 + 20 * MIN, 30)]]);
+  assert.deepEqual(briefly(late.steps), [[], ["open-critical", "open-critical"], [], [], ["recover-critical", "recover-critical"]]);
+  assert.equal(late.results[3].events.length, 0);
+  // Only the source that went back is ignored.
+  const gemini = (at: number, remaining: number) => ({ id: "antigravity", subscriptions: [{ provider: "antigravity", windows: [win("Weekly", remaining, RESET, { pool: "gemini" })] }] });
+  const codex = (at: number, remaining: number) => codexOnly(at, remaining).sources[0];
+  const first = await observeQuota(slug, { candidates: [sol, neon], observedAt: iso(T0), snapshot: snapshot(T0, [codex(T0, 50), gemini(T0, 50)]) });
+  const state = { ...first.state, reads: { ...first.state.reads, codex: { updated: T0 + 3 * MIN, version: "later" } } };
+  const mixed = await observeQuota(slug, { candidates: [sol, neon], observedAt: iso(T0 + 5 * MIN), snapshot: snapshot(T0 + 2 * MIN, [codex(T0, 2), gemini(T0, 2)]), state });
+  assert.deepEqual(mixed.events.map(e => e.profile), ["neon"]);
+});
+
 test("W08 快照版本按来源规范化：候选来源增减、字段与数组换序都不重复计样", async () => {
   const codex = { id: "codex", subscriptions: [{ provider: "codex", name: "main", windows: [win("5 hours", 60, T0 + 200 * MIN), win("7 days", 8, RESET)] }] };
   const gemini = { id: "antigravity", subscriptions: [{ provider: "antigravity", windows: [win("Weekly", 80, RESET, { pool: "gemini" })] }] };
@@ -394,9 +472,15 @@ test("W08 缓存窗口都已重置时，显式补采按来源补读；没有补�
   assert.deepEqual(merged.events.map(e => e.ts), [iso(T0), iso(T0 - 2 * MIN)], "each reading keeps the time of its own source");
   const failed = await observe({ ...both, sample: async () => { throw new Error("offline"); } });
   assert.deepEqual(failed.readings.map(r => [r.availability, r.failure]), [["unavailable", "unavailable"], ["available", null]]);
-  // A cache that still rates every candidate is enough.
+  // A source missing from the cache is read on its own. Without a sampler it stays missing.
+  const partial = { candidates: [sol, neon], snapshot: codexOnly(T0, 0) };
+  const completed = await observe({ ...partial, sample: sample(snapshot(T0, [gemini])) });
+  assert.deepEqual([asked[2], completed.group, completed.readings.map(r => r.availability)], [["antigravity"], "available", ["exhausted", "available"]]);
+  assert.deepEqual((await observe(partial)).readings.map(r => r.failure), [null, "missing"]);
+  // A cache that still rates every candidate, or says why a source failed, is enough.
+  await observe({ ...partial, snapshot: { ...partial.snapshot, sources: [...partial.snapshot.sources, { id: "antigravity", subscriptions: [], error: "timeout" }] }, sample: sample(codexOnly(T0, 60)) });
   await observe({ snapshot: codexOnly(T0, 50), sample: sample(codexOnly(T0, 60)) });
-  assert.equal(asked.length, 2);
+  assert.equal(asked.length, 3);
 });
 
 test("W08 仅当全部允许候选均可判断且为 0 才判全组耗尽", async () => {
@@ -688,6 +772,39 @@ fs.readdirSync = (...args) => {
   record("t-0001", { cleanup: {} });
   const next = await inventories(project, [[T0 + 15 * MIN, { estimate: { enabled: true } }]], swapped);
   assert.deepEqual([next.results[0].gaps, next.results[0].unknown, next.results[0].total_bytes < 1024 * 1024], [0, 0, true]);
+});
+
+test("W07 测量途中子目录被替换、移走或在测其兄弟时被换：返回后按名称复核，丢弃结果并记缺口", async (context) => {
+  const { project, scratch, put, record, temp } = residueFixture(context);
+  const path = scratch("t-0001");
+  const measure = async (swap: string) => {
+    rmSync(path, { recursive: true, force: true });
+    for (const name of ["a/b/data", "c/data"]) put(join(path, name), Buffer.alloc(1024 * 1024, 1));
+    record("t-0001", { cleanup: { scratch: { path, bytes: 6 * GiB, blocked: "dependency uses this directory: /x" } } });
+    // Runs inside the measuring child, at the first listing of the directory named by the swap.
+    const preload = put(join(temp, "preload", "inner.mjs"), `import fs from "node:fs";
+const target = ${JSON.stringify(path)}, list = fs.readdirSync;
+let swapped = process.argv[1] !== target;
+const replace = (name) => { fs.renameSync(target + name, target + name + ".old"); fs.mkdirSync(target + name); fs.writeFileSync(target + name + "/new", Buffer.alloc(2 << 20, 1)); };
+const at = (name) => !swapped && process.cwd() === target + name && (swapped = true);
+fs.readdirSync = (...args) => { ${swap}; return list(...args); };
+`);
+    const options = process.env.NODE_OPTIONS;
+    process.env.NODE_OPTIONS = `--import=${pathToFileURL(preload).href}`;
+    try { return await inventoryResidue(project, { key: KEY, observedAt: iso(T0), estimate: { enabled: true } }); }
+    finally { if (options === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = options; }
+  };
+  const summary = ({ items, total_bytes, unknown, gaps, level }: Awaited<ReturnType<typeof measure>>) => [items[0].bytes, items[0].measured_at, total_bytes, unknown, gaps, level];
+  for (const swap of [
+    'if (at("/a")) replace("/a")', 'if (at("/a/b")) replace("/a/b")', 'if (at("/a/b")) fs.renameSync(target + "/a/b", target + "/moved")',
+    'if (at("/c")) replace("/a")', // a was already measured
+  ]) assert.deepEqual(summary(await measure(swap)), [null, null, 0, 1, 1, "unknown"], swap);
+  const still = await measure("");
+  assert.deepEqual([still.unknown, still.gaps, still.total_bytes >= 2 * 1024 * 1024, still.total_bytes < 3 * 1024 * 1024], [0, 0, true, true]);
+  // The next batch measures it again, and the failed attempt keeps its turn in the rotation.
+  const failed = await measure('if (at("/a")) replace("/a")');
+  const next = await inventoryResidue(project, { key: KEY, observedAt: iso(T0 + 15 * MIN), estimate: { enabled: true }, state: failed.state });
+  assert.deepEqual([next.unknown, next.gaps, next.total_bytes >= 4 * 1024 * 1024], [0, 0, true]);
 });
 
 test("W07 损坏的 keep 声明是未知状态：保留预警与漏回收告警都冻结且不换渠道，声明恢复有效后继续", async (context) => {
@@ -1032,6 +1149,49 @@ test("W05 任一侧换新启动或扫描间隔超过 90 秒都重新计连续样
     if (h.steps.at(-1)!.length) reopened.push(second);
   }
   assert.deepEqual(reopened, [3840], "60 minutes after the first warning at 240 seconds");
+});
+
+test("W05 任一侧明确清空即打断时长与候选计数，另一侧未刷新也一样；已开告警仍须双侧新样本才恢复", async () => {
+  const at = (second: number) => T0 + second * 1000;
+  // Each thread reports at the seconds its function allows, with the hot file or without it.
+  type Report = (second: number) => "hot" | "empty" | "none";
+  const observe = async (a: Report, b: Report, options: { until?: number; step?: number; latest?: boolean; stopped?: number[] } = {}) => {
+    const { until = 600, step = 30, latest, stopped = [] } = options;
+    const h = hotspotHarness([]);
+    let history: ObservedChange[] = [];
+    const events: string[] = [], sustained: Record<number, number | null> = {};
+    for (let second = 0; second <= until; second += 10) {
+      for (const [id, launch, report] of [["t-0001", launchA, a], ["t-0002", launchB, b]] as const) {
+        const kind = second % 30 && step === 30 ? "none" : report(second);
+        if (kind === "none") continue;
+        if (latest) history = history.filter(change => change.thread_id !== id);
+        history.push(measured(id, launch, kind === "hot" ? ["src/hot.ts"] : ["src/other.ts"], at(second)));
+      }
+      if (second % 30) continue;
+      h.update(() => [worker("t-0001", launchA, stopped.includes(second) ? { last_group: "idle" } : {}), worker("t-0002", launchB)]);
+      const result = await h.run(at(second), history);
+      sustained[second] = result.hotspots.length ? result.hotspots[0].sustained_ms / 1000 : null;
+      events.push(...h.steps.at(-1)!.map(([transition]) => `${transition}@${second}`));
+    }
+    return { events, sustained };
+  };
+  const hot: Report = () => "hot";
+  const except = (kind: "empty" | "none", ...seconds: number[]): Report => second => seconds.includes(second) ? kind : "hot";
+  assert.deepEqual((await observe(hot, hot)).events, ["open@240"]);
+  // A lost sample freezes. An explicit empty list ends the run, whether or not B reported too, and
+  // whether the caller passes every list or only the latest of each thread.
+  assert.deepEqual((await observe(except("none", 240), except("none", 240))).events, ["open@270"]);
+  for (const latest of [false, true]) for (const [a, b] of [[except("empty", 240), except("none", 240)], [except("none", 240), except("empty", 240)], [except("empty", 240), hot]]) {
+    const { events, sustained } = await observe(a, b, { latest });
+    assert.deepEqual([events, sustained[240], sustained[270], sustained[300]], [["open@510"], null, 0, 30]);
+  }
+  // So does one that came and went between two scans, or a side that stopped working for one scan.
+  const between = await observe(second => second === 220 ? "empty" : second % 30 ? "none" : "hot", second => second % 30 ? "none" : "hot", { step: 10 });
+  assert.deepEqual([between.events, between.sustained[240]], [["open@480"], 0]);
+  assert.deepEqual((await observe(hot, except("none", 240), { stopped: [240] })).events, ["open@510"]);
+  // An open alert: A empty from 270 on, B silent until 360. Recovery waits for both, twice.
+  const recovering = await observe(second => second >= 270 ? "empty" : "hot", second => second > 240 && second < 330 ? "none" : "hot");
+  assert.deepEqual(recovering.events, ["open@240", "recover@360"]);
 });
 
 test("W05 只读清单器：干净检出不计活动，只列检出后真实编辑；未授权、非 worker、身份不符均拒绝且不写索引", async (context) => {
