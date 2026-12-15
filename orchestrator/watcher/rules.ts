@@ -637,11 +637,18 @@ function projectThreadTransitions(
     for (const map of Object.values(targetThreads)) {
       delete map[thread.id];
     }
-    for (const candidate of [prTarget(thread.pr), prTarget(thread.reviews), prTarget(thread.reviewed_pr?.url)]) {
-      if (!candidate) continue;
-      const tKey = `${candidate.repo}#${candidate.pr}`;
+    // Match thread-records.ts (isOpen && !isDeferred) and ticker.ts updateThread (sync_error returns early before PR query).
+    const status = typeof thread.status === "string" ? thread.status : "open";
+    const tickerEligible = status !== "resolved" && status !== "deferred";
+    const pollState = !tickerEligible ? "inactive" : thread.sync_error ? "skipped" : "active";
+
+    const boundTargets = new Set<string>();
+    for (const candidate of [prTarget(thread.pr), prTarget(thread.reviews || thread.reviewed_pr?.url)]) {
+      if (candidate) boundTargets.add(`${candidate.repo}#${candidate.pr}`);
+    }
+    for (const tKey of boundTargets) {
       const map = (targetThreads[tKey] ??= {});
-      map[thread.id] = typeof thread.status === "string" ? thread.status : "unknown";
+      map[thread.id] = pollState;
       if (thread.pr_unknown) unknownPrTargets.add(tKey);
     }
 
@@ -1460,10 +1467,10 @@ export function evaluateRules(
   const candidatePollStamp = parseStamp(snapshot.last_pr_poll_at, now);
 
   for (const [targetKey, { repo, pr, onlineSeen }] of [...mergedTargets.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const targetStates = Object.values(targetThreads[targetKey] ?? {});
     const targetUnknown = Boolean(snapshot.pr_poll_failed) || projected.unknownPrTargets.has(targetKey);
-    const knownStatuses = Object.values(targetThreads[targetKey] ?? {});
-    // When thread inventory snapshots have been observed, ONLY targets with at least one open thread are polled by ticker (R3 P1-2).
-    const tickerPollsTarget = threadsObserved ? knownStatuses.some((st) => st === "open") : true;
+    // Align with ticker.ts: non-resolved, non-deferred threads without sync_error poll PRs (multi-thread deduplicated).
+    const tickerPollsTarget = threadsObserved ? targetStates.includes("active") : true;
 
     let watch = merges[targetKey];
     if (!watch) {
@@ -2359,6 +2366,29 @@ export function evaluateRules(
     );
   };
 
+  const prsWithReviews = new Set<string>();
+  const submittedReportKeys = new Set<string>();
+  for (const ev of mergedEvents) {
+    if (ev.event === "review.submitted") {
+      prsWithReviews.add(`${ev.repo}#${ev.pr}`);
+      submittedReportKeys.add(`${ev.repo}#${ev.pr}:${ev.thread_id}:${ev.payload.report_hash}`);
+    }
+  }
+
+  // PR-bound report.captured events that coexist with review.submitted on the same PR and could block/supersede an earlier pass
+  // must never be evicted ahead of that review.submitted (R4 P1-1).
+  const isReviewCompanionCapture = (ev: TelemetryEvent): boolean =>
+    ev.event === "report.captured"
+    && ev.repo !== null
+    && ev.pr !== null
+    && (prsWithReviews.has(`${ev.repo}#${ev.pr}`) || Object.hasOwn(targetThreads, `${ev.repo}#${ev.pr}`))
+    && !(
+      ev.payload.parse === "parsed"
+      && ev.quality !== "conflict"
+      && ev.thread_id !== null
+      && submittedReportKeys.has(`${ev.repo}#${ev.pr}:${ev.thread_id}:${ev.payload.report_hash}`)
+    );
+
   const isCoreGovernanceEvent = (ev: TelemetryEvent): boolean =>
     ev.event === "external.signal"
     || ev.event === "review.submitted"
@@ -2388,12 +2418,14 @@ export function evaluateRules(
   let retainedEvents = mergedEvents.filter((ev) => {
     if (!STORED_EVENTS.has(ev.event)) return false;
     // Non-PR worker reports are only needed for W06's report progress map, never in state.events.
+    // Compacted PR-bound report.captured shares the 365-day governance lifetime of review.submitted so >14d delayed merges
+    // or >14d exception revocations never resurrect a superseded/tied old pass (R4 P1-1).
     if (ev.event === "report.captured") {
       if (ev.repo === null || ev.pr === null) return false;
       const specialCapture = ev.quality === "conflict" || ev.payload.parse === "conflict" || !isUtc(ev.ts);
       if (!specialCapture && !keptTimedCaptureIds.has(ev.event_id)) return false;
       const atMs = eventTimeMs(ev);
-      if (atMs !== null && atMs < inactiveCutoff && !incidentPrScopes.has(`${ev.repo}#${ev.pr}`)) return false;
+      if (atMs !== null && atMs < governanceCutoff && !activePrScopes.has(`${ev.repo}#${ev.pr}`)) return false;
       return true;
     }
 
@@ -2426,15 +2458,21 @@ export function evaluateRules(
     (ev.repo !== null && ev.pr !== null && incidentPrScopes.has(`${ev.repo}#${ev.pr}`))
     || (ev.thread_id !== null && incidentThreads.has(ev.thread_id));
 
-  // Order Tier-3 core events so clearances/signals (`external.signal`, `review.submitted`) outlive older triggers when tail-sliced.
+  // Order Tier-3 core events so clearances/signals and blocking companion captures outlive older review.submitted/triggers when tail-sliced.
   const coreRetentionOrder = (ev: TelemetryEvent): number =>
-    ev.event === "external.signal" ? 2 : ev.event === "review.submitted" ? 1 : 0;
+    ev.event === "external.signal"
+      ? 3
+      : isReviewCompanionCapture(ev)
+        ? 2
+        : ev.event === "review.submitted"
+          ? 1
+          : 0;
 
-  // Priority hierarchy (R3 P1-4):
+  // Priority hierarchy (R3 P1-4 & R4 P1-1):
   // Tier 1: Active W06 rolling-window restart/launch/replay evidence + active/candidate incident core governance facts;
   // Tier 2: Active/candidate incident pending capture evidence;
-  // Tier 3: Other core governance facts (approvals, reviews, merges, W04 researcher resolutions — never polluted by worker resolutions);
-  // Tier 4: Remaining operational & unrelated PR capture events.
+  // Tier 3: Other core governance facts + review-companion blocking captures (never outlived by the review.submitted they block);
+  // Tier 4: Remaining operational & orphan PR capture events.
   const trimEventsToLimit = (source: readonly TelemetryEvent[], maxCount: number): TelemetryEvent[] => {
     if (source.length <= maxCount) return [...source];
     const tier1 = source
@@ -2449,7 +2487,7 @@ export function evaluateRules(
     const tier2 = source.filter((ev) => !tier1Set.has(ev) && isIncidentBound(ev));
     const tier2Set = new Set(tier2);
     const tier3 = source
-      .filter((ev) => !tier1Set.has(ev) && !tier2Set.has(ev) && isCoreGovernanceEvent(ev))
+      .filter((ev) => !tier1Set.has(ev) && !tier2Set.has(ev) && (isCoreGovernanceEvent(ev) || isReviewCompanionCapture(ev)))
       .sort(
         (a, b) =>
           coreRetentionOrder(a) - coreRetentionOrder(b)

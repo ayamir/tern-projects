@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -23,7 +23,9 @@ import {
   type TelemetryFact,
 } from "../../orchestrator/telemetry/codec.ts";
 import { withTelemetryStore } from "../../orchestrator/telemetry/store.ts";
+import { tick } from "../../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../../orchestrator/types.ts";
+import { dirIdentity } from "../../orchestrator/working-copy.ts";
 import { scanInbox } from "../../orchestrator/watcher/inbox.ts";
 import {
   advanceIncidents,
@@ -1906,6 +1908,358 @@ test("R3 回归（W06 活跃窗口优先保护）：7,995 / 7,996 / 8,000 条历
   const w06Card = checkRes.cards.find((c) => c.rule === "W06");
   assert.equal(w06Card?.severity, "critical");
   assert.equal(checkRes.w06.findings[0].count_30m, 5, "unconfirmed 6th launch exclusion also preserved under 8,000 researcher resolutions");
+});
+
+test("R4 回归（P1-1 待核报告与审核回执同寿命保留）：第 13/15 天延迟合并、第 13/15 天撤销例外、乱序先到待核后到旧通过及有效放行对照", () => {
+  const labelOf = (res: ReturnType<typeof evaluateRules>) =>
+    res.w03.cleared.length
+      ? "cleared"
+      : res.w03.exceptions.length
+        ? "exception"
+        : `${res.w03.findings[0].severity}/${res.w03.findings[0].reason}`;
+
+  const prThread = (seq: number, state: "OPEN" | "MERGED"): ThreadRecord => ({
+    id: "t-0527",
+    title: "author",
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "open",
+    kind: "worktree",
+    role: "worker",
+    profile: "worker-l0-gpt",
+    agent_settings: { agent: "codex", model: "gpt-6.1-terra" } as ThreadRecord["agent_settings"],
+    pr: PR_URL,
+    pr_sequence: seq,
+    pr_state: state,
+    pr_summary: {
+      state,
+      review_decision: "",
+      failing_checks: [],
+      comment_count: 0,
+      commenters: [],
+      activity: {},
+      head_oid: H2,
+    },
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  });
+  const reviewerThread: ThreadRecord = {
+    id: "t-0529",
+    title: "reviewer",
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "open",
+    kind: "worktree",
+    role: "reviewer",
+    profile: "reviewer-claude",
+    agent_settings: { agent: "claude", model: "claude-opus-5-5" } as ThreadRecord["agent_settings"],
+    reviews: PR_URL,
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  };
+
+  const mdReport = (round: "R1" | "R2", verdictLine: string) =>
+    `Reviewed-PR: ${PR_URL}\n\n## Report\n\n### 独立复审 ${round}：${verdictLine}\n\n| 锚点 | SHA |\n|---|---|\n| H | \`${H2}\` |\n`;
+
+  const parsedPassEvents = reviewEvents(
+    reviewerThread,
+    { thread: "t-0529", hash: sha256(mdReport("R1", "放行")), at: iso(T0 - 10_000), text: mdReport("R1", "放行") },
+    { project: SLUG, threads: [prThread(1, "OPEN"), reviewerThread], observedAt: iso(T0 + 4 * MIN) },
+  );
+  const parsedCap = parsedPassEvents.find((e): e is TelemetryEvent<"report.captured"> => e.event === "report.captured")!;
+  const baseVerified = reviewSubmittedEvent({ atMs: T0 - 10_000, head: H2, round: 1, evidence: "verified" });
+  const verifiedPass = makeEvent<"review.submitted">({
+    ...baseVerified,
+    payload: { ...baseVerified.payload, report_hash: parsedCap.payload.report_hash },
+  });
+
+  const r1TiedPending = reviewEvents(
+    reviewerThread,
+    { thread: "t-0529", hash: sha256(mdReport("R1", "证据待核 0")), at: iso(T0 - 10_000), text: mdReport("R1", "证据待核 0") },
+    { project: SLUG, threads: [prThread(1, "OPEN"), reviewerThread], observedAt: iso(T0 + 4 * MIN) },
+  ).find((e): e is TelemetryEvent<"report.captured"> => e.event === "report.captured")!;
+
+  const r2NewerPending = reviewEvents(
+    reviewerThread,
+    { thread: "t-0529", hash: sha256(mdReport("R2", "证据待核 1")), at: iso(T0 - 5000), text: mdReport("R2", "证据待核 1") },
+    { project: SLUG, threads: [prThread(1, "OPEN"), reviewerThread], observedAt: iso(T0 + 4 * MIN) },
+  ).find((e): e is TelemetryEvent<"report.captured"> => e.event === "report.captured")!;
+
+  const exactTarget = sha256(canonicalJson([SLUG, REPO, PR_NUM, H2]));
+  const allowEx = externalSignalEvent({
+    atMs: T0 - 20_000,
+    kind: "exception",
+    receiptId: hash("r4-allow-ex"),
+    decision: "confirmed",
+    repo: REPO,
+    pr: PR_NUM,
+    head: H2,
+    targetId: exactTarget,
+  });
+  const undoEx = externalSignalEvent({
+    atMs: T0 + 50_000,
+    kind: "correction",
+    receiptId: hash("r4-undo-ex"),
+    decision: "rejected",
+    targetId: allowEx.payload.receipt_id,
+  });
+
+  for (const [label, evs, want] of [
+    ["R1 same-ms tie", [...parsedPassEvents, verifiedPass, r1TiedPending], "warning/missing_pass"],
+    ["R2 newer pending", [...parsedPassEvents, verifiedPass, r2NewerPending], "warning/missing_pass"],
+    ["clean pass control", [...parsedPassEvents, verifiedPass], "cleared"],
+  ] as const) {
+    for (const days of [13, 15]) {
+      const offset = days * DAY;
+      const openSnap = { threads: [prThread(1, "OPEN")] };
+      const mergeLater = prMergedEvent(T0 + offset + 30_000, H2, "receipt");
+
+      // (A) PR stays OPEN past 13/15 days before merging: incremental vs same-day batch must both yield `want`.
+      const delayed = createRunner();
+      delayed.step(4 * MIN, { ...openSnap, events: evs });
+      delayed.step(offset - MIN, openSnap);
+      delayed.step(offset - 30_000, openSnap);
+      delayed.step(offset, openSnap);
+      delayed.step(offset + 30_000, { threads: [prThread(2, "MERGED")], events: [mergeLater] });
+      delayed.step(offset + 150_000, { last_pr_poll_at: T0 + offset + 150_000 });
+      delayed.step(offset + 270_000, { last_pr_poll_at: T0 + offset + 270_000 });
+      delayed.step(offset + 330_000);
+      const delayedOut = delayed.step(offset + 360_000);
+
+      const batch = createRunner();
+      batch.step(4 * MIN, openSnap);
+      batch.step(offset, openSnap);
+      batch.step(offset + 30_000, { threads: [prThread(2, "MERGED")], events: [...evs, mergeLater] });
+      batch.step(offset + 150_000, { last_pr_poll_at: T0 + offset + 150_000 });
+      batch.step(offset + 270_000, { last_pr_poll_at: T0 + offset + 270_000 });
+      batch.step(offset + 330_000);
+      const batchOut = batch.step(offset + 360_000);
+
+      assert.deepEqual([labelOf(delayedOut), labelOf(batchOut)], [want, want], `${label} delayed merge ${days}d`);
+
+      // (B) PR merges at T0 under valid exception, then correction revokes exception at 13/15 days.
+      const exRunner = createRunner();
+      exRunner.step(0, { events: [prMergedEvent(T0, H2, "receipt"), allowEx] });
+      exRunner.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+      exRunner.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN, events: evs });
+      exRunner.step(5 * MIN);
+      exRunner.step(5 * MIN + 30_000);
+      assert.equal(labelOf(exRunner.step(offset)), "exception");
+      exRunner.step(offset + 30_000, { events: [undoEx] });
+      const afterUndo = exRunner.step(offset + 60_000);
+      assert.equal(afterUndo.state.revoked_receipts.includes(allowEx.payload.receipt_id), true);
+      assert.equal(labelOf(afterUndo), want, `${label} late exception undo ${days}d`);
+    }
+  }
+
+  // (C) Out-of-order across >14 days: pending R2 capture arrives at T0 on OPEN PR, and older R1 verified pass arrives on day 15 with merge!
+  const outOfOrder15d = createRunner();
+  const openSnap = { threads: [prThread(1, "OPEN")] };
+  outOfOrder15d.step(4 * MIN, { ...openSnap, events: [r2NewerPending] });
+  outOfOrder15d.step(15 * DAY, openSnap);
+  outOfOrder15d.step(15 * DAY + 30_000, {
+    threads: [prThread(2, "MERGED")],
+    events: [...parsedPassEvents, verifiedPass, prMergedEvent(T0 + 15 * DAY + 30_000, H2, "receipt")],
+  });
+  outOfOrder15d.step(15 * DAY + 150_000, { last_pr_poll_at: T0 + 15 * DAY + 150_000 });
+  outOfOrder15d.step(15 * DAY + 270_000, { last_pr_poll_at: T0 + 15 * DAY + 270_000 });
+  outOfOrder15d.step(15 * DAY + 330_000);
+  assert.equal(labelOf(outOfOrder15d.step(15 * DAY + 360_000)), "warning/missing_pass");
+});
+
+test("R4 回归（P1-2 真实 ticker.ts 轮询计票对齐与同目标多线程去重）：排除 sync_error 跳过、纳入 failed 线程、去重多线程绑定", () => {
+  const labelOf = (res: ReturnType<typeof evaluateRules>) =>
+    res.w03.cleared.length
+      ? "cleared"
+      : res.w03.exceptions.length
+        ? "exception"
+        : res.w03.findings.map((f) => (f.grace ? "grace" : `${f.severity}/${f.reason}`)).join(",");
+
+  const sameFam = reviewSubmittedEvent({
+    atMs: T0 - 5000,
+    head: H2,
+    authorFamily: "gpt",
+    reviewerFamily: "gpt",
+    evidence: "verified",
+    reportTag: "r4-same-fam",
+  });
+
+  // (A) Real `tick()` integration with local mock `gh` in a disposable temp root across all 5 execution modes.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-e08-r4-ticker-")));
+  const tools = join(root, "tools");
+  mkdirSync(tools);
+  const callsFile = join(root, "gh-calls.log");
+  writeFileSync(callsFile, "");
+  const ghJson = JSON.stringify({
+    state: "MERGED",
+    reviewDecision: "",
+    statusCheckRollup: [],
+    comments: [],
+    reviews: [],
+    headRefName: "tp-r4-branch",
+    headRefOid: H2,
+    headRepository: { name: "gateway" },
+    headRepositoryOwner: { login: "example" },
+  });
+  writeFileSync(
+    join(tools, "gh"),
+    `#!${process.execPath}\nif (process.argv[2] === "api") { console.log("tester"); process.exit(0); }\nrequire("node:fs").appendFileSync(${JSON.stringify(callsFile)}, "x");\nconsole.log(${JSON.stringify(ghJson)});\n`,
+    { mode: 0o755 },
+  );
+  const origPath = process.env.PATH;
+  const origSocket = process.env.TP_WATCHER_SOCKET;
+  process.env.PATH = `${tools}:${origPath ?? ""}`;
+  delete process.env.TP_WATCHER_SOCKET;
+
+  try {
+    for (const [mode, expectedPolls] of [
+      ["normal", 2],
+      ["skip-two", 0],
+      ["skip-one", 1],
+      ["pr-unknown", 0],
+      ["failed", 2],
+    ] as const) {
+      const modeDir = join(root, mode);
+      mkdirSync(modeDir);
+      const proj = create(modeDir, SLUG);
+      const cwd = join(modeDir, "checkout");
+      const meta = join(modeDir, "meta");
+      const threadFile = proj.path("threads", "t-0529.json");
+      mkdirSync(cwd);
+      mkdirSync(meta);
+      writeJson(threadFile, {
+        id: "t-0529",
+        title: "t-0529",
+        repo: cwd,
+        origin: `https://github.com/${REPO}.git`,
+        branch: "",
+        base: "",
+        status: "open",
+        kind: "checkout",
+        cwd,
+        thread_dir: meta,
+        directory: dirIdentity(cwd),
+        working_copy: null,
+        launch: null,
+        created: iso(T0 - HOUR),
+        role: "reviewer",
+        profile: "reviewer-gpt",
+        reviews: PR_URL,
+      });
+
+      const sampleTick = (sec: number) => {
+        const beforeCalls = readFileSync(callsFile, "utf8").length;
+        tick(proj, { at: T0 + sec * 1000 });
+        const thread = JSON.parse(readFileSync(threadFile, "utf8")) as ThreadRecord;
+        const stamp = (JSON.parse(readFileSync(proj.path(".state", "ticker.json"), "utf8")) as { last_pr_poll: string }).last_pr_poll;
+        assert.equal(stamp, iso(T0 + sec * 1000));
+        return { input: { threads: [thread], last_pr_poll_at: stamp }, ghCalls: readFileSync(callsFile, "utf8").length - beforeCalls };
+      };
+
+      const start = sampleTick(0);
+      assert.equal(start.ghCalls, 1);
+      if (mode.startsWith("skip")) renameSync(cwd, `${cwd}-offline`);
+      if (mode === "failed") writeJson(threadFile, { ...(JSON.parse(readFileSync(threadFile, "utf8")) as object), status: "failed" });
+      if (mode === "pr-unknown") {
+        renameSync(join(tools, "gh"), join(tools, "ok-gh"));
+        writeFileSync(join(tools, "gh"), `#!/bin/sh\nprintf x >> "${callsFile}"\nexit 1\n`, { mode: 0o755 });
+      }
+      const one = sampleTick(120);
+      if (mode === "skip-one") renameSync(`${cwd}-offline`, cwd);
+      const two = sampleTick(240);
+      if (mode === "pr-unknown") renameSync(join(tools, "ok-gh"), join(tools, "gh"));
+
+      const r = createRunner();
+      r.step(0, { ...start.input, events: [prMergedEvent(T0, H2, "receipt"), sameFam] });
+      r.step(120_000, one.input);
+      // Verify skipped 120s poll watermark cannot be retroactively counted if re-read at 150s after sync_error clears!
+      if (mode === "skip-one") {
+        const clearedRecord = { ...one.input.threads[0], sync_error: "" };
+        r.step(150_000, { threads: [clearedRecord], last_pr_poll_at: one.input.last_pr_poll_at });
+      }
+      r.step(240_000, two.input);
+      r.step(300_000);
+      const at330 = r.step(330_000);
+      assert.equal(at330.w03.findings[0].polls, expectedPolls, `${mode} poll count`);
+      if (expectedPolls === 2) {
+        assert.equal(labelOf(at330), "critical/same_family", mode);
+        assert.equal(at330.alerts[0]?.payload.severity, "critical", mode);
+      } else {
+        assert.equal(labelOf(at330), "grace", mode);
+        assert.deepEqual(at330.alerts, [], mode);
+        r.step(840_000);
+        const at870 = r.step(870_000);
+        assert.equal(labelOf(at870), "warning/poll_timeout_evidence_missing", `${mode} timeout`);
+      }
+    }
+  } finally {
+    if (origPath === undefined) delete process.env.PATH;
+    else process.env.PATH = origPath;
+    if (origSocket !== undefined) process.env.TP_WATCHER_SOCKET = origSocket;
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // (B) Multi-thread deduplication & deferred exclusion on the same target PR:
+  //     2 active threads (`open` + `failed`) on one cycle count 1 poll (not 2);
+  //     `sync_error` + `deferred` counts 0 polls; `sync_error` + healthy `open` counts 1 poll.
+  const mkThread = (id: string, status: ThreadRecord["status"], syncError = ""): ThreadRecord => ({
+    id,
+    title: id,
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status,
+    sync_error: syncError,
+    kind: "worktree",
+    role: "reviewer",
+    profile: "reviewer-gpt",
+    reviews: PR_URL,
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  });
+
+  const multiDedup = createRunner();
+  multiDedup.step(0, {
+    threads: [mkThread("t-0601", "open"), mkThread("t-0602", "failed")],
+    events: [prMergedEvent(T0, H2, "receipt"), sameFam],
+  });
+  // Cycle 1 (120s): both t-0601 (open) and t-0602 (failed) poll PR_URL -> must deduplicate to 1 poll!
+  multiDedup.step(120_000, {
+    threads: [mkThread("t-0601", "open"), mkThread("t-0602", "failed")],
+    last_pr_poll_at: T0 + 120_000,
+  });
+  assert.equal(multiDedup.state.merges[`${REPO}#${PR_NUM}`].poll_stamps.length, 1);
+
+  // Cycle 2 (240s): t-0601 has sync_error and t-0602 is deferred -> 0 threads actually poll PR_URL -> stays at 1 poll!
+  multiDedup.step(240_000, {
+    threads: [mkThread("t-0601", "open", "sync blocked"), mkThread("t-0602", "deferred")],
+    last_pr_poll_at: T0 + 240_000,
+  });
+  assert.equal(multiDedup.state.merges[`${REPO}#${PR_NUM}`].poll_stamps.length, 1);
+
+  // Cycle 3 (360s): t-0601 still has sync_error, while t-0602 becomes failed (unskipped) -> 1 thread polls -> reaches 2 polls!
+  multiDedup.step(360_000, {
+    threads: [mkThread("t-0601", "open", "sync blocked"), mkThread("t-0602", "failed")],
+    last_pr_poll_at: T0 + 360_000,
+  });
+  assert.equal(multiDedup.state.merges[`${REPO}#${PR_NUM}`].poll_stamps.length, 2);
 });
 
 test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 账本落盘，TP 原目录与收件箱零改动且零泄密", async (t) => {
