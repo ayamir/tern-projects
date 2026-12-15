@@ -122,7 +122,7 @@ interface Charges {
   sources: Set<Span["source"]>;
   threads: Set<string>;
   costs: Map<string, number>;
-  unknown: Set<string>;
+  unknown: number;
 }
 interface Edge {
   at: number;
@@ -144,7 +144,7 @@ function summary({ group, sources, threads, costs, unknown }: Charges) {
   const owner = group.cause === "shared" || sources.size > 1 ? "shared" :
     sources.has("ci") ? "ci" : sources.has("sandbox") ? "sandbox" : "environment";
   return {
-    ...group, owner, sources: [...sources].sort(), threads: threads.size, unknown_count: unknown.size,
+    ...group, owner, sources: [...sources].sort(), threads: threads.size, unknown_count: unknown,
     thread_ms: measured.reduce((sum, ms) => sum + ms, 0), p90_ms: measured[Math.ceil(measured.length * 0.9) - 1] ?? null,
   };
 }
@@ -156,24 +156,43 @@ type State = keyof typeof rank;
 function evidence(span: Span): State {
   if (span.quality === "conflict") return "conflict";
   if (!span.payload.confirmed || !span.ts || span.time_quality !== "source") return "unknown";
-  if (span.duration_ms !== null && Date.parse(span.ts) + span.duration_ms <= Date.parse(span.observed_at)) return "recovered";
+  if (span.outcome === "recovered" && span.duration_ms !== null
+    && Date.parse(span.ts) + span.duration_ms <= Date.parse(span.observed_at)) return "recovered";
   return span.outcome === "pending" ? "pending" : "unknown";
 }
 
+interface Snapshot { span: Span; state: State; group: Group }
+
+// The fact key omits classification: even equal event IDs can have different groups.
+function tieKey({ span, group }: Snapshot): string {
+  return canonicalJson([span.event_id, group, span.source, span.ts, span.duration_ms]);
+}
+
+function preferred(a: Snapshot, b: Snapshot): boolean {
+  if (a.state !== b.state) return rank[a.state] > rank[b.state];
+  if (a.span.observed_at !== b.span.observed_at) return a.span.observed_at > b.span.observed_at;
+  return tieKey(a) < tieKey(b);
+}
+
 function blocks(project: string, events: readonly TelemetryEvent[]) {
-  const spans = new Map<string, { span: Span; state: State }>();
+  const spans = new Map<string, Snapshot>();
+  const conflicts = new Set<string>();
   for (const span of events) {
     if (span.project !== project || span.event !== "friction.span" || !span.thread_id) continue;
-    const key = canonicalJson([span.thread_id, span.payload.incident_id, span.ts]);
-    const prior = spans.get(key), state = evidence(span);
-    if (prior?.state === "recovered" && state === "recovered" && prior.span.duration_ms !== span.duration_ms) {
-      prior.state = "conflict";
-    } else if (!prior || rank[state] > rank[prior.state]
-      || (state === prior.state && span.observed_at > prior.span.observed_at)) {
-      spans.set(key, { span, state });
+    const { incident_id, phase, capability, cause, known_failure_id } = span.payload;
+    const key = canonicalJson([span.thread_id, incident_id]);
+    const group = { repo: span.repo, phase, capability, cause, known_failure_id };
+    const prior = spans.get(key), next = { span, state: evidence(span), group };
+    if (prior?.state === "recovered" && next.state === "recovered"
+      && (prior.span.ts !== span.ts || prior.span.duration_ms !== span.duration_ms
+        || canonicalJson(prior.group) !== canonicalJson(group))) {
+      conflicts.add(key);
     }
+    if (!prior || preferred(next, prior)) spans.set(key, next);
   }
-  return spans.values();
+  // A conflict disqualifies the whole incident, without changing how later ties are ranked.
+  for (const key of conflicts) spans.get(key)!.state = "conflict";
+  return spans;
 }
 
 /** Input is one codec-validated observation window. Only an independently verified
@@ -186,25 +205,25 @@ export function frictionBill(project: string, events: readonly TelemetryEvent[],
     const key = canonicalJson(group);
     let row = groups.get(key);
     if (!row) {
-      row = { group, sources: new Set(), threads: new Set(), costs: new Map(), unknown: new Set() };
+      row = { group, sources: new Set(), threads: new Set(), costs: new Map(), unknown: 0 };
       groups.set(key, row);
     }
     return row;
   }
 
-  const incidents = new Set<string>(), unknown = new Set<string>();
+  const incidents = blocks(project, events);
+  let unknown_count = 0;
   const ongoing: { incident_id: string; thread_id: string; waited_ms: number }[] = [];
   const calendar: [number, number][] = [];
   const threads = new Map<string, Edge[]>();
-  for (const { span, state } of blocks(project, events)) {
-    const { incident_id, phase, capability, cause, known_failure_id } = span.payload;
-    const thread_id = span.thread_id!, row = charges({ repo: span.repo, phase, capability, cause, known_failure_id });
-    incidents.add(incident_id);
+  for (const { span, state, group } of incidents.values()) {
+    const { incident_id } = span.payload;
+    const thread_id = span.thread_id!, row = charges(group);
     row.threads.add(thread_id);
     row.sources.add(span.source);
     if (state === "unknown" || state === "conflict") {
-      unknown.add(incident_id);
-      row.unknown.add(incident_id);
+      unknown_count++;
+      row.unknown++;
       continue;
     }
     const start = Date.parse(span.ts!);
@@ -258,6 +277,6 @@ export function frictionBill(project: string, events: readonly TelemetryEvent[],
   }
   const top = [...groups.entries()].sort(([a], [b]) => a < b ? -1 : 1).map(([, row]) => summary(row))
     .sort((a, b) => b.thread_ms - a.thread_ms).slice(0, Math.max(0, options.top ?? 5));
-  ongoing.sort((a, b) => a.incident_id < b.incident_id ? -1 : 1);
-  return { incidents: incidents.size, unknown_count: unknown.size, ongoing, thread_ms, calendar_ms, shared_ms, top };
+  ongoing.sort((a, b) => a.incident_id.localeCompare(b.incident_id) || a.thread_id.localeCompare(b.thread_id));
+  return { incidents: incidents.size, unknown_count, ongoing, thread_ms, calendar_ms, shared_ms, top };
 }

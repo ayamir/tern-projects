@@ -8,7 +8,7 @@ import { canonicalJson } from "./codec.ts";
 type Mapping = Readonly<Record<string, string>>;
 export interface PolicyInputs {
   // Logical names only. null means a required file was unavailable, not an empty file.
-  rules: readonly ({ name: string; bytes: string | Uint8Array | null } | { name: string; applicable: false })[];
+  rules: readonly ({ name: string; applicable?: true; bytes: string | Uint8Array | null } | { name: string; applicable: false })[];
   project: Partial<KnownSettings>;
   config: {
     profiles: Readonly<Record<string, Partial<Profile>>>;
@@ -29,12 +29,16 @@ function select<T extends object>(input: T, keys: (keyof T)[]) {
 
 export function policyVersion(input: PolicyInputs): string | null {
   const { rules, project, config, routes, aliases, family_map, rule_ids, task_version, switches } = input;
+  if (!rules.length) return null;
   const files: Record<string, string> = Object.create(null);
   for (const rule of rules) {
-    if (!rule.name || rule.name.startsWith("/") || Object.hasOwn(files, rule.name)) return null;
-    if ("applicable" in rule) files[rule.name] = "not_applicable";
+    const { name, applicable } = rule;
+    if (typeof name !== "string" || !name.isWellFormed() || /[\\:\p{Cc}]/u.test(name)
+      || name.split("/").some(part => !part || part === "." || part === "..") || Object.hasOwn(files, name)) return null;
+    if (Object.hasOwn(rule, "applicable") && typeof applicable !== "boolean") return null;
+    if (applicable === false) files[name] = "not_applicable";
     else if (rule.bytes == null) return null;
-    else files[rule.name] = sha256(rule.bytes);
+    else files[name] = sha256(rule.bytes);
   }
   const profiles = Object.fromEntries(Object.entries(config.profiles).map(([name, profile]) =>
     [name, select(profile, ["name", "provider", "thinking", "mode", "quota_provider", "quota_model"])]));

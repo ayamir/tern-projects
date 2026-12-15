@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { sha256 } from "../../orchestrator/lib.ts";
 import { sandboxWorker, withWorkerSandbox } from "../../orchestrator/safehouse.ts";
-import { parseEventLine, serializeEventLine } from "../../orchestrator/telemetry/codec.ts";
+import { parseEventLine, serializeEventLine, validateEvent, type TelemetryEvent } from "../../orchestrator/telemetry/codec.ts";
 import { policyVersion } from "../../orchestrator/telemetry/policy.ts";
 import { verifyReceipts, type Receipt } from "../../orchestrator/telemetry/receipts.ts";
 import { frictionBill, frictionEvents, type Failure } from "../../orchestrator/watcher/friction.ts";
@@ -47,6 +47,32 @@ test("E10 policy identity includes effective order, original bytes, mappings and
     assert.ok(changed && changed !== version);
   }
   assert.equal(policyVersion({ ...policy, rules: [{ name: "required", bytes: null }] }), null);
+});
+
+test("E10 an explicitly applicable rule requires bytes and hashes its content", () => {
+  const name = "repo/AGENTS.md";
+  const version = (bytes: string | null) => policyVersion({ ...policy, rules: [{ name, bytes, applicable: true }] });
+  assert.equal(version(null), null);
+  assert.ok(version("v1") && version("v2"));
+  assert.notEqual(version("v1"), version("v2"));
+  assert.equal(version("v1"), policyVersion({ ...policy, rules: [{ name, bytes: "v1" }] }));
+  const skipped = policyVersion({ ...policy, rules: [{ name, applicable: false }] });
+  assert.ok(skipped && version("") && skipped !== version(""));
+  for (const applicable of [null, undefined, 0, "false"]) {
+    const input = { name, bytes: "v1", applicable };
+    // @ts-expect-error A non-boolean manifest field must also fail at the type boundary.
+    assert.equal(policyVersion({ ...policy, rules: [input] }), null);
+  }
+});
+
+test("E10 policy identity requires a nonempty set of canonical relative logical names", () => {
+  assert.equal(policyVersion({ ...policy, rules: [] }), null);
+  for (const name of ["", "/a", "a\\b", "C:/a", "a:b", "a\0b", "a\nb", "a\u007fb", "a\u0085b",
+    "a//b", "a/", ".", "..", "./a", "../a", "a/./b", "a/../b", "a/.", "a/.."]) {
+    assert.equal(policyVersion({ ...policy, rules: [{ name, bytes: "v1" }] }), null);
+    assert.equal(policyVersion({ ...policy, rules: [{ name, applicable: false }] }), null);
+  }
+  assert.ok(policyVersion({ ...policy, rules: [{ name: "项目/.rules/a..b", bytes: "" }] }));
 });
 
 const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
@@ -375,6 +401,83 @@ function blocked(name: string, failure: Failure, start: number, end: number | "p
     recovered_at: typeof end === "number" ? at(end) : undefined };
   return frictionEvents({ ...context, thread_id, incident_id, ts: at(start) }, failure, { block });
 }
+
+function snapshot(failure: Failure, start: number, end: number | "pending" | null) {
+  const [, span] = blocked("same-incident", failure, start, end);
+  assert.ok(span.event === "friction.span");
+  return span;
+}
+
+function inBothOrders(...spans: TelemetryEvent<"friction.span">[]) {
+  for (const span of spans) validateEvent(span);
+  const bill = frictionBill("demo", spans);
+  assert.deepEqual(frictionBill("demo", spans.toReversed()), bill);
+  return bill;
+}
+
+test("E10 a duration on an unclosed span cannot establish recovery", () => {
+  const measured = snapshot(permission, 1, 5);
+  for (const outcome of ["pending", "cancelled", "unknown"] as const) {
+    const bill = inBothOrders({ ...measured, outcome });
+    assert.equal(bill.thread_ms, 0);
+    assert.equal(bill.calendar_ms, 0);
+    assert.equal(bill.unknown_count, outcome === "pending" ? 0 : 1);
+    assert.deepEqual(bill.ongoing.map(item => item.waited_ms), outcome === "pending" ? [19 * minute] : []);
+  }
+});
+
+test("E10 late source recovery replaces unknown, observed and pending snapshots even when the start changes", () => {
+  const early = snapshot(setup, 3, null);
+  const pending = snapshot(setup, 2, "pending");
+  const recovered = snapshot(permission, 1, 4);
+  const bill = inBothOrders(
+    { ...early, time_quality: "unknown", ts: null, missing: ["ts", "duration_ms"] },
+    { ...early, time_quality: "observed", ts: at(5), observed_at: at(5) },
+    { ...pending, observed_at: at(6) }, recovered,
+  );
+  assert.deepEqual(bill, frictionBill("demo", [recovered]));
+  assert.equal(bill.incidents, 1);
+  assert.equal(bill.unknown_count, 0);
+  assert.equal(bill.ongoing.length, 0);
+  assert.equal(bill.thread_ms, 3 * minute);
+});
+
+test("E10 conflicting recovery starts, durations or grouping fields leave one unpriced incident", () => {
+  const a = snapshot(permission, 1, 3);
+  const other: TelemetryEvent<"friction.span">[] = [
+    snapshot(permission, 5, 8), snapshot(permission, 2, 4), snapshot(permission, 1, 5),
+    { ...a, repo: "example/other" },
+    { ...a, payload: { ...a.payload, phase: "service" } },
+    { ...a, payload: { ...a.payload, capability: "browser" } },
+    { ...a, payload: { ...a.payload, cause: "eacces" } },
+    { ...a, payload: { ...a.payload, known_failure_id: sha256("entry") } },
+  ];
+  for (const b of other) {
+    const bill = inBothOrders(a, b);
+    assert.equal(bill.incidents, 1);
+    assert.equal(bill.unknown_count, 1);
+    assert.equal(bill.top.length, 1);
+    assert.equal(bill.top[0].unknown_count, 1);
+    assert.equal(bill.thread_ms, 0);
+    assert.equal(bill.calendar_ms, 0);
+    assert.deepEqual(bill.ongoing, []);
+  }
+  const b = snapshot(setup, 1, 5), c = snapshot(permission, 4, 8);
+  assert.deepEqual(inBothOrders(a, b, c), inBothOrders(c, a, b));
+  assert.deepEqual(inBothOrders(a, b, c), inBothOrders(b, c, a));
+});
+
+test("E10 equal-rank ties are stable even for the same event ID, and identical IDs stay distinct across threads", () => {
+  const pending = snapshot(permission, 1, "pending"), other = snapshot(setup, 1, "pending");
+  assert.equal(pending.event_id, other.event_id);
+  assert.equal(inBothOrders(pending, other).ongoing.length, 1);
+  const resolved = snapshot(setup, 3, 6);
+  const bill = inBothOrders(resolved, { ...resolved, source: "receipt" });
+  assert.equal(bill.thread_ms, 3 * minute);
+  const parallel = inBothOrders(pending, { ...pending, thread_id: "t-0002" });
+  assert.equal(parallel.incidents, 2);
+  assert.equal(parallel.ongoing.length, 2);
+});
 
 test("E10 same thread [0,7) + [5,9) costs nine minutes, two shared unless the primary is verified", () => {
   const events = [...blocked("a", permission, 0, 7), ...blocked("b", setup, 5, 9)];
