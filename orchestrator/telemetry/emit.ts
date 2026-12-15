@@ -69,7 +69,8 @@ export function emitHint(hint: Hint): void {
     if (data.length > bytes) return;
     if (pending?.path !== path || pending.packets.length === batch) {
       pending = { path, packets: [], expires: performance.now() + timeout };
-      setImmediate(send, pending).unref();
+      // An unref'ed immediate can sleep past the deadline when the host is waiting on a long timer.
+      setTimeout(send, 0, pending).unref();
     }
     pending.packets.push(data);
     queued++;

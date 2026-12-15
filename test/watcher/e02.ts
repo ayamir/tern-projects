@@ -61,7 +61,7 @@ test("hints are opt-in and both disabled and enabled host paths take less than 1
       const start = performance.now();
       emitHint(hint);
       timings.push(performance.now() - start);
-      if (enabled && i % 100 === 99) await new Promise<void>(resolve => setImmediate(resolve));
+      if (enabled && i % 100 === 99) await delay(1);
     }
     const p99 = timings.sort((a, b) => a - b)[9899];
     t.diagnostic("enabled=" + enabled + " p99=" + p99.toFixed(5) + " ms");
@@ -69,6 +69,23 @@ test("hints are opt-in and both disabled and enabled host paths take less than 1
     await delay(25);
     assert.deepEqual(tree(), before);
   }
+});
+
+test("ticker hints arrive while the host sleeps between timer callbacks", async t => {
+  const { path } = socketFixture(t);
+  process.env.TP_WATCHER_SOCKET = path;
+  const received: Hint[] = [];
+  const server = startHintServer(path, value => { received.push(value); })!;
+  t.after(() => { server.close(); });
+  await once(server, "listening");
+
+  const ticks: Hint[] = Array.from({ length: 5 }, (_, at_ms) => ({ project: "example", event: "ticker.tick", at_ms }));
+  for (const tick of ticks) {
+    await delay(25);
+    emitHint(tick);
+    await delay(250);
+  }
+  assert.deepEqual(received, ticks);
 });
 
 test("one-way hints copy scalars, reject unknown fields on both sides and isolate callback errors", async t => {
@@ -90,7 +107,6 @@ test("one-way hints copy scalars, reject unknown fields on both sides and isolat
   emitHint({ ...hint, get project() { called = true; return "example"; } });
   const invalid = [{ ...hint, message: "RAW_MARKER" }, { ...hint, event: "command" }, { ...hint, thread_id: "/tmp/x" }];
   for (const entry of invalid) emitHint(entry as Hint);
-  await new Promise<void>(resolve => setImmediate(resolve));
   await delay(40);
   assert.equal(called, false);
   assert.deepEqual(received, [hint, value]);
@@ -103,7 +119,7 @@ test("one-way hints copy scalars, reject unknown fields on both sides and isolat
   assert.equal(received.length, 2);
 });
 
-test("a paused peer gets at most four batches and expired hints are never retried", async t => {
+test("a paused peer gets at most four batches and expired hints are never retried", { timeout: 5000 }, async t => {
   const { path } = socketFixture(t);
   process.env.TP_WATCHER_SOCKET = path;
   const batches: string[] = [];
@@ -117,17 +133,18 @@ test("a paused peer gets at most four batches and expired hints are never retrie
   t.after(() => { server.close(); });
   await once(server.listen(path), "listening");
   for (let i = 0; i < 10_000; i++) emitHint({ ...hint, at_ms: i });
-  await new Promise<void>(resolve => setImmediate(resolve));
   await delay(75);
   assert.equal(batches.length, 4);
   assert.ok(batches.every(value => value.trim().split("\n").length === 32));
   const stalled: Socket[] = [];
+  const connecting = Promise.withResolvers<void>();
   t.mock.method(Socket.prototype, "connect", function (this: Socket) {
     stalled.push(this);
+    connecting.resolve();
     return this;
   });
   emitHint(hint);
-  await new Promise<void>(resolve => setImmediate(resolve));
+  await connecting.promise;
   assert.equal(stalled.length, 1);
   assert.equal(stalled[0].destroyed, false);
   await delay(40);
@@ -595,7 +612,6 @@ test("backpressure stops the batch at the first blocked write without a retry or
     });
   });
   for (let i = 0; i < 32; i++) emitHint(hint);
-  await new Promise<void>(resolve => setImmediate(resolve));
   await delay(40);
   assert.equal(attempts, 1);
 });
