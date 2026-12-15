@@ -59,18 +59,20 @@ export interface TickerState {
 }
 
 // Optional watcher hints: scalars copied after a commit. A sender runs in a later unref'd
-// macrotask, outside the project lock, and its errors are swallowed. Nothing is copied or
-// queued unless TP_WATCHER_SOCKET is set and a sender is installed. Records stay the source of truth.
+// macrotask, outside the project lock. Both a synchronous throw and a rejected promise are
+// consumed; nothing waits for the sender or retries it. Nothing is copied or queued unless
+// TP_WATCHER_SOCKET is set and a sender is installed. Records stay the source of truth.
 export type TickerHint =
   | { kind: "pr"; project: string; thread: string; sequence: number; state: "OPEN" | "MERGED" | "CLOSED" | null; head_oid: string | null }
   | { kind: "tick"; project: string; at: string };
-let hintSender: ((hint: TickerHint) => void) | undefined;
-export function setTickerHintSender(sender?: (hint: TickerHint) => void): void { hintSender = sender; }
+let hintSender: ((hint: TickerHint) => void | Promise<unknown>) | undefined;
+export function setTickerHintSender(sender?: (hint: TickerHint) => void | Promise<unknown>): void { hintSender = sender; }
 function hint(scalars: () => TickerHint): void {
   const sender = hintSender;
   if (!sender || !process.env.TP_WATCHER_SOCKET) return;
   const value = scalars();
-  setImmediate(() => { try { sender(value); } catch { /* a lost hint only lowers coverage */ } }).unref();
+  // A lost hint only lowers coverage.
+  setImmediate(() => { Promise.resolve().then(() => sender(value)).catch(() => {}); }).unref();
 }
 
 // A routine run that still needs attention (tp routine list).

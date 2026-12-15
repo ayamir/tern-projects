@@ -3,7 +3,8 @@
 // archived reports: repositories, SHAs and prose are synthetic, while the layout that drives
 // parsing (verdict lines, score labels, frozen tables, graded sections, retold rounds) is kept.
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -14,7 +15,9 @@ import { parseEventLine, serializeEventLine, type TelemetryEvent } from "../../o
 import { setTickerHintSender, tick, type TickerHint } from "../../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../../orchestrator/types.ts";
 import { authorView, changeOf, prEvents, reviewerView, type PrView } from "../../orchestrator/watcher/pr.ts";
-import { clearance, parseReport, reportVersions, reviewEvents, reviewRounds, scanReviews } from "../../orchestrator/watcher/review.ts";
+import {
+  clearance, collapse, launchBinder, launchModels, parseReport, reportVersions, reviewEvents, reviewRounds, scanReviews,
+} from "../../orchestrator/watcher/review.ts";
 
 const observedAt = "2026-12-16T00:00:00.000Z";
 const sha = (label: string) => sha256(label).slice(0, 40);
@@ -290,9 +293,20 @@ function archive(project: Project, thread: string, reports: { text: string; at: 
   return entries.map(({ id }) => id);
 }
 
+// A launch record as the runner leaves it: the configured model, the model the session reported
+// (unless `verified` is false) and a transcript that still starts at sequence 1.
+function launch(project: Project, thread: string, client: string, model: string, start = "2026-12-15T00:00:00.000Z", verified = true): void {
+  const dir = project.path(".state", "runs", randomUUID());
+  mkdirSync(dir, { recursive: true });
+  writeJson(join(dir, "launch.json"), { binding: { thread }, profile: client, model });
+  if (verified) writeJson(join(dir, "runtime.json"), { session_config: { model } });
+  writeFileSync(join(dir, "events.jsonl"), JSON.stringify({ seq: 1, at: start, direction: "out" }) + "\n");
+}
+
 function cases(context: TestContext) {
   const { root, project } = fixture(context);
   saveThreads(project, threadsOf());
+  for (const { id, agent_settings: settings } of threadsOf()) launch(project, id, settings!.agent, settings!.model!);
   const hashes: Record<string, string[]> = {};
   for (const [thread, reports] of Object.entries(snapshots)) hashes[thread] = archive(project, thread, reports);
   return { root, project, hashes };
@@ -350,12 +364,13 @@ test("three redacted cases: 7 committed snapshots merge into 5 verdict groups, r
   ]);
 
   // Reversed input, a second pass and a duplicated feed all give the same events and groups.
-  const threads = threadsOf();
+  const threads = threadsOf(), models = launchBinder(launchModels(project));
   const reversed = threads.toReversed().flatMap((thread) => reportVersions(project, thread.id).versions.toReversed()
-    .flatMap((version) => reviewEvents(thread, version, { project: "example", threads, observedAt })));
+    .flatMap((version) => reviewEvents(thread, version, { project: "example", threads, observedAt, models })));
   assert.deepEqual(reviewRounds([...reversed, ...reversed]), groups);
   assert.deepEqual(scanReviews(project, observedAt).events, events);
   assert.deepEqual(new Set(reversed.map((event) => event.event_id)), new Set(events.map((event) => event.event_id)));
+  assert.deepEqual(collapse([...reversed, ...events]).map((event) => event.event_id).sort(), events.map((event) => event.event_id).sort());
 });
 
 test("an old head's pass never covers a new head; wrong H, unbound and unsigned reviews do not clear", (context) => {
@@ -397,7 +412,8 @@ test("an old head's pass never covers a new head; wrong H, unbound and unsigned 
 
 test("a same-family or unknown-family pass is not a cross-family pass", (context) => {
   const { project } = cases(context);
-  const pass = caseC("复核通过", HC2, "通过", 92);
+  // The blocking P1 is downgraded, otherwise the open blocker alone would reject the head.
+  const pass = caseC("复核通过", HC2, "通过", 92).replace("### 必须改", "### 建议改（不阻塞）").replace("**P1 · ", "**P2 · ");
   archive(project, "t-0585", [...snapshots["t-0585"], { text: pass, at: "2026-12-15T16:00:00.000Z" }]);
   const { events } = scanReviews(project, observedAt);
   const target = { repo: "example/ide", pr: 169, head_oid: HC2 };
@@ -407,7 +423,7 @@ test("a same-family or unknown-family pass is not a cross-family pass", (context
   assert.ok(result.rounds.every((round) => round.cross_family === false));
 
   // An alias without a verified route has no family, so the comparison stays unknown.
-  saveThreads(project, [record("t-0578", { role: "worker", agent_settings: agent("antigravity", "group/opus"), pr: IDE })]);
+  launch(project, "t-0578", "antigravity", "group/opus", "2026-12-15T01:00:00.000Z");
   const unknown = scanReviews(project, observedAt).events;
   assert.ok(reviews(unknown).filter((event) => event.repo === "example/ide").every((event) => event.payload.author_family === null && event.payload.cross_family === null));
   assert.equal(clearance(unknown, target).cross_family_pass, false);
@@ -461,6 +477,8 @@ test("PR observation: metadata is not a revision, a first MERGED invents no open
 
   // A missing or malformed H is reported as missing, never guessed.
   const noHead = authorView(author({ pr_summary: { ...author().pr_summary!, head_oid: "abc" } }))!;
+  // An H that disappears and comes back is a change of evidence, never a head move.
+  assert.deepEqual([changeOf(opened, noHead), changeOf(noHead, opened)], [{ change: "metadata", head: false }, { change: "metadata", head: false }]);
   const partial = prEvents("example", null, noHead, observedAt);
   assert.ok(partial.every((event) => event.head_oid === null && event.quality === "partial" && event.missing.includes("head_oid")));
 });
@@ -584,4 +602,159 @@ console.log(JSON.stringify({ state: "OPEN", reviewDecision: "", statusCheckRollu
   const after = JSON.parse(readFileSync(project.path("threads", "t-0800.json"), "utf8")) as ThreadRecord;
   assert.equal(after.pr_sequence, 2);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(project.path(".state", "ticker.json"), "utf8"))).sort(), ["last_pr_poll", "routines"]);
+
+  // An async sender that rejects is consumed in the same unref'd callback: no unhandled
+  // rejection, no wait, no retry, and the next tick runs normally.
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  context.after(() => process.off("unhandledRejection", onUnhandled));
+  let attempts = 0;
+  setTickerHintSender(async () => { attempts++; throw new Error("async sender rejects"); });
+  tick(project, { at: Date.parse(observedAt) + 2000 });
+  await tick0();
+  await tick0();
+  assert.equal(attempts, 1, "sent once, never retried");
+  const next: TickerHint[] = [];
+  setTickerHintSender((hint) => { next.push(hint); });
+  tick(project, { at: Date.parse(observedAt) + 3000 });
+  await tick0();
+  assert.deepEqual(next.at(-1), { kind: "tick", project: "example", at: "2026-12-16T00:00:03.000Z" });
+  assert.deepEqual(unhandled, []);
+});
+
+// ---- Adversarial regressions from review R1 (t-0608 probes) ----
+
+const URL42 = "https://github.com/example/repo/pull/42", H1 = sha("h1"), H2 = sha("h2"), AT = "2026-12-15T10:00:00.000Z";
+const gptAuthor = record("t-1001", { role: "worker", pr: URL42, agent_settings: agent("codex", "gpt-6.1-terra") });
+const claudeReviewer = record("t-1002", { role: "reviewer", reviews: URL42, reviewed_pr: { url: URL42, state: "OPEN", merged_at: "" }, agent_settings: agent("claude", "claude-opus-5-5") });
+const probe = (verdict: string, head = H1) => `Reviewed-PR: ${URL42}\n\n## Report\n\n${verdict}\n\n| 项目 | SHA |\n|---|---|\n| H | ${head} |\n`;
+const emit = (text: string, reviewer = claudeReviewer, at = AT) =>
+  reviewEvents(reviewer, { thread: reviewer.id, hash: sha256(text), text, at }, { project: "example", observedAt, threads: [gptAuthor, reviewer] });
+const verdictOf = (events: TelemetryEvent[], head = H1) => {
+  const { status, cross_family_pass } = clearance(events, { repo: "example/repo", pr: 42, head_oid: head });
+  return [status, cross_family_pass];
+};
+const PASS = probe("R1：通过。可靠合并程度 95%。");
+
+test("the current verdict ignores history, test results, indented code, examples and other rounds' tables", () => {
+  assert.deepEqual(verdictOf(emit(PASS)), ["pass", true]);
+  assert.deepEqual(verdictOf(emit(probe("通过。可靠合并程度 95%。"))), ["pending", false], "no round: never an automatic pass");
+  assert.deepEqual(verdictOf(emit(probe("通过。\n\n例如第一轮曾要求补测，实际轮次待确认。"))), ["pending", false], "an example is not a submitted round");
+  for (const text of ["此前第一轮结论为通过，本次需修改。", "R2 单测：通过。本次需修改，仍有阻塞项。", "    R1：通过。\n\n本次需修改。", "此前第一轮通过，本次需修改。"]) {
+    assert.deepEqual(verdictOf(emit(probe(text))), ["reject", false], text);
+  }
+  const lead = parseReport(probe("退回。\n\n[已提交第一轮分级复审](https://example.org)"));
+  assert.deepEqual([lead.verdict, lead.round, lead.round_source], ["reject", 1, "derived"]);
+  assert.deepEqual([parseReport(probe("此前第一轮退回，本次 R2：通过。")).verdict, parseReport(probe("此前第一轮退回，本次 R2：通过。")).round], ["pass", 2]);
+
+  // H must belong to the current round and be the only SHA of its cell.
+  assert.equal(parseReport(PASS.replace(H1, `${H1} → ${H2}`)).head_oid, null);
+  assert.equal(parseReport(PASS.replace("| 项目", "### R2 对照\n\n| 项目")).head_oid, null, "a table under another round's heading");
+  assert.equal(parseReport(probe("R2：通过。\n\n### R1 冻结对象")).head_oid, null);
+  assert.equal(parseReport(probe("通过。").replace("| H |", "| R1 H |")).head_oid, null, "the current round is unknown");
+  assert.equal(parseReport(probe("通过。").replace("| H |", "| R1 H |") + `| R2 H | ${H2} |\n`).round, null, "a table never decides the round");
+  // A retold earlier round ends where a heading names another round.
+  assert.deepEqual(verdictOf(emit(probe("### R1 复审记录\n\n退回。\n\n### R2：通过。"))), ["pass", true]);
+
+  const scores = parseReport(probe("R1：通过。可靠合并程度 85%。\n\n当前放行置信度 42%。"));
+  assert.deepEqual([scores.score_pct, scores.conflicts.includes("score")], [null, true]);
+  const graded = parseReport(probe("R1：退回。") + "\n### 必须改\n\n- P1-1 保存后丢数据\n\n#### P1-2 页面无法打开\n");
+  assert.deepEqual([graded.p0, graded.p1, graded.p2, graded.p3, graded.blocking_p01], [null, 2, null, null, 2], "graded headings count; an unproven list keeps null");
+  assert.deepEqual(verdictOf(emit(probe("R1：通过。\n\n### 必须改\n\n#### P1-1 数据丢失\n"))), ["reject", false]);
+});
+
+test("withdrawals, contradictions, conflicting scores and open blockers never keep an earlier pass", () => {
+  const original = emit(PASS);
+  const later = "2026-12-15T11:00:00.000Z";
+  assert.deepEqual(verdictOf(emit(PASS + "\n### 必须改\n\n- P1-1 保存后丢数据\n")), ["reject", false], "a pass with an open P1 is a block");
+  assert.deepEqual(verdictOf([...original, ...emit(probe("R1：撤销放行，待补测。"), claudeReviewer, later)]), ["pending", false]);
+  assert.deepEqual(verdictOf([...original, ...emit(probe("R1：撤销放行，待补测。"))]), ["conflict", false], "same capture time cannot be ordered");
+  assert.deepEqual(verdictOf([...original, ...emit(probe("R1：通过。本轮退回。"), claudeReviewer, later)]), ["conflict", false]);
+  assert.deepEqual(verdictOf(emit(probe("R1：通过。可靠合并程度 92%，放行置信度 45%。"))), ["conflict", false]);
+  assert.deepEqual(verdictOf([...original, ...emit(probe("R1：退回。"))]), ["conflict", false]);
+  // Layout-only re-capture keeps the pass.
+  assert.deepEqual(verdictOf([...original, ...emit(PASS.replace("95%。", "95%。\n\n补充证据链接。"), claudeReviewer, later)]), ["pass", true]);
+  // A valid block outranks another reviewer's conflict.
+  const other = { ...claudeReviewer, id: "t-1003" };
+  assert.deepEqual(verdictOf([...original, ...emit(probe("R1：退回。")), ...emit(probe("R1：退回。"), other)]), ["reject", false]);
+  // Independence is judged within the latest round's set of reviewers.
+  const sameFamily = { ...claudeReviewer, id: "t-1003", agent_settings: agent("codex", "gpt-6.3-astra") };
+  assert.deepEqual(verdictOf([...original, ...emit(probe("R2：通过。"), sameFamily)]), ["pass", false]);
+  // A mirrored binding that is present but invalid is kept as an anomaly.
+  const broken = { ...claudeReviewer, reviewed_pr: { url: "https://github.com/.x/repo/pull/42", state: "OPEN", merged_at: "" } };
+  const anomaly = emit(PASS.replace(`Reviewed-PR: ${URL42}`, "").trim(), broken);
+  assert.deepEqual(anomaly.map((event) => event.event === "report.captured" ? event.payload.parse : event.event), ["conflict"]);
+  assert.deepEqual(verdictOf(anomaly), ["pending", false]);
+});
+
+test("each side's family comes from its own launch; drifted copies fold the same way in any order", (context) => {
+  const { project } = fixture(context);
+  const reviewer = { ...claudeReviewer, agent_settings: agent("claude", "claude-opus-5-5") };
+  saveThreads(project, [gptAuthor, reviewer]);
+  launch(project, "t-1001", "codex", "gpt-6.1-terra");
+  // The reviewer ran GPT until noon and was then switched to Claude.
+  launch(project, "t-1002", "codex", "gpt-6.3-astra", "2026-12-15T01:00:00.000Z");
+  launch(project, "t-1002", "claude", "claude-opus-5-5", "2026-12-15T12:00:00.000Z");
+  archive(project, "t-1002", [{ text: PASS, at: AT }, { text: probe("R1：通过。", H2), at: "2026-12-15T13:00:00.000Z" }]);
+  const { events } = scanReviews(project, observedAt);
+  const [morning, afternoon] = reviews(events);
+  assert.deepEqual([morning.family, morning.model, morning.payload.cross_family], ["gpt", "gpt-6.3-astra", false]);
+  assert.deepEqual([afternoon.family, afternoon.payload.cross_family], ["claude", true]);
+  assert.deepEqual(verdictOf(events), ["pass", false], "the switch never rewrites a same-family pass");
+
+  const binder = launchBinder(new Map([
+    ["t-1001", [{ start: null, provider: "codex", model: "gpt-6.1-terra", family: "gpt", verified: true },
+      { start: null, provider: "claude", model: "claude-opus-5-5", family: "claude", verified: true }]],
+    ["t-1002", [{ start: "2026-12-15T01:00:00.000Z", provider: "claude", model: "claude-opus-5-5", family: "claude", verified: false }]],
+  ]));
+  assert.equal(binder(gptAuthor, AT, "author").family, null, "H cannot be bound to one of two families");
+  assert.deepEqual(binder(reviewer, AT, "reviewer").source, "config", "a configured model is only derived");
+  assert.equal(binder({ ...reviewer, id: "t-1009", agent_settings: agent("antigravity", "claude-unmapped-route") }, AT, "reviewer").family, null, "a name prefix is not a verified route");
+
+  // Without launch records the configuration is the fallback. A configuration switch between
+  // two scans gives the same event ID with different families; folding is order-independent.
+  const bare = fixture(context).project;
+  saveThreads(bare, [gptAuthor, { ...reviewer, agent_settings: agent("codex", "gpt-6.3-astra") }]);
+  archive(bare, "t-1002", [{ text: PASS, at: AT }]);
+  const before = reviews(scanReviews(bare, observedAt).events)[0];
+  saveThreads(bare, [reviewer]);
+  const after = reviews(scanReviews(bare, observedAt).events)[0];
+  assert.equal(before.event_id, after.event_id);
+  assert.deepEqual([before.quality, before.payload.cross_family, after.payload.cross_family], ["partial", false, true]);
+  const forward = collapse([before, after]), backward = collapse([after, before]);
+  assert.deepEqual(forward, backward);
+  assert.deepEqual([forward[0].quality, forward[0].family, (forward[0] as typeof before).payload.cross_family], ["conflict", null, null]);
+  assert.deepEqual(verdictOf([before, after]), verdictOf([after, before]));
+  assert.equal(verdictOf([before, after])[1], false);
+});
+
+test("archive directories, indexes and snapshots that are links or the wrong type are isolated gaps", (context) => {
+  const { root, project } = fixture(context);
+  saveThreads(project, [gptAuthor, claudeReviewer]);
+  const [hash] = archive(project, "t-1002", [{ text: PASS, at: AT }]);
+  const index = readFileSync(project.path("activity", "t-1002.json"), "utf8");
+  const layer = (thread: string, build: (folder: string, file: string) => void) => {
+    build(project.path("activity", thread), project.path("activity", `${thread}.json`));
+    return reportVersions(project, thread);
+  };
+  const ok = { versions: 1, gaps: 0 };
+  const shape = ({ versions, gaps }: { versions: unknown[]; gaps: number }) => ({ versions: versions.length, gaps });
+  assert.deepEqual(shape(reportVersions(project, "t-1002")), ok);
+  assert.deepEqual(shape(layer("t-1010", (folder, file) => { symlinkSync(project.path("activity", "t-1002"), folder); writeFileSync(file, index); })), { versions: 0, gaps: 1 }, "snapshot directory link");
+  assert.deepEqual(shape(layer("t-1011", (folder, file) => { mkdirSync(folder); writeFileSync(join(folder, `${hash}.md`), PASS); symlinkSync(project.path("activity", "t-1002.json"), file); })), { versions: 0, gaps: 1 }, "index link");
+  assert.deepEqual(shape(layer("t-1012", (folder, file) => { mkdirSync(folder); mkdirSync(file); })), { versions: 0, gaps: 1 }, "index is a directory");
+  assert.deepEqual(shape(layer("t-1013", (folder, file) => { mkdirSync(folder); symlinkSync(project.path("activity", "t-1002", `${hash}.md`), join(folder, `${hash}.md`)); writeFileSync(file, index); })), { versions: 0, gaps: 1 }, "snapshot link");
+  assert.deepEqual(shape(layer("t-1014", (folder, file) => { mkdirSync(folder); mkdirSync(join(folder, `${hash}.md`)); writeFileSync(file, index); })), { versions: 0, gaps: 1 }, "snapshot is a directory");
+
+  // One unreadable thread record is one gap; the other threads are still scanned.
+  writeFileSync(project.path("threads", "t-0999.json"), "{");
+  const scanned = scanReviews(project, observedAt);
+  assert.equal(scanned.gaps, 1);
+  assert.equal(reviews(scanned.events).length, 1);
+
+  // The archive root itself replaced by a link.
+  renameSync(project.path("activity"), join(root, "elsewhere"));
+  symlinkSync(join(root, "elsewhere"), project.path("activity"));
+  assert.deepEqual(shape(reportVersions(project, "t-1002")), { versions: 0, gaps: 1 });
 });

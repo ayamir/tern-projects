@@ -42,21 +42,36 @@ const MODEL = /^[A-Za-z0-9][A-Za-z0-9._/[\]-]{0,127}$/;
 const STATES: readonly string[] = ["OPEN", "MERGED", "CLOSED"];
 const CLIENTS: readonly string[] = ["codex", "claude", "antigravity"];
 
-// Versioned exact mapping from the actual model to its family. The client and the profile name
-// prove nothing: Antigravity can carry Claude models. An alias without a known route stays null.
-const FAMILIES: readonly [RegExp, Family][] = [[/^claude-/, "claude"], [/^gpt-/, "gpt"], [/^gemini-/, "gemini"]];
-export const familyOf = (model: string | null | undefined): Family | null =>
-  FAMILIES.find(([pattern]) => pattern.test(model ?? ""))?.[1] ?? null;
+// Versioned exact mapping from a verified route `(client, actual model)` to its family. A model
+// name prefix, the client or the profile name proves nothing: Antigravity also carries Claude.
+// A route missing from this table, such as an alias or an unverified model, has no family.
+export const FAMILY_MAP_VERSION = "2026-12-16.1";
+const ROUTES: Readonly<Record<string, Family>> = {
+  "claude/claude-opus-5-5": "claude", "claude/claude-opus-5-5[1m]": "claude", "claude/claude-fable-5-2": "claude",
+  "claude/claude-fable-5-2[1m]": "claude", "claude/claude-sonnet-5-5": "claude", "claude/claude-sonnet-5-5[1m]": "claude",
+  "claude/claude-haiku-5-5": "claude", "antigravity/claude-opus-5-5": "claude",
+  "antigravity/gemini-4-neon": "gemini", "antigravity/gemini-4-carbon": "gemini", "antigravity/gemini-4-hydrogen": "gemini",
+  "codex/gpt-6.1-terra": "gpt", "codex/gpt-6.1-sol": "gpt", "codex/gpt-6.2-sol": "gpt", "codex/gpt-6.2-astra": "gpt", "codex/gpt-6.3-astra": "gpt",
+};
+export const familyOf = (provider: string | null | undefined, model: string | null | undefined): Family | null =>
+  provider && model && Object.hasOwn(ROUTES, `${provider}/${model}`) ? ROUTES[`${provider}/${model}`] : null;
 
 export function identity(thread: ThreadRecord): ThreadIdentity {
   const settings = thread.agent_settings as { agent?: unknown; model?: unknown } | undefined;
-  const model = typeof settings?.model === "string" && MODEL.test(settings.model) ? settings.model : null;
+  const { provider, model } = route(settings?.agent, settings?.model);
   return {
     role: threadRole(thread),
     role_source: ROLES.includes(thread.role as never) ? "explicit" : "inferred",
     profile: typeof thread.profile === "string" && NAME.test(thread.profile) ? thread.profile : null,
-    provider: CLIENTS.includes(settings?.agent as string) ? settings!.agent as ThreadIdentity["provider"] : null,
-    model, family: familyOf(model),
+    provider, model, family: familyOf(provider, model),
+  };
+}
+
+/** A client and model kept only when they match the v1 patterns. */
+export function route(client: unknown, name: unknown): { provider: ThreadIdentity["provider"]; model: string | null } {
+  return {
+    provider: CLIENTS.includes(client as string) ? client as ThreadIdentity["provider"] : null,
+    model: typeof name === "string" && MODEL.test(name) ? name : null,
   };
 }
 
@@ -101,8 +116,11 @@ export function changeOf(before: PrView | null, after: PrView): { change: PrChan
   if (!before || before.thread !== after.thread || before.evidence !== after.evidence || !sameTarget(before, after)) {
     return { change: "first", head: false };
   }
-  const head = before.head_oid !== after.head_oid;
-  const changed = [head && "head", before.state !== after.state && "state", before.metadata !== after.metadata && "metadata"]
+  // Only two valid, different heads prove a move. A head that appears or disappears is a change
+  // of evidence, not a revision.
+  const head = Boolean(before.head_oid && after.head_oid && before.head_oid !== after.head_oid);
+  const evidence = !head && before.head_oid !== after.head_oid;
+  const changed = [head && "head", before.state !== after.state && "state", (evidence || before.metadata !== after.metadata) && "metadata"]
     .filter(Boolean) as PrChange[];
   if (!changed.length && before.sequence !== after.sequence) changed.push("metadata");
   if (!changed.length) return null;
