@@ -1,3 +1,4 @@
+import { writeSync } from "node:fs";
 import { emitKeypressEvents } from "node:readline";
 import type { Key } from "node:readline";
 import type { Readable, Writable } from "node:stream";
@@ -6,7 +7,7 @@ import type { StyledLine } from "./tui-format.ts";
 
 export interface TerminalIO {
   input: Readable & { isRaw?: boolean; setRawMode(value: boolean): unknown };
-  output: Writable & { columns?: number; rows?: number };
+  output: Writable & { columns?: number; rows?: number; fd?: number };
 }
 
 const showCursor = "\x1b[?25h";
@@ -53,7 +54,7 @@ export class TerminalSession {
     const { input, output } = this.#io;
     this.#handlers = handlers;
     this.#lastSize = this.columns + "x" + this.rows;
-    process.on("exit", this.#restore);
+    process.on("exit", this.#restoreOnExit);
     process.on("SIGINT", this.#end);
     process.on("SIGTERM", this.#end);
     process.on("SIGHUP", this.#end);
@@ -100,11 +101,22 @@ export class TerminalSession {
   #end = () => this.close();
   #fail = (error: Error) => this.close(error);
 
-  #restore = () => {
+  #restoreSequence(): string {
+    return "\x1b[?2026l\x1b[?2004l\x1b[0m" + (this.#alternate ? "\x1b[?1049l" : "") + showCursor;
+  }
+
+  #restore(): void {
     try { this.#io.input.setRawMode(this.#raw); }
-    finally {
-      this.#io.output.write("\x1b[?2026l\x1b[?2004l\x1b[0m" + (this.#alternate ? "\x1b[?1049l" : "") + showCursor);
-    }
+    finally { this.#io.output.write(this.#restoreSequence()); }
+  }
+
+  #restoreOnExit = () => {
+    try { this.#io.input.setRawMode(this.#raw); } catch { /* The TTY may already be closed. */ }
+    try {
+      const fd = this.#io.output.fd;
+      if (fd === undefined) this.#io.output.write(this.#restoreSequence());
+      else writeSync(fd, this.#restoreSequence());
+    } catch { /* The TTY may already be closed. */ }
   };
 
   close(error?: unknown): void {
@@ -118,7 +130,7 @@ export class TerminalSession {
       catch (failure) { error ??= failure; }
       input.off("keypress", this.#key).off("end", this.#end).off("close", this.#end).off("error", this.#fail);
       output.off("resize", this.#resize).off("error", this.#fail);
-      process.off("exit", this.#restore).off("SIGWINCH", this.#resize)
+      process.off("exit", this.#restoreOnExit).off("SIGWINCH", this.#resize)
         .off("SIGINT", this.#end).off("SIGTERM", this.#end).off("SIGHUP", this.#end);
       input.pause();
     }

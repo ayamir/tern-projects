@@ -1,33 +1,23 @@
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import type { PromptParams, SessionUpdate, TranscriptEvent } from "../acp-client.ts";
 import type { Interaction } from "../interactions.ts";
 import { ChatDisplay } from "./tui-chat.ts";
-import type { ConnectionStatus, Part } from "./tui-chat.ts";
-import { clean, TerminalSanitizer } from "./tui-format.ts";
+import type { ConnectionStatus } from "./tui-chat.ts";
+import { toolSummary } from "./tui-chat-format.ts";
+import { ConversationEvents } from "./tui-conversation.ts";
+import type { Part } from "./tui-conversation.ts";
+import { clean, inlineText, TerminalSanitizer } from "./tui-format.ts";
 import { quickAnswer } from "./tui-interaction.ts";
 import { LineEditor, TerminalSession } from "./tui-terminal.ts";
 import type { TerminalIO } from "./tui-terminal.ts";
 import type { TerminalConnection, TerminalFrame, TerminalSnapshot } from "./terminal-view.ts";
 
 const commands = "Type a prompt or use /stop, /answer ID VALUE, /decline ID, /cursor, /refresh, /help or /quit.";
-const ttyHelp = commands + "\n/prompt TEXT sends text literally. /tools toggles tool details. With one pending request, use /1, /2, /y or /n when offered.";
-
-function transcript({ direction, message }: TranscriptEvent): Part | undefined {
-  if (direction === "out" && (message.method === "session/prompt" || message.method === "_session/steering")) {
-    const text = (message.params as Partial<PromptParams> | undefined)?.prompt
-      ?.filter((part) => part.type === "text").map((part) => part.text).join("\n");
-    if (text) return { kind: "you", text };
-  }
-  if (direction !== "in") return;
-  if (message.result && typeof (message.result as { stopReason?: unknown }).stopReason === "string") return { kind: "finish" };
-  if (message.method !== "session/update") return;
-  const update = (message.params as SessionUpdate | undefined)?.update;
-  if (update?.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") {
-    return { kind: "agent", text: update.content.text };
-  }
-  if (update?.sessionUpdate === "tool_call" && typeof update.title === "string") return { kind: "tool", text: update.title };
-}
+const ttyHelp = commands + "\n/prompt TEXT sends text literally. /tools and /thoughts toggle details. "
+  + "With one pending request, use /1, /2, /y or /n when offered.";
+const pageHelp = "\nPgUp/PgDn or Alt+↑/↓ scroll the conversation. Add Shift to scroll approvals. "
+  + "Use /history up|down or /approvals up|down when the host captures these keys.";
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 function pending({ id, kind, title, message, options, schema, mode }: Pick<Interaction, "id" | "kind" | "title" | "message" | "options" | "schema" | "mode">): string {
   const heading = (kind === "permission" ? "Approval " : "Question ") + id + " · " + (title ?? message ?? "Waiting for input");
@@ -48,13 +38,15 @@ interface TuiOptions { cursor?: string; launchId?: string; attached?: () => bool
 interface Display {
   close(): void;
   render(parts: Part[], status: ConnectionStatus, reset?: "stale" | "launch"): void;
-  toggleTools?(): boolean;
+  toggle?(fold: "tools" | "thoughts"): boolean;
+  page?(direction: -1 | 1, approvals: boolean): void;
 }
 
 function conversation(connection: TerminalConnection, display: Display, { cursor: resume, launchId, attached }: TuiOptions) {
   let cursor = resume, frame: TerminalSnapshot | undefined, lastError: string | undefined, replaced: string | undefined;
-  const rich = Boolean(display.toggleTools);
-  const help = rich ? ttyHelp : commands;
+  const transcript = new ConversationEvents();
+  const rich = Boolean(display.toggle);
+  const help = rich ? ttyHelp + (display.page ? pageHelp : "") : commands;
   const status = (): ConnectionStatus => ({ snapshot: frame, error: lastError, readOnly: Boolean(replaced) });
   const show = (text: string) => display.render([{ kind: "note", text }], status());
 
@@ -67,7 +59,7 @@ function conversation(connection: TerminalConnection, display: Display, { cursor
     let next: TerminalFrame;
     try { next = connection.read(cursor); }
     catch (error) {
-      const message = (error as Error).message;
+      const message = errorText(error);
       if (message === lastError) return;
       lastError = message;
       if (rich) display.render([], status());
@@ -78,35 +70,38 @@ function conversation(connection: TerminalConnection, display: Display, { cursor
     if (launchId !== undefined && snapshot.launchId !== launchId) {
       replaced = "Launch changed from " + launchId + " to " + (snapshot.launchId || "none") + ". This view is read-only. Open a new view for the current launch.";
       frame = { ...snapshot, launchId, interactions: [] };
-      display.render([{ kind: "finish" }, { kind: "note", text: replaced }], status());
+      display.render([transcript.finish(), { kind: "note", text: replaced }], status());
       return;
     }
     const parts: Part[] = [];
+    const replay = transcript.apply(events);
+    const { reset } = replay;
     const add = (text: string) => parts.push({ kind: "note", text });
-    if (events.reset) add(events.reset.reason === "launch" ? "Launch changed. Replaying the current launch."
+    if (reset) add(reset === "launch" ? "Launch changed. Replaying the current launch."
       : "Cursor is stale. Replaying retained events.");
     if (lastError && !rich) add("Reconnected at " + events.cursor);
-    if (!frame || events.reset || (rich && lastError)) parts.push({ kind: "title", snapshot, reconnected: lastError !== undefined });
-    if ((!frame || events.reset) && snapshot.report?.trim()) parts.push({ kind: "report", text: snapshot.report.trim() });
-    if (!frame) add(rich ? "Type a prompt · /help for commands · /tools for tool details." : help);
-    for (const event of events.events) {
-      const part = transcript(event);
-      if (part) parts.push(part);
+    if (!frame || reset || (rich && lastError)) parts.push({ kind: "title", snapshot, reconnected: lastError !== undefined });
+    const report = snapshot.report?.trim();
+    if (reset || report !== frame?.report?.trim()) {
+      if (report) parts.push({ kind: "report", text: report });
+      else if (!reset && frame?.report?.trim()) add("Report cleared.");
     }
-    if (rich && frame?.turn && !snapshot.turn) parts.push({ kind: "finish" });
-    if (!rich && frame && !events.reset && (force || plainStatus(frame) !== plainStatus(snapshot))) add(plainStatus(snapshot));
+    if (!frame) add(rich ? "Type a prompt · /help for commands" + (display.page ? " · /history up to browse" : "") : help);
+    for (const part of replay.parts) parts.push(part);
+    if (!reset && frame?.turn && !snapshot.turn) parts.push(transcript.finish());
+    if (!rich && frame && !reset && (force || plainStatus(frame) !== plainStatus(snapshot))) add(plainStatus(snapshot));
     const previous = frame?.interactions ?? [];
     const quick = snapshot.interactions.length === 1;
     const changed = previous.length !== snapshot.interactions.length
       || snapshot.interactions.some(({ id }, index) => id !== previous[index]?.id);
-    if (force || events.reset || changed) {
+    if (force || reset || changed) {
       for (const request of snapshot.interactions) parts.push({ kind: "pending", request, quick });
     }
-    if (previous.length && !snapshot.interactions.length && !events.reset && !rich) add("No pending interactions.");
+    if (previous.length && !snapshot.interactions.length && !reset && !rich) add("No pending interactions.");
     frame = snapshot;
     cursor = events.cursor;
     lastError = undefined;
-    display.render(parts, status(), events.reset?.reason);
+    display.render(parts, status(), reset);
   };
 
   const submit = (value: string) => {
@@ -118,8 +113,13 @@ function conversation(connection: TerminalConnection, display: Display, { cursor
       if (text === "/help") return show(help);
       if (text === "/cursor") return show("Cursor " + (cursor ?? "unavailable"));
       if (text === "/refresh") return refresh(true);
-      if (text === "/tools" && display.toggleTools) {
-        return show("Tool calls " + (display.toggleTools() ? "expanded" : "summarized") + " for this view.");
+      if (display.page) {
+        const page = /^\/(history|approvals) (up|down)$/.exec(text);
+        if (page) return display.page(page[2] === "up" ? -1 : 1, page[1] === "approvals");
+      }
+      if ((text === "/tools" || text === "/thoughts") && display.toggle) {
+        const tools = text === "/tools";
+        return show((tools ? "Tool calls " : "Thoughts ") + (display.toggle(tools ? "tools" : "thoughts") ? "expanded." : "folded."));
       }
       if (replaced) return show(replaced);
       if (!frame?.launchId || lastError) throw new Error("Wait for an attached TP launch before sending an action");
@@ -146,41 +146,46 @@ function conversation(connection: TerminalConnection, display: Display, { cursor
       const prompt = text.startsWith("/prompt ") ? text.slice("/prompt ".length) : text;
       show("Prompt " + connection.prompt(launchId, prompt));
     } catch (error) {
-      show((error as Error).message);
+      show(errorText(error));
       refresh();
     }
   };
   return { refresh, submit };
 }
 
-export async function runTtyConversation(connection: TerminalConnection, options: TuiOptions, io: TerminalIO): Promise<void> {
+export async function runTtyConversation(connection: TerminalConnection, options: TuiOptions, io: TerminalIO, classic = false): Promise<void> {
   const editor = new LineEditor();
-  const terminal = new TerminalSession(io);
-  const chat = new ChatDisplay(terminal, editor);
-  const { refresh, submit } = conversation(connection, {
-    close: () => terminal.close(),
-    toggleTools: () => chat.toggleTools(),
-    render(parts, state, reset) {
-      if (reset === "launch") editor.clear();
-      chat.render(parts, state, Boolean(reset));
-    },
-  }, options);
-  let scheduled = false;
+  const terminal = new TerminalSession(io, !classic);
+  const chat = new ChatDisplay(terminal, editor, classic);
+  let scheduled = false, resized = false;
   const redraw = () => {
-    if (scheduled) return;
+    if (scheduled || terminal.closed) return;
     scheduled = true;
     queueMicrotask(() => {
       scheduled = false;
-      if (!terminal.closed) {
-        try { chat.redraw(); }
-        catch (error) { terminal.close(error); }
-      }
+      if (terminal.closed) return;
+      try { chat.redraw(resized); }
+      catch (error) { terminal.close(error); }
+      finally { resized = false; }
     });
   };
+  const { refresh, submit } = conversation(connection, {
+    close: () => terminal.close(),
+    toggle: (fold) => chat.toggle(fold),
+    page: classic ? undefined : (direction, approvals) => {
+      chat.page(direction, approvals);
+      redraw();
+    },
+    render(parts, state, reset) {
+      if (reset === "launch") editor.clear();
+      chat.update(parts, state, Boolean(reset));
+      redraw();
+    },
+  }, options);
   let timer: NodeJS.Timeout | undefined;
   try {
     terminal.start({
-      resize: () => chat.redraw(true),
+      resize() { resized = true; redraw(); },
       beforeClose: () => chat.close(),
       key(text, key) {
         if (key.name === "return" || key.name === "enter") {
@@ -188,6 +193,10 @@ export async function runTtyConversation(connection: TerminalConnection, options
           editor.clear(true);
           submit(value);
         } else if (key.ctrl && key.name === "d" && !editor.value) terminal.close();
+        else if (!classic && (key.name === "pageup" || key.name === "pagedown" ||
+          (key.meta && (key.name === "up" || key.name === "down")))) {
+          chat.page(key.name === "pageup" || key.name === "up" ? -1 : 1, Boolean(key.shift));
+        }
         else if (key.name === "up" || key.name === "down" || (key.ctrl && (key.name === "p" || key.name === "n"))) {
           editor.history(key.name === "up" || key.name === "p" ? -1 : 1);
         } else if (!editor.edit(text, key)) return;
@@ -199,8 +208,9 @@ export async function runTtyConversation(connection: TerminalConnection, options
       try { refresh(); }
       catch (error) { terminal.close(error); }
     }, 400);
-    await terminal.done;
-  } finally {
+  } catch (error) { terminal.close(error); }
+  try { await terminal.done; }
+  finally {
     clearInterval(timer);
     terminal.close();
   }
@@ -208,31 +218,56 @@ export async function runTtyConversation(connection: TerminalConnection, options
 
 export async function runTui(connection: TerminalConnection, options: TuiOptions = {}): Promise<void> {
   const { stdin, stdout } = process;
-  if (stdin.isTTY && stdout.isTTY) return runTtyConversation(connection, options, { input: stdin, output: stdout });
+  if (stdin.isTTY && stdout.isTTY) {
+    try { await runTtyConversation(connection, options, { input: stdin, output: stdout }, process.env.TP_TUI_RENDERER === "classic"); }
+    catch (error) { throw new Error(clean(errorText(error))); }
+    return;
+  }
 
   const input = createInterface({ input: stdin, terminal: false });
   const closed = once(input, "close");
   let midLine = false, sanitizer = new TerminalSanitizer();
+  const deferred: string[] = [];
+  const boundary = (line?: string) => {
+    if (midLine) stdout.write("\n");
+    midLine = false;
+    for (const message of deferred.splice(0)) stdout.write(message + "\n");
+    if (line !== undefined) stdout.write(line + "\n");
+  };
   const { refresh, submit } = conversation(connection, {
     close: () => input.close(),
-    render(parts) {
+    render(parts, _status, reset) {
+      if (reset) sanitizer = new TerminalSanitizer();
       for (const part of parts) {
-        if (part.kind === "finish") continue;
+        if (part.kind === "thought") continue;
+        if (part.kind === "finish") {
+          sanitizer = new TerminalSanitizer();
+          if (deferred.length) boundary();
+          continue;
+        }
         if (part.kind === "agent") {
           const text = sanitizer.write(part.text);
           if (text) {
             stdout.write(text);
             midLine = !text.endsWith("\n");
+            if (!midLine && deferred.length) boundary();
           }
           continue;
         }
-        if (midLine) stdout.write("\n");
-        midLine = false;
-        sanitizer = new TerminalSanitizer();
-        const text = part.kind === "title" ? plainStatus(part.snapshot)
-          : part.kind === "pending" ? pending(part.request)
-          : (part.kind === "you" ? "You: " : part.kind === "tool" ? "Tool: " : "") + part.text;
-        stdout.write(clean(text).trimEnd() + "\n");
+        if (part.kind === "you") sanitizer = new TerminalSanitizer();
+        if (part.kind === "tool" || part.kind === "plan") {
+          let line: string;
+          if (part.kind === "tool") {
+            const { duration, result } = toolSummary(part.call);
+            line = "Tool: " + [clean(part.call.title), part.call.status, duration, result].filter(Boolean).join(" · ");
+          } else line = "Plan: " + (part.entries.map(({ status, text }) => "[" + status + "] " + inlineText(text)).join(" · ") || "cleared");
+          if (!part.inserted && midLine) deferred.push(line);
+          else boundary(line);
+          continue;
+        }
+        const line = part.kind === "title" ? plainStatus(part.snapshot) : part.kind === "pending" ? pending(part.request)
+          : (part.kind === "you" ? "You: " : "") + part.text;
+        boundary(clean(line).trimEnd());
       }
     },
   }, options);
@@ -243,6 +278,7 @@ export async function runTui(connection: TerminalConnection, options: TuiOptions
   try { await closed; }
   finally {
     clearInterval(timer);
+    if (deferred.length) boundary();
     stdin.destroy();
   }
 }

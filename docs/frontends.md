@@ -28,6 +28,12 @@ tp view list billing t-0001 --json
 
 协调员使用 `tp coordinator attach billing --frontend ID`。要核对启动，请从 `tp thread show billing t-0001 --frontend cli --json` 取 `launch.id`。关闭其中一个端点的视图可以用 `tp view close billing t-0001 --frontend ID --launch-id ID`。离线的 Herdr 命名 session 仍能返回按 frontend ID 与已记 session 匹配的登记绑定。`view close` 需要宿主在线确认关闭。全部宿主离线时，用 CLI 观察、追问或处理审批，ticker 继续同步报告、Inbox、PR 跟进和例行工作。旧版 Tern 窗格内仍在执行的启动需先完成[旧启动交接](../README.md#活跃旧启动交接)。
 
+### 共享对话 TUI
+
+`tp view tui billing t-0001` 可在当前终端打开与 Herdr、Paseo 终端共用的界面。`/tools` 展开或折叠当前视图中的工具详情，`/thoughts` 切换思考内容。计划随会话更新。输入区和待决审批独立于对话。按 `Alt+↑` / `Alt+↓` 或 `PgUp` / `PgDn` 翻看历史，加按 `Shift` 翻看长审批。若翻页键被宿主占用，可分别通过 `/history up|down` 和 `/approvals up|down` 翻页。`/cursor` 显示续读游标，超出保留范围时会提示并重放保留的事件。
+
+TTY 默认使用支持同步输出的备用屏。通过环境变量 `TP_TUI_RENDERER=classic` 启用主屏渲染，可用宿主的终端滚动历史。非 TTY 使用无 ANSI 的纯文本。`/quit`、空输入上的 Ctrl+D 和 Ctrl+C 分离当前视图。只有显式 `/stop` 请求中断所观察到的轮次。
+
 ### Herdr Workspace 和看板
 
 Herdr 前端接受命名 `session` 或绝对本机 `socket`。`workspace_mode` 可设为 `"project"` 或 `"shared"`。`"shared"` 与省略该字段的行为一致。设置 `workspace` 时固定新标签页的 Workspace ID，否则使用 Herdr 当前 Workspace。`"project"` 与显式 `workspace` 互斥。

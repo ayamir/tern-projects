@@ -40,7 +40,7 @@ export function answerChoices(request: PendingRequest): AnswerChoice[] {
 }
 
 export function allowChoice(choices: AnswerChoice[]) {
-  return choices.find(({ kind }) => kind === "allow_once" || kind === "allow_always");
+  return choices.find(({ kind }) => kind === "allow_once") ?? choices.find(({ kind }) => kind === "allow_always");
 }
 
 export function rejectChoice(request: PendingRequest, choices: AnswerChoice[]) {

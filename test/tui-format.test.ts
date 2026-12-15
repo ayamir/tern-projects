@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layoutChatLine, markdownLines, MarkdownStream, toolLines } from "../orchestrator/frontends/tui-chat-format.ts";
+import { ConversationEvents } from "../orchestrator/frontends/tui-conversation.ts";
+import type { TranscriptEvent } from "../orchestrator/acp-client.ts";
 import { clean, displayWidth, lineText, paint, span, truncate, wrapLine, wrapText } from "../orchestrator/frontends/tui-format.ts";
 import { LineEditor, TerminalSession, layoutInput } from "../orchestrator/frontends/tui-terminal.ts";
 import { terminalIO } from "./fixtures/tui.ts";
@@ -43,12 +45,12 @@ test("Markdown applies only TP styles after stripping title, hyperlink, CSI and 
 test("streamed Markdown carries whitespace, words, fences and escape sequences across polls", () => {
   const stream = new MarkdownStream();
   assert.deepEqual(stream.write("开始  **粗"), []);
-  assert.equal(lineText(stream.preview()!.body), "开始  粗");
+  assert.equal(lineText(stream.preview()[0].body), "开始  粗");
   assert.deepEqual(stream.write("体**  文\x1b]0;TP vi"), []);
-  assert.equal(lineText(stream.preview()!.body), "开始  粗体  文");
+  assert.equal(lineText(stream.preview()[0].body), "开始  粗体  文");
   const lines = stream.write("ew 假标题\x07字  \n```ts\n  const 值 = ");
   assert.deepEqual(lines.map(({ body }) => lineText(body)), ["开始  粗体  文字  ", "  ╭─ ts"]);
-  assert.equal(lineText(stream.preview()!.body), "  const 值 = ");
+  assert.equal(lineText(stream.preview()[0].body), "  const 值 = ");
   const code = stream.write("1;\n```\n  保留 ");
   assert.deepEqual(code.map(({ body }) => lineText(body)), ["  const 值 = 1;", "  ╰─"]);
   assert.equal(lineText(stream.flush()[0].body), "  保留 ");
@@ -56,14 +58,80 @@ test("streamed Markdown carries whitespace, words, fences and escape sequences a
 
 test("tool titles fold to one width-limited line until expanded", () => {
   const title = "  \x1b]0;TP view fake\x07运行\t命令 😀 very long  \n echo SECOND_LINE\n\x1b[2J  end";
-  const folded = toolLines(title, false).flatMap((line) => layoutChatLine(line, 23)).map(lineText);
+  const call = { key: "tool", title, status: "in_progress" as const };
+  const folded = toolLines(call, false).flatMap((line) => layoutChatLine(line, 33)).map(lineText);
   assert.equal(folded.length, 1);
-  assert.ok(displayWidth(folded[0]) <= 23);
-  assert.match(folded[0], /^  ▸ Tool  运行 命令 😀.*…$/);
+  assert.ok(displayWidth(folded[0]) <= 33);
+  assert.match(folded[0], /^  ◐ Tool running · 运行 命令 😀.*…$/);
   assert.doesNotMatch(folded[0], /SECOND_LINE|TP view|\x1b/);
-  const expanded = toolLines(title, true).flatMap((line) => layoutChatLine(line, 96)).map(lineText).join("\n");
-  assert.match(expanded, /\n     echo SECOND_LINE\n      end$/);
+  const expanded = toolLines(call, true).flatMap((line) => layoutChatLine(line, 96)).map(lineText).join("\n");
+  assert.match(expanded, /\n    │  echo SECOND_LINE\n    │   end$/);
   assert.doesNotMatch(expanded, /TP view|\x1b/);
+});
+
+test("list wraps use hanging indentation, and tables and fenced diffs keep styled cells at 40, 80 and 120 columns", () => {
+  const input = [
+    "- " + "对话".repeat(65), "12. " + "工具👩‍💻".repeat(24),
+    "| 名称 | 结果 |", "| --- | --- |", "| 测试👩‍💻 | " + "中文".repeat(37) + " |",
+    "```diff", "@@ -1 +1 @@", "-" + "原来".repeat(70), "+" + "更新".repeat(70), "```",
+  ].join("\n");
+  for (const width of [40, 80, 120]) {
+    const rows = markdownLines(input).flatMap((line) => layoutChatLine(line, width));
+    assert.ok(rows.every((line) => displayWidth(lineText(line)) <= width));
+    const text = rows.map(lineText);
+    assert.equal(text.filter((line) => line.startsWith("• ")).length, 1);
+    assert.match(text[1], /^ {2}[对话]/);
+    const ordered = text.findIndex((line) => line.startsWith("12. "));
+    assert.match(text[ordered + 1], /^ {4}(?:工|具|👩‍💻)/);
+    const separator = (label: string) => displayWidth(text.find((line) => line.includes(label))!.split("│")[0]);
+    assert.equal(separator("测试👩‍💻"), separator("名称"));
+    assert.ok(rows.some((line) => line.some(({ text, style }) => text.startsWith("-原") && style === "bad")));
+    assert.ok(rows.some((line) => line.some(({ text, style }) => text.startsWith("+更") && style === "good")));
+  }
+});
+
+test("launch-scoped event pages deduplicate sequences and replace tool, plan and thought state", () => {
+  const events = new ConversationEvents();
+  const update = (seq: number, sessionUpdate: string, fields: object, at = "2026-12-15T00:00:01.000Z"): TranscriptEvent => ({
+    seq, at, direction: "in", message: { method: "session/update", params: { update: { sessionUpdate, ...fields } } },
+  });
+  const page = (launchId: string, cursor: number, events: TranscriptEvent[]) => ({ launchId, cursor: launchId + ":" + cursor, events });
+  const pending = update(1, "tool_call", { toolCallId: "edit", title: "Open file", status: "pending", rawInput: { path: "测试.ts" } });
+  const running = update(2, "tool_call_update", { toolCallId: "edit", status: "in_progress", title: "Update file" });
+  const diff = { type: "diff", path: "测试.ts", oldText: "same\nold\ntail", newText: "same\nnew\ntail" };
+  const done = update(3, "tool_call_update", { toolCallId: "edit", status: "completed", content: [diff], rawOutput: { summary: "saved" } },
+    "2026-12-15T00:00:02.250Z");
+  const initial = events.apply(page("aa", 2, [pending, running, running])).parts;
+  assert.deepEqual(initial.map((part) => part.kind === "tool" && [part.inserted, part.call.status]), [[true, "pending"], [false, "in_progress"]]);
+  const [tool] = events.apply(page("aa", 3, [running, done])).parts;
+  assert.ok(tool?.kind === "tool");
+  assert.deepEqual([tool.call.title, tool.call.status, tool.call.rawInput, tool.call.rawOutput, tool.call.content],
+    ["Update file", "completed", { path: "测试.ts" }, { summary: "saved" }, [diff]]);
+  const rendered = toolLines(tool.call, true).flatMap((line) => layoutChatLine(line, 80));
+  assert.match(rendered.map(lineText).join("\n"), /1\.3 s · Update file · saved[\s\S]*Diff · 测试\.ts[\s\S]*- old[\s\S]*\+ new/);
+  const missing = update(4, "tool_call_update", { toolCallId: "missing", title: "Failed", status: "failed" });
+  const [other] = events.apply(page("aa", 4, [missing])).parts;
+  assert.ok(other?.kind === "tool" && other.inserted && other.call.status === "failed");
+  const [firstPlan, thought, nextPlan, nextThought] = events.apply(page("aa", 8, [
+    update(5, "plan", { entries: [{ content: "Run tests", status: "pending" }] }),
+    update(6, "agent_thought_chunk", { content: { text: "first  \x1b]0;fake" } }),
+    update(7, "plan", { entries: [{ content: "Verify", status: "completed" }] }),
+    update(8, "agent_thought_chunk", { content: { text: " title\x07 second" } }),
+  ])).parts;
+  assert.ok(firstPlan?.kind === "plan" && nextPlan?.kind === "plan");
+  assert.equal(firstPlan.key, nextPlan.key);
+  assert.deepEqual(nextPlan.entries, [{ text: "Verify", status: "completed" }]);
+  assert.ok(thought?.kind === "thought" && nextThought?.kind === "thought");
+  assert.equal(thought.key, nextThought.key);
+  assert.equal(nextThought.text, "first   second");
+  const stale = { ...page("aa", 3, [done]), reset: { reason: "stale" as const, launchId: "aa", retainedFrom: 3 } };
+  const staleTool = events.apply(stale).parts[0];
+  assert.ok(staleTool?.kind === "tool" && staleTool.inserted);
+  assert.equal(staleTool.call.rawInput, undefined);
+  assert.deepEqual(events.apply(stale).parts, []);
+  const relaunched = events.apply(page("bb", 1, [pending]));
+  assert.equal(relaunched.reset, "launch");
+  assert.ok(relaunched.parts[0]?.kind === "tool" && relaunched.parts[0].inserted);
 });
 
 test("the shared editor moves by grapheme and locates the caret after narrow wraps", () => {
