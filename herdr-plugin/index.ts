@@ -6,11 +6,10 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { canonicalSocket, herdrEndpointKey, herdrPluginId, herdrPluginSource, hostAt, record } from "../orchestrator/frontends/herdr-host.ts";
 import { readJson } from "../orchestrator/lib.ts";
-import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
-import type { QuotaSnapshot } from "../orchestrator/quota.ts";
-import { commands, dataRoot, projectName, viewCommand } from "./commands.ts";
+import { commands, dashboardProject, dataRoot, projectName, quotaSnapshot, viewCommand } from "./commands.ts";
+import { runDashboard } from "./dashboard.ts";
 
 function plain(value: string): string {
   return stripVTControlCharacters(value).replace(/[\p{Cc}\p{Cf}]/gu, (char) => char === "\n" ? char : "");
@@ -31,16 +30,8 @@ const help = [
   "OWNER is a thread ID or coordinator. Enter /decline as VALUE to decline a question.",
 ].join("\n");
 
-function envelope(data: unknown): Record<string, unknown> {
-  const output = record(data);
-  if (output.snapshotVersion !== undefined && output.snapshotVersion !== SNAPSHOT_VERSION) throw new Error("Unsupported TP snapshot version");
-  return output;
-}
-
 export function dashboardLines(data: unknown): string[] {
-  const board = record(envelope(data).project) as Partial<DashboardProject>;
-  if (typeof board.slug !== "string" || typeof board.name !== "string" || !Array.isArray(board.threads) ||
-      !Array.isArray(board.activity) || !Array.isArray(board.inbox)) throw new Error("Invalid TP dashboard data");
+  const board = dashboardProject(data);
   if (board.error) return [`${board.name} · ${board.error}`];
   const lines = [`${board.name} · ${board.status ?? "active"}`];
   if (board.goal) lines.push(board.goal);
@@ -83,8 +74,7 @@ export function dashboardLines(data: unknown): string[] {
 }
 
 export function quotaLines(data: unknown): string[] {
-  const { sources } = envelope(data) as Partial<QuotaSnapshot>;
-  if (!Array.isArray(sources)) throw new Error("Invalid TP quota data");
+  const { sources } = quotaSnapshot(data);
   const lines: string[] = [];
   for (const source of sources) {
     lines.push([source.id, source.error].filter(Boolean).join(" · "));
@@ -105,6 +95,13 @@ async function dashboard(socket: string): Promise<void> {
   const { root, frontend, project } = record(readJson(join(configDir, `tp-${herdrEndpointKey(socket)}.json`)));
   if (typeof frontend !== "string") throw new Error("Install TP Projects for this session with tp dashboard install --frontend ID");
   const installation = { root: dataRoot(root), frontend, project: project === undefined ? undefined : projectName(project) };
+  if (process.stdin.isTTY && process.stdout.isTTY) {
+    const reads = new AbortController();
+    try {
+      await runDashboard(commands(installation, reads.signal), installation.project, { input: process.stdin, output: process.stdout });
+    } finally { reads.abort(); }
+    return;
+  }
   const tp = commands(installation);
   let selected = installation.project;
   async function showProjects() {
@@ -116,7 +113,7 @@ async function dashboard(socket: string): Promise<void> {
     print(dashboardLines(await tp.board(slug)).join("\n"));
   }
 
-  const input = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
+  const input = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
   try {
     print("TP Projects");
     print(help);

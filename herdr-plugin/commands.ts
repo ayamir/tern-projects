@@ -2,13 +2,18 @@ import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { record } from "../orchestrator/frontends/herdr-host.ts";
+import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
 import type { ActivityCard } from "../orchestrator/activity.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
+import type { AnswerFlags } from "../orchestrator/frontends/tui-interaction.ts";
 import type { InboxItem } from "../orchestrator/inbox.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
+import type { QuotaSnapshot } from "../orchestrator/quota.ts";
 
 export interface Installation { root: string; frontend: string; project?: string }
+export interface ProjectSummary { slug: string; name: string; status: string }
 const execute = promisify(execFile);
 const entry = fileURLToPath(new URL("../bin/tp.ts", import.meta.url));
 const controls = /[\p{Cc}\p{Cf}]/u;
@@ -40,13 +45,32 @@ export function viewCommand(env: NodeJS.ProcessEnv): string[] {
     "--launch-id", launchId(env.TP_HERDR_LAUNCH), "--herdr-binding", launchId(env.TP_HERDR_BINDING)];
 }
 
-export function commands(installation: Installation) {
+function envelope(data: unknown): Record<string, unknown> {
+  const output = record(data);
+  if (output.snapshotVersion !== undefined && output.snapshotVersion !== SNAPSHOT_VERSION) throw new Error("Unsupported TP snapshot version");
+  return output;
+}
+
+export function dashboardProject(data: unknown): DashboardProject {
+  const board = record(envelope(data).project) as Partial<DashboardProject>;
+  if (typeof board.slug !== "string" || typeof board.name !== "string" || !Array.isArray(board.threads) ||
+      !Array.isArray(board.activity) || !Array.isArray(board.inbox)) throw new Error("Invalid TP dashboard data");
+  return board as DashboardProject;
+}
+
+export function quotaSnapshot(data: unknown): QuotaSnapshot {
+  const quota = envelope(data) as unknown as QuotaSnapshot;
+  if (!Array.isArray(quota.sources)) throw new Error("Invalid TP quota data");
+  return quota;
+}
+
+export function commands(installation: Installation, readSignal?: AbortSignal) {
   const root = dataRoot(installation.root);
   const frontend = checked(installation.frontend, /^[a-z][a-z0-9-]{0,31}$/, "Herdr frontend ID");
-  async function cli<T>(...args: string[]): Promise<T> {
+  async function cli<T>(args: string[], signal?: AbortSignal): Promise<T> {
     try {
       const { stdout } = await execute(process.execPath, [entry, "--root", root, ...args, "--json"], {
-        timeout: 40_000, maxBuffer: 16 * 1024 * 1024,
+        timeout: 40_000, maxBuffer: 16 * 1024 * 1024, signal,
       });
       return JSON.parse(stdout) as T;
     } catch (error) {
@@ -54,43 +78,51 @@ export function commands(installation: Installation) {
       throw new Error((typeof stderr === "string" && stderr.trim()) || (error as Error).message);
     }
   }
-  const snapshot = (project: string, owner: string) => cli<TerminalSnapshot>("view", "snapshot", projectName(project), ownerId(owner));
+  const read = <T>(...args: string[]) => cli<T>(args, readSignal);
+  const snapshot = (project: string, owner: string) => read<TerminalSnapshot>("view", "snapshot", projectName(project), ownerId(owner));
   const target = (action: string, project: string, owner: string, launch: string) => [
     owner === "coordinator" ? "coordinator" : "thread", action, projectName(project),
     ...(owner === "coordinator" ? [] : [threadId(owner)]), "--launch-id", launchId(launch),
   ];
   return {
-    projects: () => cli<{ slug: string; name: string; status: string }[]>("list"),
-    board: (project: string) => cli<{ project: DashboardProject }>("dashboard", projectName(project)),
-    quota: () => cli<unknown>("quota"),
+    projects: () => read<ProjectSummary[]>("list"),
+    board: (project: string) => read<{ project: DashboardProject }>("dashboard", projectName(project)),
+    quota: () => read<unknown>("quota"),
     snapshot,
-    activity: (project: string, thread: string) => cli<ActivityCard>("activity", "show", projectName(project), threadId(thread)),
-    inbox: (project: string) => cli<InboxItem[]>("inbox", "list", projectName(project)),
-    done: (project: string, item: string) => cli<{ count: number }>("inbox", "done", projectName(project), inboxId(item)),
+    activity: (project: string, thread: string) => read<ActivityCard>("activity", "show", projectName(project), threadId(thread)),
+    inbox: (project: string) => read<InboxItem[]>("inbox", "list", projectName(project)),
+    done: (project: string, item: string) => cli<{ count: number }>(["inbox", "done", projectName(project), inboxId(item)]),
     note: (project: string, thread: string, value: string) =>
-      cli<ActivityCard>("activity", "note", projectName(project), threadId(thread), "--text=" + text(value)),
+      cli<ActivityCard>(["activity", "note", projectName(project), threadId(thread), "--text=" + text(value)]),
     async open(project: string, owner: string) {
       const { launchId: launch } = await snapshot(project, owner);
       if (!launch) throw new Error("This owner has no independent launch");
-      return cli<{ view?: { viewId: string } }>(...target("attach", project, owner, launch), "--frontend", frontend);
+      return cli<{ view?: { viewId: string } }>([...target("attach", project, owner, launch), "--frontend", frontend]);
     },
-    async prompt(project: string, owner: string, value: string) {
-      const { launchId: launch } = await snapshot(project, owner);
-      return cli<{ state: string }>(...target("prompt", project, owner, launch), "--text=" + text(value));
+    async prompt(project: string, owner: string, value: string, expectedLaunch?: string) {
+      const launch = expectedLaunch ?? (await snapshot(project, owner)).launchId;
+      if (!launch) throw new Error("This owner has no independent launch");
+      return cli<{ state: string }>([...target("prompt", project, owner, launch), "--text=" + text(value)]);
     },
-    async answer(project: string, owner: string, id: string, value: string) {
+    async stop(project: string, owner: string) {
+      const { launchId: launch, turn } = await snapshot(project, owner);
+      if (!launch || !turn) throw new Error("This owner has no active turn");
+      return cli<{ state: string }>([...target("stop", project, owner, launch), "--turn=" + text(turn)]);
+    },
+    async answer(project: string, owner: string, id: string, value: string | AnswerFlags, expectedLaunch?: string) {
       const requestId = interactionId(id);
       const view = await snapshot(project, owner);
+      if (expectedLaunch !== undefined && view.launchId !== expectedLaunch) throw new Error("This launch is no longer current");
       const request = view.interactions.find((item) => item.id === requestId);
       if (!request) throw new Error("That request is no longer pending on this launch");
-      const response = text(value);
-      const form = request.kind === "input" && request.mode === "form" && response !== "/decline";
-      const option = response === "/decline" ? "decline" : response;
-      if (request.kind === "permission" && !request.options?.some(({ optionId }) => optionId === option)) {
+      const form = request.kind === "input" && request.mode === "form";
+      const flags = typeof value !== "string" ? value : value === "/decline" ? { option: "decline" }
+        : form ? { text: value } : { option: value };
+      if (request.kind === "permission" && !request.options?.some(({ optionId }) => "option" in flags && optionId === flags.option)) {
         throw new Error("Choose an option listed for this approval");
       }
-      return cli<Interaction>("interaction", "answer", projectName(project), requestId, "--launch-id", launchId(view.launchId),
-        form ? "--text=" + response : "--option=" + option);
+      return cli<Interaction>(["interaction", "answer", projectName(project), requestId, "--launch-id", launchId(view.launchId),
+        "text" in flags ? "--text=" + text(flags.text) : "--option=" + text(flags.option)]);
     },
   };
 }

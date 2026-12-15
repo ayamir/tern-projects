@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -362,7 +363,15 @@ test("Herdr dashboard install links once, enables its own existing plugin and op
   assert.ok((await tp.open(slug, thread.id)).view);
   await tp.prompt(slug, thread.id, "ask structured");
   const asked = await eventually(() => snapshot(s, thread.id).interactions[0]);
+  const expiredLaunch = randomUUID();
+  await assert.rejects(() => tp.answer(slug, thread.id, asked.id, "json", expiredLaunch), /no longer current/);
+  await assert.rejects(() => tp.prompt(slug, thread.id, "stale prompt", expiredLaunch), /no longer current/);
   assert.equal((await tp.answer(slug, thread.id, asked.id, "json")).id, asked.id);
+  await eventually(() => snapshot(s, thread.id).state === "idle");
+  await assert.rejects(() => tp.stop(slug, thread.id), /no active turn/);
+  await tp.prompt(slug, thread.id, "wait for interrupt");
+  await eventually(() => snapshot(s, thread.id).turn);
+  assert.equal((await tp.stop(slug, thread.id)).state, "interrupt requested");
   await eventually(() => snapshot(s, thread.id).state === "idle");
   s.tp(["report", "--thread", `${slug}/${thread.id}`, "--percent", "100", "--activity", "Done"]);
   s.tp(["ticker", "tick", slug]);

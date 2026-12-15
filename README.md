@@ -253,6 +253,8 @@ tp coordinator attach <slug> --frontend paseo-local
 
 `tp view tui <slug> <id|coordinator>` 可直接在终端使用同一界面。普通输入发送消息，`/stop` 停止当前轮次，`/answer ID VALUE` 回答审批或表单，`/quit` 退出视图。`/cursor` 显示可传给 `--cursor` 的断点。游标过旧时，TUI 重绘快照并按顺序重播保留的事件。Paseo 终端通过 `--launch-id ID` 绑定已有启动，启动更换后显示提示并转为只读。直接运行未绑定的 TUI 时，它会跟随新启动。`tp coordinator attach` 和 `tp view tui` 只读取或附着已有启动。自行接入视图时，为 `prompt`、`stop` 和 `interaction answer` 传入快照中的 `--launch-id`，由项目锁内的核对拒绝旧视图的写入。
 
+终端会渲染对话中的 Markdown，将连接和启动状态显示在输入区上方。工具调用默认折叠为单行，使用 `/tools` 切换展开。只有一个待决请求时，可用卡片所列的 `/1`、`/2` 等编号，或在有对应选项时用 `/y` 同意、`/n` 拒绝。
+
 #### Paseo 原生聊天
 
 原生聊天默认关闭。TP 为通过原生 ACP daemon 验证的 Paseo 0.13.2 和 0.16.2 开放显式启用。TP 核对回环端点、本地 `PASEO_HOME` 下的 daemon PID 回执和固定 `tp-view-acp` provider。标准 `thread attach`、`coordinator attach` 和看板的终端按钮继续打开交互终端。
@@ -274,6 +276,8 @@ paseo agent open <viewId> --host 127.0.0.1:6767
 ### Herdr 看板与交互终端
 
 启动本机 Herdr 0.9.5（协议 22）的命名 session，登记端点并链接 TP 插件。安装复用已有链接，使用 TP 的 Node 运行时。安装完成后，从 Herdr 的 action menu 选择 **TP Projects**。看板支持切换项目、查看线程和活动、处理 Inbox、查询额度、回答审批和表单。支持 pane 管理的端点可打开相应启动的共享 TUI。TP 只聚焦或关闭自己登记并核对过的 pane。
+
+在看板中按 `Tab` 或 `1`–`5` 切换标签，按方向键或 `j` / `k` 选择，按 `PgUp` / `PgDn` 翻页，按 `p` 切换项目。在 Threads 中按 `Enter` 打开对话，按 `a` 回答待决请求，按 `s` 停止当前轮次。在 Threads 或 Activity 中按 `n` 发送消息或记笔记，在 Inbox 中按 `d` 标记已读。按 `?` 查看快捷键，按 `Esc` 先关闭浮层，或按 `q` 退出看板。
 
 ```sh
 tp frontend add herdr-local --adapter herdr --settings '{"session":"default"}'

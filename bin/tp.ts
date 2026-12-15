@@ -660,7 +660,7 @@ async function main() {
       const binding = args["herdr-binding"] === undefined ? undefined : herdrTuiBinding({
         root, project: project.slug, owner: target, launchId: requireOne(launchId, "--launch-id"),
       }, args["herdr-binding"]);
-      if (binding && process.stdout.isTTY) process.stdout.write("\x1b]0;" + binding.title + "\x07");
+      if (binding && process.stdin.isTTY && process.stdout.isTTY) process.stdout.write("\x1b]0;" + binding.title + "\x07");
       return runTui(terminalConnection(project, target), { cursor: args.cursor, launchId, attached: binding?.attached });
     }
     if (!((action === "list" && rest.length >= 2 && rest.length <= 3) || (action === "close" && rest.length === 3))) {
