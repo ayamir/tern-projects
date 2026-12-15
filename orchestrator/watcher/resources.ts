@@ -102,10 +102,11 @@ export interface AlertSample {
   /**
    * A qualifying level, null for a valid sample below the threshold, "hold" inside a hysteresis band,
    * "low" for a reading past the threshold that limits nothing: it only interrupts a recovery, or
-   * "unproven" when all is well as far as reported but data is missing: it only ends a run of
-   * qualifying samples.
+   * "unproven" when data is missing: it does not even do that.
    */
   level: Severity | null | "hold" | "low" | "unproven";
+  /** For "low" and "unproven": the worst level still possible, none if absent. Runs at worse ones end. */
+  worst?: AlertSample["level"];
   /** Distinct sample identity: a repeated snapshot or measurement never counts twice. */
   sample: string;
   at: number;
@@ -131,15 +132,12 @@ export function stepAlert(previous: AlertState | undefined, sample: AlertSample 
   if (!sample || sample.sample === state.last_sample) return { next: state };
   const active = isActive(state);
   const { level, at } = sample;
-  if (level === "unproven") {
-    state.counts = {};
-    if (!active) state.phase = "normal";
-    return { next: state };
-  }
-  state.last_sample = sample.sample;
+  if (level !== "unproven") state.last_sample = sample.sample;
   if (sample.restart) Object.assign(state, { counts: {}, clear: 0 });
-  if (level === "low") {
-    state.clear = 0;
+  if (level === "low" || level === "unproven") {
+    for (const severity of severities.slice(severities.indexOf(sample.worst as Severity) + 1)) delete state.counts[severity];
+    if (level === "low") state.clear = 0;
+    if (!active && !Object.keys(state.counts).length) state.phase = "normal";
     return { next: state };
   }
   if (level === null || level === "hold") {
@@ -214,8 +212,10 @@ export function alertStepper(codec: Codec, base: Fields, alerts: Record<string, 
     step(rule, subject, scope, sample, channels, timing = timings[rule]) {
       const key = keyOf(rule, subject, scope);
       const { next, transition } = stepAlert(alerts[key], sample, timing);
-      // A state that never opened equals no state. Dropping it keeps past quota windows from piling up.
-      if (next.phase === "normal" && !next.episode) delete alerts[key];
+      // A state that never opened equals no state, unless it took over a cooldown that still runs.
+      // Dropping it keeps past quota windows from piling up.
+      const cooling = Object.values(next.sent).some(sent => Date.parse(base.observed_at) - sent < timing.cooldownMs);
+      if (next.phase === "normal" && !next.episode && !cooling) delete alerts[key];
       else alerts[key] = next;
       if (transition) add(alertFact(codec, base, rule, subject, scope, transition, channels));
       return next;
@@ -1022,22 +1022,26 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
     const { proven, lowest } = evidence(old);
     return next.length && proven && !isLow(lowest) && next.every(({ peers, remaining }) => peers === old.peers && !isLow(remaining)) ? next[0] : undefined;
   };
-  // Whether dispatch now reads enough quota for every candidate a window decided last. That ends a
-  // run of low readings, whatever else is reported.
-  const relieved = ({ limits }: Meter) => limits.every(name => {
-    const reading = readings.find(({ profile }) => profile === name);
-    return reading && !replayed.has(reading.quota_provider) && (reading.availability === "unlimited" || reading.availability === "available" && !isLow(reading.remaining_pct!));
-  });
+  // The worst level an alert's window can still be at. Dispatch reading more for every candidate the
+  // window decided last rules out worse ones, and so do its own rows once all of them are reported.
+  // What was not read may be at zero.
+  const worst = (old: Meter): Level => {
+    const { present, holders, lowest } = evidence(old);
+    const rated = old.limits.map(name => {
+      const reading = readings.find(({ profile }) => profile === name);
+      return !reading || replayed.has(reading.quota_provider) ? 0 : reading.availability === "unlimited" ? Infinity : reading.remaining_pct ?? 0;
+    });
+    return quotaLevel(Math.max(Math.min(...rated), present && holders.every(({ peers }) => peers === old.peers) ? lowest : 0));
+  };
   // A window's reading as a sample. Only the row dispatch rates opens or escalates. Any other low row
   // of the window, or one that moved on from it, just rules out recovery.
-  const sampleOf = ({ meter, account, peers }: Metered, rated = Infinity): AlertSample | null => {
+  const sampleOf = ({ meter, account, peers }: Metered, rated = Infinity): AlertSample => {
     const sample = versions.get(account.provider)!, { proven, lowest } = evidence(meter);
     if (isLow(rated)) return { level: quotaLevel(rated), sample, at };
-    if (isLow(lowest)) return { level: relieved(meter) ? "hold" : "low", sample, at };
-    if (proven && peers === meter.peers) return { level: quotaLevel(lowest), sample, at };
-    return relieved(meter) ? { level: "unproven", sample, at } : null;
+    if (isLow(lowest)) return { level: "low", worst: worst(meter), sample, at };
+    return proven && peers === meter.peers ? { level: quotaLevel(lowest), sample, at } : { level: "unproven", worst: worst(meter), sample, at };
   };
-  const track = (meter: Meter, sample: AlertSample | null) => {
+  const track = (meter: Meter, sample: AlertSample) => {
     const key = keyOf(meter), { phase } = stepper.step("W08", meter.subject, meter.scope, sample);
     // The anchor lives as long as its alert, and without an open alert no longer than its window.
     if (phase !== "open" && phase !== "escalated" && meter.reset !== null && meter.reset + JITTER < at) delete state.alerts[key];
@@ -1045,11 +1049,11 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
     if (phase === "normal") for (const [subject, alert] of Object.entries(merged)) {
       const twin = keyOf({ ...meter, subject });
       state.alerts[twin] = alert;
-      stepper.step("W08", subject, meter.scope, { ...sample!, recover: true });
+      stepper.step("W08", subject, meter.scope, { ...sample, recover: true });
       delete state.alerts[twin];
     }
     // A window that proved usable no longer holds the group alert back either.
-    if (phase === "normal" && sample?.level === null) for (const old of Object.values(state.windows).flat()) if (old.subject === meter.subject) old.awaits = {};
+    if (phase === "normal" && sample.level === null) for (const old of Object.values(state.windows).flat()) if (old.subject === meter.subject) old.awaits = {};
     // A closed alert keeps its anchor for the cooldown, and the next one collects its own low rows.
     if (state.alerts[key]) state.windows[key] = [phase === "normal" ? { ...rest, awaits: {} } : meter];
     else delete state.windows[key];
@@ -1069,7 +1073,7 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
     const reading = own.get(old.subject), next = reading ? undefined : renewal(old);
     if (reading) track(reading.meter, sampleOf(reading));
     else if (next) track(old, { level: null, sample: versions.get(next.account.provider)!, at, recover: true });
-    else track(old, relieved(old) ? { level: "unproven", sample: observedAt, at } : null);
+    else track(old, { level: "unproven", worst: worst(old), sample: observedAt, at });
   }
   // Three unreadable samples in a row only raise a local notice per provider.
   for (const provider of [...new Set(readings.map(reading => reading.quota_provider))].sort()) {
