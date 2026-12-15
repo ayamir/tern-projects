@@ -3,6 +3,7 @@
 // Zero model calls, zero network requests, zero writes to TP or external notification channels.
 import { sha256, validateSlug } from "../lib.ts";
 import {
+  MAX_LINE_BYTES,
   canonicalJson,
   isUtc,
   parseEventLine,
@@ -57,8 +58,12 @@ export const W06_COOLDOWN_MS = 30 * MINUTE;
 const RESTART_RETENTION_MS = 2 * HOUR;
 const PROGRESS_REPORT_RETENTION_MS = 2 * HOUR;
 const INACTIVE_RETENTION_MS = 14 * DAY;
+const GOVERNANCE_RETENTION_MS = 365 * DAY;
 const MAX_RETAINED_EVENTS = 8_000;
 const MAX_REVOKED_RECEIPTS = 20_000;
+const MAX_TIED_BASELINE_REPORTS = 16;
+export const STATE_BYTE_BUDGET = 32 * 1024 * 1024;
+const MAX_STATE_BYTES = 24 * 1024 * 1024;
 
 export type W03Reason =
   | "missing_pass"
@@ -142,13 +147,25 @@ export interface MergeWatch {
   first_observed_at: number;
   initial_poll_at: number | null;
   poll_stamps: number[];
+  failed_polls: number[];
   baseline: boolean;
+  head_oid: string | null;
+  head_conflict: boolean;
+  source_merge_ts: string | null;
+  author_threads: string[];
+  exception_receipt: string | null;
+  cleared_receipts: string[];
 }
 
 export interface ResolutionWatch {
   thread_id: string;
   first_observed_at: number;
   baseline: boolean;
+  explicit: boolean;
+  profile: string | null;
+  reason: TelemetryEvent<"thread.resolved">["payload"]["reason"];
+  approval_receipt: string | null;
+  approval_revoked_at: string | null;
 }
 
 export interface ThreadMeta {
@@ -287,8 +304,31 @@ const RULES_STATE_KEYS = new Set([
   "resolutions",
   "baseline_restarts",
 ]);
-const MERGE_WATCH_KEYS = new Set(["repo", "pr", "first_observed_at", "initial_poll_at", "poll_stamps", "baseline"]);
-const RESOLUTION_WATCH_KEYS = new Set(["thread_id", "first_observed_at", "baseline"]);
+const MERGE_WATCH_KEYS = new Set([
+  "repo",
+  "pr",
+  "first_observed_at",
+  "initial_poll_at",
+  "poll_stamps",
+  "failed_polls",
+  "baseline",
+  "head_oid",
+  "head_conflict",
+  "source_merge_ts",
+  "author_threads",
+  "exception_receipt",
+  "cleared_receipts",
+]);
+const RESOLUTION_WATCH_KEYS = new Set([
+  "thread_id",
+  "first_observed_at",
+  "baseline",
+  "explicit",
+  "profile",
+  "reason",
+  "approval_receipt",
+  "approval_revoked_at",
+]);
 const THREAD_META_KEYS = new Set(["explicit_role", "profile", "has_reviews", "has_research", "updated_at"]);
 const THREAD_PROGRESS_KEYS = new Set(["reports", "heads"]);
 const PR_VIEW_KEYS = new Set(["repo", "pr", "thread", "evidence", "state", "sequence", "head_oid", "metadata", "identity"]);
@@ -409,6 +449,11 @@ function evidenceTier(event: TelemetryEvent): number {
     if (evidence === "structured") return 2;
     return 1;
   }
+  if (event.event === "pr.merged") {
+    if (event.source === "receipt" && event.payload.evidence === "receipt") return 0;
+    if (event.payload.evidence === "author") return 1;
+    return 2;
+  }
   return 0;
 }
 
@@ -487,6 +532,20 @@ function foldEventsWithConflicts(
       continue;
     }
 
+    if (group[0]?.event === "pr.merged") {
+      const distinctMergeHeads = new Set(
+        nonConflict.map((e) => e.head_oid).filter((h): h is string => h !== null && OID.test(h)),
+      );
+      if (distinctMergeHeads.size > 1) {
+        const orderedVariants = [...nonConflict].sort(
+          (a, b) => observationRank(a) - observationRank(b) || a.observed_at.localeCompare(b.observed_at),
+        );
+        conflicts[id] = 0;
+        folded.push(mergeConflicted(orderedVariants[0], orderedVariants));
+        continue;
+      }
+    }
+
     const best = minNonConflictRank;
     const variants = new Map<string, TelemetryEvent>();
     for (const candidate of nonConflict.filter((e) => observationRank(e) === best)) {
@@ -562,6 +621,9 @@ function projectThreadTransitions(
       recordReportProgress(progressMap, thread.id, thread.report_hash, explicitChange ?? fallbackAt);
     }
 
+    for (const map of Object.values(targetThreads)) {
+      delete map[thread.id];
+    }
     for (const candidate of [prTarget(thread.pr), prTarget(thread.reviews), prTarget(thread.reviewed_pr?.url)]) {
       if (!candidate) continue;
       const tKey = `${candidate.repo}#${candidate.pr}`;
@@ -830,6 +892,7 @@ interface HeadDecision {
   postMergePass: boolean;
   hasUntimedOrUnknownMergePass: boolean;
   hasUnknownFamilyPass: boolean;
+  clearingReceiptIds: string[];
 }
 
 function evaluateHeadReviews(
@@ -843,7 +906,7 @@ function evaluateHeadReviews(
   earliestObservedMergeTs: string | null,
 ): HeadDecision {
   interface ReviewerVersion {
-    ts: string;
+    ts: string | null;
     hash: string;
     head: string | null;
     round: number | null;
@@ -858,13 +921,30 @@ function evaluateHeadReviews(
     if (!existing) {
       map.set(hash, next);
     } else {
+      const rev = next.review ?? existing.review;
+      const ts = next.review
+        ? (isUtc(next.review.ts) ? next.review.ts : null)
+        : existing.review
+          ? (isUtc(existing.review.ts) ? existing.review.ts : null)
+          : (existing.ts ?? next.ts);
+      const head = next.review ? next.review.head_oid : existing.review ? existing.review.head_oid : (existing.head ?? next.head);
+      const round = next.review ? next.review.round : existing.review ? existing.review.round : (existing.round ?? next.round);
+      const headMismatch =
+        existing.head !== null
+        && next.head !== null
+        && existing.head !== next.head
+        && !(rev && isTrustedReviewReceipt(rev));
+      const captureParse =
+        existing.captureParse === "conflict" || next.captureParse === "conflict" || headMismatch
+          ? "conflict"
+          : (existing.captureParse ?? next.captureParse);
       map.set(hash, {
-        ts: next.review?.ts ?? existing.review?.ts ?? (existing.ts || next.ts),
+        ts,
         hash,
-        head: next.review ? next.review.head_oid : (existing.head ?? next.head),
-        round: next.review ? next.review.round : (existing.round ?? next.round),
-        captureParse: existing.captureParse ?? next.captureParse,
-        review: next.review ?? existing.review,
+        head,
+        round,
+        captureParse,
+        review: rev,
       });
     }
     byReviewer.set(reviewer, map);
@@ -873,7 +953,7 @@ function evaluateHeadReviews(
   for (const cap of allCapturesOnPr) {
     if (!cap.thread_id) continue;
     upsert(cap.thread_id, cap.payload.report_hash, {
-      ts: cap.ts ?? "",
+      ts: isUtc(cap.ts) ? cap.ts : null,
       hash: cap.payload.report_hash,
       head: cap.head_oid,
       round: cap.round,
@@ -882,7 +962,7 @@ function evaluateHeadReviews(
   }
   for (const rev of allReviewsOnPr) {
     upsert(rev.thread_id, rev.payload.report_hash, {
-      ts: rev.ts ?? "",
+      ts: isUtc(rev.ts) ? rev.ts : null,
       hash: rev.payload.report_hash,
       head: rev.head_oid,
       round: rev.round,
@@ -900,51 +980,87 @@ function evaluateHeadReviews(
     postMergeTrustedPass: boolean;
     unknownTimeCandidate: boolean;
     unknownFamilyCandidate: boolean;
+    receiptId: string | null;
   }
 
   const results: ReviewerRoundResult[] = [];
   let hasAnyStatement = false;
 
-  for (const [reviewerId, map] of byReviewer) {
-    const ordered = [...map.values()].sort((a, b) => a.ts.localeCompare(b.ts) || a.hash.localeCompare(b.hash));
-    const bound = ordered.filter((v) => v.head === headOid);
+  for (const reviewerId of [...byReviewer.keys()].sort()) {
+    const map = byReviewer.get(reviewerId)!;
+    const allVersions = [...map.values()].sort(
+      (a, b) => (a.ts ?? "").localeCompare(b.ts ?? "") || a.hash.localeCompare(b.hash),
+    );
+    const bound = allVersions.filter((v) => v.head === headOid);
     if (!bound.length) continue;
     hasAnyStatement = true;
-
-    const latest = bound[bound.length - 1];
-    const laterUnbound = ordered.slice(ordered.indexOf(latest) + 1).some((v) => v.head === null);
-    const inLatestRound = bound.filter((v) => v.round === latest.round);
-    const atLatestTs = bound.filter((v) => v.ts === latest.ts);
 
     const isRevoked = (v: ReviewerVersion) =>
       Boolean(v.review?.payload.receipt_id && revokedReceipts.has(v.review.payload.receipt_id))
       || Boolean(v.review && revokedReceipts.has(v.review.event_id));
 
-    const activeVerdictsInRound = new Set(
-      inLatestRound.filter((v) => v.review && !isRevoked(v)).map((v) => v.review!.payload.verdict),
-    );
-    const hasConflictInRound =
-      activeVerdictsInRound.size > 1
-      || inLatestRound.some((v) => !isRevoked(v) && (v.review?.quality === "conflict" || (!v.review && v.captureParse === "conflict")))
-      || new Set(
-        atLatestTs.map((v) => {
-          if (!v.review) return v.captureParse === "conflict" ? "conflict" : "pending";
-          if (isRevoked(v)) return "revoked";
-          if (v.review.quality === "conflict") return "conflict";
-          return v.review.payload.verdict;
-        }),
-      ).size > 1;
+    // 1. Group by explicit round first (R2 P1-1): never let missing timestamp or hash order fall back to an older round.
+    const explicitRounds = [
+      ...new Set(bound.map((v) => v.round).filter((r): r is number => r !== null && r >= 1)),
+    ].sort((a, b) => a - b);
+    const maxRound = explicitRounds.length > 0 ? explicitRounds[explicitRounds.length - 1] : null;
 
-    const hasRejectInRound = inLatestRound.some(
+    let hasRoundTimeInversion = false;
+    if (explicitRounds.length > 1) {
+      for (const vLow of bound) {
+        if (vLow.round === null || isRevoked(vLow) || vLow.ts === null) continue;
+        for (const vHigh of bound) {
+          if (vHigh.round === null || vHigh.round <= vLow.round || isRevoked(vHigh) || vHigh.ts === null) continue;
+          if (
+            vHigh.ts < vLow.ts
+            || (
+              vHigh.ts === vLow.ts
+              && vLow.review
+              && vHigh.review
+              && (
+                vLow.review.payload.verdict !== vHigh.review.payload.verdict
+                || vLow.review.payload.cross_family !== vHigh.review.payload.cross_family
+              )
+            )
+          ) {
+            hasRoundTimeInversion = true;
+          }
+        }
+      }
+    }
+
+    let inActiveRound: ReviewerVersion[];
+    if (maxRound === null) {
+      inActiveRound = bound;
+    } else {
+      const inMax = bound.filter((v) => v.round === maxRound);
+      const minMaxTs = inMax.some((v) => v.ts === null)
+        ? null
+        : (inMax.map((v) => v.ts!).sort()[0] ?? null);
+      const unroundedRelevant = bound.filter(
+        (v) =>
+          v.round === null
+          && (
+            (v.review && !isRevoked(v) && (
+              v.review.payload.verdict === "reject"
+              || (v.review.payload.blocking_p01 ?? 0) > 0
+              || v.review.quality === "conflict"
+            ))
+            || v.captureParse === "conflict"
+            || v.ts === null
+            || minMaxTs === null
+            || v.ts >= minMaxTs
+          ),
+      );
+      inActiveRound = [...inMax, ...unroundedRelevant];
+    }
+
+    const hasRejectInRound = inActiveRound.some(
       (v) => v.review && !isRevoked(v) && (v.review.payload.verdict === "reject" || (v.review.payload.blocking_p01 ?? 0) > 0),
     );
-
-    const rev = latest.review;
-    const latestRevoked = isRevoked(latest);
-
     if (hasRejectInRound) {
       results.push({
-        round: latest.round,
+        round: maxRound,
         preMergeState: "reject",
         anyTimeTrustedState: "reject",
         crossFamily: false,
@@ -952,13 +1068,24 @@ function evaluateHeadReviews(
         postMergeTrustedPass: false,
         unknownTimeCandidate: false,
         unknownFamilyCandidate: false,
+        receiptId: null,
       });
       continue;
     }
 
+    const activeVerdictsInRound = new Set(
+      inActiveRound.filter((v) => v.review && !isRevoked(v)).map((v) => v.review!.payload.verdict),
+    );
+    const hasUnorderableMultiInRound = inActiveRound.length > 1 && inActiveRound.some((v) => v.ts === null);
+    const hasConflictInRound =
+      hasRoundTimeInversion
+      || activeVerdictsInRound.size > 1
+      || hasUnorderableMultiInRound
+      || inActiveRound.some((v) => !isRevoked(v) && (v.review?.quality === "conflict" || (!v.review && v.captureParse === "conflict")));
+
     if (hasConflictInRound) {
       results.push({
-        round: latest.round,
+        round: maxRound,
         preMergeState: "conflict",
         anyTimeTrustedState: "conflict",
         crossFamily: false,
@@ -966,13 +1093,104 @@ function evaluateHeadReviews(
         postMergeTrustedPass: false,
         unknownTimeCandidate: false,
         unknownFamilyCandidate: false,
+        receiptId: null,
       });
       continue;
     }
 
-    if (!rev || latestRevoked || laterUnbound) {
+    const atLatest = inActiveRound.length === 1
+      ? inActiveRound
+      : (() => {
+          const maxTs = inActiveRound.map((v) => v.ts!).sort().at(-1)!;
+          return inActiveRound.filter((v) => v.ts === maxTs);
+        })();
+    const candidateTs = atLatest[0]?.ts ?? null;
+
+    // Unbound (head_oid === null) versions at the same/later timestamp, missing timestamp, or >= round invalidate pass independent of hash order.
+    const hasSupersedingUnbound = allVersions.some(
+      (u) =>
+        u.head === null
+        && !isRevoked(u)
+        && (
+          (u.round !== null && (maxRound === null || u.round >= maxRound))
+          || (u.round === null && (u.ts === null || candidateTs === null || u.ts >= candidateTs))
+        ),
+    );
+
+    const evaluateSingle = (v: ReviewerVersion): ReviewerRoundResult => {
+      const rev = v.review;
+      if (!rev || isRevoked(v) || hasSupersedingUnbound) {
+        return {
+          round: maxRound,
+          preMergeState: "pending",
+          anyTimeTrustedState: "pending",
+          crossFamily: false,
+          sameFamily: false,
+          postMergeTrustedPass: false,
+          unknownTimeCandidate: false,
+          unknownFamilyCandidate: false,
+          receiptId: null,
+        };
+      }
+
+      const isSelf = rev.payload.author_thread === reviewerId || authorThreads.has(reviewerId);
+      const wrongAuthor = singleAuthor !== null && rev.payload.author_thread !== null && rev.payload.author_thread !== singleAuthor;
+      const validIndependentAuthor = rev.payload.author_thread !== null && !isSelf && !wrongAuthor;
+      const trusted = isTrustedReviewReceipt(rev);
+      const cleanPass = rev.payload.verdict === "pass" && rev.payload.blocking_p01 === 0;
+
+      const strictlyBeforeMerge = sourceMergeTs !== null && rev.time_quality === "source" && rev.ts !== null && rev.ts < sourceMergeTs;
+      const strictlyAfterMerge =
+        rev.time_quality === "source"
+        && rev.ts !== null
+        && ((sourceMergeTs !== null && rev.ts > sourceMergeTs)
+          || (sourceMergeTs === null && earliestObservedMergeTs !== null && rev.ts > earliestObservedMergeTs));
+      const notAfterMerge =
+        rev.time_quality === "source"
+        && rev.ts !== null
+        && (sourceMergeTs !== null ? rev.ts < sourceMergeTs : earliestObservedMergeTs === null || rev.ts <= earliestObservedMergeTs);
+
+      const knownCross =
+        rev.family !== null
+        && rev.payload.author_family !== null
+        && rev.payload.cross_family === true
+        && rev.family !== rev.payload.author_family;
+      const knownSame =
+        isSelf
+        || (rev.family !== null
+          && rev.payload.author_family !== null
+          && (rev.payload.cross_family === false || rev.family === rev.payload.author_family));
+
+      const preMergeTrustedPass = trusted && cleanPass && validIndependentAuthor && strictlyBeforeMerge;
+      const anyTimeTrustedPass = trusted && cleanPass && (validIndependentAuthor || isSelf);
+
+      const unknownTimeCandidate =
+        rev.payload.verdict === "pass"
+        && (rev.payload.blocking_p01 ?? 0) === 0
+        && (rev.time_quality !== "source" || rev.ts === null || (sourceMergeTs === null && !strictlyAfterMerge));
+      const unknownFamilyCandidate =
+        rev.payload.verdict === "pass" && (rev.payload.blocking_p01 ?? 0) === 0 && rev.payload.cross_family === null;
+
+      return {
+        round: maxRound,
+        preMergeState: preMergeTrustedPass ? "pass" : "pending",
+        anyTimeTrustedState: anyTimeTrustedPass ? "pass" : "pending",
+        crossFamily: preMergeTrustedPass && knownCross,
+        sameFamily: anyTimeTrustedPass && notAfterMerge && knownSame,
+        postMergeTrustedPass: trusted && cleanPass && (validIndependentAuthor || isSelf) && strictlyAfterMerge,
+        unknownTimeCandidate,
+        unknownFamilyCandidate,
+        receiptId: preMergeTrustedPass && knownCross ? rev.payload.receipt_id : null,
+      };
+    };
+
+    const tiedEvaluations = atLatest.map(evaluateSingle);
+    const signatures = new Set(
+      tiedEvaluations.map(({ receiptId: _rid, ...rest }) => stableJson(rest)),
+    );
+    if (signatures.size > 1) {
       results.push({
-        round: latest.round,
+        round: maxRound,
         preMergeState: "pending",
         anyTimeTrustedState: "pending",
         crossFamily: false,
@@ -980,58 +1198,11 @@ function evaluateHeadReviews(
         postMergeTrustedPass: false,
         unknownTimeCandidate: false,
         unknownFamilyCandidate: false,
+        receiptId: null,
       });
-      continue;
+    } else {
+      results.push(tiedEvaluations[0]);
     }
-
-    const isSelf = rev.payload.author_thread === reviewerId || authorThreads.has(reviewerId);
-    const wrongAuthor = singleAuthor !== null && rev.payload.author_thread !== null && rev.payload.author_thread !== singleAuthor;
-    const validIndependentAuthor = rev.payload.author_thread !== null && !isSelf && !wrongAuthor;
-    const trusted = isTrustedReviewReceipt(rev);
-    const cleanPass = rev.payload.verdict === "pass" && rev.payload.blocking_p01 === 0;
-
-    const strictlyBeforeMerge = sourceMergeTs !== null && rev.time_quality === "source" && rev.ts !== null && rev.ts < sourceMergeTs;
-    const strictlyAfterMerge =
-      rev.time_quality === "source"
-      && rev.ts !== null
-      && ((sourceMergeTs !== null && rev.ts > sourceMergeTs)
-        || (sourceMergeTs === null && earliestObservedMergeTs !== null && rev.ts > earliestObservedMergeTs));
-    const notAfterMerge =
-      rev.time_quality === "source"
-      && rev.ts !== null
-      && (sourceMergeTs !== null ? rev.ts < sourceMergeTs : earliestObservedMergeTs === null || rev.ts <= earliestObservedMergeTs);
-
-    const knownCross =
-      rev.family !== null
-      && rev.payload.author_family !== null
-      && rev.payload.cross_family === true
-      && rev.family !== rev.payload.author_family;
-    const knownSame =
-      isSelf
-      || (rev.family !== null
-        && rev.payload.author_family !== null
-        && (rev.payload.cross_family === false || rev.family === rev.payload.author_family));
-
-    const preMergeTrustedPass = trusted && cleanPass && validIndependentAuthor && strictlyBeforeMerge;
-    const anyTimeTrustedPass = trusted && cleanPass && (validIndependentAuthor || isSelf);
-
-    const unknownTimeCandidate =
-      rev.payload.verdict === "pass"
-      && (rev.payload.blocking_p01 ?? 0) === 0
-      && (rev.time_quality !== "source" || rev.ts === null || (sourceMergeTs === null && !strictlyAfterMerge));
-    const unknownFamilyCandidate =
-      rev.payload.verdict === "pass" && (rev.payload.blocking_p01 ?? 0) === 0 && rev.payload.cross_family === null;
-
-    results.push({
-      round: latest.round,
-      preMergeState: preMergeTrustedPass ? "pass" : "pending",
-      anyTimeTrustedState: anyTimeTrustedPass ? "pass" : "pending",
-      crossFamily: preMergeTrustedPass && knownCross,
-      sameFamily: anyTimeTrustedPass && notAfterMerge && knownSame,
-      postMergeTrustedPass: trusted && cleanPass && (validIndependentAuthor || isSelf) && strictlyAfterMerge,
-      unknownTimeCandidate,
-      unknownFamilyCandidate,
-    });
   }
 
   if (!results.length) {
@@ -1044,28 +1215,45 @@ function evaluateHeadReviews(
       postMergePass: false,
       hasUntimedOrUnknownMergePass: false,
       hasUnknownFamilyPass: false,
+      clearingReceiptIds: [],
     };
   }
 
   const currentRound = Math.max(...results.map((r) => r.round ?? 0));
   const set = results.filter((r) => r.round === null || r.round === currentRound);
-  const preStatus: HeadEvalState = currentRound < 1
-    ? "pending"
-    : (["reject", "conflict", "pending"] as const).find((st) => set.some((entry) => entry.preMergeState === st)) ?? "pass";
+  const anyReviewerReject = results.some((entry) => entry.preMergeState === "reject");
+  const anyReviewerConflict = results.some((entry) => entry.preMergeState === "conflict");
+  const preStatus: HeadEvalState = anyReviewerReject
+    ? "reject"
+    : anyReviewerConflict
+      ? "conflict"
+      : currentRound < 1
+        ? "pending"
+        : (["reject", "conflict", "pending"] as const).find((st) => set.some((entry) => entry.preMergeState === st)) ?? "pass";
 
-  const anyTimeStatus: HeadEvalState = currentRound < 1
-    ? "pending"
-    : (["reject", "conflict", "pending"] as const).find((st) => set.some((entry) => entry.anyTimeTrustedState === st)) ?? "pass";
+  const anyTimeStatus: HeadEvalState = results.some((entry) => entry.anyTimeTrustedState === "reject")
+    ? "reject"
+    : results.some((entry) => entry.anyTimeTrustedState === "conflict")
+      ? "conflict"
+      : currentRound < 1
+        ? "pending"
+        : (["reject", "conflict", "pending"] as const).find((st) => set.some((entry) => entry.anyTimeTrustedState === st)) ?? "pass";
+
+  const crossFamilyPass = preStatus === "pass" && set.some((entry) => entry.crossFamily);
+  const clearingReceiptIds = crossFamilyPass
+    ? [...new Set(set.map((entry) => entry.receiptId).filter((id): id is string => Boolean(id && HASH_PATTERN.test(id))))].sort()
+    : [];
 
   return {
     hasAnyStatement,
     status: preStatus,
     trustedCurrentPass: anyTimeStatus === "pass",
-    crossFamilyPass: preStatus === "pass" && set.some((entry) => entry.crossFamily),
+    crossFamilyPass,
     sameFamilyPass: anyTimeStatus === "pass" && !set.some((entry) => entry.crossFamily) && set.some((entry) => entry.sameFamily),
     postMergePass: anyTimeStatus === "pass" && preStatus !== "pass" && set.some((entry) => entry.postMergeTrustedPass),
     hasUntimedOrUnknownMergePass: set.some((entry) => entry.unknownTimeCandidate),
     hasUnknownFamilyPass: set.some((entry) => entry.unknownFamilyCandidate),
+    clearingReceiptIds,
   };
 }
 
@@ -1089,15 +1277,20 @@ export function evaluateRules(
 
   if (snapshot.missing) {
     const shiftedMerges: Record<string, MergeWatch> = {};
-    for (const [k, m] of Object.entries(prior.merges)) {
+    for (const k of Object.keys(prior.merges).sort()) {
+      const m = prior.merges[k];
       shiftedMerges[k] = {
         ...m,
         first_observed_at: m.first_observed_at + freezeDelta,
-        poll_stamps: m.poll_stamps.map((s) => s + freezeDelta),
+        poll_stamps: [...m.poll_stamps],
+        failed_polls: [...m.failed_polls],
+        author_threads: [...m.author_threads],
+        cleared_receipts: [...m.cleared_receipts],
       };
     }
     const shiftedResolutions: Record<string, ResolutionWatch> = {};
-    for (const [k, r] of Object.entries(prior.resolutions)) {
+    for (const k of Object.keys(prior.resolutions).sort()) {
+      const r = prior.resolutions[k];
       shiftedResolutions[k] = { ...r, first_observed_at: r.first_observed_at + freezeDelta };
     }
     const stepped = advanceIncidents(prior.incidents, {
@@ -1189,7 +1382,7 @@ export function evaluateRules(
 
       if (atMs !== null && atMs <= now) {
         if (ev.event === "report.captured") {
-          recordReportProgress(threadProgress, ev.thread_id, ev.payload.report_hash, snapshot.seed_baseline ? 0 : atMs);
+          recordReportProgress(threadProgress, ev.thread_id, ev.payload.report_hash, atMs);
         } else if (
           (ev.event === "pr.opened" || ev.event === "pr.updated" || ev.event === "pr.observed" || ev.event === "pr.merged")
           && ev.payload.evidence === "author"
@@ -1206,16 +1399,23 @@ export function evaluateRules(
 
   // ---- W03: Merge & cross-family review clearance ----------------------------------------------
   const merges: Record<string, MergeWatch> = {};
-  for (const [k, m] of Object.entries(prior.merges)) {
+  for (const k of Object.keys(prior.merges).sort()) {
+    const m = prior.merges[k];
     merges[k] = {
       ...m,
       first_observed_at: m.first_observed_at + freezeDelta,
-      poll_stamps: m.poll_stamps.map((s) => s + freezeDelta),
+      poll_stamps: [...m.poll_stamps],
+      failed_polls: [...m.failed_polls],
+      author_threads: [...m.author_threads],
+      cleared_receipts: [...m.cleared_receipts],
     };
   }
 
-  // Register ALL merged targets (including seed_baseline / backfilled ones as `baseline: true`, item 5 L54).
+  // Register ALL merged targets (including prior watches and seed_baseline / backfilled ones as `baseline: true`).
   const mergedTargets = new Map<string, { repo: string; pr: number; onlineSeen: boolean }>();
+  for (const m of Object.values(merges)) {
+    mergedTargets.set(`${m.repo}#${m.pr}`, { repo: m.repo, pr: m.pr, onlineSeen: !m.baseline });
+  }
   const registerMergedTarget = (repo: string, pr: number, isBackfilled: boolean) => {
     const key = `${repo}#${pr}`;
     const existing = mergedTargets.get(key);
@@ -1241,12 +1441,15 @@ export function evaluateRules(
   const w03Exceptions: W03Exception[] = [];
   const w03Cleared: { repo: string; pr: number; head_oid: string }[] = [];
 
-  const rawPollStamp = snapshot.pr_poll_failed ? null : parseStamp(snapshot.last_pr_poll_at, now);
+  const candidatePollStamp = parseStamp(snapshot.last_pr_poll_at, now);
 
   for (const [targetKey, { repo, pr, onlineSeen }] of [...mergedTargets.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const targetUnknown = Boolean(snapshot.pr_poll_failed) || projected.unknownPrTargets.has(targetKey);
+    const hasTargetMapping = Object.hasOwn(targetThreads, targetKey);
     const knownStatuses = Object.values(targetThreads[targetKey] ?? {});
-    const tickerPollsTarget = knownStatuses.length === 0 || knownStatuses.some((st) => st === "open");
+    const tickerPollsTarget = hasTargetMapping
+      ? knownStatuses.some((st) => st === "open")
+      : !(snapshot.threads !== undefined && snapshot.threads.length === 0);
 
     let watch = merges[targetKey];
     if (!watch) {
@@ -1255,48 +1458,66 @@ export function evaluateRules(
         repo,
         pr,
         first_observed_at: now,
-        initial_poll_at: !targetUnknown && tickerPollsTarget ? rawPollStamp : null,
+        initial_poll_at: candidatePollStamp !== null && !targetUnknown && tickerPollsTarget ? candidatePollStamp : null,
         poll_stamps: [],
+        failed_polls: candidatePollStamp !== null && (targetUnknown || !tickerPollsTarget) ? [candidatePollStamp] : [],
         baseline: isBaseline,
+        head_oid: null,
+        head_conflict: false,
+        source_merge_ts: null,
+        author_threads: [],
+        exception_receipt: null,
+        cleared_receipts: [],
       };
     }
     if (watch.baseline) continue;
 
-    // Count at most ONE valid, target-eligible PR observation cycle on this step (item 5 L23-25, L75-76).
-    if (!targetUnknown) {
-      if (snapshot.last_pr_poll_at !== undefined && snapshot.last_pr_poll_at !== null) {
-        if (
-          tickerPollsTarget
-          && rawPollStamp !== null
-          && rawPollStamp > watch.first_observed_at
-          && rawPollStamp !== watch.initial_poll_at
-          && !watch.poll_stamps.includes(rawPollStamp)
-        ) {
-          watch.poll_stamps.push(rawPollStamp);
+    // Count at most ONE valid, target-eligible PR observation cycle on this step, and remember failed/ineligible stamps (R2 P1-2).
+    if (snapshot.last_pr_poll_at !== undefined && snapshot.last_pr_poll_at !== null) {
+      if (candidatePollStamp !== null) {
+        const alreadySeen =
+          candidatePollStamp === watch.initial_poll_at
+          || watch.poll_stamps.includes(candidatePollStamp)
+          || watch.failed_polls.includes(candidatePollStamp);
+        if (!alreadySeen && candidatePollStamp > watch.first_observed_at) {
+          if (targetUnknown || !tickerPollsTarget) {
+            watch.failed_polls.push(candidatePollStamp);
+          } else {
+            watch.poll_stamps.push(candidatePollStamp);
+          }
         }
-      } else {
-        // Pure event feed without last_pr_poll_at: accept at most one new, non-backfilled incoming pr.observed stamp.
-        const freshObsStamps = incomingEvents
-          .filter(
-            (ev): ev is TelemetryEvent<"pr.observed"> =>
-              ev.event === "pr.observed"
-              && !ev.backfilled
-              && !priorEventIds.has(ev.event_id)
-              && ev.repo === repo
-              && ev.pr === pr,
-          )
-          .map((ev) => parseStamp(ev.ts ?? ev.observed_at, now))
-          .filter((ms): ms is number => ms !== null && ms > watch.first_observed_at);
-        if (freshObsStamps.length) {
-          const stamp = Math.max(...freshObsStamps);
-          if (!watch.poll_stamps.includes(stamp)) watch.poll_stamps.push(stamp);
-        }
+      }
+    } else if (!targetUnknown) {
+      // Pure event feed without last_pr_poll_at: accept at most one new, non-backfilled incoming pr.observed stamp.
+      const freshObsStamps = incomingEvents
+        .filter(
+          (ev): ev is TelemetryEvent<"pr.observed"> =>
+            ev.event === "pr.observed"
+            && !ev.backfilled
+            && !priorEventIds.has(ev.event_id)
+            && ev.repo === repo
+            && ev.pr === pr,
+        )
+        .map((ev) => parseStamp(ev.ts ?? ev.observed_at, now))
+        .filter((ms): ms is number => ms !== null && ms > watch.first_observed_at);
+      if (freshObsStamps.length) {
+        const stamp = Math.max(...freshObsStamps);
+        if (!watch.poll_stamps.includes(stamp)) watch.poll_stamps.push(stamp);
       }
     }
     watch.poll_stamps.sort((a, b) => a - b);
     if (watch.poll_stamps.length > 8) watch.poll_stamps.splice(0, watch.poll_stamps.length - 8);
+    watch.failed_polls.sort((a, b) => a - b);
+    if (watch.failed_polls.length > 32) watch.failed_polls.splice(0, watch.failed_polls.length - 32);
 
     // Determine merged source head H (prefer independent receipt merges over author mirror; reviewer never supplies H).
+    const hasConflictedMergeFact = mergedEvents.some(
+      (e) =>
+        (e.event === "pr.merged" || (e.event === "pr.observed" && e.payload.state === "MERGED"))
+        && e.repo === repo
+        && e.pr === pr
+        && e.quality === "conflict",
+    );
     const receiptMerges = [
       ...(signalIndex.mergeSignals.get(targetKey) ?? []),
       ...mergedEvents.filter(
@@ -1322,7 +1543,7 @@ export function evaluateRules(
 
     let mergedHead: string | null = null;
     let headConflict = false;
-    if (receiptHeads.length > 1) {
+    if (hasConflictedMergeFact || receiptHeads.length > 1) {
       headConflict = true;
     } else if (receiptHeads.length === 1) {
       mergedHead = receiptHeads[0];
@@ -1330,15 +1551,28 @@ export function evaluateRules(
       headConflict = true;
     } else if (authorHeads.length === 1) {
       mergedHead = authorHeads[0];
+    } else if (receiptMerges.length === 0 && authorMerges.length === 0) {
+      mergedHead = watch.head_oid;
+      headConflict = watch.head_conflict;
     }
+    watch.head_oid = mergedHead;
+    watch.head_conflict = headConflict;
 
     // Trusted merge source time ONLY from verified source-timed merge receipts (item 2 L10-11).
     const distinctSourceMergeTimes = [
       ...new Set(receiptMerges.filter((e) => e.time_quality === "source" && isUtc(e.ts)).map((e) => e.ts!)),
     ].sort();
-    const sourceMergeTs = distinctSourceMergeTimes.length === 1 ? distinctSourceMergeTimes[0] : null;
+    const sourceMergeTs = distinctSourceMergeTimes.length > 1
+      ? null
+      : distinctSourceMergeTimes.length === 1
+        ? distinctSourceMergeTimes[0]
+        : receiptMerges.length === 0 && !hasConflictedMergeFact
+          ? watch.source_merge_ts
+          : null;
+    watch.source_merge_ts = sourceMergeTs;
 
     const observedMergeTimes = [
+      ...(sourceMergeTs ? [sourceMergeTs] : []),
       ...receiptMerges.filter((e) => isUtc(e.ts)).map((e) => e.ts!),
       ...mergedEvents
         .filter(
@@ -1352,14 +1586,7 @@ export function evaluateRules(
     ].sort();
     const earliestObservedMergeTs = observedMergeTimes[0] ?? null;
 
-    // Check confirmed pure-test / mock exception receipts bound to [project, repo, pr, mergedHead] (item 4 L18-21, L74).
-    const exception = signalIndex.exceptionSignals.find((sig) => matchesPrException(project, repo, pr, mergedHead, sig));
-    if (exception) {
-      w03Exceptions.push({ repo, pr, head_oid: mergedHead, receipt_id: exception.payload.receipt_id });
-      continue;
-    }
-
-    const authorThreads = new Set<string>();
+    const authorThreads = new Set<string>(watch.author_threads);
     for (const ev of mergedEvents) {
       if ((ev.event === "pr.opened" || ev.event === "pr.updated" || ev.event === "pr.observed" || ev.event === "pr.merged")
         && ev.repo === repo && ev.pr === pr && ev.payload.evidence === "author" && ev.thread_id) {
@@ -1369,7 +1596,35 @@ export function evaluateRules(
     for (const [viewKey, v] of Object.entries(projected.prViews)) {
       if (viewKey.startsWith("author:") && v.repo === repo && v.pr === pr) authorThreads.add(v.thread);
     }
+    watch.author_threads = [...authorThreads].sort();
     const singleAuthor = authorThreads.size === 1 ? [...authorThreads][0] : null;
+
+    // Check confirmed pure-test / mock exception receipts bound to [project, repo, pr, mergedHead] (item 4 L18-21, L74).
+    const hasAnyExceptionEvent = mergedEvents.some(
+      (sig): sig is TelemetryEvent<"external.signal"> =>
+        sig.event === "external.signal"
+        && sig.payload.kind === "exception"
+        && matchesPrException(project, repo, pr, mergedHead, sig),
+    );
+    const exception = signalIndex.exceptionSignals.find((sig) => matchesPrException(project, repo, pr, mergedHead, sig));
+    if (exception) {
+      watch.exception_receipt = exception.payload.receipt_id;
+      w03Exceptions.push({ repo, pr, head_oid: mergedHead, receipt_id: exception.payload.receipt_id });
+      continue;
+    }
+    if (hasAnyExceptionEvent) {
+      watch.exception_receipt = null;
+    } else if (
+      mergedHead
+      && !headConflict
+      && watch.exception_receipt !== null
+      && !signalIndex.revokedReceipts.has(watch.exception_receipt)
+    ) {
+      w03Exceptions.push({ repo, pr, head_oid: mergedHead, receipt_id: watch.exception_receipt });
+      continue;
+    } else {
+      watch.exception_receipt = null;
+    }
 
     const allReviewsOnPr = mergedEvents.filter(
       (ev): ev is TelemetryEvent<"review.submitted"> => ev.event === "review.submitted" && ev.repo === repo && ev.pr === pr,
@@ -1378,7 +1633,8 @@ export function evaluateRules(
       (ev): ev is TelemetryEvent<"report.captured"> => ev.event === "report.captured" && ev.repo === repo && ev.pr === pr,
     );
 
-    const headDecision = mergedHead && !headConflict
+    const hasLiveReviewFacts = allReviewsOnPr.length > 0 || allCapturesOnPr.length > 0;
+    const headDecision = mergedHead && !headConflict && hasLiveReviewFacts
       ? evaluateHeadReviews(
           mergedHead,
           allReviewsOnPr,
@@ -1392,14 +1648,28 @@ export function evaluateRules(
       : null;
 
     if (mergedHead && headDecision && headDecision.status === "pass" && headDecision.crossFamilyPass) {
+      watch.cleared_receipts = headDecision.clearingReceiptIds;
       w03Cleared.push({ repo, pr, head_oid: mergedHead });
       continue;
+    }
+    if (hasLiveReviewFacts) {
+      watch.cleared_receipts = [];
+    } else if (
+      mergedHead
+      && !headConflict
+      && watch.cleared_receipts.length > 0
+      && watch.cleared_receipts.every((id) => !signalIndex.revokedReceipts.has(id))
+    ) {
+      w03Cleared.push({ repo, pr, head_oid: mergedHead });
+      continue;
+    } else {
+      watch.cleared_receipts = [];
     }
 
     const elapsed = now - watch.first_observed_at;
     const polls = watch.poll_stamps.length;
     const graceComplete = elapsed >= W03_GRACE_MS && polls >= W03_MIN_POLLS;
-    const lastPollAnchor = watch.poll_stamps.at(-1) ?? watch.first_observed_at;
+    const lastPollAnchor = Math.max(watch.first_observed_at, watch.poll_stamps.at(-1) ?? 0);
     const pollTimedOut = !graceComplete && polls < W03_MIN_POLLS && now - lastPollAnchor >= W03_UNPOLLABLE_TIMEOUT_MS;
 
     const scope = w03Scope(repo, pr, mergedHead);
@@ -1533,7 +1803,8 @@ export function evaluateRules(
 
   // ---- W04: Researcher (including PM) thread resolution (items 4, 6) ---------------------------
   const resolutions: Record<string, ResolutionWatch> = {};
-  for (const [k, r] of Object.entries(prior.resolutions)) {
+  for (const k of Object.keys(prior.resolutions).sort()) {
+    const r = prior.resolutions[k];
     resolutions[k] = { ...r, first_observed_at: r.first_observed_at + freezeDelta };
   }
 
@@ -1541,12 +1812,18 @@ export function evaluateRules(
   const liveOpenThreads = new Set<string>(
     (snapshot.threads ?? []).filter((t) => t.status !== "resolved").map((t) => t.id),
   );
+  for (const openId of liveOpenThreads) {
+    delete resolutions[openId];
+  }
 
-  const resolvedEvents = mergedEvents.filter(
-    (ev): ev is TelemetryEvent<"thread.resolved"> => ev.event === "thread.resolved" && ev.quality !== "conflict",
-  );
+  const resolvedEventsByThread = new Map<string, TelemetryEvent<"thread.resolved">>();
+  for (const ev of mergedEvents) {
+    if (ev.event === "thread.resolved" && ev.quality !== "conflict") {
+      resolvedEventsByThread.set(ev.thread_id, ev);
+    }
+  }
 
-  for (const ev of resolvedEvents.sort((a, b) => a.thread_id.localeCompare(b.thread_id))) {
+  for (const ev of [...resolvedEventsByThread.values()].sort((a, b) => a.thread_id.localeCompare(b.thread_id))) {
     const threadId = ev.thread_id;
     if (liveOpenThreads.has(threadId)) continue;
 
@@ -1560,10 +1837,16 @@ export function evaluateRules(
     let explicitResearcher = false;
     let inferredResearcher = false;
     if (isExplicit) {
-      if (explicitRole === "worker" || explicitRole === "reviewer") continue;
+      if (explicitRole === "worker" || explicitRole === "reviewer") {
+        delete resolutions[threadId];
+        continue;
+      }
       explicitResearcher = explicitRole === "researcher";
     } else {
-      if (ev.role === "reviewer" || meta?.has_reviews || prefix === "reviewer") continue;
+      if (ev.role === "reviewer" || meta?.has_reviews || prefix === "reviewer") {
+        delete resolutions[threadId];
+        continue;
+      }
       inferredResearcher =
         ev.role === "researcher"
         || Boolean(meta?.has_research)
@@ -1573,35 +1856,88 @@ export function evaluateRules(
         || ev.task_type === "research"
         || ev.task_type === "pm";
     }
-    if (!explicitResearcher && !inferredResearcher) continue;
+    if (!explicitResearcher && !inferredResearcher) {
+      delete resolutions[threadId];
+      continue;
+    }
 
-    let watch = resolutions[threadId];
-    if (!watch) {
-      watch = resolutions[threadId] = {
+    const existingWatch = resolutions[threadId];
+    if (!existingWatch) {
+      resolutions[threadId] = {
         thread_id: threadId,
         first_observed_at: now,
         baseline: Boolean(snapshot.seed_baseline) || ev.backfilled,
+        explicit: explicitResearcher,
+        profile,
+        reason: ev.payload.reason,
+        approval_receipt: null,
+        approval_revoked_at: null,
       };
+    } else {
+      existingWatch.explicit = explicitResearcher;
+      existingWatch.profile = profile;
+      existingWatch.reason = ev.payload.reason;
     }
+  }
+
+  for (const threadId of Object.keys(resolutions).sort()) {
+    if (liveOpenThreads.has(threadId)) continue;
+    const watch = resolutions[threadId];
     if (watch.baseline) continue;
 
-    const hasAnyApprovalSignal = mergedEvents.some(
-      (sig) =>
+    const ev = resolvedEventsByThread.get(threadId);
+    const matchingSignals = mergedEvents.filter(
+      (sig): sig is TelemetryEvent<"external.signal"> =>
         sig.event === "external.signal"
         && sig.payload.kind === "resolve_approval"
         && matchesThreadApproval(project, threadId, sig),
     );
-    const activeApproval = signalIndex.approvalSignals.find((sig) => matchesThreadApproval(project, threadId, sig));
-    const inlineApproved =
-      ev.payload.approval_id !== null
+    const latestRevokeTs = matchingSignals
+      .filter((s) => s.payload.decision !== "confirmed" && s.time_quality === "source" && isUtc(s.ts))
+      .map((s) => s.ts!)
+      .sort()
+      .at(-1) ?? null;
+    if (latestRevokeTs !== null && (watch.approval_revoked_at === null || latestRevokeTs > watch.approval_revoked_at)) {
+      watch.approval_revoked_at = latestRevokeTs;
+    }
+
+    const candidateApproval = signalIndex.approvalSignals.find((sig) => matchesThreadApproval(project, threadId, sig));
+    const activeApproval =
+      candidateApproval
+      && !(watch.approval_revoked_at !== null && isUtc(candidateApproval.ts) && candidateApproval.ts <= watch.approval_revoked_at)
+        ? candidateApproval
+        : undefined;
+
+    if (activeApproval) {
+      watch.approval_receipt = activeApproval.payload.receipt_id;
+      continue;
+    }
+
+    if (matchingSignals.length > 0) {
+      watch.approval_receipt = null;
+    } else if (
+      ev
+      && ev.payload.approval_id !== null
       && HASH_PATTERN.test(ev.payload.approval_id)
       && !signalIndex.revokedReceipts.has(ev.payload.approval_id)
-      && !hasAnyApprovalSignal;
-
-    if (inlineApproved || activeApproval) continue;
+      && watch.approval_revoked_at === null
+    ) {
+      watch.approval_receipt = ev.payload.approval_id;
+      continue;
+    } else if (
+      watch.approval_receipt !== null
+      && !signalIndex.revokedReceipts.has(watch.approval_receipt)
+    ) {
+      continue;
+    } else {
+      watch.approval_receipt = null;
+    }
 
     const inGrace = now - watch.first_observed_at < W04_GRACE_MS;
-    const reason = ev.payload.reason;
+    const reason = watch.reason;
+    const explicitResearcher = watch.explicit;
+    const inferredResearcher = !explicitResearcher;
+    const profile = watch.profile;
     let severity: AlertSeverity;
     let channels: AlertChannel[];
     let classification: W04Reason;
@@ -1861,7 +2197,7 @@ export function evaluateRules(
     enabled_channels: snapshot.enabled_channels,
   });
 
-  // ---- Bounded retention & 32 MiB capacity protection (item 12) --------------------------------
+  // ---- Bounded retention & 32 MiB capacity protection (item 12 & R2 P1-3, P1-4) -----------------
   const incidentPrScopes = new Set<string>();
   const incidentThreads = new Set<string>();
   const activePrScopes = new Set<string>();
@@ -1881,31 +2217,67 @@ export function evaluateRules(
       }
     }
   }
+  // Never rewrite `m.baseline` or `r.baseline` after 14 days: `baseline` is strictly for initial seed_baseline / backfilled history!
   for (const [tKey, m] of Object.entries(merges)) {
     if (!m.baseline && now - m.first_observed_at <= INACTIVE_RETENTION_MS) activePrScopes.add(tKey);
-    else if (!activePrScopes.has(tKey) && now - m.first_observed_at > INACTIVE_RETENTION_MS) m.baseline = true;
   }
   for (const [tid, r] of Object.entries(resolutions)) {
     if (!r.baseline && now - r.first_observed_at <= INACTIVE_RETENTION_MS) activeThreads.add(tid);
-    else if (!activeThreads.has(tid) && now - r.first_observed_at > INACTIVE_RETENTION_MS) r.baseline = true;
   }
 
   const restartCutoff = now - RESTART_RETENTION_MS;
   const inactiveCutoff = now - INACTIVE_RETENTION_MS;
+  const governanceCutoff = now - GOVERNANCE_RETENTION_MS;
 
   for (const [lid, seenAt] of Object.entries(plannedHandoffs)) {
     if (seenAt < restartCutoff) delete plannedHandoffs[lid];
   }
 
+  const isCoreGovernanceEvent = (ev: TelemetryEvent): boolean =>
+    ev.event === "external.signal"
+    || ev.event === "review.submitted"
+    || ev.event === "pr.merged"
+    || (ev.event === "pr.observed" && ev.payload.state === "MERGED")
+    || ev.event === "thread.resolved";
+
+  // Compact superseded non-conflict timed PR report.captured events per (repo, pr, thread_id, head_oid, round).
+  const latestPrCaptures = new Map<string, TelemetryEvent<"report.captured">>();
+  for (const ev of mergedEvents) {
+    if (ev.event !== "report.captured" || ev.repo === null || ev.pr === null) continue;
+    if (ev.quality === "conflict" || ev.payload.parse === "conflict" || !isUtc(ev.ts)) continue;
+    const bucket = `${ev.repo}#${ev.pr}:${ev.thread_id ?? ""}:${ev.head_oid ?? ""}:${ev.round ?? ""}`;
+    const prev = latestPrCaptures.get(bucket);
+    if (!prev || ev.ts > prev.ts! || (ev.ts === prev.ts && ev.event_id > prev.event_id)) {
+      latestPrCaptures.set(bucket, ev);
+    }
+  }
+  const keptTimedCaptureIds = new Set([...latestPrCaptures.values()].map((e) => e.event_id));
+
   let retainedEvents = mergedEvents.filter((ev) => {
     if (!STORED_EVENTS.has(ev.event)) return false;
-    // Non-PR worker reports are only needed for W06's 30m report progress map, never in state.events.
-    if (ev.event === "report.captured" && (ev.repo === null || ev.pr === null)) return false;
+    // Non-PR worker reports are only needed for W06's report progress map, never in state.events.
+    if (ev.event === "report.captured") {
+      if (ev.repo === null || ev.pr === null) return false;
+      const specialCapture = ev.quality === "conflict" || ev.payload.parse === "conflict" || !isUtc(ev.ts);
+      if (!specialCapture && !keptTimedCaptureIds.has(ev.event_id)) return false;
+      const atMs = eventTimeMs(ev);
+      if (atMs !== null && atMs < inactiveCutoff && !incidentPrScopes.has(`${ev.repo}#${ev.pr}`)) return false;
+      return true;
+    }
+
     const atMs = eventTimeMs(ev);
-    if (ev.event === "thread.restarted" || ev.event === "launch.observed") {
+    if (
+      ev.event === "thread.restarted"
+      || ev.event === "launch.observed"
+      || ev.event === "pr.opened"
+      || ev.event === "pr.updated"
+      || (ev.event === "pr.observed" && ev.payload.state !== "MERGED")
+    ) {
       return atMs === null || atMs >= restartCutoff;
     }
-    if (atMs !== null && atMs < inactiveCutoff) {
+
+    // Core governance events (`pr.merged`, `pr.observed(MERGED)`, `review.submitted`, `thread.resolved`, `external.signal`).
+    if (atMs !== null && atMs < governanceCutoff) {
       if (ev.repo !== null && ev.pr !== null && activePrScopes.has(`${ev.repo}#${ev.pr}`)) return true;
       if (ev.thread_id !== null && activeThreads.has(ev.thread_id)) return true;
       return false;
@@ -1913,49 +2285,82 @@ export function evaluateRules(
     return true;
   });
 
+  const takeTail = <T>(items: readonly T[], limit: number): T[] => (limit > 0 ? items.slice(-limit) : []);
+  const sortEventsCanonical = (items: TelemetryEvent[]): TelemetryEvent[] =>
+    items.sort((a, b) => (a.ts ?? a.observed_at).localeCompare(b.ts ?? b.observed_at) || a.event_id.localeCompare(b.event_id));
+
+  const isIncidentBound = (ev: TelemetryEvent): boolean =>
+    (ev.repo !== null && ev.pr !== null && incidentPrScopes.has(`${ev.repo}#${ev.pr}`))
+    || (ev.thread_id !== null && incidentThreads.has(ev.thread_id));
+
+  // Order Tier-2 core events so clearances/signals (`external.signal`, `review.submitted`) outlive older triggers when tail-sliced.
+  const coreRetentionOrder = (ev: TelemetryEvent): number =>
+    ev.event === "external.signal" ? 2 : ev.event === "review.submitted" ? 1 : 0;
+
+  const trimEventsToLimit = (source: readonly TelemetryEvent[], maxCount: number): TelemetryEvent[] => {
+    if (source.length <= maxCount) return [...source];
+    const tier1 = source.filter((ev) => isCoreGovernanceEvent(ev) && isIncidentBound(ev));
+    const tier1Set = new Set(tier1);
+    const tier2 = source
+      .filter((ev) => isCoreGovernanceEvent(ev) && !tier1Set.has(ev))
+      .sort(
+        (a, b) =>
+          coreRetentionOrder(a) - coreRetentionOrder(b)
+          || (a.ts ?? a.observed_at).localeCompare(b.ts ?? b.observed_at)
+          || a.event_id.localeCompare(b.event_id),
+      );
+    const tier3 = source.filter((ev) => !isCoreGovernanceEvent(ev) && isIncidentBound(ev));
+    const tier3Set = new Set(tier3);
+    const tier4 = source.filter((ev) => !isCoreGovernanceEvent(ev) && !tier3Set.has(ev));
+
+    const picked: TelemetryEvent[] = [];
+    for (const tier of [tier1, tier2, tier3, tier4]) {
+      const remaining = maxCount - picked.length;
+      if (remaining <= 0) break;
+      picked.push(...takeTail(tier, remaining));
+    }
+    return sortEventsCanonical(picked);
+  };
+
   if (retainedEvents.length > MAX_RETAINED_EVENTS) {
-    const protectedEvents = retainedEvents
-      .filter(
-        (ev) =>
-          (ev.repo !== null && ev.pr !== null && incidentPrScopes.has(`${ev.repo}#${ev.pr}`))
-          || (ev.thread_id !== null && incidentThreads.has(ev.thread_id)),
-      )
-      .slice(-MAX_RETAINED_EVENTS);
-    const protectedSet = new Set(protectedEvents);
-    const evictable = retainedEvents.filter((ev) => !protectedSet.has(ev));
-    const budget = Math.max(0, MAX_RETAINED_EVENTS - protectedEvents.length);
-    retainedEvents = [...protectedEvents, ...evictable.slice(-budget)].sort(
-      (a, b) => (a.ts ?? a.observed_at).localeCompare(b.ts ?? b.observed_at) || a.event_id.localeCompare(b.event_id),
-    );
+    retainedEvents = trimEventsToLimit(retainedEvents, MAX_RETAINED_EVENTS);
   }
 
-  const retainedIds = new Set(retainedEvents.map((e) => e.event_id));
-  const nextConflicts: Record<string, number> = {};
-  for (const [id, rank] of Object.entries(folded.conflicts)) {
-    if (retainedIds.has(id)) nextConflicts[id] = rank;
-  }
-
-  // Prune stale report hashes (> 2h) and inactive thread metadata (> 14d).
+  // Prune stale report hashes (> 2h) deterministically independent of object key insertion order (R2 P1-4).
   const reportCutoff = now - PROGRESS_REPORT_RETENTION_MS;
-  for (const tid of Object.keys(threadProgress)) {
+  for (const tid of Object.keys(threadProgress).sort()) {
     const entry = threadProgress[tid];
-    const recentReports: Record<string, number> = {};
-    let latestOldHash: string | null = null;
+    const recentEntries: [string, number][] = [];
     let latestOldAt = -1;
-    for (const [h, firstAt] of Object.entries(entry.reports)) {
+    let latestOldHashes: string[] = [];
+    for (const h of Object.keys(entry.reports).sort()) {
+      const firstAt = entry.reports[h];
       if (firstAt >= reportCutoff) {
-        recentReports[h] = firstAt;
+        recentEntries.push([h, firstAt]);
       } else if (firstAt > latestOldAt) {
         latestOldAt = firstAt;
-        latestOldHash = h;
+        latestOldHashes = [h];
+      } else if (firstAt === latestOldAt) {
+        latestOldHashes.push(h);
       }
     }
     const metaAt = threadMeta[tid]?.updated_at ?? 0;
     const keepBaselineReport = activeThreads.has(tid) || metaAt >= inactiveCutoff;
-    if (keepBaselineReport && latestOldHash !== null && Object.keys(recentReports).length === 0) {
-      recentReports[latestOldHash] = latestOldAt;
+    if (keepBaselineReport && latestOldHashes.length > 0) {
+      for (const h of latestOldHashes.slice(0, MAX_TIED_BASELINE_REPORTS)) {
+        recentEntries.push([h, latestOldAt]);
+      }
     }
-    entry.reports = recentReports;
+    const sortedReports: Record<string, number> = {};
+    for (const [h, ts] of recentEntries.sort(([a], [b]) => a.localeCompare(b))) {
+      sortedReports[h] = ts;
+    }
+    const sortedHeads: Record<string, number> = {};
+    for (const hk of Object.keys(entry.heads).sort()) {
+      sortedHeads[hk] = entry.heads[hk];
+    }
+    entry.reports = sortedReports;
+    entry.heads = sortedHeads;
 
     if (!keepBaselineReport && Object.keys(entry.reports).length === 0) {
       const hasRecentHead = Object.values(entry.heads).some((at) => at >= inactiveCutoff);
@@ -1970,32 +2375,69 @@ export function evaluateRules(
     }
   }
 
+  const sortRecord = <T>(input: Record<string, T>): Record<string, T> => {
+    const out: Record<string, T> = {};
+    for (const k of Object.keys(input).sort()) out[k] = input[k];
+    return out;
+  };
+
   const serializedInitialLaunches: Record<string, string[]> = {};
   for (const tid of Object.keys(initialLaunches).sort()) {
     const arr = [...initialLaunches[tid]].sort();
     if (arr.length) serializedInitialLaunches[tid] = arr;
   }
 
+  const sortedTargetThreads: Record<string, Record<string, string>> = {};
+  for (const tKey of Object.keys(targetThreads).sort()) {
+    sortedTargetThreads[tKey] = sortRecord(targetThreads[tKey]);
+  }
+
   const revokedList = [...signalIndex.revokedReceipts].sort().slice(-MAX_REVOKED_RECEIPTS);
 
-  const nextState: RulesState = {
-    project,
-    at: now,
-    incidents: stepped.state,
-    events: retainedEvents,
-    fact_conflicts: nextConflicts,
-    revoked_receipts: revokedList,
-    planned_handoffs: plannedHandoffs,
-    initial_launches: serializedInitialLaunches,
-    target_threads: targetThreads,
-    pr_views: projected.prViews,
-    resolved_threads: projected.resolvedThreads,
-    thread_meta: threadMeta,
-    thread_progress: threadProgress,
-    merges,
-    resolutions,
-    baseline_restarts: [...baselineRestarts].sort(),
+  const buildNextState = (eventsForState: TelemetryEvent[]): RulesState => {
+    const retainedIds = new Set(eventsForState.map((e) => e.event_id));
+    const nextConflicts: Record<string, number> = {};
+    for (const id of Object.keys(folded.conflicts).sort()) {
+      if (retainedIds.has(id)) nextConflicts[id] = folded.conflicts[id];
+    }
+    return {
+      project,
+      at: now,
+      incidents: stepped.state,
+      events: eventsForState,
+      fact_conflicts: nextConflicts,
+      revoked_receipts: revokedList,
+      planned_handoffs: sortRecord(plannedHandoffs),
+      initial_launches: serializedInitialLaunches,
+      target_threads: sortedTargetThreads,
+      pr_views: sortRecord(projected.prViews),
+      resolved_threads: sortRecord(projected.resolvedThreads),
+      thread_meta: sortRecord(threadMeta),
+      thread_progress: sortRecord(threadProgress),
+      merges: sortRecord(merges),
+      resolutions: sortRecord(resolutions),
+      baseline_restarts: [...baselineRestarts].sort(),
+    };
   };
+
+  let nextState = buildNextState(retainedEvents);
+  // Enforce actual 32 MiB byte budget (`MAX_STATE_BYTES = 24 MiB` soft ceiling) via guaranteed upper-bound precheck.
+  const estimatedUpperBytes =
+    retainedEvents.length * (MAX_LINE_BYTES + 16)
+    + (Object.keys(merges).length + Object.keys(resolutions).length + Object.keys(threadMeta).length) * 512
+    + revokedList.length * 72;
+  if (estimatedUpperBytes > MAX_STATE_BYTES) {
+    let serializedBytes = Buffer.byteLength(canonicalJson(encodeRulesValue(nextState)));
+    while (serializedBytes > MAX_STATE_BYTES && retainedEvents.length > 0) {
+      const targetCount = Math.min(
+        retainedEvents.length - 1,
+        Math.max(0, Math.floor((retainedEvents.length * MAX_STATE_BYTES) / serializedBytes) - 32),
+      );
+      retainedEvents = trimEventsToLimit(retainedEvents, targetCount);
+      nextState = buildNextState(retainedEvents);
+      serializedBytes = Buffer.byteLength(canonicalJson(encodeRulesValue(nextState)));
+    }
+  }
 
   return {
     state: nextState,
@@ -2128,7 +2570,14 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
       || typeof m.first_observed_at !== "number" || !Number.isSafeInteger(m.first_observed_at) || m.first_observed_at < 0
       || (m.initial_poll_at !== null && (typeof m.initial_poll_at !== "number" || !Number.isSafeInteger(m.initial_poll_at)))
       || !Array.isArray(m.poll_stamps) || !m.poll_stamps.every((s) => typeof s === "number" && Number.isSafeInteger(s))
+      || !Array.isArray(m.failed_polls) || !m.failed_polls.every((s) => typeof s === "number" && Number.isSafeInteger(s))
       || typeof m.baseline !== "boolean"
+      || (m.head_oid !== null && (typeof m.head_oid !== "string" || !OID.test(m.head_oid)))
+      || typeof m.head_conflict !== "boolean"
+      || (m.source_merge_ts !== null && !isUtc(m.source_merge_ts))
+      || !Array.isArray(m.author_threads) || !m.author_threads.every((id) => typeof id === "string" && threadPattern.test(id))
+      || (m.exception_receipt !== null && (typeof m.exception_receipt !== "string" || !HASH_PATTERN.test(m.exception_receipt)))
+      || !Array.isArray(m.cleared_receipts) || !m.cleared_receipts.every((id) => typeof id === "string" && HASH_PATTERN.test(id))
     ) {
       throw new Error("合并观察条目无效");
     }
@@ -2138,7 +2587,14 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
       first_observed_at: m.first_observed_at,
       initial_poll_at: m.initial_poll_at as number | null,
       poll_stamps: [...(m.poll_stamps as number[])],
+      failed_polls: [...(m.failed_polls as number[])],
       baseline: m.baseline,
+      head_oid: m.head_oid as string | null,
+      head_conflict: m.head_conflict,
+      source_merge_ts: m.source_merge_ts as string | null,
+      author_threads: [...(m.author_threads as string[])].sort(),
+      exception_receipt: m.exception_receipt as string | null,
+      cleared_receipts: [...(m.cleared_receipts as string[])].sort(),
     };
   }
 
@@ -2151,6 +2607,11 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
       typeof r.thread_id !== "string" || !threadPattern.test(r.thread_id)
       || typeof r.first_observed_at !== "number" || !Number.isSafeInteger(r.first_observed_at) || r.first_observed_at < 0
       || typeof r.baseline !== "boolean"
+      || typeof r.explicit !== "boolean"
+      || (r.profile !== null && (typeof r.profile !== "string" || !NAME_PATTERN.test(r.profile)))
+      || typeof r.reason !== "string" || !RESOLVED_REASONS.has(r.reason as never)
+      || (r.approval_receipt !== null && (typeof r.approval_receipt !== "string" || !HASH_PATTERN.test(r.approval_receipt)))
+      || (r.approval_revoked_at !== null && !isUtc(r.approval_revoked_at))
     ) {
       throw new Error("调研结案观察条目无效");
     }
@@ -2158,6 +2619,11 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
       thread_id: r.thread_id,
       first_observed_at: r.first_observed_at,
       baseline: r.baseline,
+      explicit: r.explicit,
+      profile: r.profile as string | null,
+      reason: r.reason as ResolutionWatch["reason"],
+      approval_receipt: r.approval_receipt as string | null,
+      approval_revoked_at: r.approval_revoked_at as string | null,
     };
   }
 

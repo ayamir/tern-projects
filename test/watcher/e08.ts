@@ -39,6 +39,7 @@ import { scanLaunches } from "../../orchestrator/watcher/launch.ts";
 import { authorView, finish, prEvents } from "../../orchestrator/watcher/pr.ts";
 import { launchBinder, launchModels, scanReviews } from "../../orchestrator/watcher/review.ts";
 import {
+  STATE_BYTE_BUDGET,
   W03_COOLDOWN_MS,
   W04_COOLDOWN_MS,
   W06_COOLDOWN_MS,
@@ -1136,6 +1137,454 @@ test("容量预算保护（§3.1 32 MiB）：注入 45,000 条合成报告版本
   assert.equal(later.state.events.length, 0);
   assert.ok(Buffer.byteLength(laterWire) < 16 * 1024 && Buffer.byteLength(laterWire) < budget);
   assert.deepEqual(deserializeRulesState(laterWire, SLUG), later.state);
+});
+
+test("R2 回归（W03 & P2-1）：显式 round 归组优先、缺时间/时间倒挂/同刻无 H 去摘要序、失败轮询水位记忆与改绑解绑、同 H 双来源合并归并", () => {
+  const evalW03 = (...events: TelemetryEvent[]) => {
+    const runner = createRunner();
+    runner.step(0, { events: [prMergedEvent(T0, H2, "receipt")] });
+    runner.step(2 * MIN, { events, last_pr_poll_at: T0 + 2 * MIN });
+    runner.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+    runner.step(5 * MIN);
+    return runner.step(5 * MIN + 30_000);
+  };
+  const labelOf = (res: ReturnType<typeof evalW03>) =>
+    res.w03.cleared.length
+      ? "cleared"
+      : res.w03.exceptions.length
+        ? "exception"
+        : `${res.w03.findings[0].severity}/${res.w03.findings[0].reason}`;
+
+  const r1Good = reviewSubmittedEvent({ atMs: T0 - 10_000, head: H2, round: 1, evidence: "verified", reportTag: "r1-good" });
+
+  // (1) P2-1: Same-PR same-H ticker author discovery + verified merge receipt adopt verified source time instead of conflicting.
+  const authorMergedThread = (url = PR_URL, state: "OPEN" | "MERGED" = "MERGED", seq = 1, head = H2): ThreadRecord => ({
+    id: "t-0527",
+    title: "author",
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "open",
+    kind: "worktree",
+    role: "worker",
+    profile: "worker-l0-gpt",
+    pr: url,
+    pr_sequence: seq,
+    pr_state: state,
+    pr_summary: {
+      state,
+      review_decision: "",
+      failing_checks: [],
+      comment_count: 0,
+      commenters: [],
+      activity: {},
+      head_oid: head,
+    },
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  });
+
+  const bothSameTick = createRunner();
+  bothSameTick.step(0, { threads: [authorMergedThread()], events: [prMergedEvent(T0, H2, "receipt"), r1Good] });
+  bothSameTick.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  bothSameTick.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  bothSameTick.step(5 * MIN);
+  assert.equal(labelOf(bothSameTick.step(5 * MIN + 30_000)), "cleared");
+
+  const receiptAfterTicker = createRunner();
+  receiptAfterTicker.step(0, { threads: [authorMergedThread()] });
+  receiptAfterTicker.step(30_000, { events: [prMergedEvent(T0, H2, "receipt"), r1Good] });
+  receiptAfterTicker.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  receiptAfterTicker.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  receiptAfterTicker.step(5 * MIN);
+  assert.equal(labelOf(receiptAfterTicker.step(5 * MIN + 30_000)), "cleared");
+
+  // Genuine H divergence between ticker author (H1) and merge receipt (H2) still marks conflict -> unknown_head!
+  const mismatchHead = createRunner();
+  mismatchHead.step(0, { threads: [authorMergedThread(PR_URL, "MERGED", 1, H1)], events: [prMergedEvent(T0, H2, "receipt"), r1Good] });
+  mismatchHead.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  mismatchHead.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  mismatchHead.step(5 * MIN);
+  assert.equal(labelOf(mismatchHead.step(5 * MIN + 30_000)), "warning/unknown_head");
+
+  // (2) P1-1: Explicit round grouping first — untimed R2 block, inverted-timestamp R2, tied weak R2, same-round multi-version, and tied unbound report.captured.
+  const r2UntimedReject = reviewSubmittedEvent({
+    atMs: T0 - 1000,
+    observedMs: T0 - 1000,
+    head: H2,
+    round: 2,
+    verdict: "reject",
+    blocking: 1,
+    unknownTime: true,
+    reportTag: "r2-untimed-block",
+  });
+  assert.equal(labelOf(evalW03(r2UntimedReject, r1Good)), "warning/missing_pass");
+  assert.equal(labelOf(evalW03(r1Good, r2UntimedReject)), "warning/missing_pass");
+
+  const r2EarlierReject = reviewSubmittedEvent({
+    atMs: T0 - 20_000,
+    head: H2,
+    round: 2,
+    verdict: "reject",
+    blocking: 1,
+    reportTag: "r2-earlier-ts-reject",
+  });
+  assert.equal(labelOf(evalW03(r1Good, r2EarlierReject)), "warning/missing_pass");
+
+  const r1LaterReject = reviewSubmittedEvent({
+    atMs: T0 - 10_000,
+    head: H2,
+    round: 1,
+    verdict: "reject",
+    blocking: 1,
+    reportTag: "r1-later-reject",
+  });
+  const r2InvertedPass = reviewSubmittedEvent({
+    atMs: T0 - 20_000,
+    head: H2,
+    round: 2,
+    verdict: "pass",
+    blocking: 0,
+    reportTag: "r2-inverted-pass",
+  });
+  assert.equal(labelOf(evalW03(r1LaterReject, r2InvertedPass)), "warning/missing_pass");
+
+  for (let i = 0; i < 16; i++) {
+    const r2TiedParsed = reviewSubmittedEvent({
+      atMs: T0 - 10_000,
+      head: H2,
+      round: 2,
+      evidence: "parsed",
+      reportTag: `r2-weak-${i}`,
+    });
+    assert.equal(labelOf(evalW03(r1Good, r2TiedParsed)), "warning/missing_pass", `tied R2 parsed ${i}`);
+
+    const r1TiedParsedSameRound = reviewSubmittedEvent({
+      atMs: T0 - 10_000,
+      head: H2,
+      round: 1,
+      evidence: "parsed",
+      reportTag: `r1-same-round-weak-${i}`,
+    });
+    assert.equal(labelOf(evalW03(r1Good, r1TiedParsedSameRound)), "warning/missing_pass", `same-round tied weak ${i}`);
+  }
+
+  for (let i = 0; i < 24; i++) {
+    const unboundSameMs = makeEvent<"report.captured">({
+      ...baseFields(T0 - 10_000),
+      event: "report.captured",
+      thread_id: "t-0529",
+      role: "reviewer",
+      role_source: "explicit",
+      repo: REPO,
+      pr: PR_NUM,
+      head_oid: null,
+      source: "activity",
+      quality: "partial",
+      payload: { report_hash: hash(`unbound-withdraw-${i}`), parse: "insufficient" },
+    });
+    assert.equal(labelOf(evalW03(r1Good, unboundSameMs)), "warning/missing_pass", `same-ms unbound ${i}`);
+  }
+
+  // (3) P1-2: Failed poll watermark re-read without failure flag must not retroactively count; open thread rebinding removes old target association.
+  const sameFam = reviewSubmittedEvent({
+    atMs: T0 - 5000,
+    head: H2,
+    authorFamily: "gpt",
+    reviewerFamily: "gpt",
+    evidence: "verified",
+    reportTag: "same-poll",
+  });
+  const replayFailedStamp = createRunner();
+  replayFailedStamp.step(0, { events: [prMergedEvent(T0, H2, "receipt"), sameFam] });
+  replayFailedStamp.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN, pr_poll_failed: true });
+  replayFailedStamp.step(2 * MIN + 30_000, { last_pr_poll_at: T0 + 2 * MIN }); // Same failed watermark seen again!
+  replayFailedStamp.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  replayFailedStamp.step(5 * MIN);
+  const afterReplayFailed = replayFailedStamp.step(5 * MIN + 30_000);
+  assert.deepEqual(
+    [afterReplayFailed.w03.findings[0].polls, afterReplayFailed.w03.findings[0].grace, afterReplayFailed.alerts.length],
+    [1, true, 0],
+  );
+
+  const reboundRunner = createRunner();
+  reboundRunner.step(0, { threads: [authorMergedThread(PR_URL, "MERGED", 1, H2)] });
+  const movedToOtherPr = authorMergedThread(`${PR_URL}0`, "OPEN", 2, H2);
+  reboundRunner.step(2 * MIN, { threads: [movedToOtherPr], last_pr_poll_at: T0 + 2 * MIN });
+  reboundRunner.step(4 * MIN, { threads: [movedToOtherPr], last_pr_poll_at: T0 + 4 * MIN });
+  reboundRunner.step(5 * MIN);
+  const at330 = reboundRunner.step(5 * MIN + 30_000);
+  assert.equal(at330.w03.findings[0].polls, 0, "rebound thread no longer polls old PR");
+  reboundRunner.step(10 * MIN);
+  const at630 = reboundRunner.step(10 * MIN + 30_000);
+  assert.equal(at630.w03.findings[0].reason, "poll_timeout_evidence_missing");
+});
+
+test("R2 回归（保留裁剪 & W06）：保护有效授权不因无关报告蒸发、零额度与 32 MiB 字节裁剪、>14 天迟到撤销生效、同毫秒多报告跨重载全等", () => {
+  const tid = "t-0701";
+  const target = sha256(canonicalJson([SLUG, tid]));
+  const approval = externalSignalEvent({
+    atMs: T0 - MIN,
+    kind: "resolve_approval",
+    receiptId: hash("r2-approved"),
+    decision: "confirmed",
+    threadId: tid,
+    targetId: target,
+  });
+  const resolved = resolvedEvent({
+    atMs: T0,
+    threadId: tid,
+    role: "researcher",
+    roleSource: "explicit",
+    profile: "pm-gpt",
+    reason: "auto",
+  });
+
+  // (1) P1-3a: 7,999 distinct unrelated PR report.captured events must never evict valid W04 approval or trigger false critical alerts.
+  const unrelatedCaptures = Array.from({ length: 7999 }, (_, i) =>
+    makeEvent<"report.captured">({
+      ...baseFields(T0 + 1000 * (i + 1)),
+      event: "report.captured",
+      thread_id: `t-${20000 + i}`,
+      role: "reviewer",
+      role_source: "explicit",
+      repo: REPO,
+      pr: 2000 + i,
+      source: "activity",
+      quality: "partial",
+      payload: { report_hash: hash(`unrelated-cap-${i}`), parse: "insufficient" },
+    }),
+  );
+
+  const initialApproved = evaluateRules(undefined, { project: SLUG, events: [approval, resolved] }, T0);
+  const flooded = evaluateRules(initialApproved.state, { project: SLUG, events: unrelatedCaptures }, T0 + 8_100_000);
+  assert.equal(flooded.state.events.length, 8000);
+  assert.equal(flooded.state.events.some((e) => e.event === "external.signal" && e.payload.receipt_id === approval.payload.receipt_id), true);
+  const reloadedFlooded = deserializeRulesState(serializeRulesState(flooded.state), SLUG);
+  const check1 = evaluateRules(reloadedFlooded, { project: SLUG }, T0 + 8_130_000);
+  const check2 = evaluateRules(check1.state, { project: SLUG }, T0 + 8_160_000);
+  assert.deepEqual(check2.alerts, []);
+
+  // (2) P1-3b: Zero remaining budget (`budget === 0`) on an active incident PR never exceeds 8,000 events (`slice(-0)` regression).
+  const samePrDistinctThreadCaptures = Array.from({ length: 8005 }, (_, i) =>
+    makeEvent<"report.captured">({
+      ...baseFields(T0 + 100 * (i + 1)),
+      event: "report.captured",
+      thread_id: `t-${30000 + i}`,
+      role: "reviewer",
+      role_source: "explicit",
+      repo: REPO,
+      pr: PR_NUM,
+      source: "activity",
+      quality: "partial",
+      payload: { report_hash: hash(`incident-cap-${i}`), parse: "insufficient" },
+    }),
+  );
+  const packed = evaluateRules(
+    undefined,
+    { project: SLUG, events: [prMergedEvent(T0, H2, "receipt"), ...samePrDistinctThreadCaptures] },
+    T0 + 900_000,
+  );
+  assert.equal(packed.state.events.length, 8000);
+
+  // (3) P1-3c: Actual 32 MiB byte-budget enforcement (< 8,000 events whose valid serialized bytes exceed 24 MiB soft ceiling).
+  const fatRuleIds = Array.from({ length: 24 }, (_, k) => `R-${String(k).padStart(2, "0")}-${"x".repeat(90)}`);
+  const fatRepo = `${"a".repeat(98)}/${"b".repeat(98)}`;
+  const fatProfile = `reviewer-${"p".repeat(86)}`;
+  const fatModel = `claude-${"m".repeat(120)}`;
+  const fatReviews = Array.from({ length: 7200 }, (_, i) =>
+    makeEvent<"review.submitted">({
+      ...baseFields(T0 + 1000 * (i + 1)),
+      event: "review.submitted",
+      policy_version: hash(`pol-${i}`),
+      thread_id: `t-${40000 + i}`,
+      launch_id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+      role: "reviewer",
+      role_source: "explicit",
+      profile: fatProfile,
+      provider: "claude",
+      model: fatModel,
+      family: "claude",
+      repo: fatRepo,
+      pr: 40000 + i,
+      head_oid: H1,
+      round: 1,
+      task_type: "feature",
+      duration_ms: 123456,
+      outcome: "pass",
+      source: "activity",
+      quality: "exact",
+      payload: {
+        report_hash: hash(`fat-rev-${i}`),
+        author_thread: "t-0527",
+        author_family: "gpt",
+        cross_family: true,
+        verdict: "pass",
+        score_pct: 95,
+        p0: 0,
+        p1: 0,
+        p2: 0,
+        p3: 0,
+        attributed_p1: 0,
+        blocking_p01: 0,
+        rule_ids: fatRuleIds,
+        evidence: "parsed",
+        receipt_id: null,
+      },
+    }),
+  );
+  const fatLoaded = evaluateRules(initialApproved.state, { project: SLUG, events: fatReviews }, T0 + 8_000_000);
+  const fatWire = serializeRulesState(fatLoaded.state);
+  assert.ok(fatLoaded.state.events.length < 7200, "byte-budget guard must trim oversized <8000 event batch");
+  assert.ok(Buffer.byteLength(fatWire) < STATE_BYTE_BUDGET, `serialized state ${Buffer.byteLength(fatWire)} must stay under 32 MiB`);
+  const fatAfterReload = evaluateRules(deserializeRulesState(fatWire, SLUG), { project: SLUG }, T0 + 8_030_000);
+  const fatAfterGrace = evaluateRules(fatAfterReload.state, { project: SLUG }, T0 + 8_060_000);
+  assert.deepEqual(fatAfterGrace.alerts, [], "protected approval must survive byte-budget trimming without false W04 alert");
+
+  // (4) P1-3d: > 14-day inactive items must never be rewritten into permanent seed_baseline — day-15 revocations still fire!
+  const lateW04 = createRunner();
+  const resRecord: ThreadRecord = {
+    id: "t-0702",
+    title: "pm",
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "resolved",
+    archived_at: iso(T0),
+    resolved_reason: "auto",
+    kind: "tab",
+    role: "researcher",
+    profile: "pm-gpt",
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  };
+  const app702 = externalSignalEvent({
+    atMs: T0 + 170_000,
+    kind: "resolve_approval",
+    receiptId: hash("app-702"),
+    decision: "confirmed",
+    threadId: "t-0702",
+    targetId: sha256(canonicalJson([SLUG, "t-0702"])),
+  });
+  const rev702 = externalSignalEvent({
+    atMs: T0 + 15 * DAY + 15_000,
+    kind: "correction",
+    receiptId: hash("rev-702"),
+    decision: "revoked",
+    targetId: app702.payload.receipt_id,
+  });
+  lateW04.step(0, { threads: [resRecord] });
+  lateW04.step(2 * MIN);
+  assert.equal(lateW04.step(2 * MIN + 30_000).alerts[0].payload.episode, 1);
+  lateW04.step(3 * MIN, { events: [app702] });
+  assert.equal(lateW04.step(3 * MIN + 30_000).alerts[0].payload.transition, "recover");
+  lateW04.step(15 * DAY, { threads: [resRecord] });
+  lateW04.step(15 * DAY + 30_000, { threads: [resRecord], events: [rev702] });
+  const day15Reopen = lateW04.step(15 * DAY + 60_000, { threads: [resRecord] });
+  assert.deepEqual(
+    [day15Reopen.w04.findings[0].severity, day15Reopen.alerts[0].payload.episode],
+    ["critical", 2],
+  );
+
+  const lateW03 = createRunner();
+  const earlyPass = reviewSubmittedEvent({ atMs: T0 - 30_000, head: H2, evidence: "verified", reportTag: "day0-pass" });
+  const revokeEarlyPass = externalSignalEvent({
+    atMs: T0 + 15 * DAY + 1000,
+    kind: "correction",
+    receiptId: hash("rev-day0-pass"),
+    decision: "revoked",
+    targetId: earlyPass.payload.receipt_id!,
+  });
+  lateW03.step(0, { events: [prMergedEvent(T0, H2, "receipt"), earlyPass] });
+  lateW03.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  lateW03.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  assert.equal(lateW03.step(5 * MIN + 30_000).w03.cleared.length, 1);
+  lateW03.step(15 * DAY);
+  lateW03.step(15 * DAY + 30_000, { events: [revokeEarlyPass] });
+  const day15W03 = lateW03.step(15 * DAY + 60_000);
+  assert.deepEqual(
+    [day15W03.w03.findings[0].severity, day15W03.w03.findings[0].reason, day15W03.alerts[0].payload.episode],
+    ["warning", "missing_pass", 1],
+  );
+
+  // (5) P1-4: Same-millisecond multiple report.captured versions retain identical sorted tie-set across 7,201s pruning & reload.
+  const w06Tid = "t-0703";
+  const sameMsReports = [0, 1, 2].map((i) =>
+    makeEvent<"report.captured">({
+      ...baseFields(T0),
+      event: "report.captured",
+      thread_id: w06Tid,
+      source: "activity",
+      payload: { report_hash: sha256(`v${i}`), parse: "not_review" },
+    }),
+  );
+  const seededReports = evaluateRules(undefined, { project: SLUG, events: sameMsReports }, T0).state;
+  const prunedLive = evaluateRules(seededReports, { project: SLUG }, T0 + 7_201_000).state;
+  const prunedReloaded = evaluateRules(
+    deserializeRulesState(serializeRulesState(seededReports), SLUG),
+    { project: SLUG },
+    T0 + 7_201_000,
+  ).state;
+  assert.deepEqual(prunedLive, prunedReloaded);
+  assert.deepEqual(
+    Object.keys(prunedLive.thread_progress[w06Tid].reports),
+    Object.keys(prunedReloaded.thread_progress[w06Tid].reports),
+  );
+  assert.equal(Object.keys(prunedLive.thread_progress[w06Tid].reports).length, 3);
+
+  const lid = (n: number) => `00000000-0000-4000-8000-${String(900 + n).padStart(12, "0")}`;
+  const bursts = [1, 2, 3, 4, 5].map((i) =>
+    restartedEvent({
+      atMs: T0 + 7_201_000 + i * MIN,
+      threadId: w06Tid,
+      launchId: lid(i),
+      previousLaunch: lid(i - 1),
+    }),
+  );
+  for (const repeatHash of Object.keys(prunedLive.thread_progress[w06Tid].reports)) {
+    const snap: RulesSnapshot = {
+      project: SLUG,
+      threads: [
+        {
+          id: w06Tid,
+          title: w06Tid,
+          repo: "",
+          origin: "",
+          branch: "",
+          base: "",
+          status: "open",
+          kind: "worktree",
+          role: "worker",
+          profile: "worker-l0-gpt",
+          report_hash: repeatHash,
+          last_report_change: iso(T0 + 7_599_000),
+          cwd: "",
+          thread_dir: "",
+          directory: "",
+          working_copy: null,
+          launch: null,
+          created: iso(T0 - HOUR),
+        },
+      ],
+      events: bursts,
+    };
+    const liveOut = evaluateRules(prunedLive, snap, T0 + 7_600_000);
+    const reloadOut = evaluateRules(prunedReloaded, snap, T0 + 7_600_000);
+    assert.deepEqual(
+      [liveOut.w06.findings[0].severity, reloadOut.w06.findings[0].severity],
+      ["critical", "critical"],
+    );
+  }
 });
 
 test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 账本落盘，TP 原目录与收件箱零改动且零泄密", async (t) => {
