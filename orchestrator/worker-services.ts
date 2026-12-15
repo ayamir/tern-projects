@@ -9,6 +9,35 @@ import { workerHdiutil, type HdiutilOptions, type HdiutilResult } from "./worker
 import { hostTest, type HostTestOptions, type HostTestResult, type HostTestRuntime } from "./worker-host-test.ts";
 import type { LaunchGrants } from "./types.ts";
 
+// A runner may install one lossy observer. Only host-selected scalars cross this boundary.
+export type WorkerObservation = Readonly<{
+  at_ms: number;
+  phase: "prepare" | "service";
+  origin: "preflight" | "service";
+  capability: "workspace" | "release" | "docker" | "test_runtime" | "host_test" | "browser" | "ssh" | "unknown";
+  status?: 400 | 403;
+  reason?: "capability_denied" | "environment_init";
+  code?: "EPERM" | "EACCES";
+}>;
+type Observer = (observation: WorkerObservation) => void | Promise<unknown>;
+let observer: Observer | undefined;
+export function setWorkerObserver(next?: Observer): void { observer = next; }
+
+export function observeWorkerFailure(origin: WorkerObservation["origin"], capability: WorkerObservation["capability"],
+  result: 400 | 403 | "capability_denied" | "environment_init", error?: unknown): void {
+  const send = observer;
+  if (!send) return;
+  try {
+    const code = error && Object.getOwnPropertyDescriptor(error, "code")?.value;
+    const observation: WorkerObservation = {
+      at_ms: Date.now(), origin, phase: origin === "service" ? "service" : "prepare", capability,
+      ...(typeof result === "number" ? { status: result } : { reason: result }),
+      ...(code === "EPERM" || code === "EACCES" ? { code } : {}),
+    };
+    setImmediate(() => { Promise.resolve().then(() => send(observation)).catch(() => {}); }).unref();
+  } catch { /* Observation cannot affect the launch or service response. */ }
+}
+
 export interface WorkerServiceOptions {
   uploadRoots?: string[];
   uploadParent?: string;
@@ -47,6 +76,7 @@ export async function startWorkerServices(config: Pick<LaunchGrants, "browser" |
     if (request.method !== "POST" || request.url !== "/" || request.headers.origin !== undefined ||
         request.headers.authorization !== "Bearer " + token || request.headers["content-type"] !== "application/json") {
       response.writeHead(403).end();
+      observeWorkerFailure("service", "unknown", 403);
       return;
     }
     try {
@@ -59,7 +89,7 @@ export async function startWorkerServices(config: Pick<LaunchGrants, "browser" |
       }
       const { action, args, cwd, env, timeout } = JSON.parse(Buffer.concat(chunks).toString());
       if (action === "host-test") {
-        if (!hostTestLifetime) { response.writeHead(403).end(); return; }
+        if (!hostTestLifetime) { response.writeHead(403).end(); observeWorkerFailure("service", "host_test", 403); return; }
         // A disconnected client stops the command and its whole process group.
         const disconnected = new AbortController();
         response.once("close", () => disconnected.abort());
@@ -78,7 +108,7 @@ export async function startWorkerServices(config: Pick<LaunchGrants, "browser" |
         return;
       }
       if (action === "hdiutil") {
-        if (!hdiutilLifetime) { response.writeHead(403).end(); return; }
+        if (!hdiutilLifetime) { response.writeHead(403).end(); observeWorkerFailure("service", "release", 403); return; }
         const command = workerHdiutil(args, cwd, hdiutilRoots, { ...hdiutilOptions, signal: hdiutilLifetime.signal });
         hdiutilCommands.add(command);
         try {
@@ -92,12 +122,17 @@ export async function startWorkerServices(config: Pick<LaunchGrants, "browser" |
         response.end();
         return;
       }
-      if (!browser) { response.writeHead(403).end(); return; }
+      if (!browser) {
+        response.writeHead(403).end();
+        observeWorkerFailure("service", action === "ssh-connect" ? "ssh" : "browser", 403);
+        return;
+      }
       if (browserCommand) { response.writeHead(409).end("browser is busy"); return; }
       browserCommand = browser(action, args);
       try { response.end(await browserCommand as string | Buffer); } finally { browserCommand = undefined; }
     } catch (error) {
       response.writeHead(400).end((error as Error).message);
+      observeWorkerFailure("service", "unknown", 400, error);
     }
   });
   try {
