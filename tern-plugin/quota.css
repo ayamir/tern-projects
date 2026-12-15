@@ -33,13 +33,23 @@
 }
 
 [data-role="tp.quota.window"] {
-	flex: 1 0 72px;
-	max-width: 72px;
+	flex: 1 0 92px;
+	max-width: 112px;
+}
+
+[data-role="tp.quota.provider"] .sf-text[data-role="tp.quota.reset"] {
+	max-width: 100%;
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	color: var(--t3);
+	overflow-wrap: normal;
 }
 
 [data-role="tp.quota.window"] .sf-meter[data-role="tp.quota.meter"] {
 	position: relative;
-	width: 100%;
+	flex: none;
+	align-self: center;
+	width: 72px;
 	height: 72px;
 }
 

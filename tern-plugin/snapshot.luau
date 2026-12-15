@@ -501,7 +501,14 @@ local function utc_seconds(stamp)
 		return nil
 	end
 	local year_start = days_before_year(year)
-	local leap_day = month > 2 and days_before_year(year + 1) - year_start - 365 or 0
+	local leap = days_before_year(year + 1) - year_start - 365
+	local month_days = (days_before_month[month + 1] or 365) - month_start + (month == 2 and leap or 0)
+	if year < 1 or tonumber(day) < 1 or tonumber(day) > month_days
+		or tonumber(hour) > 23 or tonumber(minute) > 59 or tonumber(second) > 59
+	then
+		return nil
+	end
+	local leap_day = month > 2 and leap or 0
 	local days = year_start - epoch_day + month_start + leap_day + tonumber(day) - 1
 	return days * 86400 + tonumber(hour) * 3600 + tonumber(minute) * 60 + tonumber(second)
 end
@@ -513,6 +520,11 @@ function snapshot.local_time(stamp, options)
 	end
 	options = options or {}
 	local format = options.date and "%Y-%m-%d %H:%M" or "%H:%M:%S"
+	if options.compact then
+		local date, today = os.date("%Y-%m-%d", seconds), os.date("%Y-%m-%d")
+		format = date == today and "%H:%M"
+			or date:sub(1, 4) == today:sub(1, 4) and "%m-%d %H:%M" or "%Y-%m-%d %H:%M"
+	end
 	if options.offset == false then
 		return os.date(format, seconds)
 	end

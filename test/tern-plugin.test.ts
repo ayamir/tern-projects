@@ -190,6 +190,92 @@ test("quota ring sizing outranks Tern's scoped large-meter defaults", () => {
   assert.deepEqual([...dimensions].sort(), ["height", "width"]);
 });
 
+test("real Luau quota cards show compact local resets and retain full tooltips", { skip: !TERN_BIN }, async (context) => {
+  const harness = realpathSync(mkdtempSync(join(tmpdir(), "tp-quota-view-")));
+  context.after(() => rmSync(harness, { recursive: true, force: true }));
+  for (const name of ["snapshot", "quota"]) {
+    writeFileSync(join(harness, `wrapped_${name}.luau`),
+      `return function(tern, require, os)\n${readFileSync(join(PLUGIN_DIR, `${name}.luau`), "utf8")}\nend\n`);
+  }
+  const translations = Object.fromEntries(["en", "zh-Hans"].map((language) => [language,
+    Object.fromEntries(parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", `${language}.toml`), "utf8"))),
+  ]));
+  const cases = [
+    { resetsAt: "2026-12-14T19:35:00.000Z", compact: "01:05", full: "2026-12-15 01:05" },
+    { resetsAt: "2026-12-20T01:29:00Z", compact: "12-20 06:59", full: "2026-12-20 06:59" },
+    { resetsAt: "2026-12-31T20:29:00Z", compact: "2027-01-01 01:59", full: "2027-01-01 01:59" },
+    {},
+    { resetsAt: "not-a-date" },
+    { resetsAt: "2026-02-30T12:00:00Z" },
+    { resetsAt: "2026-12-15T25:00:00Z" },
+  ];
+  const resultPath = join(harness, "result.json");
+  writeFileSync(join(harness, "plugin.toml"), `schema = 1\nid = "tp-quota-view"\nname = "TP quota view test"\nversion = "0.1.0"\nhost = "runner.luau"\n`);
+  writeFileSync(join(harness, "runner.luau"), `
+local translations = tern.json.decode([====[${JSON.stringify(translations)}]====])
+local cases = tern.json.decode([====[${JSON.stringify(cases)}]====])
+local fake_os = {
+  time = os.time,
+  date = function(format, seconds)
+    -- A fixed local clock at UTC+05:30 also exercises UTC/local date and year boundaries.
+    return os.date("!" .. format, (seconds or ${Date.parse("2026-12-14T19:00:00Z") / 1000}) + 19800)
+  end,
+}
+local function collect(node, role, result)
+  if node.p and node.p.role == role then table.insert(result, node) end
+  for _, child in node.c or {} do collect(child, role, result) end
+  return result
+end
+for language, entries in translations do
+  local fake_tern = table.clone(tern)
+  fake_tern.i18n = { t = function(key, values)
+    return (assert(entries[key], key):gsub("{([%w_]+)}", function(name) return tostring(values[name]) end))
+  end }
+  fake_tern.ui = {
+    node = function(k, p, c) return { k = k, p = p, c = c } end,
+    text = function(value) return { k = "text", p = type(value) == "string" and { text = value } or { spans = value } } end,
+    span = function(t, s) return { t = t, s = s } end,
+  }
+  local snapshot = require("./wrapped_snapshot")(fake_tern, nil, fake_os)
+  local quota = require("./wrapped_quota")(fake_tern, function(name)
+    assert(name == "./snapshot")
+    return snapshot
+  end, fake_os)
+  local windows = {}
+  for _, case in cases do
+    table.insert(windows, { name = "5 hours · Fable", remaining = 64, resetsAt = case.resetsAt })
+  end
+  local nodes = {}
+  quota.view({ quota_data = { sources = { { id = "claude", subscriptions = {
+    { provider = "claude", windows = windows },
+  } } } } }, nodes)
+  local cards = collect({ c = nodes }, "tp.quota.window", {})
+  assert(#cards == #cases)
+  for index, case in cases do
+    local card = cards[index]
+    local resets = collect(card, "tp.quota.reset", {})
+    local tooltip = collect(card, "tp.quota.meter", {})[1].p.title
+    if case.compact then
+      assert(#resets == 1, language .. " missing reset at " .. index)
+      assert(resets[1].k == "text" and resets[1].p.spans[1].s == "muted")
+      assert(resets[1].p.spans[1].t == fake_tern.i18n.t("quota.resets", { time = case.compact }))
+      assert(card.c[#card.c] == resets[1] and card.c[#card.c - 1].p.spans[1].t == "Fable")
+      assert(tooltip:find(fake_tern.i18n.t("quota.resets", { time = case.full }), 1, true))
+    else
+      assert(#resets == 0, language .. " unexpected reset at " .. index)
+      assert(not tooltip:find(language == "en" and "Resets" or "重置", 1, true))
+    end
+  end
+end
+tern.fs.write(${JSON.stringify(resultPath)}, tern.json.encode({ ok = true }))
+`);
+  const { env } = await withIsolatedTernDaemon(context, "tp-quota-view", harness);
+  const reload = spawnSync(TERN_BIN!, ["plugin", "reload", "--json"], { env, encoding: "utf8", timeout: 15_000 });
+  assert.equal(reload.status, 0, reload.stderr || reload.stdout);
+  assert.ok(existsSync(resultPath), reload.stdout + reload.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(resultPath, "utf8")), { ok: true });
+});
+
 test("real Luau dashboard and quota projections accept the versioned frontend contract", { skip: !TERN_BIN }, async (context) => {
   const harness = realpathSync(mkdtempSync(join(tmpdir(), "tp-luau-dto-")));
   context.after(() => rmSync(harness, { recursive: true, force: true }));
