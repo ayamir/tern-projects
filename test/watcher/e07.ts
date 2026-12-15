@@ -357,26 +357,77 @@ test("W08 新窗口确证只认原阻断账户：其他账户的窗口不触发�
   assert.deepEqual(briefly(usual.steps).slice(2), [[], ["recover-critical"]]);
 });
 
-test("W08 所选窗口以自身余量计级：同池同名的多组额度与组顺序无关，各组各自告警与恢复", async () => {
-  const group = (name: string | undefined, remaining: number, reset = RESET) => win("Weekly", remaining, reset, { pool: "gemini", ...(name && { group: name }) });
-  const gemini = (...steps: QuotaWindow[][]): Step[] => steps.map((windows, i) =>
-    [T0 + i * 5 * MIN, snapshot(T0 + i * 5 * MIN, [{ id: "antigravity", subscriptions: [{ provider: "antigravity", name: "Antigravity", windows }] }])]);
-  const options = { candidates: [neon, { ...neon, name: "neon-2" }] };
+// Rows of one weekly Gemini window, or of several, in one Antigravity account.
+const group = (name: string | undefined, remaining: number, reset = RESET) => win("Weekly", remaining, reset, { pool: "gemini", ...(name && { group: name }) });
+const geminiRun = (...steps: QuotaWindow[][]) => quotaRun(steps.map((windows, i): Step =>
+  [T0 + i * 5 * MIN, snapshot(T0 + i * 5 * MIN, [{ id: "antigravity", subscriptions: [{ provider: "antigravity", name: "Antigravity", windows }] }])]),
+  { candidates: [neon, { ...neon, name: "neon-2" }] });
+
+test("W08 所选窗口以自身余量计级：同池同名的多组额度与组顺序无关，重置时间不同的仍是不同窗口", async () => {
   for (const label of [true, false]) {
     const [a, b] = label ? ["a", "b"] : [undefined, undefined];
     const rows = [group(a, 80), group(b, 2)];
     for (const steps of [[rows, rows], [[...rows].reverse(), [...rows].reverse()], [rows, [...rows].reverse()]]) {
-      const run = await quotaRun(gemini(...steps), options);
+      const run = await geminiRun(...steps);
       assert.deepEqual(run.results.map(r => r.readings[0].remaining_pct), [2, 2]);
       assert.deepEqual(briefly(run.steps), [[], ["open-critical"]]);
     }
   }
   // Two equally tight groups are one choice in any order. A group that is no longer reported freezes.
   const tied = [group("a", 2), group("b", 2)];
-  assert.deepEqual(briefly((await quotaRun(gemini(tied, [...tied].reverse()), options)).steps), [[], ["open-critical"]]);
+  assert.deepEqual(briefly((await geminiRun(tied, [...tied].reverse())).steps), [[], ["open-critical"]]);
   const low = [group("a", 80, RESET + 60 * MIN), group("b", 2)];
-  const missing = await quotaRun(gemini(low, low, [low[0]], [low[0]], [low[0], group("b", 70)], [low[0], group("b", 70)]), options);
+  const missing = await geminiRun(low, low, [low[0]], [low[0]], [low[0], group("b", 70)], [low[0], group("b", 70)]);
   assert.deepEqual(briefly(missing.steps), [[], ["open-critical"], [], [], [], ["recover-critical"]]);
+});
+
+test("W08 同账户同池同窗的多行按最低余量归并：最紧的组切换不拆分计数，偏低的行消失只冻结", async () => {
+  // Different groups, one group twice and no group at all, in either order.
+  for (const [a, b] of [["b", "a"], ["base", "base"], [undefined, undefined]]) for (const flip of [false, true]) {
+    const rows = (left: number, right: number) => flip ? [group(b, right), group(a, left)] : [group(a, left), group(b, right)];
+    for (const next of [rows(2, 1), rows(1, 2), rows(2, 2), rows(80, 2)]) {
+      for (const first of [rows(2, 3), rows(2, 80)]) {
+        const run = await geminiRun(first, next, rows(80, 80), rows(80, 80));
+        assert.deepEqual(briefly(run.steps), [[], ["open-critical"], [], ["recover-critical"]], JSON.stringify([a, b, flip, first, next]));
+        assert.equal(new Set(alerts(run.previous).map(e => e.payload.alert_key)).size, 1);
+      }
+    }
+    // One healthy row is no recovery while another is low, or while the low one is gone.
+    const mixed = await geminiRun(rows(80, 2), rows(80, 2), rows(80, 2), rows(80, 2));
+    assert.deepEqual(briefly(mixed.steps), [[], ["open-critical"], [], []]);
+    const lost = await geminiRun(rows(80, 2), rows(80, 2), [group(a, 80)], [group(a, 80)], rows(80, 70), rows(80, 70));
+    assert.deepEqual(briefly(lost.steps), [[], ["open-critical"], [], [], [], ["recover-critical"]]);
+  }
+});
+
+test("W08 新窗口确证用同一归并结果：新窗仍有一行耗尽就不恢复，全部可用才立即恢复", async () => {
+  const before = T0 + 9 * MIN, after = T0 + 10089 * MIN;
+  for (const [a, b] of [["a", "b"], ["base", "base"], [undefined, undefined]]) for (const flip of [false, true]) {
+    const rows = (left: number, right: number, reset: number, other = reset) => flip ? [group(b, right, other), group(a, left, reset)] : [group(a, left, reset), group(b, right, other)];
+    const old = rows(80, 0, before), label = JSON.stringify([a, b, flip]);
+    // The new window is still exhausted: it opens its own alert, and the old one stays open. Once
+    // every row is usable the old one is over, while the new one and the group, which it now blocks,
+    // take two samples.
+    const stuck = await geminiRun(old, old, rows(80, 0, after), rows(80, 0, after), rows(80, 70, after), rows(80, 70, after));
+    assert.deepEqual(stuck.results.map(r => r.group), ["exhausted", "exhausted", "exhausted", "exhausted", "available", "available"]);
+    assert.deepEqual(briefly(stuck.steps), [[], ["open-critical", "open-critical"], [], ["open-critical"], ["recover-critical"], ["recover-critical", "recover-critical"]], label);
+    const keys = stuck.results.map(r => alerts(r.events).map(e => e.payload.alert_key));
+    assert.ok(keys[1].includes(keys[4][0]) && keys[5].includes(keys[3][0]), label);
+    // Usable in every row: the window and the group recover at once.
+    assert.deepEqual(briefly((await geminiRun(old, old, rows(80, 70, after))).steps), [[], ["open-critical", "open-critical"], ["recover-critical", "recover-critical"]], label);
+    // The rows reset at different times, or the exhausted one is not reported: not confirmed yet.
+    assert.deepEqual(briefly((await geminiRun(old, old, rows(0, 80, after, after + 60 * MIN))).steps)[2], [], label);
+    const gone = await geminiRun(old, old, [group(a, 80, after)]);
+    assert.deepEqual(briefly(gone.steps)[2], [], label);
+  }
+  // Another account's renewed window is no evidence for this one.
+  const account = (name: string, ...windows: QuotaWindow[]) => ({ provider: "antigravity", name, windows });
+  const steps = [[account("A", group("a", 0, before)), account("B", group("a", 0, before))], [account("A", group("a", 0, before)), account("B", group("a", 0, before))],
+    [account("A", group("a", 0, after)), account("B", group("a", 90, after))]];
+  const crossed = await quotaRun(steps.map((subscriptions, i): Step => [T0 + i * 5 * MIN, snapshot(T0 + i * 5 * MIN, [{ id: "antigravity", subscriptions }])]), { candidates: [neon, { ...neon, name: "neon-2" }] });
+  const [window, whole] = alerts(crossed.results[1].events).map(e => e.payload.alert_key);
+  assert.deepEqual(alerts(crossed.results[2].events).map(e => [e.payload.transition, e.payload.alert_key]), [["recover", whole]], "B serves the group again, A's window stays open");
+  assert.notEqual(window, whole);
 });
 
 test("W08 已开告警按窗口自身读数恢复，不受其他窗口成为最紧影响；旧窗口是否仍在只看同一账户", async () => {
@@ -416,6 +467,15 @@ test("W08 首次缺重置时间的窗口，取得重置时间后补齐原锚点�
   assert.deepEqual(briefly((await codex(win("5 hours", 2, undefined), win("5 hours", 2, reset), win("5 hours", 90, next))).steps), [[], ["open-critical"], ["recover-critical"]]);
   const group = await codex(win("5 hours", 0, undefined), win("5 hours", 0, undefined), win("5 hours", 12, T0 + 14 * MIN), win("5 hours", 90, next));
   assert.deepEqual(briefly(group.steps), [[], ["open-critical", "open-critical"], [], ["recover-critical", "recover-critical"]], "the group's blocking window is completed too");
+  // A new idle window without a reset time is not the old one that also started without it.
+  for (const [remaining, alerts] of [[2, 1], [0, 2]]) {
+    const idle = await codex(win("5 hours", remaining, undefined), win("5 hours", remaining, reset), win("5 hours", 100, undefined), win("5 hours", 100, undefined));
+    assert.deepEqual(briefly(idle.steps), [[], Array(alerts).fill("open-critical"), Array(alerts).fill("recover-critical"), []]);
+  }
+  // Before the known reset, or when none was ever known, it may still be the same window.
+  const early = await codex(win("5 hours", 2, undefined), win("5 hours", 2, T0 + 60 * MIN), win("5 hours", 100, undefined), win("5 hours", 100, undefined));
+  const never = await codex(win("5 hours", 2, undefined), win("5 hours", 2, undefined), win("5 hours", 100, undefined), win("5 hours", 100, undefined));
+  for (const run of [early, never]) assert.deepEqual(briefly(run.steps), [[], ["open-critical"], [], ["recover-critical"]]);
 });
 
 test("W08 旧快照乱序重放不产生事件，也不计入告警", async () => {
@@ -1192,6 +1252,44 @@ test("W05 任一侧明确清空即打断时长与候选计数，另一侧未刷�
   // An open alert: A empty from 270 on, B silent until 360. Recovery waits for both, twice.
   const recovering = await observe(second => second >= 270 ? "empty" : "hot", second => second > 240 && second < 330 ? "none" : "hot");
   assert.deepEqual(recovering.events, ["open@240", "recover@360"]);
+});
+
+test("W05 超过 256 项的截断清单：未列出的文件按覆盖不全冻结，列出的照常算活动，完整清单才证明清空", async () => {
+  const at = (second: number) => T0 + second * 1000;
+  const files = Array.from({ length: MAX_FILES + 1 }, (_, i) => `src/file-${i}.ts`);
+  const listed = new Set(measured("t-0001", launchA, files, T0).file_ids);
+  const cut = files.find(file => !listed.has(measured("t-0001", launchA, [file], T0).file_ids[0]))!;
+  const kept = files.find(file => file !== cut)!;
+  const observe = async (hot: string, lists: (second: number) => string[], options: { silent?: number[]; until?: number } = {}) => {
+    const h = hotspotHarness([worker("t-0001", launchA), worker("t-0002", launchB)]);
+    const history: ObservedChange[] = [], events: string[] = [], sustained: Record<number, number | undefined> = {};
+    for (let second = 0; second <= (options.until ?? 540); second += 30) {
+      history.push(measured("t-0001", launchA, lists(second), at(second)));
+      if (!options.silent?.includes(second)) history.push(measured("t-0002", launchB, [hot], at(second)));
+      const result = await h.run(at(second), history);
+      sustained[second] = result.hotspots.find(({ file_id }) => file_id === measured("t-0001", launchA, [hot], T0).file_ids[0])?.sustained_ms;
+      events.push(...h.steps.at(-1)!.map(([transition]) => `${transition}@${second}`));
+    }
+    return { events, sustained };
+  };
+  // One truncated scan, with B reporting or silent, only freezes. A complete empty list restarts.
+  for (const silent of [[], [240]]) {
+    const frozen = await observe(cut, second => second === 240 ? files : [cut], { silent });
+    assert.deepEqual([frozen.events, frozen.sustained[270]], [["open@270"], 270_000]);
+    const emptied = await observe(cut, second => second === 240 ? [] : [cut], { silent });
+    assert.deepEqual([emptied.events, emptied.sustained[270]], [["open@510"], 0]);
+  }
+  // An open alert does not recover on truncated lists, however many there are, but on complete ones.
+  assert.deepEqual((await observe(cut, second => second > 240 ? files : [cut])).events, ["open@240"]);
+  assert.deepEqual((await observe(cut, second => second > 240 ? files.filter(file => file !== cut) : [cut])).events, ["open@240", "recover@300"]);
+  // A file that a truncated list does name is active as usual.
+  assert.deepEqual((await observe(kept, () => files, { until: 270 })).events, ["open@240"]);
+  // A truncated plan does not end a scope overlap either.
+  const plans = hotspotHarness([worker("t-0001", launchA), worker("t-0002", launchB)]);
+  for (const [i, own] of [[cut], [cut], [cut], files, files, [kept], [kept]].entries()) {
+    await plans.run(T0 + i * MIN, [planned("t-0001", launchA, own, T0 + i * MIN), planned("t-0002", launchB, [cut], T0 + i * MIN)]);
+  }
+  assert.deepEqual(plans.steps.map(step => step.map(([transition]) => transition)), [[], [], ["open"], [], [], [], ["recover"]]);
 });
 
 test("W05 只读清单器：干净检出不计活动，只列检出后真实编辑；未授权、非 worker、身份不符均拒绝且不写索引", async (context) => {

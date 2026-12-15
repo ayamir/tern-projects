@@ -289,13 +289,15 @@ export async function detectHotspots(slug: string, options: DetectOptions): Prom
   // A new launch or a missed sample on either side, a sleep or a clock step back breaks continuity.
   const interrupted = (run: Run, sampled: number[]) => at < run.last || at - run.last > GAP
     || sampled.some((time, i) => time - run.sampled[i] > GAP) || launchesOf(run.threads).some((launch, i) => launch !== run.launches[i]);
-  // One side is enough to end co-activity: it stopped working, or a list newer than its last counted
-  // one, even one already superseded, leaves the file out.
+  // One side is enough to end co-activity: it stopped working, or a complete list newer than its last
+  // counted one, even one already superseded, leaves the file out. A truncated list proves nothing
+  // about a file it does not name.
   const cleared = (run: Run) => run.threads.some((thread, i) => {
     if (!eligible.has(thread)) return true;
     const lists = current.filter(change => change.method === "measured" && change.thread_id === thread
       && change.repo_id === run.repo_id && change.observed_at > run.sampled[i]);
-    return lists.some(({ observed_at }) => !lists.some(list => list.observed_at === observed_at && list.file_ids.includes(run.file_id)));
+    return lists.some(({ observed_at }) => !lists.some(list => list.observed_at === observed_at
+      && (list.coverage < 1 || list.file_ids.includes(run.file_id))));
   });
   // That restarts the run and the counts towards a warning. Recovering an open one still takes new
   // samples from both sides.
@@ -339,7 +341,10 @@ export async function detectHotspots(slug: string, options: DetectOptions): Prom
   for (const [id, run] of Object.entries(state.pairs)) {
     if (active.has(id)) continue;
     const [subject, kind] = id.split(" ");
-    const valid = kind === "scope" || run.threads.every(thread => !eligible.has(thread) || observed.has(thread));
+    const map = kind === "activity" ? touched.measured : touched.planned;
+    const unlisted = (thread: string) => !map.get(run.repo_id + " " + run.file_id)?.has(thread) && fresh.some(change =>
+      change.thread_id === thread && change.coverage < 1 && (kind === "scope" || change.method === "measured"));
+    const valid = run.threads.every(thread => !eligible.has(thread) || (kind === "scope" || observed.has(thread)) && !unlisted(thread));
     const sampled = sampledAt(run.threads, kind);
     if (!valid || repeated(run, sampled)) {
       if (kind === "activity" && cleared(run)) clear(run, subject);

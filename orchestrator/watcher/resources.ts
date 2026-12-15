@@ -611,10 +611,13 @@ const JITTER = MIN;
 
 export type QuotaSampler = (options: { providers: string[]; signal: AbortSignal }) => Promise<QuotaSnapshot>;
 
-/** One real quota window of one account, anchored at the reset time it was first seen with. */
+/**
+ * One real quota window of one account, anchored at the reset time it was first seen with. The rows a
+ * provider lists for one pool, window and reset are one window, and the lowest of them is its reading.
+ */
 interface Meter {
   subject: string;
-  /** Provider, pool, the provider's own group and window name. */
+  /** Provider, pool and window name. */
   kind: string;
   /**
    * The account by name, then by position among the accounts sharing that name, and how many did
@@ -626,6 +629,8 @@ interface Meter {
   peers: number;
   scope: string;
   reset: number | null;
+  /** Its rows up to the last low reading, by provider group, and whether each was low. */
+  rows: Record<string, boolean>;
 }
 
 // The same window as the anchored one, judged by distance and never by a fixed time grid. A window
@@ -846,47 +851,67 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   // Latest first, so a reading without a reset time continues the current window.
   const known = Object.values(state.windows).flat().sort((a, b) => (b.reset ?? 0) - (a.reset ?? 0));
   const counted = accounts.filter(({ provider }) => clients.has(provider) && !replayed.has(provider));
+  // Every window of every account, merged once. Opening, own recovery and renewal all read this.
   const metered = counted.filter(account => !account.error).flatMap(account => {
     const peers = counted.filter(({ provider, name }) => provider === account.provider && name === account.name);
     const owner = sha256(JSON.stringify([account.provider, account.name ?? null])), position = peers.indexOf(account);
-    return account.windows.filter(window => windowShape(window).duration).map(window => {
+    const merged = new Map<string, { meter: Meter; windows: QuotaWindow[] }>();
+    for (const window of account.windows.filter(window => windowShape(window).duration)) {
       const pool = account.provider === "antigravity" ? window.pool ?? "unknown" : windowShape(window).scopeModel ? "model" : "shared";
-      const kind = sha256(JSON.stringify(["W08", slug, account.provider, pool, window.group ?? null, window.name]));
+      const kind = sha256(JSON.stringify(["W08", slug, account.provider, pool, window.name]));
       const time = Date.parse(window.resetsAt ?? ""), reset = Number.isNaN(time) ? null : time;
-      const anchor = known.find(old => old.kind === kind && old.owner === owner && old.position === position && sameWindow(old.reset, reset, at));
-      const meter: Meter = {
-        subject: anchor?.subject ?? sha256(JSON.stringify([kind, owner, position, reset])), kind, owner, position,
-        peers: anchor?.peers ?? peers.length, scope: window.name, reset: anchor?.reset ?? reset,
-      };
-      return { meter, account, window, reset, peers: peers.length, remaining: window.unlimited ? Infinity : window.remaining };
+      const anchor = [...known, ...[...merged.values()].map(({ meter }) => meter)]
+        .find(old => old.kind === kind && old.owner === owner && old.position === position && sameWindow(old.reset, reset, at));
+      // Without a reset time the window is named by its first observation, so the next one differs.
+      const subject = anchor?.subject ?? sha256(JSON.stringify([kind, owner, position, reset ?? observedAt]));
+      const windows = [...merged.get(subject)?.windows ?? [], window];
+      merged.set(subject, { windows, meter: {
+        subject, kind, owner, position, peers: anchor?.peers ?? peers.length, scope: window.name, reset: anchor?.reset ?? reset, rows: anchor?.rows ?? {},
+      } });
+    }
+    return [...merged.values()].map(({ meter, windows }) => {
+      const left = (window: QuotaWindow) => window.unlimited ? Infinity : window.remaining;
+      // Rows of one group have only their rank, highest first: losing any of them drops the lowest rank.
+      const ranks = new Map<unknown, number>();
+      const rows = Object.fromEntries([...windows].sort((a, b) => left(a) < left(b) ? 1 : left(a) > left(b) ? -1 : 0).map(window => {
+        const rank = ranks.get(window.group) ?? 0;
+        ranks.set(window.group, rank + 1);
+        return [JSON.stringify([window.group ?? null, rank]), left(window) <= 15];
+      }));
+      const remaining = Math.min(...windows.map(left));
+      const low = remaining <= 10 || !Object.keys(meter.rows).length;
+      return { meter: low ? { ...meter, rows: { ...meter.rows, ...rows } } : meter, account, windows, rows, peers: peers.length, remaining };
     });
   });
-  // Each window's own reading. Rows that cannot be told apart count as the lowest of them.
-  const own = new Map<string, typeof metered[number]>();
-  for (const row of metered) {
-    const lowest = own.get(row.meter.subject);
-    if (!lowest || row.remaining < lowest.remaining) own.set(row.meter.subject, row);
-  }
+  type Metered = typeof metered[number];
+  const own = new Map(metered.map(entry => [entry.meter.subject, entry]));
   for (const [key, meters] of Object.entries(state.windows)) state.windows[key] = meters.map(old => own.get(old.subject)?.meter ?? old);
-  // The row that limits a candidate within one account, exactly as dispatch rates it.
+  // The window that limits a candidate within one account, found by the exact row dispatch rates.
   const limiting = (candidate: QuotaCandidate, account: QuotaSubscription) => {
     const rated = candidateQuota(candidate, [account], at);
-    const row = rated && metered.find(({ account: holder, window }) => holder === account && window.name === rated.name
+    const entry = rated && metered.find(({ account: holder, windows }) => holder === account && windows.some(window => window.name === rated.name
       && (rated.unlimited ? window.unlimited : !window.unlimited && window.remaining === rated.remaining && window.resetsAt === rated.resetsAt)
-      && (account.provider !== "antigravity" || window.pool === quotaPool(candidate.quota_model ?? candidate.model ?? "")));
-    return row && { ...row, rated };
+      && (account.provider !== "antigravity" || window.pool === quotaPool(candidate.quota_model ?? candidate.model ?? ""))));
+    return entry && { ...entry, rated };
   };
-  // A window is over only when its own account now reports a later, usable one and no longer reports
-  // the old one. Accounts sharing a name cannot be told apart for certain, so any of them may still
-  // hold it. Another account, or one that is missing, proves nothing.
-  const renewal = (old: Meter) => metered.some(({ meter, reset }) => meter.kind === old.kind && meter.owner === old.owner && sameWindow(old.reset, reset, at)) ? undefined
-    : metered.find(({ meter, reset, peers, remaining }) => meter.kind === old.kind && meter.owner === old.owner && meter.position === old.position
-      && peers === old.peers && remaining > 10 && (reset === null || reset > old.reset!));
-  // A window's reading as a sample. Only a limiting window opens or escalates. A healthy reading
-  // proves nothing once accounts sharing the name came or went: it may be another account's.
-  const sampleOf = ({ meter, account, peers, remaining }: typeof metered[number], limits: boolean): AlertSample | null => {
-    const level = quotaLevel(remaining), healthy = level === null || level === "hold";
-    return healthy && peers !== meter.peers ? null : { level: healthy || limits ? level : "low", sample: versions.get(account.provider)!, at };
+  // Good news about a window needs every row that was low, among the same accounts of that name.
+  // Anything lost or replaced may still be what is low.
+  const complete = (old: Meter, entries: Metered[]) => entries.every(({ peers }) => peers === old.peers)
+    && Object.entries(old.rows).every(([row, low]) => !low || entries.some(({ rows }) => row in rows));
+  // A window is over only when its own account no longer reports it and reports usable later ones
+  // for its rows. Accounts sharing a name cannot be told apart for certain, so any of them may
+  // still hold it. Another account, or one that is missing, proves nothing.
+  const renewal = (old: Meter): Metered | undefined => {
+    const same = metered.filter(({ meter }) => meter.kind === old.kind && meter.owner === old.owner);
+    if (same.some(({ meter }) => sameWindow(old.reset, meter.reset, at))) return;
+    const later = same.filter(({ meter, rows }) => meter.position === old.position && (meter.reset === null || meter.reset > old.reset!)
+      && Object.keys(rows).some(row => row in old.rows));
+    return later.length && complete(old, later) && later.every(({ remaining }) => remaining > 10) ? later[0] : undefined;
+  };
+  // A window's reading as a sample. Only a limiting window opens or escalates.
+  const sampleOf = (entry: Metered, limits: boolean): AlertSample | null => {
+    const level = quotaLevel(entry.remaining), healthy = level === null || level === "hold";
+    return healthy && !complete(entry.meter, [entry]) ? null : { level: healthy || limits ? level : "low", sample: versions.get(entry.account.provider)!, at };
   };
   const track = (meter: Meter, sample: AlertSample | null) => {
     const key = alertKey(codec, slug, "W08", meter.subject, meter.scope);
