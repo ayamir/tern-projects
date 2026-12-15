@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, 
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { commands, viewInvocation } from "../herdr-plugin/commands.ts";
+import { commands, dataRoot, viewInvocation } from "../herdr-plugin/commands.ts";
 import { focusedProject } from "../herdr-plugin/index.ts";
 import { herdrAdapter } from "../orchestrator/frontends/herdr.ts";
 import { agentMetadata, reportHerdrView } from "../orchestrator/frontends/herdr-agent-reporter.ts";
@@ -247,6 +247,31 @@ test("Herdr retries a release after the runner ends and verifies the pane again"
   assert.deepEqual(mutations().filter(({ method }) => method === "pane.report_agent").map(({ params }) => params.state), ["working"]);
   tui.send("/quit");
   assert.deepEqual(await tui.closed, [0, null]);
+});
+
+test("Herdr rechecks a temporarily covered blocked label and resumes without writing while ownership is unclear", async (context) => {
+  const { host, state, attach, mutations, startView } = await reporterFixture(context);
+  state("idle");
+  const { view } = await attach();
+  const pane = host.panes.get(view.locator.pane)!;
+  const tui = startView(pane);
+  const connected = hostAt(host.socket);
+  await eventually(() => host.agents.get(pane.terminal_id)?.state === "idle");
+  await connected.request("pane.report_metadata", {
+    pane_id: pane.pane_id, source: "fixture:labels", state_labels: { blocked: "Needs you" }, seq: 1,
+  });
+  const readStart = host.calls.length, writeStart = mutations().length;
+  const reads = () => host.calls.slice(readStart).filter(({ method }) => method === "pane.get").length;
+  state("working", { turn: "next" });
+  await eventually(() => reads() >= 2);
+  assert.equal(host.agents.get(pane.terminal_id)?.state, "idle");
+  assert.deepEqual(mutations().slice(writeStart), []);
+  await connected.request("pane.report_metadata", { pane_id: pane.pane_id, source: "fixture:labels", state_labels: {}, seq: 2 });
+  await eventually(() => host.agents.get(pane.terminal_id)?.state === "working");
+  assert.deepEqual(mutations().slice(writeStart).map(({ method }) => method), ["pane.report_metadata", "pane.report_agent"]);
+  tui.send("/quit");
+  assert.deepEqual(await tui.closed, [0, null]);
+  assert.equal(mutations().at(-1)?.method, "pane.release_agent");
 });
 
 test("Herdr tries a failed release once on view exit", async (context) => {
@@ -1136,10 +1161,13 @@ test("Herdr dashboard install links once, enables its own existing plugin and op
   await eventually(() => snapshot(s, thread.id).state === "idle");
   assert.equal((await tp.projects())[0].slug, slug);
   assert.equal((await tp.board(slug)).project.threads[0].id, thread.id);
-  const noteText = "--help `literal` $(literal)";
+  const noteText = "--help `literal` $(literal) 👩‍💻 وا\u200cژه";
   await tp.note(slug, thread.id, noteText);
   assert.equal((await tp.activity(slug, thread.id)).entries?.[0].text, noteText);
   await assert.rejects(() => tp.open("--help", thread.id), /Invalid TP project/);
+  assert.throws(() => dataRoot(s.root + "/foo\u200d"), /Invalid TP data root/);
+  await assert.rejects(() => tp.open(slug + "\u200c", thread.id), /Invalid TP project/);
+  await assert.rejects(() => tp.prompt(slug, thread.id, "Bad\u202e text", thread.launch?.id), /without control characters/);
   assert.ok((await tp.open(slug, thread.id)).view);
   await tp.prompt(slug, thread.id, "ask structured");
   const asked = await eventually(() => snapshot(s, thread.id).interactions[0]);

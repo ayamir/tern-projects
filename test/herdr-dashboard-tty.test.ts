@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { runDashboard } from "../herdr-plugin/dashboard.ts";
+import { commands } from "../herdr-plugin/commands.ts";
 import { projectRows } from "../herdr-plugin/dashboard-format.ts";
 import { focusedProject } from "../herdr-plugin/index.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
@@ -12,11 +13,12 @@ import { projectWorkspace } from "../orchestrator/frontends/herdr-workspaces.ts"
 import { displayWidth } from "../orchestrator/frontends/tui-format.ts";
 import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
-import { writeJson } from "../orchestrator/lib.ts";
+import { readText, writeJson } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
+import type { ThreadRecord } from "../orchestrator/types.ts";
 import { mockHerdr } from "./fixtures/herdr.ts";
 import { terminalProcess } from "./fixtures/paseo.ts";
-import { base, eventually, fixture } from "./fixtures/runs.ts";
+import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import { settleTTY, terminalIO } from "./fixtures/tui.ts";
 
 type TP = Parameters<typeof runDashboard>[0];
@@ -202,6 +204,30 @@ test("Escape closes the dashboard at the top level and a pasted command cannot c
   await done;
   assert.deepEqual(io.modes, [true, false]);
   assert.match(io.writes.at(-1)!, /\x1b\[\?1049l/);
+});
+
+test("the dashboard prompt dialog delivers pasted ZWJ emoji to the existing launch", async (context) => {
+  const s = fixture(context), repo = s.repo("repo"), slug = "joiners";
+  s.tp(["new", slug, "--repo", repo]);
+  const thread = s.json<ThreadRecord>(startArgs(slug, repo, "emoji"), { input: "Fixture task." });
+  assert.ok(thread.launch);
+  const tp = commands({ root: s.root, frontend: "cli" });
+  const dir = join(s.root, slug, ".state", "runs", thread.launch.id);
+  await eventually(() => s.json<TerminalSnapshot>(["view", "snapshot", slug, thread.id]).state === "idle");
+  const io = terminalIO();
+  const done = runDashboard(tp, slug, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  await eventually(() => io.screen().includes(thread.id));
+  await send(io, "\x1b[Bn");
+  await eventually(() => io.screen().includes("Prompt · " + thread.id));
+  const text = "提交 👩‍💻 وا\u200cژه";
+  await send(io, "\x1b[200~" + text + "\x1b[201~");
+  assert.match(io.screen(), /提交 👩‍💻 وا\u200cژه/);
+  await send(io, "\r");
+  await eventually(() => readText(join(dir, "events.jsonl")).split("\n").some((line) => line.includes(JSON.stringify(text))));
+  await eventually(() => io.screen().includes("Prompt "));
+  await send(io, "q");
+  await done;
 });
 
 test("the dashboard uses action context, popup context and session focus in order within its installed root", async (context) => {
