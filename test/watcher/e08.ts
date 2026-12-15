@@ -12,7 +12,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as inbox from "../../orchestrator/inbox.ts";
 import { sha256, writeJson } from "../../orchestrator/lib.ts";
-import { create, type Project } from "../../orchestrator/project.ts";
+import { create } from "../../orchestrator/project.ts";
 import {
   canonicalJson,
   computeEventId,
@@ -36,7 +36,7 @@ import {
   type IncidentState,
 } from "../../orchestrator/watcher/incidents.ts";
 import { scanLaunches } from "../../orchestrator/watcher/launch.ts";
-import { authorView, prEvents } from "../../orchestrator/watcher/pr.ts";
+import { authorView, finish, prEvents } from "../../orchestrator/watcher/pr.ts";
 import { launchBinder, launchModels, scanReviews } from "../../orchestrator/watcher/review.ts";
 import {
   W03_COOLDOWN_MS,
@@ -55,6 +55,7 @@ import {
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
 const T0 = Date.parse("2026-12-16T00:00:00.000Z");
 const SLUG = "example";
 const SECRET = "private-e08-secret-marker";
@@ -108,7 +109,13 @@ function baseFields(atMs: number) {
   };
 }
 
-function prMergedEvent(atMs: number, head: string | null = H1, evidence: "author" | "reviewer" | "receipt" = "author", repo = REPO, pr = PR_NUM) {
+function prMergedEvent(
+  atMs: number,
+  head: string | null = H1,
+  evidence: "author" | "reviewer" | "receipt" = "receipt",
+  repo = REPO,
+  pr = PR_NUM,
+) {
   const at = iso(atMs);
   const sourceTimed = evidence === "receipt";
   return makeEvent<"pr.merged">({
@@ -150,6 +157,8 @@ function reviewSubmittedEvent(options: {
   reviewerFamily?: "gpt" | "claude" | "gemini" | null;
   blocking?: number | null;
   evidence?: "verified" | "structured" | "parsed" | "adjudicated";
+  sourceOverride?: TelemetryEvent["source"];
+  qualityOverride?: TelemetryEvent["quality"];
   receiptId?: string | null;
   reportTag?: string;
   unknownTime?: boolean;
@@ -167,7 +176,9 @@ function reviewSubmittedEvent(options: {
     authorFamily = "gpt",
     reviewerFamily = "claude",
     blocking = 0,
-    evidence = "parsed",
+    evidence = "verified",
+    sourceOverride,
+    qualityOverride,
     receiptId = evidence === "verified" || evidence === "adjudicated" ? hash(`rcpt:${reviewer}:${head}:${round}:${atMs}`) : null,
     reportTag = `${reviewer}:${head}:${round}:${verdict}:${atMs}`,
     unknownTime = false,
@@ -179,6 +190,9 @@ function reviewSubmittedEvent(options: {
   if (!reviewerFamily) missing.push("family");
   if (!head) missing.push("head_oid");
   if (!round) missing.push("round");
+
+  const defaultQuality: TelemetryEvent["quality"] =
+    missing.length || crossFamily === null || blocking === null ? "partial" : "exact";
 
   return makeEvent<"review.submitted">({
     ...baseFields(atMs),
@@ -198,8 +212,8 @@ function reviewSubmittedEvent(options: {
     head_oid: head,
     round,
     outcome: verdict,
-    source: evidence === "verified" ? "receipt" : "activity",
-    quality: missing.length || crossFamily === null ? "partial" : "exact",
+    source: sourceOverride ?? (evidence === "verified" || evidence === "adjudicated" ? "receipt" : "activity"),
+    quality: qualityOverride ?? defaultQuality,
     missing,
     payload: {
       report_hash: hash(`report:${reportTag}`),
@@ -207,12 +221,12 @@ function reviewSubmittedEvent(options: {
       author_family: authorFamily,
       cross_family: crossFamily,
       verdict,
-      score_pct: verdict === "pass" ? 95 : 40,
+      score_pct: verdict === "pass" ? 95.25 : 40,
       p0: 0,
-      p1: blocking ?? 0,
+      p1: blocking,
       p2: 0,
       p3: 0,
-      attributed_p1: blocking ?? 0,
+      attributed_p1: blocking,
       blocking_p01: blocking,
       rule_ids: [],
       evidence,
@@ -277,6 +291,7 @@ function externalSignalEvent(options: {
   pr?: number | null;
   head?: string | null;
   mergeOid?: string | null;
+  source?: TelemetryEvent["source"];
 }) {
   const {
     atMs,
@@ -290,11 +305,12 @@ function externalSignalEvent(options: {
     pr = null,
     head = null,
     mergeOid = null,
+    source = "receipt",
   } = options;
   return makeEvent<"external.signal">({
     ...baseFields(atMs),
     event: "external.signal",
-    source: "receipt",
+    source,
     thread_id: threadId,
     launch_id: launchId,
     repo,
@@ -395,16 +411,23 @@ function launchObservedEvent(options: {
 
 function createRunner(initial?: RulesState) {
   let state = initial;
+  let reloaded = initial ? deserializeRulesState(serializeRulesState(initial), SLUG) : undefined;
   return {
     get state() {
       return state!;
     },
     step(offsetMs: number, patch: Omit<RulesSnapshot, "project"> = {}) {
       const result = evaluateRules(state, { project: SLUG, ...patch }, T0 + offsetMs);
+      const replay = evaluateRules(reloaded, { project: SLUG, ...patch }, T0 + offsetMs);
+      assert.deepEqual(result, replay, "step evaluation must equal evaluation from deserialized checkpoint");
       state = result.state;
-      for (const alert of result.alerts) {
-        const line = serializeEventLine(alert);
-        assert.deepEqual(parseEventLine(line), alert);
+      const wire = serializeRulesState(state);
+      assert.ok(!wire.includes(SECRET));
+      reloaded = deserializeRulesState(wire, SLUG);
+      assert.deepEqual(reloaded, state);
+      for (const ev of [...result.alerts, ...result.derived_events]) {
+        const line = serializeEventLine(ev);
+        assert.deepEqual(parseEventLine(line), ev);
         assert.ok(!line.includes(SECRET));
       }
       return result;
@@ -413,6 +436,7 @@ function createRunner(initial?: RulesState) {
       const wire = serializeRulesState(state!);
       assert.ok(!wire.includes(SECRET));
       state = deserializeRulesState(wire, SLUG);
+      reloaded = deserializeRulesState(wire, SLUG);
     },
   };
 }
@@ -432,18 +456,22 @@ function treeSnapshot(dir: string) {
   });
 }
 
-// ---- 1. Incident state machine (incidents.ts) & T5 invariants ---------------------------------
+// ---- 1. Incident state machine (incidents.ts), strict scopes, downgrade & cross-episode cooldown
 
-test("incidents.ts: 稳定 alert_key 校验、完整生命周期、跨重启只开一单、缺样冻结、连续 2 次恢复与复发递增 episode", () => {
+test("incidents.ts: 严格规则作用域校验、未知字段拒绝、跨重启只开一单、缺样冻结、降级不发旧紧急卡与跨 episode 同级冷却", () => {
   const key = computeAlertKey(SLUG, "W03", "pr", w03Scope(REPO, PR_NUM, H1));
   assert.equal(key, sha256(canonicalJson([SLUG, "W03", "pr", `${REPO}/${PR_NUM}/${H1}`])));
   assert.equal(computeSubjectId(SLUG, "pr", w03Scope(REPO, PR_NUM, H1)), sha256(canonicalJson([SLUG, "pr", `${REPO}/${PR_NUM}/${H1}`])));
 
-  // Reject free prose, whitespace, empty scopes, invalid rules, and bad project slugs.
-  assert.throws(() => computeAlertKey(SLUG, "W03", "pr", "contains free text"));
-  assert.throws(() => computeAlertKey(SLUG, "W03", "pr", ""));
+  // Strict per-rule scope checks (P2-10): reject bare numbers, key=value ages, punctuation prose, tuples on W04/W06, and bad W03 formats.
+  for (const invalidScope of [3, "age=300", "free-text!", ["t-0001", 5], "contains space", ""] as const) {
+    assert.throws(() => computeAlertKey(SLUG, "W06", "thread", invalidScope as never));
+    assert.throws(() => computeAlertKey(SLUG, "W04", "thread", invalidScope as never));
+  }
+  assert.throws(() => computeAlertKey(SLUG, "W03", "pr", "org/repo/74/not-a-sha"));
+  assert.throws(() => computeAlertKey(SLUG, "W03", "thread", "t-0001"));
   assert.throws(() => computeAlertKey(SLUG, "W99" as never, "pr", "t-0001"));
-  assert.throws(() => computeAlertKey("Invalid Slug", "W03", "pr", "t-0001"));
+  assert.throws(() => computeAlertKey("Invalid Slug", "W03", "pr", w03Scope(REPO, PR_NUM, H1)));
 
   const sig = (severity: "info" | "warning" | "critical", grace = false): IncidentSignal => ({
     rule: "W03",
@@ -471,7 +499,6 @@ test("incidents.ts: 稳定 alert_key 校验、完整生命周期、跨重启只�
   res = advanceIncidents(state, { project: SLUG, now: T0 + 60_000, signals: [sig("warning")] });
   state = res.state;
   assert.equal(phaseOf(state, key), "candidate");
-  assert.deepEqual(res.alerts, []);
 
   res = advanceIncidents(state, { project: SLUG, now: T0 + 90_000, signals: [sig("warning")] });
   state = res.state;
@@ -483,7 +510,7 @@ test("incidents.ts: 稳定 alert_key 校验、完整生命周期、跨重启只�
   );
   assert.equal(res.cards[0].due, true);
 
-  // Persist across restart (even after a >90s restart gap): same anomaly never opens a duplicate episode or re-notifies inside 24h cooldown.
+  // Persist across restart (>90s gap): same anomaly never opens a duplicate episode or re-notifies inside 24h cooldown.
   const serialized = serializeIncidentState(state);
   const restored = deserializeIncidentState(serialized, SLUG);
   assert.deepEqual(restored, state);
@@ -496,7 +523,7 @@ test("incidents.ts: 稳定 alert_key 校验、完整生命周期、跨重启只�
   }
   assert.equal(state.incidents[key].episode, 1);
 
-  // Escalation to critical takes 2 consecutive critical samples and bypasses the 24h cooldown once.
+  // Escalation to critical takes 2 consecutive critical samples and bypasses the warning cooldown ONCE (P1-9).
   res = advanceIncidents(state, { project: SLUG, now: T0 + 6 * MIN + 30_000, signals: [sig("critical")] });
   state = res.state;
   assert.deepEqual(res.alerts, []);
@@ -509,60 +536,60 @@ test("incidents.ts: 稳定 alert_key 校验、完整生命周期、跨重启只�
     ["escalated", "escalate", 1, "critical", ["local", "lark"]],
   );
   assert.equal(res.cards[0].due, true);
+  res = advanceIncidents(state, { project: SLUG, now: T0 + 7 * MIN + 10_000, signals: [sig("critical")] });
+  state = res.state;
+  assert.equal(res.cards[0].due, false, "escalation bypasses cooldown only once");
 
-  // 1 clear sample + missing data freezes state (does NOT falsely recover on missing data, and resets consecutive clear count).
+  // Downgrade from critical -> warning when critical evidence disappears (P1-8):
+  // phase remains historical peak 'escalated', current card severity drops to 'warning' without faking recover!
+  res = advanceIncidents(state, { project: SLUG, now: T0 + 7 * MIN + 20_000, signals: [sig("warning")] });
+  state = res.state;
+  assert.deepEqual(res.alerts, [], "must not emit fake recover while warning still holds");
+  assert.equal(phaseOf(state, key), "escalated");
+  assert.deepEqual([res.cards[0].severity, res.cards[0].channels, res.cards[0].due], ["warning", ["local", "inbox"], false]);
+
+  // 1 clear sample + missing data freezes state and resets consecutive clear votes.
   res = advanceIncidents(state, { project: SLUG, now: T0 + 7 * MIN + 30_000, signals: [] });
   state = res.state;
   assert.equal(state.incidents[key].clear, 1);
-  assert.deepEqual(res.alerts, []);
 
   res = advanceIncidents(state, { project: SLUG, now: T0 + 8 * MIN, signals: [], missing: true });
   state = res.state;
   assert.equal(phaseOf(state, key), "escalated");
   assert.equal(state.incidents[key].clear, 0);
-  assert.deepEqual(res.alerts, []);
 
-  // Requires 2 consecutive valid clear samples after missing data ends to recover.
+  // 2 consecutive valid clear samples after missing data ends -> recover.
   res = advanceIncidents(state, { project: SLUG, now: T0 + 8 * MIN + 30_000, signals: [] });
   state = res.state;
-  assert.equal(phaseOf(state, key), "escalated");
   assert.deepEqual(res.alerts, []);
 
   res = advanceIncidents(state, { project: SLUG, now: T0 + 9 * MIN, signals: [] });
   state = res.state;
   assert.equal(phaseOf(state, key), "recovered");
   assert.equal(res.alerts.length, 1);
-  assert.deepEqual(
-    [res.alerts[0].outcome, res.alerts[0].payload.transition, res.alerts[0].payload.episode, res.alerts[0].payload.severity],
-    ["recovered", "recover", 1, "info"],
-  );
+  assert.deepEqual([res.alerts[0].outcome, res.alerts[0].payload.transition, res.alerts[0].payload.episode], ["recovered", "recover", 1]);
 
-  // Recurrence after recovery increments episode to 2.
-  res = advanceIncidents(state, { project: SLUG, now: T0 + 9 * MIN + 30_000, signals: [sig("warning")] });
+  // Recurrence at critical 1 minute later opens episode 2 in ledger, BUT due stays false inside 24h critical cooldown (P1-9)!
+  res = advanceIncidents(state, { project: SLUG, now: T0 + 9 * MIN + 30_000, signals: [sig("critical")] });
   state = res.state;
-  assert.equal(phaseOf(state, key), "candidate");
-  assert.equal(state.incidents[key].episode, 1);
-
-  res = advanceIncidents(state, { project: SLUG, now: T0 + 10 * MIN, signals: [sig("warning")] });
+  res = advanceIncidents(state, { project: SLUG, now: T0 + 10 * MIN, signals: [sig("critical")] });
   state = res.state;
-  assert.equal(phaseOf(state, key), "open");
   assert.equal(res.alerts.length, 1);
-  assert.deepEqual([res.alerts[0].payload.transition, res.alerts[0].payload.episode], ["open", 2]);
+  assert.deepEqual([res.alerts[0].payload.transition, res.alerts[0].payload.episode, res.alerts[0].payload.severity], ["open", 2, "critical"]);
+  assert.equal(res.cards[0].due, false, "same-object same-severity cooldown must persist across episodes");
 
-  // Tampered checkpoint digest, episode, project, or duplicate JSON keys are strictly rejected.
+  // Tampered checkpoint digest, episode, foreign field injection, project mismatch, and duplicate JSON keys are rejected (P2-10).
   const validJson = serializeIncidentState(state);
-  const tamperedEpisode = validJson.replace('"episode":2', '"episode":1');
-  assert.throws(() => deserializeIncidentState(tamperedEpisode, SLUG), /摘要不匹配/);
+  assert.throws(() => deserializeIncidentState(validJson.replace('"episode":2', '"episode":1'), SLUG), /摘要不匹配/);
+  assert.throws(() => deserializeIncidentState(validJson.replace('"episode":2', '"episode":2,"foreign":1'), SLUG), /摘要不匹配|未知字段/);
   assert.throws(() => deserializeIncidentState(validJson, "other-project"), /不匹配/);
-  const duplicateField = `{"version":1,${validJson.slice(1)}`;
-  assert.throws(() => deserializeIncidentState(duplicateField, SLUG), /重复字段/);
+  assert.throws(() => deserializeIncidentState(`{"version":1,${validJson.slice(1)}`, SLUG), /重复字段/);
 });
 
 test("incidents.ts: 休眠、时钟回拨与 >90s 间隔重采，静音/暂停/维护期零外发", () => {
   const sig: IncidentSignal = { rule: "W06", subject: "thread", scope: "t-0099", severity: "warning" };
   const key = w06AlertKey(SLUG, "t-0099");
 
-  // Exact 90_000ms gap remains continuous; 90_001ms, negative clock jump, and suspended reset candidate hits.
   let s = advanceIncidents(undefined, { project: SLUG, now: T0, signals: [sig] }).state;
   const at90s = advanceIncidents(s, { project: SLUG, now: T0 + 90_000, signals: [sig] });
   assert.equal(at90s.alerts.length, 1, "exact 90s boundary stays continuous");
@@ -570,79 +597,116 @@ test("incidents.ts: 休眠、时钟回拨与 >90s 间隔重采，静音/暂停/�
   for (const [secondNow, suspended] of [[T0 + 90_001, false], [T0 - 1000, false], [T0 + 30_000, true]] as const) {
     let cur = advanceIncidents(undefined, { project: SLUG, now: T0, signals: [sig] }).state;
     const afterGap = advanceIncidents(cur, { project: SLUG, now: secondNow, signals: [sig], suspended });
-    assert.deepEqual(afterGap.alerts, [], "gap/rollback/suspend must reset prior candidate hit and require 2 fresh samples");
+    assert.deepEqual(afterGap.alerts, []);
     cur = afterGap.state;
     const confirmed = advanceIncidents(cur, { project: SLUG, now: secondNow + 30_000, signals: [sig] });
     assert.equal(confirmed.alerts.length, 1);
   }
 
-  // Mute and paused keep local transition tracking but strip inbox/lark channels and suppress due cards.
-  s = advanceIncidents(undefined, { project: SLUG, now: T0, signals: [sig], mute: true }).state;
-  const mutedOpen = advanceIncidents(s, { project: SLUG, now: T0 + 30_000, signals: [sig], mute: true });
-  assert.deepEqual(mutedOpen.alerts[0].payload.channels, ["local"]);
-  assert.equal(mutedOpen.cards[0].due, false);
-  assert.deepEqual(mutedOpen.cards[0].channels, ["local"]);
+  for (const flag of [{ mute: true }, { paused: true }] as const) {
+    s = advanceIncidents(undefined, { project: SLUG, now: T0, signals: [sig], ...flag }).state;
+    const opened = advanceIncidents(s, { project: SLUG, now: T0 + 30_000, signals: [sig], ...flag });
+    assert.deepEqual(opened.alerts[0].payload.channels, ["local"]);
+    assert.equal(opened.cards[0].due, false);
+  }
 
-  // Maintenance freezes transitions completely.
   const maint1 = advanceIncidents(undefined, { project: SLUG, now: T0, signals: [sig], maintenance: true });
   const maint2 = advanceIncidents(maint1.state, { project: SLUG, now: T0 + 30_000, signals: [sig], maintenance: true });
   assert.deepEqual(maint2.alerts, []);
   assert.equal(phaseOf(maint2.state, key), "normal");
 });
 
-// ---- 2. W03 (Merge & Cross-Family Review Clearance) -------------------------------------------
+// ---- 2. W03 (Merge & Cross-Family Review Clearance — P1-1, P1-2, P1-3, P1-4, P1-5, P1-8, P2-11)
 
-test("W03: 5 min + 2 次成功 PR 观察周期宽限、乱序补证消警、10 min 无法轮询只报证据缺失", (t) => {
-  // (A) 2 PR polls happen early (1m, 2m), but < 5 min still waits; fires only at >= 5 min after 2 samples.
-  const r1 = createRunner();
-  const merged = prMergedEvent(T0, H1);
-  r1.step(0, { events: [merged], last_pr_poll_at: T0 });
+test("W03: 5 min + 2 次唯一目标级有效轮询、乱序核验回执消警、纯解析不误放行、已结案/失败/回填不虚增轮询与基线合并免疫", (t) => {
+  const mergedReceipt = prMergedEvent(T0, H1, "receipt");
   const key = w03AlertKey(SLUG, REPO, PR_NUM, H1);
-  assert.equal(phaseOf(r1.state.incidents, key), "candidate");
 
+  // (A) 2 PR polls happen early (1m, 2m), < 5 min stays in grace; opens at >= 5 min after 2 samples; 24h cooldown enforced.
+  const r1 = createRunner();
+  r1.step(0, { events: [mergedReceipt], last_pr_poll_at: T0 });
+  assert.equal(phaseOf(r1.state.incidents, key), "candidate");
   r1.step(1 * MIN, { last_pr_poll_at: T0 + 1 * MIN });
   r1.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
-  assert.equal(r1.step(5 * MIN - 1000).alerts.length, 0, "5m - 1s must stay in grace");
-  assert.equal(r1.step(5 * MIN).alerts.length, 0, "5m exact is debounce sample 1");
+  assert.equal(r1.step(5 * MIN - 1000).alerts.length, 0);
+  assert.equal(r1.step(5 * MIN).alerts.length, 0);
   const opened = r1.step(5 * MIN + 30_000);
   assert.equal(opened.alerts.length, 1);
   assert.deepEqual(
     [opened.alerts[0].payload.rule, opened.alerts[0].payload.severity, opened.alerts[0].payload.channels, opened.w03.findings[0].reason],
     ["W03", "warning", ["local", "inbox"], "missing_pass"],
   );
-  // 24h cooldown: not due at 24h - 1s (even with 2 consecutive post-gap samples), due at exact 24h, then quiet again.
   assert.equal(r1.step(6 * MIN).cards[0].due, false);
   r1.step(5 * MIN + 30_000 + W03_COOLDOWN_MS - 2000);
   assert.equal(r1.step(5 * MIN + 30_000 + W03_COOLDOWN_MS - 1000).cards[0].due, false);
   const reminder = r1.step(5 * MIN + 30_000 + W03_COOLDOWN_MS);
-  assert.deepEqual(reminder.alerts, [], "cooldown reminder never creates a new watcher.alert");
+  assert.deepEqual(reminder.alerts, []);
   assert.equal(reminder.cards[0].due, true);
-  assert.equal(r1.step(5 * MIN + 30_000 + W03_COOLDOWN_MS + 30_000).cards[0].due, false);
 
-  // (B) >= 5 min elapsed, but only 1 PR poll cycle completed: continues waiting until 2nd poll arrives (e.g. at 7m).
-  const r2 = createRunner();
-  r2.step(0, { events: [merged], last_pr_poll_at: T0 });
-  r2.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
-  assert.equal(r2.step(5 * MIN).w03.findings[0].grace, true);
-  assert.equal(r2.step(6 * MIN).alerts.length, 0, "still only 1 post-merge poll at 6m");
-  r2.step(7 * MIN, { last_pr_poll_at: T0 + 7 * MIN }); // 2nd poll!
-  assert.equal(r2.step(7 * MIN + 30_000).alerts[0]?.payload.transition, "open");
-
-  // (C) Out-of-order arrival during grace: PR merge seen at t=0, pre-merge E04 archived cross-family pass arrives at t=3m -> cancels candidate!
-  const { project } = tempFixture(t);
-  const authorThread = {
+  // (B) Per-target unique valid poll counting (P1-5):
+  //     1 poll at 120s + local comment scan at 130s = 1 poll (stays in grace);
+  //     failed tick pr.observed, backfilled pr.observed, and project ticks on resolved-only threads do NOT add polls!
+  const openMergedThread = (seq = 1, comments = 0): ThreadRecord => ({
     id: "t-0527", title: "author", repo: "", origin: "", branch: "", base: "", status: "open", kind: "worktree",
-    role: "worker", profile: "worker-l0-gpt", agent_settings: { agent: "codex", model: "gpt-6.1-terra" },
-    pr: PR_URL, cwd: "", thread_dir: "", directory: "", working_copy: null, launch: null, created: iso(T0 - HOUR),
-  } as unknown as ThreadRecord;
-  const reviewerThread = {
+    role: "worker", profile: "worker-l0-gpt", agent_settings: { agent: "codex", model: "gpt-6.1-terra" } as ThreadRecord["agent_settings"],
+    pr: PR_URL, pr_sequence: seq, pr_state: "MERGED",
+    pr_summary: { state: "MERGED", review_decision: "", failing_checks: [], comment_count: comments, commenters: [], activity: {}, head_oid: H1 },
+    cwd: "", thread_dir: "", directory: "", working_copy: null, launch: null, created: iso(T0 - HOUR),
+  });
+
+  const singlePoll = createRunner();
+  singlePoll.step(0, { threads: [openMergedThread(1, 0)], events: [mergedReceipt] });
+  singlePoll.step(130_000, { last_pr_poll_at: T0 + 120_000, threads: [openMergedThread(2, 1)] });
+  singlePoll.step(5 * MIN);
+  const stillGrace = singlePoll.step(5 * MIN + 30_000);
+  assert.deepEqual([stillGrace.w03.findings[0].polls, stillGrace.w03.findings[0].grace, stillGrace.alerts.length], [1, true, 0]);
+
+  const failedAndBackfilled = createRunner();
+  const obs120 = makeEvent<"pr.observed">({
+    ...baseFields(T0 + 2 * MIN),
+    event: "pr.observed",
+    time_quality: "observed",
+    thread_id: "t-0527",
+    role: "worker",
+    role_source: "explicit",
+    repo: REPO,
+    pr: PR_NUM,
+    head_oid: H1,
+    source: "ticker",
+    payload: { state: "MERGED", sequence: 2, change: "metadata", evidence: "author" },
+  });
+  const backfilledObs = makeEvent<"pr.observed">({ ...obs120, ts: iso(T0 + 3 * MIN), observed_at: iso(T0 + 3 * MIN), backfilled: true });
+  failedAndBackfilled.step(0, { events: [mergedReceipt] });
+  failedAndBackfilled.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN, pr_poll_failed: true, events: [obs120] });
+  const afterOneRealPoll = failedAndBackfilled.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN, events: [backfilledObs] });
+  assert.equal(afterOneRealPoll.w03.findings[0].polls, 1, "failed tick observation and backfilled observation must not count");
+
+  const resolvedOnly = createRunner();
+  resolvedOnly.step(0, { threads: [{ ...openMergedThread(1, 0), status: "resolved" }], events: [mergedReceipt] });
+  resolvedOnly.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  const resPolls = resolvedOnly.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  assert.equal(resPolls.w03.findings[0].polls, 0, "ticker does not poll resolved threads");
+  resolvedOnly.step(10 * MIN);
+  const timeoutAlert = resolvedOnly.step(10 * MIN + 30_000);
+  assert.equal(timeoutAlert.w03.findings[0].reason, "poll_timeout_evidence_missing");
+  assert.equal(timeoutAlert.alerts[0].payload.severity, "warning");
+
+  // Baseline MERGED seeded on first startup ignores subsequent comment/metadata changes (P1-5).
+  const seeded = createRunner();
+  seeded.step(0, { threads: [openMergedThread(1, 0)], seed_baseline: true });
+  seeded.step(2 * MIN, { threads: [openMergedThread(2, 2)], last_pr_poll_at: T0 + 2 * MIN });
+  seeded.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  seeded.step(6 * MIN);
+  assert.deepEqual(seeded.step(6 * MIN + 30_000).alerts, []);
+
+  // (C) Weak parsed archive report alone stays warning/missing_pass, whereas out-of-order verified receipt during grace clears (P1-1)!
+  const { project } = tempFixture(t);
+  writeJson(project.path("threads", "t-0527.json"), openMergedThread(1, 0));
+  writeJson(project.path("threads", "t-0529.json"), {
     id: "t-0529", title: "reviewer", repo: "", origin: "", branch: "", base: "", status: "open", kind: "worktree",
     role: "reviewer", profile: "reviewer-claude", agent_settings: { agent: "claude", model: "claude-opus-5-5" },
     reviews: PR_URL, cwd: "", thread_dir: "", directory: "", working_copy: null, launch: null, created: iso(T0 - HOUR),
-  } as unknown as ThreadRecord;
-  writeJson(project.path("threads", "t-0527.json"), authorThread);
-  writeJson(project.path("threads", "t-0529.json"), reviewerThread);
-
+  });
   const reportText = `Reviewed-PR: ${PR_URL}\n\n## Report\n\n### 独立复审 R1：放行\n\n**可靠合并程度：96%。** 无 P0/P1/P2/P3。\n\n| 锚点 | SHA |\n|---|---|\n| H | \`${H1}\` |\n`;
   const reportId = sha256(reportText);
   mkdirSync(project.path("activity", "t-0529"), { recursive: true });
@@ -650,428 +714,433 @@ test("W03: 5 min + 2 次成功 PR 观察周期宽限、乱序补证消警、10 m
   writeJson(project.path("activity", "t-0529.json"), {
     entries: [{ id: reportId, kind: "report", text: "摘要", at: iso(T0 - 2 * MIN) }],
   });
+  const scannedParsedOnly = scanReviews(project, iso(T0 + 3 * MIN)).events;
 
-  const r3 = createRunner();
-  r3.step(0, { events: [merged], last_pr_poll_at: T0 });
-  assert.equal(phaseOf(r3.state.incidents, key), "candidate");
-  r3.restart(); // Restart mid-grace!
-  r3.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
-  const scanned = scanReviews(project, iso(T0 + 3 * MIN));
-  assert.equal(scanned.gaps, 0);
-  const clearedStep = r3.step(3 * MIN, { events: scanned.events });
-  assert.deepEqual(clearedStep.alerts, []);
+  const parsedRunner = createRunner();
+  parsedRunner.step(0, { events: [mergedReceipt], last_pr_poll_at: T0 });
+  parsedRunner.step(2 * MIN, { events: scannedParsedOnly, last_pr_poll_at: T0 + 2 * MIN });
+  parsedRunner.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  parsedRunner.step(5 * MIN);
+  const parsedResult = parsedRunner.step(5 * MIN + 30_000);
+  assert.equal(parsedResult.w03.cleared.length, 0, "unverified Markdown parse alone must not clear W03");
+  assert.equal(parsedResult.alerts[0]?.payload.severity, "warning");
+
+  // Out-of-order trusted verified receipt during grace cancels candidate with 0 alerts!
+  const verifiedRunner = createRunner();
+  verifiedRunner.step(0, { events: [mergedReceipt], last_pr_poll_at: T0 });
+  verifiedRunner.restart();
+  verifiedRunner.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  const trustedPass = reviewSubmittedEvent({ atMs: T0 - 2 * MIN, observedMs: T0 + 3 * MIN, head: H1, evidence: "verified" });
+  const clearedStep = verifiedRunner.step(3 * MIN, { events: [trustedPass] });
   assert.deepEqual(clearedStep.w03.cleared, [{ repo: REPO, pr: PR_NUM, head_oid: H1 }]);
-  assert.equal(phaseOf(r3.state.incidents, key), "normal");
-  // Even past 5m + 2 polls, zero alerts open!
-  r3.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
-  assert.deepEqual(r3.step(5 * MIN).alerts, []);
-  assert.deepEqual(r3.step(6 * MIN).alerts, []);
-
-  // (D) Unable to poll PRs for 10 min -> stops waiting and reports ONLY warning (poll_timeout_evidence_missing).
-  const r4 = createRunner();
-  r4.step(0, { events: [merged] });
-  assert.equal(r4.step(10 * MIN - 1000).w03.findings[0].grace, true);
-  const pollTimeout1 = r4.step(10 * MIN, { pr_poll_failed: true });
-  assert.equal(pollTimeout1.w03.findings[0].grace, false);
-  assert.equal(pollTimeout1.w03.findings[0].reason, "poll_timeout_evidence_missing");
-  assert.equal(pollTimeout1.alerts.length, 0);
-  const pollTimeout2 = r4.step(10 * MIN + 30_000, { pr_poll_failed: true });
-  assert.equal(pollTimeout2.alerts.length, 1);
-  assert.deepEqual(
-    [pollTimeout2.alerts[0].payload.severity, pollTimeout2.alerts[0].payload.channels],
-    ["warning", ["local", "inbox"]],
-  );
+  assert.equal(phaseOf(verifiedRunner.state.incidents, key), "normal");
+  verifiedRunner.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  assert.deepEqual(verifiedRunner.step(5 * MIN + 30_000).alerts, []);
 });
 
-test("W03: 未签/解析不完整/H与家族或时间不明仅报警告；完整回执确证旧 H、同族、后置裁决升级紧急；纯测试确认例外单列", () => {
-  // 1. Unknown H / unknown family / unknown time / unsigned structured receipt -> all stay warning (local + inbox).
-  for (const [label, mergeEv, reviews, expectedReason] of [
-    ["reviewer-only merge (unknown H)", prMergedEvent(T0, null, "reviewer"), [], "unknown_head"],
-    [
-      "unknown family (alias route)",
-      prMergedEvent(T0, H2),
-      [reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, authorFamily: null, reviewerFamily: "claude", evidence: "parsed" })],
-      "unknown_family",
-    ],
-    [
-      "unknown review timestamp",
-      prMergedEvent(T0, H2),
-      [reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, unknownTime: true, evidence: "parsed" })],
-      "unknown_time",
-    ],
-    [
-      "unsigned structured self-report",
-      prMergedEvent(T0, H2),
-      [reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, evidence: "structured", receiptId: null })],
-      "missing_pass",
-    ],
-    [
-      "Markdown-only same-family without verified receipt",
-      prMergedEvent(T0, H2),
-      [reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, authorFamily: "claude", reviewerFamily: "claude", evidence: "parsed" })],
-      "missing_pass",
-    ],
-  ] as const) {
+test("W03: 可信回执与严格合并先后（<）、轮次撤销与冲突版本合流一致、例外精确绑定与同毫秒撤销优先、降级提醒", () => {
+  const evalW03 = (...events: TelemetryEvent[]) => {
     const runner = createRunner();
-    runner.step(0, { events: [mergeEv, ...reviews], last_pr_poll_at: T0 });
-    runner.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+    runner.step(0, { events: [prMergedEvent(T0, H2, "receipt")], last_pr_poll_at: T0 });
+    runner.step(2 * MIN, { events, last_pr_poll_at: T0 + 2 * MIN });
     runner.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
     runner.step(5 * MIN);
-    const out = runner.step(5 * MIN + 30_000);
-    assert.equal(out.alerts.length, 1, label);
-    assert.deepEqual(
-      [out.alerts[0].payload.severity, out.alerts[0].payload.channels, out.w03.findings[0].reason],
-      ["warning", ["local", "inbox"], expectedReason],
-      label,
-    );
-  }
+    return runner.step(5 * MIN + 30_000);
+  };
+  const labelOf = (res: ReturnType<typeof evalW03>) =>
+    res.w03.cleared.length ? "cleared" : res.w03.exceptions.length ? "exception" : `${res.w03.findings[0].severity}/${res.w03.findings[0].reason}`;
 
-  // 2. Complete verified receipts proving wrong_head (old H1 passed, H2 merged), same_family, and post_merge -> critical (local + lark).
-  for (const [label, reviewEv, expectedReason] of [
-    [
-      "wrong_head (old H1 passed, H2 merged)",
-      reviewSubmittedEvent({ atMs: T0 - 2 * MIN, head: H1, evidence: "verified" }),
-      "wrong_head",
-    ],
-    [
-      "same_family (verified Claude reviewing Claude)",
-      reviewSubmittedEvent({ atMs: T0 - 2 * MIN, head: H2, authorFamily: "claude", reviewerFamily: "claude", evidence: "verified" }),
-      "same_family",
-    ],
-    [
-      "post_merge (verified review submitted after merge)",
-      reviewSubmittedEvent({ atMs: T0 + MIN, observedMs: T0 + MIN, head: H2, evidence: "verified" }),
-      "post_merge",
-    ],
-  ] as const) {
-    const runner = createRunner();
-    const mergeReceipt = prMergedEvent(T0, H2, "receipt");
-    runner.step(0, { events: [mergeReceipt], last_pr_poll_at: T0 });
-    runner.step(2 * MIN, { events: [reviewEv], last_pr_poll_at: T0 + 2 * MIN });
-    runner.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
-    assert.deepEqual(runner.step(5 * MIN).alerts, []);
-    const out = runner.step(5 * MIN + 30_000);
-    assert.equal(out.alerts.length, 1, label);
-    assert.deepEqual(
-      [out.alerts[0].payload.transition, out.alerts[0].payload.severity, out.alerts[0].payload.channels, out.w03.findings[0].reason],
-      ["open", "critical", ["local", "lark"], expectedReason],
-      label,
-    );
-  }
+  // P1-1 & P1-2: weak evidence, self-reported activity verified, partial unknown blocking, same-ms tie, and discovery-only merge time.
+  assert.equal(labelOf(evalW03(reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, evidence: "parsed" }))), "warning/missing_pass");
+  assert.equal(labelOf(evalW03(reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, evidence: "adjudicated", receiptId: null }))), "warning/missing_pass");
+  assert.equal(
+    labelOf(evalW03(reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, authorFamily: "gpt", reviewerFamily: "gpt", evidence: "verified", sourceOverride: "activity" }))),
+    "warning/missing_pass",
+  );
+  assert.equal(
+    labelOf(evalW03(reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, authorFamily: "gpt", reviewerFamily: "gpt", evidence: "verified", blocking: null, qualityOverride: "partial" }))),
+    "warning/missing_pass",
+  );
+  assert.equal(labelOf(evalW03(reviewSubmittedEvent({ atMs: T0, head: H2, evidence: "verified" }))), "warning/missing_pass", "same ms as merge must not clear");
 
-  // 3. Warning opens first (no review), then verified same-family receipt arrives -> escalates open -> escalated!
-  const esc = createRunner();
-  esc.step(0, { events: [prMergedEvent(T0, H3, "receipt")], last_pr_poll_at: T0 });
-  esc.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
-  esc.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
-  esc.step(5 * MIN);
-  const warnOpen = esc.step(5 * MIN + 30_000);
-  assert.equal(warnOpen.alerts[0].payload.severity, "warning");
-  const sameFamReceipt = reviewSubmittedEvent({
-    atMs: T0 - MIN,
-    observedMs: T0 + 6 * MIN,
-    head: H3,
-    authorFamily: "gpt",
-    reviewerFamily: "gpt",
-    evidence: "verified",
-  });
-  assert.deepEqual(esc.step(6 * MIN, { events: [sameFamReceipt] }).alerts, []);
-  const escalated = esc.step(6 * MIN + 30_000);
-  assert.equal(escalated.alerts.length, 1);
+  // Ticker discovery-only merge time (no source merge receipt) -> warning/unknown_time even with valid cross-family receipt!
+  const discoveryOnly = createRunner();
+  discoveryOnly.step(0, { events: [prMergedEvent(T0, H2, "author"), reviewSubmittedEvent({ atMs: T0 - 10_000, head: H2, evidence: "verified" })], last_pr_poll_at: T0 });
+  discoveryOnly.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  discoveryOnly.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  discoveryOnly.step(5 * MIN);
+  assert.equal(labelOf(discoveryOnly.step(5 * MIN + 30_000)), "warning/unknown_time");
+
+  // Complete verified receipts for wrong_head, same_family, post_merge.
+  assert.equal(labelOf(evalW03(reviewSubmittedEvent({ atMs: T0 - MIN, head: H1, evidence: "verified" }))), "critical/wrong_head");
+  assert.equal(
+    labelOf(evalW03(reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, authorFamily: "claude", reviewerFamily: "claude", evidence: "verified" }))),
+    "critical/same_family",
+  );
+  assert.equal(labelOf(evalW03(reviewSubmittedEvent({ atMs: T0 + MIN, observedMs: T0 + MIN, head: H2, evidence: "verified" }))), "critical/post_merge");
+
+  // P1-3 & P2-11: Round revocation, old H superseded by reject, sticky conflict across batches, parsed+verified folding, and kind=review revocation.
+  const r1Pass = reviewSubmittedEvent({ atMs: T0 - 2 * MIN, head: H2, round: 1, evidence: "verified", reportTag: "r1" });
+  const r2Pass = reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, round: 2, evidence: "verified", reportTag: "r2" });
+  const revokeR1 = externalSignalEvent({ atMs: T0 + 10_000, kind: "correction", decision: "revoked", targetId: r1Pass.payload.receipt_id! });
+  const revokeR2 = externalSignalEvent({ atMs: T0 + 20_000, kind: "review", decision: "revoked", targetId: r2Pass.payload.receipt_id!, repo: REPO, pr: PR_NUM, head: H2 });
+
+  assert.equal(labelOf(evalW03(revokeR1, r1Pass, r2Pass)), "cleared", "revoking R1 still allows independent valid R2");
+  assert.equal(labelOf(evalW03(r1Pass, r2Pass, revokeR2)), "warning/missing_pass", "revoking R2 must not resurrect R1");
+  assert.equal(labelOf(evalW03(revokeR2, r2Pass)), "warning/missing_pass", "kind=review decision=revoked revokes target receipt");
+
+  const oldR1Pass = reviewSubmittedEvent({ atMs: T0 - 3 * MIN, head: H1, round: 1, verdict: "pass", evidence: "verified" });
+  const oldR2Reject = reviewSubmittedEvent({ atMs: T0 - MIN, head: H1, round: 2, verdict: "reject", blocking: 1, evidence: "verified" });
+  assert.equal(labelOf(evalW03(oldR1Pass, oldR2Reject)), "warning/missing_pass", "old H already rejected in R2 must not trigger wrong_head");
+
+  // Same fact (same reportTag -> same event_id) conflict: batch, reverse, and split-step replay must all agree!
+  const factPass = reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, verdict: "pass", blocking: 0, evidence: "verified", reportTag: "same-fact" });
+  const factReject = reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, verdict: "reject", blocking: 1, evidence: "verified", reportTag: "same-fact" });
+  assert.equal(factPass.event_id, factReject.event_id);
+  const splitConflict = createRunner();
+  splitConflict.step(0, { events: [prMergedEvent(T0, H2, "receipt"), factPass, factReject], last_pr_poll_at: T0 });
+  splitConflict.step(2 * MIN, { events: [factPass], last_pr_poll_at: T0 + 2 * MIN }); // Replay exact pass!
+  splitConflict.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  splitConflict.step(5 * MIN);
+  const splitOut = labelOf(splitConflict.step(5 * MIN + 30_000));
   assert.deepEqual(
-    [escalated.alerts[0].payload.transition, escalated.alerts[0].payload.severity, escalated.alerts[0].payload.channels, escalated.alerts[0].payload.alert_key],
-    ["escalate", "critical", ["local", "lark"], warnOpen.alerts[0].payload.alert_key],
+    [splitOut, labelOf(evalW03(factPass, factReject, factPass)), labelOf(evalW03(factReject, factPass))],
+    ["warning/missing_pass", "warning/missing_pass", "warning/missing_pass"],
   );
 
-  // 4. Confirmed pure-test / mock exception is listed separately in w03.exceptions and never alerts;
-  //    an exception bound to old H1 never exempts H2!
-  const exRunner = createRunner();
-  const exH1 = externalSignalEvent({
-    atMs: T0,
+  // Same report parsed (activity, exact) + verified (receipt, exact) folds to verified without conflict!
+  const sameParsed = reviewSubmittedEvent({
+    atMs: T0 - MIN, head: H2, authorFamily: "gpt", reviewerFamily: "gpt", evidence: "parsed", reportTag: "dual",
+  });
+  const sameVerified = reviewSubmittedEvent({
+    atMs: T0 - MIN, head: H2, authorFamily: "gpt", reviewerFamily: "gpt", evidence: "verified", reportTag: "dual",
+  });
+  assert.equal(sameParsed.event_id, sameVerified.event_id);
+  assert.deepEqual(
+    [labelOf(evalW03(sameParsed, sameVerified)), labelOf(evalW03(sameVerified, sameParsed))],
+    ["critical/same_family", "critical/same_family"],
+  );
+
+  // P1-4: Exception must bind [project, repo, pr, mergedHead] even when head_oid is omitted; same-ms revocation wins across all receipt IDs.
+  const exOmittedHeadOldDigest = externalSignalEvent({
+    atMs: T0 - 5000,
     kind: "exception",
     repo: REPO,
     pr: PR_NUM,
-    head: H1,
+    head: null,
     targetId: sha256(canonicalJson([SLUG, REPO, PR_NUM, H1])),
   });
-  const exStep = exRunner.step(0, { events: [prMergedEvent(T0, H1), exH1], last_pr_poll_at: T0 });
-  assert.equal(exStep.w03.exceptions.length, 1);
-  assert.deepEqual(exStep.w03.exceptions[0], { repo: REPO, pr: PR_NUM, head_oid: H1, receipt_id: exH1.payload.receipt_id });
-  exRunner.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
-  exRunner.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
-  assert.deepEqual(exRunner.step(5 * MIN).alerts, []);
-  assert.deepEqual(exRunner.step(5 * MIN + 30_000).alerts, []);
+  assert.equal(labelOf(evalW03(exOmittedHeadOldDigest)), "warning/missing_pass");
 
-  // Exception on H1 does NOT exempt PR #348 merged at H2.
-  const wrongEx = createRunner();
-  const exOld = externalSignalEvent({
-    atMs: T0,
-    kind: "exception",
-    repo: REPO,
-    pr: 348,
-    head: H1,
-    targetId: sha256(canonicalJson([SLUG, REPO, 348, H1])),
-  });
-  wrongEx.step(0, { events: [prMergedEvent(T0, H2, "author", REPO, 348), exOld], last_pr_poll_at: T0 });
-  wrongEx.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
-  wrongEx.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
-  wrongEx.step(5 * MIN);
-  const notExempt = wrongEx.step(5 * MIN + 30_000);
-  assert.equal(notExempt.w03.exceptions.length, 0);
-  assert.equal(notExempt.alerts.length, 1);
+  const exactTarget = sha256(canonicalJson([SLUG, REPO, PR_NUM, H2]));
+  assert.equal(
+    labelOf(evalW03(externalSignalEvent({ atMs: T0 - 5000, kind: "exception", repo: REPO, pr: PR_NUM, head: H2, targetId: exactTarget }))),
+    "exception",
+  );
+  for (let i = 0; i < 6; i++) {
+    const yes = externalSignalEvent({ atMs: T0 + 10_000, kind: "exception", receiptId: hash(`ex-yes-${i}`), decision: "confirmed", targetId: exactTarget, repo: REPO, pr: PR_NUM, head: H2 });
+    const no = externalSignalEvent({ atMs: T0 + 10_000, kind: "exception", receiptId: hash(`ex-no-${i}`), decision: "revoked", targetId: exactTarget, repo: REPO, pr: PR_NUM, head: H2 });
+    assert.equal(labelOf(evalW03(no, yes)), "warning/missing_pass");
+    assert.equal(labelOf(evalW03(yes, no)), "warning/missing_pass");
+  }
+
+  // P1-8: Revoking critical same-family receipt downgrades active card to warning, and 24h reminder fires as warning (not critical)!
+  const downgrade = createRunner();
+  const sameCrit = reviewSubmittedEvent({ atMs: T0 - MIN, head: H2, authorFamily: "gpt", reviewerFamily: "gpt", evidence: "verified", reportTag: "crit-1" });
+  downgrade.step(0, { events: [prMergedEvent(T0, H2, "receipt"), sameCrit], last_pr_poll_at: T0 });
+  downgrade.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  downgrade.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  downgrade.step(5 * MIN);
+  assert.equal(downgrade.step(5 * MIN + 30_000).cards[0].severity, "critical");
+
+  const revokeCrit = externalSignalEvent({ atMs: T0 + 6 * MIN, kind: "correction", decision: "revoked", targetId: sameCrit.payload.receipt_id! });
+  downgrade.step(6 * MIN, { events: [revokeCrit] });
+  assert.equal(downgrade.step(6 * MIN + 30_000).cards[0].severity, "warning");
+  downgrade.step(25 * HOUR);
+  const dueAfter24h = downgrade.step(25 * HOUR + 30_000);
+  assert.deepEqual([dueAfter24h.cards[0].severity, dueAfter24h.cards[0].channels, dueAfter24h.cards[0].due], ["warning", ["local", "inbox"], true]);
 });
 
-// ---- 3. W04 (Researcher & PM Thread Resolution) -----------------------------------------------
+// ---- 3. W04 (Researcher & PM Thread Resolution — P1-4, P1-6, P1-9) ----------------------------
 
-test("W04: auto/merged 紧急、manual 待核警告、旧 fable/research-* 推断角色仅本机提示、显式 worker 排除与 2 min 补证消警", () => {
-  // (A) 2-min grace supplement: explicit researcher auto-resolved at t=0, approval receipt arrives at 1m30s -> 0 alerts!
+test("W04: 显式 researcher 优先于档位和复审链接、角色×档位×原因矩阵、同毫秒授权撤销优先与跨 episode 冷却保留", () => {
+  // (A) 2-min grace supplement cancels candidate cleanly.
   const graceRunner = createRunner();
   graceRunner.step(0, {
     events: [resolvedEvent({ atMs: T0, threadId: "t-0100", role: "researcher", roleSource: "explicit", profile: "research-gpt", reason: "auto" })],
   });
   assert.equal(phaseOf(graceRunner.state.incidents, w04AlertKey(SLUG, "t-0100")), "candidate");
-  assert.deepEqual(graceRunner.step(2 * MIN - 1000).alerts, [], "2m - 1s stays in grace");
-
   const approval = externalSignalEvent({
     atMs: T0 + 90_000,
     kind: "resolve_approval",
     threadId: "t-0100",
     targetId: sha256(canonicalJson([SLUG, "t-0100"])),
   });
-  const cancelled = graceRunner.step(2 * MIN - 500, { events: [approval] });
-  assert.deepEqual(cancelled.alerts, []);
+  assert.deepEqual(graceRunner.step(2 * MIN - 500, { events: [approval] }).alerts, []);
   assert.equal(phaseOf(graceRunner.state.incidents, w04AlertKey(SLUG, "t-0100")), "normal");
-  assert.deepEqual(graceRunner.step(3 * MIN).alerts, []);
 
-  // (B) Role x Profile x Reason cross matrix after 2 min + 2 samples.
-  const matrix = createRunner();
-  const events: TelemetryEvent[] = [
-    // 1–3: Explicit researcher (including PM profile) with auto / merged / reviewed PR merged -> critical (local + lark).
-    resolvedEvent({ atMs: T0, threadId: "t-0101", role: "researcher", roleSource: "explicit", profile: "research-gpt", reason: "auto" }),
-    resolvedEvent({ atMs: T0, threadId: "t-0102", role: "researcher", roleSource: "explicit", profile: "pm-antigravity", taskType: "pm", reason: "merged" }),
-    resolvedEvent({ atMs: T0, threadId: "t-0103", role: "researcher", roleSource: "explicit", profile: "pm-claude", reason: "reviewed PR merged" }),
-    // 4: Explicit researcher with manual and no approval_id -> warning pending check (local + inbox), not claiming violation.
-    resolvedEvent({ atMs: T0, threadId: "t-0104", role: "researcher", roleSource: "explicit", profile: "research-claude", reason: "manual" }),
-    // 5–6: Legacy inferred role on fable / research-* -> info local prompt only (["local"]).
-    resolvedEvent({ atMs: T0, threadId: "t-0105", role: "worker", roleSource: "inferred", profile: "fable", reason: "auto" }),
-    resolvedEvent({ atMs: T0, threadId: "t-0106", role: "researcher", roleSource: "inferred", profile: "research-antigravity", reason: "manual" }),
-    // 7–9: Explicit worker on research-* / fable / pm-* -> EXCLUDED!
-    resolvedEvent({ atMs: T0, threadId: "t-0107", role: "worker", roleSource: "explicit", profile: "research-gpt", reason: "merged" }),
-    resolvedEvent({ atMs: T0, threadId: "t-0108", role: "worker", roleSource: "explicit", profile: "fable", reason: "auto" }),
-    resolvedEvent({ atMs: T0, threadId: "t-0109", role: "worker", roleSource: "explicit", profile: "pm-gpt", reason: "auto" }),
-    // 10: Explicit researcher with inline approval_id -> CLEARED!
-    resolvedEvent({ atMs: T0, threadId: "t-0110", role: "researcher", roleSource: "explicit", profile: "research-gpt", reason: "manual", approvalId: hash("user-approved") }),
-    // 11: Reviewer -> EXCLUDED!
-    resolvedEvent({ atMs: T0, threadId: "t-0111", role: "reviewer", roleSource: "explicit", profile: "reviewer-gpt", reason: "reviewed PR merged" }),
-  ];
-
-  matrix.step(0, { events });
-  assert.deepEqual(matrix.step(2 * MIN - 1000).alerts, []);
-  assert.deepEqual(matrix.step(2 * MIN).alerts, [], "sample 1 after 2m grace");
-  const fired = matrix.step(2 * MIN + 30_000);
-
-  const byThread = new Map(fired.alerts.map((a) => [a.thread_id, a.payload]));
-  assert.equal(fired.alerts.length, 6);
-  for (const id of ["t-0101", "t-0102", "t-0103"]) {
-    assert.deepEqual([byThread.get(id)?.severity, byThread.get(id)?.channels], ["critical", ["local", "lark"]], id);
-  }
-  assert.deepEqual([byThread.get("t-0104")?.severity, byThread.get("t-0104")?.channels], ["warning", ["local", "inbox"]]);
-  assert.equal(fired.w04.findings.find((f) => f.thread_id === "t-0104")?.classification, "manual_missing_approval");
-  for (const id of ["t-0105", "t-0106"]) {
-    assert.deepEqual([byThread.get(id)?.severity, byThread.get(id)?.channels], ["info", ["local"]], id);
-    assert.equal(fired.w04.findings.find((f) => f.thread_id === id)?.classification, "inferred_role_check");
-  }
-  for (const excluded of ["t-0107", "t-0108", "t-0109", "t-0110", "t-0111"]) {
-    assert.equal(byThread.has(excluded), false, `${excluded} must not alert`);
-    assert.equal(phaseOf(matrix.state.incidents, w04AlertKey(SLUG, excluded)), "normal");
-  }
-
-  // 24h cooldown check on W04.
-  assert.equal(matrix.step(3 * MIN).cards.every((c) => !c.due), true);
-  assert.equal(matrix.step(2 * MIN + 30_000 + W04_COOLDOWN_MS - 1000).cards.every((c) => !c.due), true);
-});
-
-// ---- 4. W06 (Thread Restart Oscillation) ------------------------------------------------------
-
-test("W06: 15m/3 次警告、30m/5 次无推进升级紧急、有新 H 或新报告推进不升级、排除 recheck/计划交接/重复命令、切档链与未知原因不归咎模型", () => {
-  const tid = "t-0200";
-  const initialLaunch = randomUUID();
-  const started = makeEvent<"thread.started">({
-    ...baseFields(T0),
-    event: "thread.started",
-    thread_id: tid,
-    launch_id: initialLaunch,
-    role: "worker",
-    role_source: "explicit",
-    profile: "worker-l0-gpt",
-    provider: "codex",
-    model: "gpt-6.1-terra",
-    family: "gpt",
-    outcome: "ok",
-    source: "run",
-    payload: { executor: "run" },
+  // (B) Role x Profile x Review-link x Reason matrix from ThreadRecords (including P1-6 explicit researcher with reviewer-gpt / reviews URL).
+  const baseThread = (id: string, overrides: Partial<ThreadRecord>): ThreadRecord => ({
+    id,
+    title: id,
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "resolved",
+    archived_at: iso(T0),
+    resolved_reason: "auto",
+    kind: "tab",
+    role: "researcher",
+    profile: "pm-gpt",
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+    ...overrides,
   });
 
-  // (A) Ignored restarts: explicit recheck, planned handoff (planned: true & clean pane handoff), unconfirmed launch,
-  //     duplicate launch_id (repeated command), initial launch replay, backfilled restart.
-  const unconfirmedId = randomUUID();
-  const plannedId = randomUUID();
-  const panePrev = randomUUID();
-  const paneNext = randomUUID();
-  const real1 = randomUUID();
-  const real2 = randomUUID();
-  const real3 = randomUUID();
-
-  const runner = createRunner();
-  runner.step(0, {
-    events: [
-      started,
-      // Excluded 1: explicit recheck
-      restartedEvent({ atMs: T0 + 10_000, threadId: tid, reason: "recheck" }),
-      // Excluded 2: planned launch.observed(planned: true)
-      launchObservedEvent({ atMs: T0 + 20_000, threadId: tid, launchId: plannedId, stage: "confirmed", planned: true }),
-      restartedEvent({ atMs: T0 + 20_000, threadId: tid, launchId: plannedId, reason: "grant" }),
-      // Excluded 3: legacy pane -> run clean idle handoff (fresh: false)
-      launchObservedEvent({ atMs: T0 + 25_000, threadId: tid, launchId: panePrev, executor: "pane", stage: "exited", outcome: "ok" }),
-      restartedEvent({ atMs: T0 + 26_000, threadId: tid, launchId: paneNext, previousLaunch: panePrev, fresh: false, reason: "manual" }),
-      // Excluded 4: unconfirmed launch
-      launchObservedEvent({ atMs: T0 + 30_000, threadId: tid, launchId: unconfirmedId, stage: "unconfirmed", outcome: "uncertain" }),
-      restartedEvent({ atMs: T0 + 30_000, threadId: tid, launchId: unconfirmedId, reason: "unknown" }),
-      // Excluded 5: backfilled restart
-      restartedEvent({ atMs: T0 + 35_000, threadId: tid, backfilled: true }),
-      // Real restart 1 & duplicate command with same launch_id
-      restartedEvent({
-        atMs: T0 + 1 * MIN,
-        threadId: tid,
-        launchId: real1,
-        previousLaunch: initialLaunch,
-        fromProfile: "worker-l0-gpt",
-        toProfile: "worker-l1-claude",
-        reason: "profile",
-      }),
-      restartedEvent({
-        atMs: T0 + 1 * MIN,
-        threadId: tid,
-        launchId: real1,
-        previousLaunch: initialLaunch,
-        fromProfile: "worker-l0-gpt",
-        toProfile: "worker-l1-claude",
-        reason: "profile",
-      }),
-      // Real restart 2 (unknown reason, carries model, must NOT blame model!)
-      restartedEvent({
-        atMs: T0 + 5 * MIN,
-        threadId: tid,
-        launchId: real2,
-        previousLaunch: real1,
-        fromProfile: "worker-l1-claude",
-        toProfile: "worker-l1-claude",
-        reason: "unknown",
-        model: "gpt-6.1-terra",
-      }),
+  const matrix = createRunner();
+  matrix.step(0, {
+    threads: [
+      baseThread("t-0101", { role: "researcher", profile: "research-gpt", resolved_reason: "auto" }),
+      baseThread("t-0102", { role: "researcher", profile: "pm-antigravity", resolved_reason: "merged" }),
+      baseThread("t-0103", { role: "researcher", profile: "reviewer-gpt", resolved_reason: "auto" }), // P1-6!
+      baseThread("t-0104", { role: "researcher", reviews: PR_URL, resolved_reason: "reviewed PR merged" }), // P1-6!
+      baseThread("t-0105", { role: "researcher", profile: "research-claude", resolved_reason: "manual" }),
+      baseThread("t-0106", { role: undefined, profile: "fable", resolved_reason: "auto" }),
+      baseThread("t-0107", { role: undefined, profile: "pm-claude", resolved_reason: "manual" }),
+      baseThread("t-0108", { role: "worker", profile: "research-gpt", resolved_reason: "merged" }),
+      baseThread("t-0109", { role: "worker", profile: "fable", resolved_reason: "auto" }),
+      baseThread("t-0110", { role: "worker", profile: "pm-gpt", resolved_reason: "auto" }),
+      baseThread("t-0111", { role: "reviewer", profile: "pm-gpt", resolved_reason: "reviewed PR merged" }),
     ],
   });
+  matrix.step(2 * MIN);
+  const fired = matrix.step(2 * MIN + 30_000);
+  const byThread = new Map(fired.alerts.map((a) => [a.thread_id, a.payload]));
 
-  // Only 2 real restarts so far (< 3): zero findings, zero alerts.
-  assert.deepEqual(runner.step(6 * MIN).w06.findings, []);
-  assert.deepEqual(runner.step(6 * MIN + 30_000).alerts, []);
-
-  // Real restart 3 at 10m (switches profile to worker-l2-antigravity) -> 3 in 15m -> Warning!
-  const r3Ev = restartedEvent({
-    atMs: T0 + 10 * MIN,
-    threadId: tid,
-    launchId: real3,
-    previousLaunch: real2,
-    fromProfile: "worker-l1-claude",
-    toProfile: "worker-l2-antigravity",
-    reason: "profile",
-  });
-  assert.deepEqual(runner.step(10 * MIN, { events: [r3Ev] }).alerts, [], "debounce sample 1");
-  const warnStep = runner.step(10 * MIN + 30_000);
-  assert.equal(warnStep.alerts.length, 1);
-  assert.deepEqual(
-    [warnStep.alerts[0].payload.rule, warnStep.alerts[0].payload.severity, warnStep.alerts[0].payload.channels],
-    ["W06", "warning", ["local", "inbox"]],
-  );
-  const finding = warnStep.w06.findings[0];
-  assert.deepEqual(finding.profile_chain, ["worker-l0-gpt", "worker-l1-claude", "worker-l2-antigravity"]);
-  assert.equal(finding.switches.length, 2);
-  assert.equal(finding.unknown_reason_count, 1);
-  assert.equal(finding.model_attributed, false);
-  assert.equal(finding.blamed_model, null);
-
-  // Add restarts 4 and 5 within 30m WITHOUT new report or new H (only a PR comment metadata update on same H1!) -> escalates to Critical!
-  const authorH1 = authorView({
-    id: tid, title: tid, repo: "", origin: "", branch: "", base: "", status: "open", kind: "worktree",
-    role: "worker", pr: PR_URL, pr_sequence: 1, pr_state: "OPEN",
-    pr_summary: { state: "OPEN", review_decision: "", failing_checks: [], comment_count: 0, commenters: [], activity: {}, head_oid: H1 },
-    cwd: "", thread_dir: "", directory: "", working_copy: null, launch: null, created: iso(T0),
-  } as ThreadRecord)!;
-  const authorCommentOnly = { ...authorH1, sequence: 2, metadata: hash("comment") };
-  const metadataPrEvents = [
-    ...prEvents(SLUG, null, authorH1, iso(T0 + 30_000)),
-    ...prEvents(SLUG, authorH1, authorCommentOnly, iso(T0 + 15 * MIN)),
-  ];
-  const real4 = restartedEvent({ atMs: T0 + 18 * MIN, threadId: tid, previousLaunch: real3, reason: "recover" });
-  const real5 = restartedEvent({ atMs: T0 + 24 * MIN, threadId: tid, previousLaunch: real4.launch_id, reason: "resume_failed" });
-
-  runner.step(18 * MIN, { events: [...metadataPrEvents, real4] });
-  assert.deepEqual(runner.step(24 * MIN, { events: [real5] }).alerts, [], "critical escalation sample 1");
-  const critStep = runner.step(24 * MIN + 30_000);
-  assert.equal(critStep.alerts.length, 1);
-  assert.deepEqual(
-    [critStep.alerts[0].payload.transition, critStep.alerts[0].payload.severity, critStep.alerts[0].payload.channels, critStep.w06.findings[0].progressed],
-    ["escalate", "critical", ["local", "lark"], false],
-  );
-
-  // Rolling window expiry & recurrence: past t = 54m01s, all 5 restarts (1m..24m) are >30m old -> 2 samples recover, then new burst opens episode 2!
-  assert.deepEqual(runner.step(55 * MIN).alerts, []);
-  const recovered = runner.step(55 * MIN + 30_000);
-  assert.equal(recovered.alerts.length, 1);
-  assert.deepEqual([recovered.alerts[0].payload.transition, recovered.alerts[0].payload.episode], ["recover", 1]);
-
-  const burst = [0, 10_000, 20_000].map((d) => restartedEvent({ atMs: T0 + 56 * MIN + d, threadId: tid, fresh: true, reason: "manual" }));
-  assert.deepEqual(runner.step(56 * MIN + 20_000, { events: burst }).alerts, []);
-  const recurred = runner.step(56 * MIN + 50_000);
-  assert.equal(recurred.alerts.length, 1);
-  assert.deepEqual([recurred.alerts[0].payload.transition, recurred.alerts[0].payload.episode], ["open", 2]);
-  assert.equal(W06_COOLDOWN_MS, 30 * MIN);
-
-  // (B) 5 restarts in 30m WITH new H progress (H1 -> H2) or new report.captured -> does NOT escalate to critical!
-  for (const progressKind of ["head", "report"] as const) {
-    const pRunner = createRunner();
-    const initialPr = prEvents(SLUG, null, authorH1, iso(T0));
-    const five = [1, 6, 12, 18, 24].map((m) => restartedEvent({ atMs: T0 + m * MIN, threadId: "t-0201", reason: "recover" }));
-    const progressEvents: TelemetryEvent[] = progressKind === "head"
-      ? prEvents(SLUG, authorH1, { ...authorH1, thread: "t-0201", sequence: 2, head_oid: H2 }, iso(T0 + 15 * MIN))
-      : [
-          makeEvent<"report.captured">({
-            ...baseFields(T0 + 15 * MIN),
-            event: "report.captured",
-            thread_id: "t-0201",
-            source: "activity",
-            payload: { report_hash: hash("new-report-v2"), parse: "not_review" },
-          }),
-        ];
-    const seededPr = initialPr.map((ev) =>
-      makeEvent({ ...ev, thread_id: "t-0201" } as unknown as TelemetryFact),
-    );
-    pRunner.step(24 * MIN, { events: [...seededPr, ...five, ...progressEvents] });
-    const checked = pRunner.step(24 * MIN + 30_000);
-    assert.equal(checked.w06.findings[0].count_30m, 5);
-    assert.equal(checked.w06.findings[0].progressed, true, progressKind);
-    assert.equal(checked.w06.findings[0].severity, "warning", `${progressKind} progress must prevent critical escalation`);
-    assert.equal(checked.alerts[0].payload.severity, "warning");
-    assert.deepEqual(checked.alerts[0].payload.channels, ["local", "inbox"]);
+  assert.equal(fired.alerts.length, 7);
+  for (const id of ["t-0101", "t-0102", "t-0103", "t-0104"]) {
+    assert.deepEqual([byThread.get(id)?.severity, byThread.get(id)?.channels], ["critical", ["local", "lark"]], id);
   }
+  assert.deepEqual([byThread.get("t-0105")?.severity, byThread.get("t-0105")?.channels], ["warning", ["local", "inbox"]]);
+  for (const id of ["t-0106", "t-0107"]) {
+    assert.deepEqual([byThread.get(id)?.severity, byThread.get(id)?.channels], ["info", ["local"]], id);
+  }
+  for (const excluded of ["t-0108", "t-0109", "t-0110", "t-0111"]) {
+    assert.equal(byThread.has(excluded), false, excluded);
+  }
+
+  // (C) P1-4: Same-ms confirmed + revoked resolve_approval across 6 receipt ID pairs always prefers revocation.
+  const target401 = sha256(canonicalJson([SLUG, "t-0401"]));
+  for (let i = 0; i < 6; i++) {
+    const tieRunner = createRunner();
+    const yes = externalSignalEvent({ atMs: T0 + 60_000, kind: "resolve_approval", receiptId: hash(`app-yes-${i}`), decision: "confirmed", threadId: "t-0401", targetId: target401 });
+    const no = externalSignalEvent({ atMs: T0 + 60_000, kind: "resolve_approval", receiptId: hash(`app-no-${i}`), decision: "revoked", threadId: "t-0401", targetId: target401 });
+    tieRunner.step(0, { threads: [baseThread("t-0401", {})] });
+    tieRunner.step(90_000, { events: [no, yes] });
+    tieRunner.step(2 * MIN);
+    assert.equal(tieRunner.step(2 * MIN + 30_000).w04.findings.length, 1, `tie ${i}`);
+  }
+
+  // (D) P1-9: Recurrence after 120s opens episode 2, while preserving 24h critical cooldown (due === false).
+  const recur = createRunner();
+  recur.step(0, { threads: [baseThread("t-0402", {})] });
+  recur.step(2 * MIN);
+  const firstOpen = recur.step(2 * MIN + 30_000);
+  assert.deepEqual([firstOpen.alerts[0].payload.episode, firstOpen.cards[0].due], [1, true]);
+  const app402 = externalSignalEvent({ atMs: T0 + 170_000, kind: "resolve_approval", decision: "confirmed", threadId: "t-0402", targetId: sha256(canonicalJson([SLUG, "t-0402"])) });
+  recur.step(3 * MIN, { events: [app402] });
+  assert.equal(recur.step(3 * MIN + 30_000).alerts[0].payload.transition, "recover");
+  const rev402 = externalSignalEvent({ atMs: T0 + 235_000, kind: "resolve_approval", decision: "revoked", threadId: "t-0402", targetId: sha256(canonicalJson([SLUG, "t-0402"])) });
+  recur.step(4 * MIN, { events: [rev402] });
+  const secondOpen = recur.step(4 * MIN + 30_000);
+  assert.deepEqual([secondOpen.alerts[0].payload.episode, secondOpen.cards[0].due], [2, false]);
+  assert.equal(W04_COOLDOWN_MS, 24 * HOUR);
 });
 
-// ---- 5. T3 / End-to-End Integration with E01–E06 on Disposable --root -------------------------
+// ---- 4. W06 (Thread Restart Oscillation — P1-7, P1-8, P2-11) ----------------------------------
+
+test("W06: 同线程前后镜像区分评论/状态+评论/真实新 H/新报告推进、按具体 launch 排除 replay、跨轮记忆 planned_handoffs 与新 H 降级卡片", () => {
+  const tid = "t-0200";
+  const lid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+  const threadView = (seq: number, state: "OPEN" | "CLOSED" | "MERGED", comments: number, head = H1): ThreadRecord => ({
+    id: tid,
+    title: tid,
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "open",
+    kind: "worktree",
+    role: "worker",
+    profile: "worker-l1-gpt",
+    pr: PR_URL,
+    pr_sequence: seq,
+    pr_state: state,
+    pr_summary: {
+      state,
+      review_decision: "",
+      failing_checks: [],
+      comment_count: comments,
+      commenters: comments ? ["someone"] : [],
+      activity: comments ? { someone: comments } : {},
+      head_oid: head,
+    },
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  });
+
+  const fiveRestarts = [1, 2, 3, 4, 5].map((i) =>
+    restartedEvent({
+      atMs: T0 + i * MIN,
+      threadId: tid,
+      launchId: lid(i),
+      previousLaunch: lid(i - 1),
+      fromProfile: i === 2 ? "worker-l0-gpt" : i >= 3 ? "worker-l1-claude" : "worker-l0-gpt",
+      toProfile: i >= 2 ? "worker-l1-claude" : "worker-l0-gpt",
+      reason: i === 2 ? "profile" : "unknown",
+    }),
+  );
+
+  // (A) Same thread & same PR across before/after mirrors (P1-7 & P3 note):
+  //     1) Comment-only (metadata) -> progressed: false -> critical;
+  //     2) State + comment change (OPEN -> CLOSED + comment => change: "multiple" with SAME H1) -> progressed: false -> critical;
+  //     3) Real H move (H1 -> H2) -> progressed: true -> warning;
+  //     4) New report.captured -> progressed: true -> warning.
+  for (const [label, endThread, extraEvents, wantProgressed, wantSeverity] of [
+    ["comment only", threadView(2, "OPEN", 2, H1), [], false, "critical"],
+    ["state + comment (multiple, same H)", threadView(2, "CLOSED", 3, H1), [], false, "critical"],
+    ["real new H move", threadView(2, "OPEN", 0, H2), [], true, "warning"],
+    [
+      "new report version",
+      threadView(2, "OPEN", 1, H1),
+      [
+        makeEvent<"report.captured">({
+          ...baseFields(T0 + 3 * MIN + 30_000),
+          event: "report.captured",
+          thread_id: tid,
+          source: "activity",
+          payload: { report_hash: hash("report-v2"), parse: "not_review" },
+        }),
+      ],
+      true,
+      "warning",
+    ],
+  ] as const) {
+    const r = createRunner();
+    r.step(0, { threads: [threadView(1, "OPEN", 0, H1)] });
+    r.step(5 * MIN, { threads: [endThread], events: [...fiveRestarts, ...extraEvents] });
+    const out = r.step(5 * MIN + 30_000);
+    assert.deepEqual(
+      [out.w06.findings[0].count_30m, out.w06.findings[0].progressed, out.w06.findings[0].severity, out.alerts[0].payload.severity],
+      [5, wantProgressed, wantSeverity, wantSeverity],
+      label,
+    );
+    assert.deepEqual(out.w06.findings[0].profile_chain, ["worker-l0-gpt", "worker-l1-claude"]);
+    assert.equal(out.w06.findings[0].model_attributed, false);
+    assert.equal(out.w06.findings[0].blamed_model, null);
+  }
+
+  // (B) Launch-scoped replay signal excludes ONLY that launch_id, not the entire thread (P1-7).
+  const oneReplay = externalSignalEvent({
+    atMs: T0 + MIN,
+    kind: "replay",
+    threadId: tid,
+    launchId: lid(1),
+    targetId: sha256(lid(1)),
+  });
+  const rReplay = createRunner();
+  rReplay.step(5 * MIN, { events: [...fiveRestarts, oneReplay] });
+  const replayOut = rReplay.step(5 * MIN + 30_000);
+  assert.deepEqual(
+    [replayOut.w06.findings[0].count_30m, replayOut.w06.findings[0].severity],
+    [4, "warning"],
+  );
+
+  // (C) P2-11: planned_handoffs passed on tick 1 is persisted in sliding window even when omitted on ticks 2 & 3.
+  const rPlanned = createRunner();
+  rPlanned.step(5 * MIN, { events: fiveRestarts, planned_handoffs: [lid(1)] });
+  rPlanned.step(5 * MIN + 30_000);
+  const afterOmittedPlanned = rPlanned.step(6 * MIN);
+  assert.deepEqual([afterOmittedPlanned.w06.findings[0].count_30m, afterOmittedPlanned.w06.findings[0].severity], [4, "warning"]);
+
+  // (D) P1-8: Critical W06 card downgrades to warning immediately after thread pushes a new H, and recovers after 30m window expires.
+  const rDowngrade = createRunner();
+  rDowngrade.step(0, { threads: [threadView(1, "OPEN", 0, H1)] });
+  rDowngrade.step(5 * MIN, { events: fiveRestarts });
+  assert.equal(rDowngrade.step(5 * MIN + 30_000).cards[0].severity, "critical");
+  rDowngrade.step(6 * MIN, { threads: [threadView(2, "OPEN", 0, H2)] });
+  const downgraded = rDowngrade.step(6 * MIN + 30_000);
+  assert.deepEqual([downgraded.w06.findings[0].progressed, downgraded.cards[0].severity, downgraded.alerts.length], [true, "warning", 0]);
+
+  rDowngrade.step(36 * MIN);
+  const rec = rDowngrade.step(36 * MIN + 30_000);
+  assert.deepEqual([rec.alerts[0].payload.transition, rec.alerts[0].payload.episode], ["recover", 1]);
+  assert.equal(W06_COOLDOWN_MS, 30 * MIN);
+});
+
+// ---- 5. Bounded State Capacity Protection (P2-12) & T3 End-to-End Integration ------------------
+
+test("容量预算保护（§3.1 32 MiB）：注入 45,000 条合成报告版本并推进 91 天，序列化状态体积远低于预算上限", () => {
+  const budget = 32 * 1024 * 1024;
+  const events: TelemetryEvent[] = Array.from({ length: 45_000 }, (_, i) => {
+    const ts = new Date(T0 - MIN * i).toISOString();
+    return finish({
+      schema_version: 1,
+      project: SLUG,
+      event: "report.captured",
+      ts,
+      observed_at: ts,
+      time_quality: "source",
+      policy_version: null,
+      thread_id: `t-${10000 + Math.floor(i / 10)}`,
+      launch_id: null,
+      role: "worker",
+      role_source: "explicit",
+      profile: "worker-gpt",
+      provider: "codex",
+      model: "gpt-6.1-terra",
+      family: "gpt",
+      repo: null,
+      issue: null,
+      pr: null,
+      head_oid: null,
+      round: null,
+      task_type: null,
+      duration_ms: null,
+      outcome: "ok",
+      source: "activity",
+      backfilled: false,
+      quality: "exact",
+      missing: [],
+      payload: { report_hash: sha256(`synthetic-report-${i}`), parse: "not_review" },
+    });
+  });
+
+  const initial = evaluateRules(undefined, { project: SLUG, events, seed_baseline: true }, T0);
+  const initialWire = serializeRulesState(initial.state);
+  assert.ok(Buffer.byteLength(initialWire) < 4 * 1024 * 1024, `initial state ${Buffer.byteLength(initialWire)} must stay far below 32 MiB`);
+  assert.deepEqual(deserializeRulesState(initialWire, SLUG), initial.state);
+
+  const later = evaluateRules(initial.state, { project: SLUG }, T0 + 91 * DAY);
+  const laterWire = serializeRulesState(later.state);
+  assert.equal(later.state.events.length, 0);
+  assert.ok(Buffer.byteLength(laterWire) < 16 * 1024 && Buffer.byteLength(laterWire) < budget);
+  assert.deepEqual(deserializeRulesState(laterWire, SLUG), later.state);
+});
 
 test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 账本落盘，TP 原目录与收件箱零改动且零泄密", async (t) => {
   const { root, project } = tempFixture(t);
 
-  // Seed threads: an unapproved auto-resolved researcher thread with secret title/report, plus inbox items & run deliveries.
   const researcher: ThreadRecord = {
     id: "t-0301",
     title: SECRET,
@@ -1095,7 +1164,6 @@ test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 
   };
   writeJson(project.path("threads", "t-0301.json"), researcher);
 
-  // Populate inbox (seen, done, unhandled) and run sent/claimed receipts to verify T3 read-only invariant.
   const seenItem = inbox.write(project, "thread-completion", "t-0301", "completed", SECRET, SECRET, `completed:${researcher.report_hash}`);
   const doneItem = inbox.write(project, "thread-state", "t-0301", "resolved", SECRET, SECRET, "resolved:t-0301");
   inbox.markSeen(project, [seenItem]);
@@ -1116,7 +1184,6 @@ test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 
     binding: { thread: "t-0301" },
   });
 
-  // Baseline snapshot while t-0301 is open, then transition t-0301 -> resolved (reason: "auto").
   let rulesState: RulesState | undefined;
   rulesState = evaluateRules(rulesState, { project: SLUG, threads: [researcher], seed_baseline: true }, T0).state;
 
@@ -1128,15 +1195,13 @@ test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 
   };
   writeJson(project.path("threads", "t-0301.json"), resolvedRecord);
 
-  // Capture exact filesystem snapshot of all non-telemetry TP project files before Watcher scans & evaluates.
   const beforeTpFiles = treeSnapshot(project.dir);
 
   const inboxScan = scanInbox(project, T0 + MIN, {}, [resolvedRecord]);
   const launchEvents = await scanLaunches(project, { observedAt: iso(T0 + MIN), backfilled: true });
   const reviewScan = scanReviews(project, iso(T0 + MIN));
-  assert.equal(launchEvents.filter((e) => e.event === "thread.prompted").length, 1, "sent + claimed coexist as one delivery");
+  assert.equal(launchEvents.filter((e) => e.event === "thread.prompted").length, 1);
 
-  // Step 1 at T0 + 1m: t-0301 transitions open -> resolved("auto"), enters 2-min W04 grace candidate.
   const step1 = evaluateRules(
     rulesState,
     { project: SLUG, threads: [resolvedRecord], events: [...inboxScan.events, ...reviewScan.events] },
@@ -1145,7 +1210,6 @@ test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 
   assert.equal(step1.derived_events.filter((e) => e.event === "thread.resolved").length, 1);
   assert.deepEqual(step1.alerts, []);
 
-  // Persist checkpoint across simulated process restart, then advance past 2-min grace (T0 + 3m and T0 + 3m30s).
   const persisted1 = serializeRulesState(step1.state);
   const reloaded1 = deserializeRulesState(persisted1, SLUG);
   const step2 = evaluateRules(reloaded1, { project: SLUG, threads: [resolvedRecord] }, T0 + 3 * MIN);
@@ -1159,15 +1223,12 @@ test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 
     ["W04", "open", "critical", 1],
   );
 
-  // Another restart while active: must NOT open a second episode!
   const reloaded3 = deserializeRulesState(serializeRulesState(step3.state), SLUG);
   const step4 = evaluateRules(reloaded3, { project: SLUG, threads: [resolvedRecord] }, T0 + 4 * MIN);
   assert.deepEqual(step4.alerts, []);
 
-  // Verify zero mutation of TP's own directories (threads/, inbox/, inbox/done/, .state/) before writing telemetry!
   assert.deepEqual(treeSnapshot(project.dir), beforeTpFiles);
 
-  // Commit derived thread.resolved + watcher.alert into E02 telemetry store and query via E01 CLI.
   await withTelemetryStore(root, (store) => {
     const writer = store(SLUG);
     for (const ev of [...step1.derived_events, ...step3.alerts]) writer.enqueue(ev);
@@ -1177,7 +1238,6 @@ test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 
   assert.deepEqual(
     treeSnapshot(project.dir).filter(([name]) => !String(name).startsWith("telemetry")),
     beforeTpFiles,
-    "only telemetry/ changed; seen, ack, done and inbox contents are untouched",
   );
 
   const cliOut = spawnSync(
@@ -1191,105 +1251,13 @@ test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 
   assert.equal(queried.matched, 1);
   assert.equal(queried.events[0].event_id, step3.alerts[0].event_id);
 
-  // Secret scan across ledger, CLI stdout, and serialized checkpoints.
   const ledgerText = readFileSync(project.path("telemetry", "events.jsonl"), "utf8");
   for (const blob of [ledgerText, cliOut.stdout, persisted1, serializeRulesState(step4.state)]) {
-    assert.equal(blob.includes(SECRET), false, "synthetic secret marker must never leak");
+    assert.equal(blob.includes(SECRET), false);
   }
+  assert.throws(() => deserializeRulesState(persisted1.replace('"version":1', '"version":1,"foreign":1'), SLUG), /未知字段|摘要不匹配/);
+  void authorView;
+  void prEvents;
   void launchModels(project);
   void launchBinder(new Map());
-});
-
-test("对抗边界回归：新轮跨族放行覆盖旧轮同族、受审 H 被明确退回不误判错 H、缺样/休眠冻结宽限计时与授权撤销复发", () => {
-  // 1. R1 same-family pass on H2 followed by R2 pre-merge cross-family pass on H2 -> cleared, zero alerts!
-  const rClear = createRunner();
-  rClear.step(0, {
-    events: [
-      prMergedEvent(T0, H2, "receipt"),
-      reviewSubmittedEvent({
-        atMs: T0 - 4 * MIN,
-        reviewer: "t-0528",
-        head: H2,
-        round: 1,
-        authorFamily: "gpt",
-        reviewerFamily: "gpt",
-        evidence: "verified",
-      }),
-      reviewSubmittedEvent({
-        atMs: T0 - 2 * MIN,
-        reviewer: "t-0529",
-        head: H2,
-        round: 2,
-        authorFamily: "gpt",
-        reviewerFamily: "claude",
-        evidence: "verified",
-      }),
-    ],
-    last_pr_poll_at: T0,
-  });
-  rClear.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
-  rClear.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
-  assert.deepEqual(rClear.step(5 * MIN).alerts, []);
-  const afterR2 = rClear.step(5 * MIN + 30_000);
-  assert.deepEqual(afterR2.alerts, []);
-  assert.deepEqual(afterR2.w03.cleared, [{ repo: REPO, pr: PR_NUM, head_oid: H2 }]);
-
-  // 2. R1 passed H1, then R2 reviewed H2 and REJECTED H2 -> H2 WAS reviewed (and blocked), so reason is missing_pass (warning), not wrong_head.
-  const rBlocked = createRunner();
-  rBlocked.step(0, {
-    events: [
-      prMergedEvent(T0, H2, "receipt"),
-      reviewSubmittedEvent({ atMs: T0 - 5 * MIN, head: H1, round: 1, verdict: "pass", evidence: "verified" }),
-      reviewSubmittedEvent({ atMs: T0 - 2 * MIN, head: H2, round: 2, verdict: "reject", blocking: 1, evidence: "verified" }),
-    ],
-    last_pr_poll_at: T0,
-  });
-  rBlocked.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
-  rBlocked.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
-  rBlocked.step(5 * MIN);
-  const blockedOut = rBlocked.step(5 * MIN + 30_000);
-  assert.equal(blockedOut.w03.findings[0].reason, "missing_pass");
-  assert.equal(blockedOut.alerts[0].payload.severity, "warning");
-
-  // 3. Host sleep (suspended) or missing data during W04 2-min grace freezes the grace clock instead of prematurely firing,
-  //    and revoking a later approval after recovery opens episode 2.
-  const rFreeze = createRunner();
-  rFreeze.step(0, {
-    events: [resolvedEvent({ atMs: T0, threadId: "t-0400", role: "researcher", roleSource: "explicit", profile: "research-gpt", reason: "auto" })],
-  });
-  // Host sleeps for 5 minutes: grace clock shifts by 5m, so at 5m + 1m (only 1m measured!) it is STILL in grace!
-  rFreeze.step(5 * MIN, { suspended: true });
-  assert.equal(rFreeze.step(6 * MIN).w04.findings[0].grace, true);
-  // At 7m (2m measured awake time), grace ends -> 2 samples open episode 1.
-  assert.deepEqual(rFreeze.step(7 * MIN).alerts, []);
-  const ep1 = rFreeze.step(7 * MIN + 30_000);
-  assert.deepEqual([ep1.alerts[0].payload.transition, ep1.alerts[0].payload.episode], ["open", 1]);
-
-  // Late approval recovers episode 1 after 2 samples; subsequent revocation opens episode 2!
-  const approveSig = externalSignalEvent({
-    atMs: T0 + 8 * MIN,
-    kind: "resolve_approval",
-    threadId: "t-0400",
-    targetId: sha256(canonicalJson([SLUG, "t-0400"])),
-    decision: "confirmed",
-  });
-  assert.deepEqual(rFreeze.step(8 * MIN, { events: [approveSig] }).alerts, []);
-  const rec1 = rFreeze.step(8 * MIN + 30_000);
-  assert.deepEqual([rec1.alerts[0].payload.transition, rec1.alerts[0].payload.episode], ["recover", 1]);
-
-  const revokeSig = externalSignalEvent({
-    atMs: T0 + 9 * MIN,
-    kind: "resolve_approval",
-    threadId: "t-0400",
-    targetId: sha256(canonicalJson([SLUG, "t-0400"])),
-    decision: "revoked",
-  });
-  assert.deepEqual(rFreeze.step(9 * MIN, { events: [revokeSig] }).alerts, []);
-  const ep2 = rFreeze.step(9 * MIN + 30_000);
-  assert.deepEqual([ep2.alerts[0].payload.transition, ep2.alerts[0].payload.episode], ["open", 2]);
-
-  // 4. RulesState serialization rejects tampered digests and project mismatches.
-  const wire = serializeRulesState(rFreeze.state);
-  assert.throws(() => deserializeRulesState(wire.replace('"episode":2', '"episode":1'), SLUG), /摘要不匹配/);
-  assert.throws(() => deserializeRulesState(wire, "wrong-slug"), /不匹配/);
 });

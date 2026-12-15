@@ -1,5 +1,5 @@
 // Deterministic governance rules W03 (merge & review), W04 (researcher resolution)
-// and W06 (thread restart oscillation) on top of E04 clearance and incidents.ts (spec 5.2, 5.3).
+// and W06 (thread restart oscillation) on top of E04 PR projection and incidents.ts (spec 5.2, 5.3).
 // Zero model calls, zero network requests, zero writes to TP or external notification channels.
 import { sha256, validateSlug } from "../lib.ts";
 import {
@@ -8,6 +8,7 @@ import {
   parseEventLine,
   serializeEventLine,
   threadPattern,
+  validateEvent,
   type TelemetryEvent,
 } from "../telemetry/codec.ts";
 import { ROLES } from "../thread-role.ts";
@@ -15,6 +16,7 @@ import type { ThreadRecord } from "../types.ts";
 import {
   advanceIncidents,
   computeAlertKey,
+  isActivePhase,
   parseStrictJson,
   validateIncidentState,
   type AlertChannel,
@@ -31,13 +33,12 @@ import {
   prEvents,
   prTarget,
   reviewerView,
-  sameTarget,
   type PrView,
 } from "./pr.ts";
-import { clearance, collapse } from "./review.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 
 export const W03_GRACE_MS = 5 * MINUTE;
 export const W03_MIN_POLLS = 2;
@@ -52,6 +53,12 @@ export const W06_WARN_RESTARTS = 3;
 export const W06_CRIT_WINDOW_MS = 30 * MINUTE;
 export const W06_CRIT_RESTARTS = 5;
 export const W06_COOLDOWN_MS = 30 * MINUTE;
+
+const RESTART_RETENTION_MS = 2 * HOUR;
+const PROGRESS_REPORT_RETENTION_MS = 2 * HOUR;
+const INACTIVE_RETENTION_MS = 14 * DAY;
+const MAX_RETAINED_EVENTS = 8_000;
+const MAX_REVOKED_RECEIPTS = 20_000;
 
 export type W03Reason =
   | "missing_pass"
@@ -148,11 +155,13 @@ export interface ThreadMeta {
   explicit_role: "worker" | "reviewer" | "researcher" | null;
   profile: string | null;
   has_reviews: boolean;
-  has_research?: boolean;
+  has_research: boolean;
+  updated_at: number;
 }
 
 export interface ThreadProgress {
   reports: Record<string, number>;
+  /** Keyed by `${repo}#${pr}:${head_oid}` -> earliest observed timestamp (ms). */
   heads: Record<string, number>;
 }
 
@@ -161,6 +170,11 @@ export interface RulesState {
   at: number;
   incidents: IncidentState;
   events: TelemetryEvent[];
+  fact_conflicts: Record<string, number>;
+  revoked_receipts: string[];
+  planned_handoffs: Record<string, number>;
+  initial_launches: Record<string, string[]>;
+  target_threads: Record<string, Record<string, string>>;
   pr_views: Record<string, PrView>;
   resolved_threads: Record<string, boolean>;
   thread_meta: Record<string, ThreadMeta>;
@@ -216,6 +230,9 @@ export interface RulesEvaluation {
 const REPO_PATTERN = /^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/;
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
+const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const HEAD_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}#[1-9][0-9]{0,8}:[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+
 const RESOLVED_REASONS = new Set<TelemetryEvent<"thread.resolved">["payload"]["reason"]>([
   "manual",
   "auto",
@@ -223,7 +240,8 @@ const RESOLVED_REASONS = new Set<TelemetryEvent<"thread.resolved">["payload"]["r
   "reviewed PR merged",
   "unknown",
 ]);
-const RETAINED_EVENTS = new Set<TelemetryEvent["event"]>([
+
+const ACCEPTED_EVENTS = new Set<TelemetryEvent["event"]>([
   "thread.recorded",
   "thread.started",
   "thread.restarted",
@@ -237,6 +255,44 @@ const RETAINED_EVENTS = new Set<TelemetryEvent["event"]>([
   "thread.resolved",
   "external.signal",
 ]);
+
+const STORED_EVENTS = new Set<TelemetryEvent["event"]>([
+  "thread.restarted",
+  "launch.observed",
+  "report.captured",
+  "review.submitted",
+  "pr.observed",
+  "pr.opened",
+  "pr.updated",
+  "pr.merged",
+  "thread.resolved",
+  "external.signal",
+]);
+
+const RULES_STATE_KEYS = new Set([
+  "project",
+  "at",
+  "incidents",
+  "events",
+  "fact_conflicts",
+  "revoked_receipts",
+  "planned_handoffs",
+  "initial_launches",
+  "target_threads",
+  "pr_views",
+  "resolved_threads",
+  "thread_meta",
+  "thread_progress",
+  "merges",
+  "resolutions",
+  "baseline_restarts",
+]);
+const MERGE_WATCH_KEYS = new Set(["repo", "pr", "first_observed_at", "initial_poll_at", "poll_stamps", "baseline"]);
+const RESOLUTION_WATCH_KEYS = new Set(["thread_id", "first_observed_at", "baseline"]);
+const THREAD_META_KEYS = new Set(["explicit_role", "profile", "has_reviews", "has_research", "updated_at"]);
+const THREAD_PROGRESS_KEYS = new Set(["reports", "heads"]);
+const PR_VIEW_KEYS = new Set(["repo", "pr", "thread", "evidence", "state", "sequence", "head_oid", "metadata", "identity"]);
+const PR_VIEW_IDENTITY_KEYS = new Set(["role", "role_source", "profile", "provider", "model", "family"]);
 
 export function w03Scope(repo: string, pr: number, headOid: string | null): string {
   if (!REPO_PATTERN.test(repo) || !Number.isSafeInteger(pr) || pr < 1 || pr > 999_999_999) {
@@ -282,6 +338,11 @@ function emptyState(project: string, at: number): RulesState {
     at,
     incidents: { project, at, incidents: {} },
     events: [],
+    fact_conflicts: {},
+    revoked_receipts: [],
+    planned_handoffs: {},
+    initial_launches: {},
+    target_threads: {},
     pr_views: {},
     resolved_threads: {},
     thread_meta: {},
@@ -292,10 +353,24 @@ function emptyState(project: string, at: number): RulesState {
   };
 }
 
-function recordProgress(map: Record<string, ThreadProgress>, threadId: string, kind: "reports" | "heads", key: string, atMs: number) {
+function recordReportProgress(map: Record<string, ThreadProgress>, threadId: string, hash: string, atMs: number) {
   const entry = (map[threadId] ??= { reports: {}, heads: {} });
-  const prev = entry[kind][key];
-  if (prev === undefined || atMs < prev) entry[kind][key] = atMs;
+  const prev = entry.reports[hash];
+  if (prev === undefined || atMs < prev) entry.reports[hash] = atMs;
+}
+
+function recordHeadProgress(
+  map: Record<string, ThreadProgress>,
+  threadId: string,
+  repo: string,
+  pr: number,
+  headOid: string,
+  atMs: number,
+) {
+  const entry = (map[threadId] ??= { reports: {}, heads: {} });
+  const key = `${repo}#${pr}:${headOid}`;
+  const prev = entry.heads[key];
+  if (prev === undefined || atMs < prev) entry.heads[key] = atMs;
 }
 
 function normalizeResolvedReason(raw: unknown): TelemetryEvent<"thread.resolved">["payload"]["reason"] {
@@ -304,11 +379,144 @@ function normalizeResolvedReason(raw: unknown): TelemetryEvent<"thread.resolved"
     : "unknown";
 }
 
+// ---- Evidence-tier folding & sticky conflict preservation (item 3) -----------------------------
+
+const QUALITY_RANK = { exact: 0, derived: 1, partial: 2, conflict: 3 } as const;
+const OPTIONAL_FIELDS = ["profile", "provider", "model", "family", "head_oid", "round"] as const;
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJson((value as Record<string, unknown>)[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function evidenceTier(event: TelemetryEvent): number {
+  if (event.event === "review.submitted") {
+    const { evidence, receipt_id } = event.payload;
+    if (
+      event.source === "receipt"
+      && (evidence === "verified" || evidence === "adjudicated")
+      && receipt_id !== null
+      && HASH_PATTERN.test(receipt_id)
+    ) {
+      return 0;
+    }
+    if (evidence === "structured") return 2;
+    return 1;
+  }
+  return 0;
+}
+
+function observationRank(event: TelemetryEvent): number {
+  return evidenceTier(event) * 4 + QUALITY_RANK[event.quality];
+}
+
+function mergeConflicted<T extends TelemetryEvent>(base: T, variants: T[]): T {
+  const differs = (pick: (ev: T) => unknown) => new Set(variants.map((ev) => stableJson(pick(ev)))).size > 1;
+  const earliestObserved = variants.map((v) => v.observed_at).sort()[0] ?? base.observed_at;
+  const event = structuredClone(base) as T & Record<string, unknown>;
+  event.observed_at = earliestObserved;
+  if (event.time_quality === "observed") event.ts = earliestObserved;
+  const missing = new Set<string>(event.missing);
+  for (const field of OPTIONAL_FIELDS) {
+    if (differs((candidate) => candidate[field])) {
+      event[field] = null;
+      missing.add(field);
+    }
+  }
+  event.missing = [...missing].filter((field) => event[field as keyof T] === null) as T["missing"];
+  event.quality = "conflict";
+  if (event.event === "review.submitted") {
+    const payload = event.payload as TelemetryEvent<"review.submitted">["payload"];
+    for (const field of ["author_thread", "author_family", "cross_family"] as const) {
+      if (differs((candidate) => (candidate.payload as typeof payload)[field])) payload[field] = null;
+    }
+    if (event.family === null || payload.author_family === null) payload.cross_family = null;
+  }
+  if (event.event === "report.captured" && differs((candidate) => (candidate.payload as { parse: string }).parse)) {
+    (event.payload as { parse: TelemetryEvent<"report.captured">["payload"]["parse"] }).parse = "conflict";
+  }
+  try {
+    validateEvent(event);
+    return event;
+  } catch {
+    return { ...base, observed_at: earliestObserved, quality: "conflict" };
+  }
+}
+
+function foldEventsWithConflicts(
+  priorEvents: readonly TelemetryEvent[],
+  incomingEvents: readonly TelemetryEvent[],
+  priorConflicts: Record<string, number>,
+): { events: TelemetryEvent[]; conflicts: Record<string, number> } {
+  const groups = new Map<string, TelemetryEvent[]>();
+  for (const ev of [...priorEvents, ...incomingEvents]) {
+    const list = groups.get(ev.event_id) ?? [];
+    list.push(ev);
+    groups.set(ev.event_id, list);
+  }
+
+  const conflicts: Record<string, number> = { ...priorConflicts };
+  const folded: TelemetryEvent[] = [];
+
+  for (const [id, group] of [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const nonConflict = group.filter((e) => e.quality !== "conflict");
+    const existingConflict = group.filter((e) => e.quality === "conflict");
+    const minNonConflictRank = nonConflict.length ? Math.min(...nonConflict.map(observationRank)) : Infinity;
+    const stickyRank = conflicts[id];
+
+    if (stickyRank !== undefined && minNonConflictRank >= stickyRank) {
+      // Rank `stickyRank` already witnessed contradictory variants: replay of one variant must never erase it.
+      const baseConflict = existingConflict.sort((a, b) => a.observed_at.localeCompare(b.observed_at))[0];
+      const sameRank = nonConflict.filter((e) => observationRank(e) === stickyRank);
+      if (baseConflict) {
+        folded.push(sameRank.length ? mergeConflicted(baseConflict, [baseConflict, ...sameRank]) : baseConflict);
+        continue;
+      }
+    }
+
+    if (!nonConflict.length) {
+      const base = existingConflict.sort((a, b) => a.observed_at.localeCompare(b.observed_at))[0];
+      conflicts[id] = stickyRank ?? evidenceTier(base) * 4;
+      folded.push(base);
+      continue;
+    }
+
+    const best = minNonConflictRank;
+    const variants = new Map<string, TelemetryEvent>();
+    for (const candidate of nonConflict.filter((e) => observationRank(e) === best)) {
+      const key = stableJson({ ...candidate, observed_at: null });
+      const known = variants.get(key);
+      if (!known || candidate.observed_at < known.observed_at) variants.set(key, candidate);
+    }
+    const sortedKeys = [...variants.keys()].sort();
+    const base = variants.get(sortedKeys[0])!;
+    if (sortedKeys.length === 1) {
+      if (stickyRank !== undefined && best < stickyRank) delete conflicts[id];
+      folded.push(base);
+    } else {
+      conflicts[id] = best;
+      folded.push(mergeConflicted(base, sortedKeys.map((k) => variants.get(k)!)));
+    }
+  }
+
+  folded.sort((a, b) => (a.ts ?? a.observed_at).localeCompare(b.ts ?? b.observed_at) || a.event_id.localeCompare(b.event_id));
+  return { events: folded, conflicts };
+}
+
+// ---- Thread record projection ------------------------------------------------------------------
+
 function projectThreadTransitions(
   project: string,
   threads: readonly ThreadRecord[] | undefined,
   priorViews: Record<string, PrView>,
   priorResolved: Record<string, boolean>,
+  targetThreads: Record<string, Record<string, string>>,
   metaMap: Record<string, ThreadMeta>,
   progressMap: Record<string, ThreadProgress>,
   existingEvents: readonly TelemetryEvent[],
@@ -345,18 +553,21 @@ function projectThreadTransitions(
       profile: profile ?? prevMeta?.profile ?? null,
       has_reviews: hasReviews || Boolean(prevMeta?.has_reviews),
       has_research: hasResearch || Boolean(prevMeta?.has_research),
+      updated_at: nowMs,
     };
 
     if (typeof thread.report_hash === "string" && HASH_PATTERN.test(thread.report_hash)) {
       const explicitChange = parseStamp(thread.last_report_change, nowMs);
       const fallbackAt = seedBaseline || !seenThreadBefore ? (parseStamp(thread.created, nowMs) ?? 0) : nowMs;
-      recordProgress(progressMap, thread.id, "reports", thread.report_hash, explicitChange ?? fallbackAt);
+      recordReportProgress(progressMap, thread.id, thread.report_hash, explicitChange ?? fallbackAt);
     }
 
-    if (thread.pr_unknown) {
-      for (const candidate of [prTarget(thread.pr), prTarget(thread.reviews), prTarget(thread.reviewed_pr?.url)]) {
-        if (candidate) unknownPrTargets.add(`${candidate.repo}#${candidate.pr}`);
-      }
+    for (const candidate of [prTarget(thread.pr), prTarget(thread.reviews), prTarget(thread.reviewed_pr?.url)]) {
+      if (!candidate) continue;
+      const tKey = `${candidate.repo}#${candidate.pr}`;
+      const map = (targetThreads[tKey] ??= {});
+      map[thread.id] = typeof thread.status === "string" ? thread.status : "unknown";
+      if (thread.pr_unknown) unknownPrTargets.add(tKey);
     }
 
     for (const [label, view] of [["author", authorView(thread)], ["reviewer", reviewerView(thread)]] as const) {
@@ -365,7 +576,7 @@ function projectThreadTransitions(
       if (view) {
         prViews[key] = view;
         if (label === "author" && view.head_oid) {
-          recordProgress(progressMap, thread.id, "heads", view.head_oid, nowMs);
+          recordHeadProgress(progressMap, thread.id, view.repo, view.pr, view.head_oid, seedBaseline ? 0 : nowMs);
         }
         const emitted = prEvents(project, before, view, observedAt, seedBaseline);
         derived.push(...emitted);
@@ -427,6 +638,8 @@ function projectThreadTransitions(
   return { prViews, resolvedThreads, derived, unknownPrTargets };
 }
 
+// ---- External signal indexing & deterministic tie-safe revocation (items 3, 4, 7, 11) ----------
+
 interface SignalIndex {
   revokedReceipts: Set<string>;
   mergeSignals: Map<string, TelemetryEvent<"external.signal">[]>;
@@ -434,68 +647,128 @@ interface SignalIndex {
   approvalSignals: TelemetryEvent<"external.signal">[];
   replayThreads: Set<string>;
   replayLaunches: Set<string>;
+  replayTargetHashes: Set<string>;
 }
 
-function buildSignalIndex(events: readonly TelemetryEvent[]): SignalIndex {
+/**
+ * Resolve the effective signal for one target key without ever breaking same-timestamp ties by
+ * `event_id` hash order: if any signal at the latest timestamp (or an untimed revocation) is not
+ * `confirmed`, revocation/uncertainty wins (item 4).
+ */
+function resolveTargetDecision(
+  group: readonly TelemetryEvent<"external.signal">[],
+  revokedReceipts: ReadonlySet<string>,
+): TelemetryEvent<"external.signal"> | null {
+  const valid = group.filter(
+    (s) => !(s.payload.decision === "confirmed" && revokedReceipts.has(s.payload.receipt_id)),
+  );
+  if (!valid.length) return null;
+  if (valid.some((s) => (s.time_quality !== "source" || !isUtc(s.ts)) && s.payload.decision !== "confirmed")) {
+    return null;
+  }
+  const timed = valid.filter((s) => s.time_quality === "source" && isUtc(s.ts));
+  if (!timed.length) return null;
+  const maxTs = timed.map((s) => s.ts!).sort().at(-1)!;
+  const atLatest = timed.filter((s) => s.ts === maxTs);
+  if (atLatest.some((s) => s.payload.decision !== "confirmed")) return null;
+  return atLatest.sort((a, b) => a.event_id.localeCompare(b.event_id))[0];
+}
+
+function buildSignalIndex(
+  project: string,
+  events: readonly TelemetryEvent[],
+  priorRevoked: readonly string[],
+): SignalIndex {
   const signals = events
-    .filter((e): e is TelemetryEvent<"external.signal"> => e.event === "external.signal")
+    .filter((e): e is TelemetryEvent<"external.signal"> => e.event === "external.signal" && e.source === "receipt" && e.quality !== "conflict")
     .sort((a, b) => (a.ts ?? a.observed_at).localeCompare(b.ts ?? b.observed_at) || a.event_id.localeCompare(b.event_id));
 
-  const revokedReceipts = new Set<string>();
+  const revokedReceipts = new Set<string>(priorRevoked);
   for (const sig of signals) {
     if (sig.payload.decision === "revoked" || sig.payload.decision === "rejected") {
       revokedReceipts.add(sig.payload.receipt_id);
-      if (sig.payload.kind === "correction") revokedReceipts.add(sig.payload.target_id);
+      if (sig.payload.kind === "correction" || sig.payload.kind === "review") {
+        revokedReceipts.add(sig.payload.target_id);
+      }
     }
   }
 
-  const mergeByTarget = new Map<string, TelemetryEvent<"external.signal">[]>();
-  const latestException = new Map<string, TelemetryEvent<"external.signal">>();
-  const latestApproval = new Map<string, TelemetryEvent<"external.signal">>();
+  const mergeGroups = new Map<string, TelemetryEvent<"external.signal">[]>();
+  const exceptionGroups = new Map<string, TelemetryEvent<"external.signal">[]>();
+  const approvalGroups = new Map<string, TelemetryEvent<"external.signal">[]>();
   const replayThreads = new Set<string>();
   const replayLaunches = new Set<string>();
+  const replayTargetHashes = new Set<string>();
 
   for (const sig of signals) {
-    if (sig.payload.kind === "correction") continue;
-    if (revokedReceipts.has(sig.payload.receipt_id) && sig.payload.decision === "confirmed") continue;
+    if (sig.payload.kind === "correction" || sig.payload.kind === "review") continue;
 
-    if (sig.payload.kind === "replay" && sig.payload.decision === "confirmed") {
-      if (sig.thread_id) replayThreads.add(sig.thread_id);
-      if (sig.launch_id) replayLaunches.add(sig.launch_id);
-      continue;
-    }
-    if (sig.payload.kind === "merge" && sig.repo && sig.pr !== null) {
-      const key = `${sig.repo}#${sig.pr}`;
-      const list = mergeByTarget.get(key) ?? [];
-      if (sig.payload.decision === "revoked" || sig.payload.decision === "rejected") {
-        mergeByTarget.set(
-          key,
-          list.filter((item) => item.payload.target_id !== sig.payload.target_id && (!sig.head_oid || item.head_oid !== sig.head_oid)),
-        );
-      } else if (sig.payload.decision === "confirmed") {
-        list.push(sig);
-        mergeByTarget.set(key, list);
+    if (sig.payload.kind === "replay" && sig.payload.decision === "confirmed" && !revokedReceipts.has(sig.payload.receipt_id)) {
+      // Specific launch_id takes precedence: never wipe the whole thread when a single launch was replayed (item 7).
+      if (sig.launch_id) {
+        replayLaunches.add(sig.launch_id);
+      } else if (
+        sig.thread_id
+        && (
+          sig.payload.target_id === sha256(canonicalJson([project, sig.thread_id]))
+          || sig.payload.target_id === sha256(canonicalJson([sig.thread_id]))
+          || sig.payload.target_id === sha256(sig.thread_id)
+        )
+      ) {
+        replayThreads.add(sig.thread_id);
+      } else {
+        replayTargetHashes.add(sig.payload.target_id);
       }
       continue;
     }
-    if (sig.payload.kind === "exception") {
-      const key = `${sig.repo ?? ""}:${sig.pr ?? ""}:${sig.head_oid ?? ""}:${sig.payload.target_id}`;
-      latestException.set(key, sig);
+
+    if (sig.payload.kind === "merge" && sig.repo && sig.pr !== null) {
+      const key = `${sig.repo}#${sig.pr}:${sig.payload.target_id}`;
+      mergeGroups.set(key, [...(mergeGroups.get(key) ?? []), sig]);
       continue;
     }
-    if (sig.payload.kind === "resolve_approval") {
-      const key = `${sig.thread_id ?? ""}:${sig.payload.target_id}`;
-      latestApproval.set(key, sig);
+
+    if (sig.payload.kind === "exception") {
+      const key = sig.payload.target_id;
+      exceptionGroups.set(key, [...(exceptionGroups.get(key) ?? []), sig]);
+      continue;
     }
+
+    if (sig.payload.kind === "resolve_approval") {
+      const key = sig.payload.target_id;
+      approvalGroups.set(key, [...(approvalGroups.get(key) ?? []), sig]);
+    }
+  }
+
+  const mergeSignals = new Map<string, TelemetryEvent<"external.signal">[]>();
+  for (const group of mergeGroups.values()) {
+    const winner = resolveTargetDecision(group, revokedReceipts);
+    if (winner && winner.repo && winner.pr !== null) {
+      const prKey = `${winner.repo}#${winner.pr}`;
+      mergeSignals.set(prKey, [...(mergeSignals.get(prKey) ?? []), winner]);
+    }
+  }
+
+  const exceptionSignals: TelemetryEvent<"external.signal">[] = [];
+  for (const group of exceptionGroups.values()) {
+    const winner = resolveTargetDecision(group, revokedReceipts);
+    if (winner) exceptionSignals.push(winner);
+  }
+
+  const approvalSignals: TelemetryEvent<"external.signal">[] = [];
+  for (const group of approvalGroups.values()) {
+    const winner = resolveTargetDecision(group, revokedReceipts);
+    if (winner) approvalSignals.push(winner);
   }
 
   return {
     revokedReceipts,
-    mergeSignals: mergeByTarget,
-    exceptionSignals: [...latestException.values()].filter((s) => s.payload.decision === "confirmed" && !revokedReceipts.has(s.payload.receipt_id)),
-    approvalSignals: [...latestApproval.values()],
+    mergeSignals,
+    exceptionSignals,
+    approvalSignals,
     replayThreads,
     replayLaunches,
+    replayTargetHashes,
   };
 }
 
@@ -506,20 +779,14 @@ function matchesPrException(
   mergedHead: string | null,
   signal: TelemetryEvent<"external.signal">,
 ): boolean {
-  if (signal.head_oid !== null && (mergedHead === null || signal.head_oid !== mergedHead)) return false;
-  if (signal.repo !== null || signal.pr !== null) {
-    if (signal.repo !== repo || signal.pr !== pr) return false;
-    return true;
-  }
-  const candidates = new Set<string>([
-    sha256(canonicalJson([project, repo, pr])),
-    sha256(canonicalJson([repo, pr])),
-  ]);
-  if (mergedHead) {
-    candidates.add(sha256(canonicalJson([project, repo, pr, mergedHead])));
-    candidates.add(sha256(canonicalJson([repo, pr, mergedHead])));
-  }
-  return candidates.has(signal.payload.target_id);
+  if (signal.source !== "receipt" || signal.project !== project) return false;
+  if (!mergedHead || !OID.test(mergedHead)) return false;
+  if (signal.thread_id !== null || signal.launch_id !== null) return false;
+  if ((signal.repo !== null) !== (signal.pr !== null)) return false;
+  if (signal.repo !== null && (signal.repo !== repo || signal.pr !== pr)) return false;
+  if (signal.head_oid !== null && signal.head_oid !== mergedHead) return false;
+  const expectedTargetId = sha256(canonicalJson([project, repo, pr, mergedHead]));
+  return signal.payload.target_id === expectedTargetId;
 }
 
 function matchesThreadApproval(
@@ -527,31 +794,283 @@ function matchesThreadApproval(
   threadId: string,
   signal: TelemetryEvent<"external.signal">,
 ): boolean {
-  if (signal.thread_id !== null) return signal.thread_id === threadId;
-  const candidates = new Set<string>([
-    sha256(canonicalJson([project, threadId])),
-    sha256(canonicalJson([threadId])),
-    sha256(threadId),
-  ]);
-  return candidates.has(signal.payload.target_id);
+  if (signal.source !== "receipt" || signal.project !== project) return false;
+  if (signal.repo !== null || signal.pr !== null || signal.head_oid !== null) return false;
+  if (signal.thread_id !== null && signal.thread_id !== threadId) return false;
+  const expectedTargetId = sha256(canonicalJson([project, threadId]));
+  return signal.payload.target_id === expectedTargetId;
 }
 
-function isCompleteReviewReceipt(review: TelemetryEvent<"review.submitted">): boolean {
-  const { evidence, receipt_id } = review.payload;
-  return (evidence === "verified" || evidence === "adjudicated")
+// ---- W03 Trusted Receipt & Round Evaluation (items 1, 2, 3) ------------------------------------
+
+function isTrustedReviewReceipt(review: TelemetryEvent<"review.submitted">): boolean {
+  const { evidence, receipt_id, blocking_p01 } = review.payload;
+  return review.source === "receipt"
+    && (evidence === "verified" || evidence === "adjudicated")
     && receipt_id !== null
     && HASH_PATTERN.test(receipt_id)
-    && review.quality !== "conflict"
+    && review.quality === "exact"
     && review.head_oid !== null
     && OID.test(review.head_oid)
     && review.round !== null
+    && review.round >= 1
     && review.time_quality === "source"
-    && review.ts !== null;
+    && isUtc(review.ts)
+    && blocking_p01 !== null;
 }
 
-/**
- * Deterministically evaluate W03, W04 and W06 and advance the unified incident state machine.
- */
+type HeadEvalState = "pass" | "reject" | "conflict" | "pending";
+
+interface HeadDecision {
+  hasAnyStatement: boolean;
+  status: HeadEvalState;
+  trustedCurrentPass: boolean;
+  crossFamilyPass: boolean;
+  sameFamilyPass: boolean;
+  postMergePass: boolean;
+  hasUntimedOrUnknownMergePass: boolean;
+  hasUnknownFamilyPass: boolean;
+}
+
+function evaluateHeadReviews(
+  headOid: string,
+  allReviewsOnPr: readonly TelemetryEvent<"review.submitted">[],
+  allCapturesOnPr: readonly TelemetryEvent<"report.captured">[],
+  revokedReceipts: ReadonlySet<string>,
+  authorThreads: ReadonlySet<string>,
+  singleAuthor: string | null,
+  sourceMergeTs: string | null,
+  earliestObservedMergeTs: string | null,
+): HeadDecision {
+  interface ReviewerVersion {
+    ts: string;
+    hash: string;
+    head: string | null;
+    round: number | null;
+    captureParse: TelemetryEvent<"report.captured">["payload"]["parse"] | null;
+    review?: TelemetryEvent<"review.submitted">;
+  }
+
+  const byReviewer = new Map<string, Map<string, ReviewerVersion>>();
+  const upsert = (reviewer: string, hash: string, next: ReviewerVersion) => {
+    const map = byReviewer.get(reviewer) ?? new Map<string, ReviewerVersion>();
+    const existing = map.get(hash);
+    if (!existing) {
+      map.set(hash, next);
+    } else {
+      map.set(hash, {
+        ts: next.review?.ts ?? existing.review?.ts ?? (existing.ts || next.ts),
+        hash,
+        head: next.review ? next.review.head_oid : (existing.head ?? next.head),
+        round: next.review ? next.review.round : (existing.round ?? next.round),
+        captureParse: existing.captureParse ?? next.captureParse,
+        review: next.review ?? existing.review,
+      });
+    }
+    byReviewer.set(reviewer, map);
+  };
+
+  for (const cap of allCapturesOnPr) {
+    if (!cap.thread_id) continue;
+    upsert(cap.thread_id, cap.payload.report_hash, {
+      ts: cap.ts ?? "",
+      hash: cap.payload.report_hash,
+      head: cap.head_oid,
+      round: cap.round,
+      captureParse: cap.payload.parse,
+    });
+  }
+  for (const rev of allReviewsOnPr) {
+    upsert(rev.thread_id, rev.payload.report_hash, {
+      ts: rev.ts ?? "",
+      hash: rev.payload.report_hash,
+      head: rev.head_oid,
+      round: rev.round,
+      captureParse: null,
+      review: rev,
+    });
+  }
+
+  interface ReviewerRoundResult {
+    round: number | null;
+    preMergeState: HeadEvalState;
+    anyTimeTrustedState: HeadEvalState;
+    crossFamily: boolean;
+    sameFamily: boolean;
+    postMergeTrustedPass: boolean;
+    unknownTimeCandidate: boolean;
+    unknownFamilyCandidate: boolean;
+  }
+
+  const results: ReviewerRoundResult[] = [];
+  let hasAnyStatement = false;
+
+  for (const [reviewerId, map] of byReviewer) {
+    const ordered = [...map.values()].sort((a, b) => a.ts.localeCompare(b.ts) || a.hash.localeCompare(b.hash));
+    const bound = ordered.filter((v) => v.head === headOid);
+    if (!bound.length) continue;
+    hasAnyStatement = true;
+
+    const latest = bound[bound.length - 1];
+    const laterUnbound = ordered.slice(ordered.indexOf(latest) + 1).some((v) => v.head === null);
+    const inLatestRound = bound.filter((v) => v.round === latest.round);
+    const atLatestTs = bound.filter((v) => v.ts === latest.ts);
+
+    const isRevoked = (v: ReviewerVersion) =>
+      Boolean(v.review?.payload.receipt_id && revokedReceipts.has(v.review.payload.receipt_id))
+      || Boolean(v.review && revokedReceipts.has(v.review.event_id));
+
+    const activeVerdictsInRound = new Set(
+      inLatestRound.filter((v) => v.review && !isRevoked(v)).map((v) => v.review!.payload.verdict),
+    );
+    const hasConflictInRound =
+      activeVerdictsInRound.size > 1
+      || inLatestRound.some((v) => !isRevoked(v) && (v.review?.quality === "conflict" || (!v.review && v.captureParse === "conflict")))
+      || new Set(
+        atLatestTs.map((v) => {
+          if (!v.review) return v.captureParse === "conflict" ? "conflict" : "pending";
+          if (isRevoked(v)) return "revoked";
+          if (v.review.quality === "conflict") return "conflict";
+          return v.review.payload.verdict;
+        }),
+      ).size > 1;
+
+    const hasRejectInRound = inLatestRound.some(
+      (v) => v.review && !isRevoked(v) && (v.review.payload.verdict === "reject" || (v.review.payload.blocking_p01 ?? 0) > 0),
+    );
+
+    const rev = latest.review;
+    const latestRevoked = isRevoked(latest);
+
+    if (hasRejectInRound) {
+      results.push({
+        round: latest.round,
+        preMergeState: "reject",
+        anyTimeTrustedState: "reject",
+        crossFamily: false,
+        sameFamily: false,
+        postMergeTrustedPass: false,
+        unknownTimeCandidate: false,
+        unknownFamilyCandidate: false,
+      });
+      continue;
+    }
+
+    if (hasConflictInRound) {
+      results.push({
+        round: latest.round,
+        preMergeState: "conflict",
+        anyTimeTrustedState: "conflict",
+        crossFamily: false,
+        sameFamily: false,
+        postMergeTrustedPass: false,
+        unknownTimeCandidate: false,
+        unknownFamilyCandidate: false,
+      });
+      continue;
+    }
+
+    if (!rev || latestRevoked || laterUnbound) {
+      results.push({
+        round: latest.round,
+        preMergeState: "pending",
+        anyTimeTrustedState: "pending",
+        crossFamily: false,
+        sameFamily: false,
+        postMergeTrustedPass: false,
+        unknownTimeCandidate: false,
+        unknownFamilyCandidate: false,
+      });
+      continue;
+    }
+
+    const isSelf = rev.payload.author_thread === reviewerId || authorThreads.has(reviewerId);
+    const wrongAuthor = singleAuthor !== null && rev.payload.author_thread !== null && rev.payload.author_thread !== singleAuthor;
+    const validIndependentAuthor = rev.payload.author_thread !== null && !isSelf && !wrongAuthor;
+    const trusted = isTrustedReviewReceipt(rev);
+    const cleanPass = rev.payload.verdict === "pass" && rev.payload.blocking_p01 === 0;
+
+    const strictlyBeforeMerge = sourceMergeTs !== null && rev.time_quality === "source" && rev.ts !== null && rev.ts < sourceMergeTs;
+    const strictlyAfterMerge =
+      rev.time_quality === "source"
+      && rev.ts !== null
+      && ((sourceMergeTs !== null && rev.ts > sourceMergeTs)
+        || (sourceMergeTs === null && earliestObservedMergeTs !== null && rev.ts > earliestObservedMergeTs));
+    const notAfterMerge =
+      rev.time_quality === "source"
+      && rev.ts !== null
+      && (sourceMergeTs !== null ? rev.ts < sourceMergeTs : earliestObservedMergeTs === null || rev.ts <= earliestObservedMergeTs);
+
+    const knownCross =
+      rev.family !== null
+      && rev.payload.author_family !== null
+      && rev.payload.cross_family === true
+      && rev.family !== rev.payload.author_family;
+    const knownSame =
+      isSelf
+      || (rev.family !== null
+        && rev.payload.author_family !== null
+        && (rev.payload.cross_family === false || rev.family === rev.payload.author_family));
+
+    const preMergeTrustedPass = trusted && cleanPass && validIndependentAuthor && strictlyBeforeMerge;
+    const anyTimeTrustedPass = trusted && cleanPass && (validIndependentAuthor || isSelf);
+
+    const unknownTimeCandidate =
+      rev.payload.verdict === "pass"
+      && (rev.payload.blocking_p01 ?? 0) === 0
+      && (rev.time_quality !== "source" || rev.ts === null || (sourceMergeTs === null && !strictlyAfterMerge));
+    const unknownFamilyCandidate =
+      rev.payload.verdict === "pass" && (rev.payload.blocking_p01 ?? 0) === 0 && rev.payload.cross_family === null;
+
+    results.push({
+      round: latest.round,
+      preMergeState: preMergeTrustedPass ? "pass" : "pending",
+      anyTimeTrustedState: anyTimeTrustedPass ? "pass" : "pending",
+      crossFamily: preMergeTrustedPass && knownCross,
+      sameFamily: anyTimeTrustedPass && notAfterMerge && knownSame,
+      postMergeTrustedPass: trusted && cleanPass && (validIndependentAuthor || isSelf) && strictlyAfterMerge,
+      unknownTimeCandidate,
+      unknownFamilyCandidate,
+    });
+  }
+
+  if (!results.length) {
+    return {
+      hasAnyStatement,
+      status: "pending",
+      trustedCurrentPass: false,
+      crossFamilyPass: false,
+      sameFamilyPass: false,
+      postMergePass: false,
+      hasUntimedOrUnknownMergePass: false,
+      hasUnknownFamilyPass: false,
+    };
+  }
+
+  const currentRound = Math.max(...results.map((r) => r.round ?? 0));
+  const set = results.filter((r) => r.round === null || r.round === currentRound);
+  const preStatus: HeadEvalState = currentRound < 1
+    ? "pending"
+    : (["reject", "conflict", "pending"] as const).find((st) => set.some((entry) => entry.preMergeState === st)) ?? "pass";
+
+  const anyTimeStatus: HeadEvalState = currentRound < 1
+    ? "pending"
+    : (["reject", "conflict", "pending"] as const).find((st) => set.some((entry) => entry.anyTimeTrustedState === st)) ?? "pass";
+
+  return {
+    hasAnyStatement,
+    status: preStatus,
+    trustedCurrentPass: anyTimeStatus === "pass",
+    crossFamilyPass: preStatus === "pass" && set.some((entry) => entry.crossFamily),
+    sameFamilyPass: anyTimeStatus === "pass" && !set.some((entry) => entry.crossFamily) && set.some((entry) => entry.sameFamily),
+    postMergePass: anyTimeStatus === "pass" && preStatus !== "pass" && set.some((entry) => entry.postMergeTrustedPass),
+    hasUntimedOrUnknownMergePass: set.some((entry) => entry.unknownTimeCandidate),
+    hasUnknownFamilyPass: set.some((entry) => entry.unknownFamilyCandidate),
+  };
+}
+
+// ---- Main Rule Evaluation ----------------------------------------------------------------------
+
 export function evaluateRules(
   previous: RulesState | undefined,
   snapshot: RulesSnapshot,
@@ -611,15 +1130,31 @@ export function evaluateRules(
   for (const [id, prog] of Object.entries(prior.thread_progress)) {
     threadProgress[id] = { reports: { ...prog.reports }, heads: { ...prog.heads } };
   }
+  const targetThreads: Record<string, Record<string, string>> = {};
+  for (const [tKey, map] of Object.entries(prior.target_threads)) {
+    targetThreads[tKey] = { ...map };
+  }
+  const initialLaunches: Record<string, Set<string>> = {};
+  for (const [tid, list] of Object.entries(prior.initial_launches)) {
+    initialLaunches[tid] = new Set(list);
+  }
+  const plannedHandoffs: Record<string, number> = { ...prior.planned_handoffs };
+  for (const lid of snapshot.planned_handoffs ?? []) {
+    if (typeof lid === "string" && UUID_PATTERN.test(lid)) {
+      plannedHandoffs[lid] ??= now;
+    }
+  }
 
+  const priorEventIds = new Set(prior.events.map((e) => e.event_id));
   const incomingEvents = (snapshot.events ?? []).filter(
-    (e) => e.project === project && RETAINED_EVENTS.has(e.event),
+    (e) => e.project === project && ACCEPTED_EVENTS.has(e.event),
   );
   const projected = projectThreadTransitions(
     project,
     snapshot.threads,
     prior.pr_views,
     prior.resolved_threads,
+    targetThreads,
     threadMeta,
     threadProgress,
     [...prior.events, ...incomingEvents],
@@ -628,39 +1163,45 @@ export function evaluateRules(
     Boolean(snapshot.seed_baseline),
   );
 
-  // Fold retained + incoming + thread-derived events deterministically via E04 collapse().
-  const mergedEvents = collapse([...prior.events, ...incomingEvents, ...projected.derived]);
+  // Fold retained + incoming + thread-derived events deterministically with evidence tiers & sticky conflicts.
+  const folded = foldEventsWithConflicts(prior.events, [...incomingEvents, ...projected.derived], prior.fact_conflicts);
+  const mergedEvents = folded.events;
 
   for (const ev of mergedEvents) {
+    if (ev.event === "thread.started") {
+      const set = (initialLaunches[ev.thread_id] ??= new Set<string>());
+      set.add(ev.launch_id);
+    }
     if (ev.thread_id && threadPattern.test(ev.thread_id)) {
       const prev = threadMeta[ev.thread_id];
       const explicitRole = ev.role_source === "explicit" && ROLES.includes(ev.role as never)
         ? (ev.role as ThreadMeta["explicit_role"])
         : null;
       const profile = typeof ev.profile === "string" && NAME_PATTERN.test(ev.profile) ? ev.profile : null;
+      const atMs = eventTimeMs(ev);
       threadMeta[ev.thread_id] = {
         explicit_role: explicitRole ?? prev?.explicit_role ?? null,
         profile: profile ?? prev?.profile ?? null,
-        has_reviews: Boolean(prev?.has_reviews) || ev.role === "reviewer",
+        has_reviews: Boolean(prev?.has_reviews) || (ev.role_source !== "explicit" && ev.role === "reviewer"),
         has_research: Boolean(prev?.has_research),
+        updated_at: Math.max(prev?.updated_at ?? 0, atMs ?? now),
       };
 
-      const atMs = eventTimeMs(ev);
       if (atMs !== null && atMs <= now) {
         if (ev.event === "report.captured") {
-          recordProgress(threadProgress, ev.thread_id, "reports", ev.payload.report_hash, atMs);
+          recordReportProgress(threadProgress, ev.thread_id, ev.payload.report_hash, snapshot.seed_baseline ? 0 : atMs);
         } else if (
-          (ev.event === "pr.opened" || ev.event === "pr.updated" || ev.event === "pr.observed")
+          (ev.event === "pr.opened" || ev.event === "pr.updated" || ev.event === "pr.observed" || ev.event === "pr.merged")
           && ev.payload.evidence === "author"
           && ev.head_oid
         ) {
-          recordProgress(threadProgress, ev.thread_id, "heads", ev.head_oid, atMs);
+          recordHeadProgress(threadProgress, ev.thread_id, ev.repo, ev.pr, ev.head_oid, snapshot.seed_baseline ? 0 : atMs);
         }
       }
     }
   }
 
-  const signalIndex = buildSignalIndex(mergedEvents);
+  const signalIndex = buildSignalIndex(project, mergedEvents, prior.revoked_receipts);
   const signals: IncidentSignal[] = [];
 
   // ---- W03: Merge & cross-family review clearance ----------------------------------------------
@@ -673,55 +1214,89 @@ export function evaluateRules(
     };
   }
 
-  const pollStamp = snapshot.pr_poll_failed ? null : parseStamp(snapshot.last_pr_poll_at, now);
-  const mergedTargets = new Map<string, { repo: string; pr: number }>();
+  // Register ALL merged targets (including seed_baseline / backfilled ones as `baseline: true`, item 5 L54).
+  const mergedTargets = new Map<string, { repo: string; pr: number; onlineSeen: boolean }>();
+  const registerMergedTarget = (repo: string, pr: number, isBackfilled: boolean) => {
+    const key = `${repo}#${pr}`;
+    const existing = mergedTargets.get(key);
+    mergedTargets.set(key, {
+      repo,
+      pr,
+      onlineSeen: Boolean(existing?.onlineSeen) || (!isBackfilled && !snapshot.seed_baseline),
+    });
+  };
+
   for (const ev of mergedEvents) {
-    if (ev.backfilled) continue;
     if (ev.event === "pr.merged" || (ev.event === "pr.observed" && ev.payload.state === "MERGED")) {
-      mergedTargets.set(`${ev.repo}#${ev.pr}`, { repo: ev.repo, pr: ev.pr });
+      registerMergedTarget(ev.repo, ev.pr, ev.backfilled);
     }
   }
-  for (const [key, list] of signalIndex.mergeSignals) {
-    const active = list.find((s) => !s.backfilled && s.repo && s.pr !== null);
-    if (active && active.repo && active.pr !== null) mergedTargets.set(key, { repo: active.repo, pr: active.pr });
+  for (const list of signalIndex.mergeSignals.values()) {
+    for (const sig of list) {
+      if (sig.repo && sig.pr !== null) registerMergedTarget(sig.repo, sig.pr, sig.backfilled);
+    }
   }
 
   const w03Findings: W03Finding[] = [];
   const w03Exceptions: W03Exception[] = [];
   const w03Cleared: { repo: string; pr: number; head_oid: string }[] = [];
 
-  for (const [targetKey, { repo, pr }] of [...mergedTargets.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const prFailed = Boolean(snapshot.pr_poll_failed) || projected.unknownPrTargets.has(targetKey);
+  const rawPollStamp = snapshot.pr_poll_failed ? null : parseStamp(snapshot.last_pr_poll_at, now);
+
+  for (const [targetKey, { repo, pr, onlineSeen }] of [...mergedTargets.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const targetUnknown = Boolean(snapshot.pr_poll_failed) || projected.unknownPrTargets.has(targetKey);
+    const knownStatuses = Object.values(targetThreads[targetKey] ?? {});
+    const tickerPollsTarget = knownStatuses.length === 0 || knownStatuses.some((st) => st === "open");
+
     let watch = merges[targetKey];
     if (!watch) {
+      const isBaseline = Boolean(snapshot.seed_baseline) || !onlineSeen;
       watch = merges[targetKey] = {
         repo,
         pr,
         first_observed_at: now,
-        initial_poll_at: !prFailed ? pollStamp : null,
+        initial_poll_at: !targetUnknown && tickerPollsTarget ? rawPollStamp : null,
         poll_stamps: [],
-        baseline: Boolean(snapshot.seed_baseline),
+        baseline: isBaseline,
       };
     }
     if (watch.baseline) continue;
 
-    if (!prFailed && pollStamp !== null && pollStamp > watch.first_observed_at && pollStamp !== watch.initial_poll_at) {
-      if (!watch.poll_stamps.includes(pollStamp)) watch.poll_stamps.push(pollStamp);
-    }
-    if (!prFailed) {
-      for (const ev of mergedEvents) {
-        if (ev.event === "pr.observed" && ev.repo === repo && ev.pr === pr) {
-          const obsMs = parseStamp(ev.ts ?? ev.observed_at, now);
-          if (obsMs !== null && obsMs > watch.first_observed_at && !watch.poll_stamps.includes(obsMs)) {
-            watch.poll_stamps.push(obsMs);
-          }
+    // Count at most ONE valid, target-eligible PR observation cycle on this step (item 5 L23-25, L75-76).
+    if (!targetUnknown) {
+      if (snapshot.last_pr_poll_at !== undefined && snapshot.last_pr_poll_at !== null) {
+        if (
+          tickerPollsTarget
+          && rawPollStamp !== null
+          && rawPollStamp > watch.first_observed_at
+          && rawPollStamp !== watch.initial_poll_at
+          && !watch.poll_stamps.includes(rawPollStamp)
+        ) {
+          watch.poll_stamps.push(rawPollStamp);
+        }
+      } else {
+        // Pure event feed without last_pr_poll_at: accept at most one new, non-backfilled incoming pr.observed stamp.
+        const freshObsStamps = incomingEvents
+          .filter(
+            (ev): ev is TelemetryEvent<"pr.observed"> =>
+              ev.event === "pr.observed"
+              && !ev.backfilled
+              && !priorEventIds.has(ev.event_id)
+              && ev.repo === repo
+              && ev.pr === pr,
+          )
+          .map((ev) => parseStamp(ev.ts ?? ev.observed_at, now))
+          .filter((ms): ms is number => ms !== null && ms > watch.first_observed_at);
+        if (freshObsStamps.length) {
+          const stamp = Math.max(...freshObsStamps);
+          if (!watch.poll_stamps.includes(stamp)) watch.poll_stamps.push(stamp);
         }
       }
     }
     watch.poll_stamps.sort((a, b) => a - b);
     if (watch.poll_stamps.length > 8) watch.poll_stamps.splice(0, watch.poll_stamps.length - 8);
 
-    // Determine merged source head H (prefer independent merge receipts over author mirror; reviewer never supplies H).
+    // Determine merged source head H (prefer independent receipt merges over author mirror; reviewer never supplies H).
     const receiptMerges = [
       ...(signalIndex.mergeSignals.get(targetKey) ?? []),
       ...mergedEvents.filter(
@@ -729,7 +1304,9 @@ export function evaluateRules(
           (e.event === "pr.merged" || (e.event === "pr.observed" && e.payload.state === "MERGED"))
           && e.repo === repo
           && e.pr === pr
-          && e.payload.evidence === "receipt",
+          && e.source === "receipt"
+          && e.payload.evidence === "receipt"
+          && e.quality !== "conflict",
       ),
     ];
     const receiptHeads = [...new Set(receiptMerges.map((e) => e.head_oid).filter((h): h is string => Boolean(h && OID.test(h))))];
@@ -738,7 +1315,8 @@ export function evaluateRules(
         (e.event === "pr.merged" || (e.event === "pr.observed" && e.payload.state === "MERGED"))
         && e.repo === repo
         && e.pr === pr
-        && e.payload.evidence === "author",
+        && e.payload.evidence === "author"
+        && e.quality !== "conflict",
     );
     const authorHeads = [...new Set(authorMerges.map((e) => e.head_oid).filter((h): h is string => Boolean(h && OID.test(h))))];
 
@@ -754,13 +1332,12 @@ export function evaluateRules(
       mergedHead = authorHeads[0];
     }
 
-    // Effective merge time: prefer verified source merge timestamp, fallback to earliest observed merge discovery.
-    const sourceMergeTimes = [
-      ...receiptMerges.filter((e) => e.time_quality === "source" && isUtc(e.ts)).map((e) => e.ts!),
-      ...mergedEvents
-        .filter((e) => e.event === "pr.merged" && e.repo === repo && e.pr === pr && e.time_quality === "source" && isUtc(e.ts))
-        .map((e) => e.ts!),
+    // Trusted merge source time ONLY from verified source-timed merge receipts (item 2 L10-11).
+    const distinctSourceMergeTimes = [
+      ...new Set(receiptMerges.filter((e) => e.time_quality === "source" && isUtc(e.ts)).map((e) => e.ts!)),
     ].sort();
+    const sourceMergeTs = distinctSourceMergeTimes.length === 1 ? distinctSourceMergeTimes[0] : null;
+
     const observedMergeTimes = [
       ...receiptMerges.filter((e) => isUtc(e.ts)).map((e) => e.ts!),
       ...mergedEvents
@@ -773,16 +1350,15 @@ export function evaluateRules(
         )
         .map((e) => e.ts!),
     ].sort();
-    const mergeTs = sourceMergeTimes[0] ?? observedMergeTimes[0] ?? null;
+    const earliestObservedMergeTs = observedMergeTimes[0] ?? null;
 
-    // Check confirmed pure-test / mock exception receipts (listed separately, never false-alarmed).
+    // Check confirmed pure-test / mock exception receipts bound to [project, repo, pr, mergedHead] (item 4 L18-21, L74).
     const exception = signalIndex.exceptionSignals.find((sig) => matchesPrException(project, repo, pr, mergedHead, sig));
     if (exception) {
       w03Exceptions.push({ repo, pr, head_oid: mergedHead, receipt_id: exception.payload.receipt_id });
       continue;
     }
 
-    // Known author thread(s) for this PR to guarantee reviewer independence.
     const authorThreads = new Set<string>();
     for (const ev of mergedEvents) {
       if ((ev.event === "pr.opened" || ev.event === "pr.updated" || ev.event === "pr.observed" || ev.event === "pr.merged")
@@ -790,36 +1366,34 @@ export function evaluateRules(
         authorThreads.add(ev.thread_id);
       }
     }
-    if (snapshot.threads) {
-      for (const t of snapshot.threads) {
-        if (sameTarget(prTarget(t.pr), { repo, pr })) authorThreads.add(t.id);
-      }
+    for (const [viewKey, v] of Object.entries(projected.prViews)) {
+      if (viewKey.startsWith("author:") && v.repo === repo && v.pr === pr) authorThreads.add(v.thread);
     }
     const singleAuthor = authorThreads.size === 1 ? [...authorThreads][0] : null;
 
-    const targetReviewEvents = mergedEvents.filter((ev) => {
-      if (ev.event === "report.captured") return ev.repo === repo && ev.pr === pr;
-      if (ev.event !== "review.submitted") return false;
-      if (ev.repo !== repo || ev.pr !== pr) return false;
-      if (ev.payload.receipt_id && signalIndex.revokedReceipts.has(ev.payload.receipt_id)) return false;
-      // Exclude non-independent self-reviews or reviews bound to a different author thread.
-      if (ev.payload.author_thread === ev.thread_id) return false;
-      if (authorThreads.has(ev.thread_id)) return false;
-      if (singleAuthor && ev.payload.author_thread !== null && ev.payload.author_thread !== singleAuthor) return false;
-      return true;
-    });
+    const allReviewsOnPr = mergedEvents.filter(
+      (ev): ev is TelemetryEvent<"review.submitted"> => ev.event === "review.submitted" && ev.repo === repo && ev.pr === pr,
+    );
+    const allCapturesOnPr = mergedEvents.filter(
+      (ev): ev is TelemetryEvent<"report.captured"> => ev.event === "report.captured" && ev.repo === repo && ev.pr === pr,
+    );
 
-    const preMergeReviewEvents = mergeTs === null
-      ? []
-      : targetReviewEvents.filter((ev) => ev.time_quality === "source" && ev.ts !== null && ev.ts <= mergeTs);
+    const headDecision = mergedHead && !headConflict
+      ? evaluateHeadReviews(
+          mergedHead,
+          allReviewsOnPr,
+          allCapturesOnPr,
+          signalIndex.revokedReceipts,
+          authorThreads,
+          singleAuthor,
+          sourceMergeTs,
+          earliestObservedMergeTs,
+        )
+      : null;
 
-    if (mergedHead && !headConflict && mergeTs !== null) {
-      const pre = clearance(preMergeReviewEvents, { repo, pr, head_oid: mergedHead });
-      const overall = clearance(targetReviewEvents, { repo, pr, head_oid: mergedHead });
-      if (pre.status === "pass" && pre.cross_family_pass && overall.status === "pass" && overall.cross_family_pass) {
-        w03Cleared.push({ repo, pr, head_oid: mergedHead });
-        continue;
-      }
+    if (mergedHead && headDecision && headDecision.status === "pass" && headDecision.crossFamilyPass) {
+      w03Cleared.push({ repo, pr, head_oid: mergedHead });
+      continue;
     }
 
     const elapsed = now - watch.first_observed_at;
@@ -886,68 +1460,49 @@ export function evaluateRules(
       continue;
     }
 
-    // Grace complete: check complete verified review receipts for critical escalation vs warning.
     let reason: W03Reason = !mergedHead || headConflict ? "unknown_head" : "missing_pass";
     let severity: "warning" | "critical" = "warning";
 
-    if (mergedHead && !headConflict) {
-      const allSubmitted = mergedEvents.filter(
-        (ev): ev is TelemetryEvent<"review.submitted"> =>
-          ev.event === "review.submitted"
-          && ev.repo === repo
-          && ev.pr === pr
-          && !(ev.payload.receipt_id && signalIndex.revokedReceipts.has(ev.payload.receipt_id)),
-      );
-      const verifiedReceipts = allSubmitted.filter(isCompleteReviewReceipt);
-      const preOnMergedHead = mergeTs !== null
-        ? clearance(preMergeReviewEvents, { repo, pr, head_oid: mergedHead })
-        : { status: "pending" as const, cross_family_pass: false, rounds: [] };
-      const hasReviewOnMergedHead = allSubmitted.some((r) => r.head_oid === mergedHead);
-      const verifiedSameHeadPasses = verifiedReceipts.filter(
-        (r) =>
-          r.head_oid === mergedHead
-          && r.payload.verdict === "pass"
-          && (r.payload.blocking_p01 ?? 0) === 0
-          && (mergeTs === null || r.ts! <= mergeTs),
-      );
-      const verifiedPostMerge = mergeTs !== null && preOnMergedHead.status !== "pass"
-        ? verifiedReceipts.filter((r) => r.ts! > mergeTs && (r.head_oid === mergedHead || r.payload.verdict === "pass"))
-        : [];
-      const verifiedWrongHeadPasses = !hasReviewOnMergedHead
-        ? verifiedReceipts.filter(
-            (r) => r.head_oid !== mergedHead && r.payload.verdict === "pass" && (r.payload.blocking_p01 ?? 0) === 0,
-          )
-        : [];
-
-      const selfReviewedPass = verifiedSameHeadPasses.some(
-        (r) => r.payload.author_thread === r.thread_id || authorThreads.has(r.thread_id),
-      );
-      const sameFamilyCleared = preOnMergedHead.status === "pass"
-        && !preOnMergedHead.cross_family_pass
-        && verifiedSameHeadPasses.some(
-          (r) => r.family !== null && r.payload.author_family !== null && r.payload.cross_family === false,
+    if (mergedHead && !headConflict && headDecision) {
+      // Check other heads on this PR using the SAME current-round/revocation rules (item 3 L17).
+      const otherHeads = [
+        ...new Set(
+          allReviewsOnPr
+            .map((r) => r.head_oid)
+            .filter((h): h is string => Boolean(h && OID.test(h) && h !== mergedHead)),
+        ),
+      ];
+      const activeWrongHeadPass = !headDecision.hasAnyStatement && otherHeads.some((otherH) => {
+        const otherEval = evaluateHeadReviews(
+          otherH,
+          allReviewsOnPr,
+          allCapturesOnPr,
+          signalIndex.revokedReceipts,
+          authorThreads,
+          singleAuthor,
+          sourceMergeTs,
+          earliestObservedMergeTs,
         );
+        return otherEval.trustedCurrentPass;
+      });
 
-      if (sameFamilyCleared || selfReviewedPass) {
+      if (headDecision.sameFamilyPass) {
         severity = "critical";
         reason = "same_family";
-      } else if (verifiedPostMerge.length > 0) {
+      } else if (headDecision.postMergePass) {
         severity = "critical";
         reason = "post_merge";
-      } else if (verifiedWrongHeadPasses.length > 0) {
+      } else if (activeWrongHeadPass) {
         severity = "critical";
         reason = "wrong_head";
+      } else if (headDecision.hasUntimedOrUnknownMergePass) {
+        reason = "unknown_time";
+      } else if (headDecision.hasUnknownFamilyPass) {
+        reason = "unknown_family";
+      } else if (!headDecision.hasAnyStatement && allReviewsOnPr.some((r) => r.head_oid === null)) {
+        reason = "unknown_head";
       } else {
-        const sameHeadCandidates = allSubmitted.filter((r) => r.head_oid === mergedHead && r.payload.verdict === "pass");
-        if (sameHeadCandidates.some((r) => r.time_quality !== "source" || r.ts === null || mergeTs === null)) {
-          reason = "unknown_time";
-        } else if (sameHeadCandidates.some((r) => r.payload.cross_family === null)) {
-          reason = "unknown_family";
-        } else if (allSubmitted.some((r) => r.head_oid === null)) {
-          reason = "unknown_head";
-        } else {
-          reason = "missing_pass";
-        }
+        reason = "missing_pass";
       }
     }
 
@@ -976,7 +1531,7 @@ export function evaluateRules(
     });
   }
 
-  // ---- W04: Researcher (including PM) thread resolution ----------------------------------------
+  // ---- W04: Researcher (including PM) thread resolution (items 4, 6) ---------------------------
   const resolutions: Record<string, ResolutionWatch> = {};
   for (const [k, r] of Object.entries(prior.resolutions)) {
     resolutions[k] = { ...r, first_observed_at: r.first_observed_at + freezeDelta };
@@ -988,7 +1543,7 @@ export function evaluateRules(
   );
 
   const resolvedEvents = mergedEvents.filter(
-    (ev): ev is TelemetryEvent<"thread.resolved"> => ev.event === "thread.resolved" && !ev.backfilled,
+    (ev): ev is TelemetryEvent<"thread.resolved"> => ev.event === "thread.resolved" && ev.quality !== "conflict",
   );
 
   for (const ev of resolvedEvents.sort((a, b) => a.thread_id.localeCompare(b.thread_id))) {
@@ -1001,20 +1556,23 @@ export function evaluateRules(
     const profile = ev.profile ?? meta?.profile ?? null;
     const prefix = profile?.split("-", 1)[0] ?? null;
 
-    // Explicit worker (even on research-* / fable / pm-* profile) and reviewers are excluded.
-    if (isExplicit && (explicitRole === "worker" || explicitRole === "reviewer")) continue;
-    if (ev.role === "reviewer" || meta?.has_reviews || prefix === "reviewer") continue;
-
-    const explicitResearcher = isExplicit && explicitRole === "researcher";
-    const inferredResearcher = !isExplicit && (
-      ev.role === "researcher"
-      || Boolean(meta?.has_research)
-      || prefix === "fable"
-      || prefix === "research"
-      || prefix === "pm"
-      || ev.task_type === "research"
-      || ev.task_type === "pm"
-    );
+    // Explicit role ALWAYS takes priority over profile prefix and review links (item 6 L34-35).
+    let explicitResearcher = false;
+    let inferredResearcher = false;
+    if (isExplicit) {
+      if (explicitRole === "worker" || explicitRole === "reviewer") continue;
+      explicitResearcher = explicitRole === "researcher";
+    } else {
+      if (ev.role === "reviewer" || meta?.has_reviews || prefix === "reviewer") continue;
+      inferredResearcher =
+        ev.role === "researcher"
+        || Boolean(meta?.has_research)
+        || prefix === "fable"
+        || prefix === "research"
+        || prefix === "pm"
+        || ev.task_type === "research"
+        || ev.task_type === "pm";
+    }
     if (!explicitResearcher && !inferredResearcher) continue;
 
     let watch = resolutions[threadId];
@@ -1022,26 +1580,25 @@ export function evaluateRules(
       watch = resolutions[threadId] = {
         thread_id: threadId,
         first_observed_at: now,
-        baseline: Boolean(snapshot.seed_baseline),
+        baseline: Boolean(snapshot.seed_baseline) || ev.backfilled,
       };
     }
     if (watch.baseline) continue;
 
-    const inlineApproved = ev.payload.approval_id !== null
+    const hasAnyApprovalSignal = mergedEvents.some(
+      (sig) =>
+        sig.event === "external.signal"
+        && sig.payload.kind === "resolve_approval"
+        && matchesThreadApproval(project, threadId, sig),
+    );
+    const activeApproval = signalIndex.approvalSignals.find((sig) => matchesThreadApproval(project, threadId, sig));
+    const inlineApproved =
+      ev.payload.approval_id !== null
       && HASH_PATTERN.test(ev.payload.approval_id)
-      && !signalIndex.revokedReceipts.has(ev.payload.approval_id);
-    const matchingApprovalSignals = signalIndex.approvalSignals.filter((sig) => matchesThreadApproval(project, threadId, sig));
-    const latestApprovalSignal = matchingApprovalSignals.at(-1);
-    const signalApproved = Boolean(
-      latestApprovalSignal
-      && latestApprovalSignal.payload.decision === "confirmed"
-      && !signalIndex.revokedReceipts.has(latestApprovalSignal.payload.receipt_id),
-    );
-    const signalRevoked = Boolean(
-      latestApprovalSignal && (latestApprovalSignal.payload.decision === "revoked" || latestApprovalSignal.payload.decision === "rejected"),
-    );
+      && !signalIndex.revokedReceipts.has(ev.payload.approval_id)
+      && !hasAnyApprovalSignal;
 
-    if ((inlineApproved && !signalRevoked) || signalApproved) continue;
+    if (inlineApproved || activeApproval) continue;
 
     const inGrace = now - watch.first_observed_at < W04_GRACE_MS;
     const reason = ev.payload.reason;
@@ -1089,7 +1646,7 @@ export function evaluateRules(
     });
   }
 
-  // ---- W06: Thread restart oscillation ---------------------------------------------------------
+  // ---- W06: Thread restart oscillation (items 7, 11) -------------------------------------------
   const baselineRestarts = new Set<string>(prior.baseline_restarts);
   if (snapshot.seed_baseline) {
     for (const ev of mergedEvents) {
@@ -1097,7 +1654,6 @@ export function evaluateRules(
     }
   }
 
-  const plannedHandoffs = new Set<string>(snapshot.planned_handoffs ?? []);
   const launchStages = new Map<string, { confirmed: boolean; unconfirmed: boolean; plannedStart: boolean; plannedCleanExit: boolean }>();
   for (const ev of mergedEvents) {
     if (ev.event !== "launch.observed") continue;
@@ -1122,32 +1678,31 @@ export function evaluateRules(
     launchStages.set(ev.launch_id, entry);
   }
 
-  const initialStarts = new Map<string, Set<string>>();
-  for (const ev of mergedEvents) {
-    if (ev.event !== "thread.started") continue;
-    const set = initialStarts.get(ev.thread_id) ?? new Set<string>();
-    set.add(ev.launch_id);
-    initialStarts.set(ev.thread_id, set);
-  }
-
   interface RestartEntry extends ProfileHop {
     at_ms: number;
   }
 
   const restartsByThread = new Map<string, Map<string, RestartEntry>>();
   for (const ev of mergedEvents) {
-    if (ev.event !== "thread.restarted" || ev.backfilled) continue;
+    if (ev.event !== "thread.restarted" || ev.backfilled || ev.quality === "conflict") continue;
     const threadId = ev.thread_id;
     const launchId = ev.launch_id;
     if (baselineRestarts.has(launchId)) continue;
-    if (signalIndex.replayThreads.has(threadId) || signalIndex.replayLaunches.has(launchId)) continue;
-    if (initialStarts.get(threadId)?.has(launchId)) continue;
+    if (
+      signalIndex.replayThreads.has(threadId)
+      || signalIndex.replayLaunches.has(launchId)
+      || signalIndex.replayTargetHashes.has(sha256(launchId))
+      || signalIndex.replayTargetHashes.has(sha256(canonicalJson([project, launchId])))
+    ) {
+      continue;
+    }
+    if (initialLaunches[threadId]?.has(launchId)) continue;
     if (ev.payload.previous_launch === launchId) continue;
     if (ev.payload.reason === "recheck") continue;
 
     const ownStage = launchStages.get(launchId);
     if (ownStage?.unconfirmed && !ownStage.confirmed) continue;
-    if (ownStage?.plannedStart || plannedHandoffs.has(launchId)) continue;
+    if (ownStage?.plannedStart || Object.hasOwn(plannedHandoffs, launchId)) continue;
 
     const prevStage = ev.payload.previous_launch ? launchStages.get(ev.payload.previous_launch) : undefined;
     const switchedProfile = Boolean(
@@ -1192,27 +1747,49 @@ export function evaluateRules(
       const anchorMs = in30m[in30m.length - W06_CRIT_RESTARTS].at_ms;
       const progress = threadProgress[threadId];
       const newReport = Object.values(progress?.reports ?? {}).some((firstAt) => firstAt > anchorMs && firstAt <= now);
-      const headEntries = Object.entries(progress?.heads ?? {});
-      const hadPriorHead = headEntries.some(([, firstAt]) => firstAt <= anchorMs);
-      const openedAfterAnchor = mergedEvents.some(
-        (ev) =>
-          ev.event === "pr.opened"
-          && ev.thread_id === threadId
-          && ev.head_oid !== null
-          && (eventTimeMs(ev) ?? -1) > anchorMs
-          && (eventTimeMs(ev) ?? Infinity) <= now,
-      );
-      const movedHeadAfterAnchor = mergedEvents.some(
+
+      // Verify actual trusted H change per (repo, pr) — `change === "multiple"` can be state+comment without H moving (item 7 L45).
+      const headsByPr = new Map<string, { head: string; firstAt: number }[]>();
+      for (const [hKey, firstAt] of Object.entries(progress?.heads ?? {})) {
+        const sep = hKey.lastIndexOf(":");
+        if (sep < 0) continue;
+        const prId = hKey.slice(0, sep);
+        const head = hKey.slice(sep + 1);
+        headsByPr.set(prId, [...(headsByPr.get(prId) ?? []), { head, firstAt }]);
+      }
+      let newHeadMoved = false;
+      for (const [prId, entries] of headsByPr) {
+        const hadPriorHead = entries.some((e) => e.firstAt <= anchorMs);
+        const sawNewDistinctHead = entries.some((e) => e.firstAt > anchorMs && e.firstAt <= now);
+        if (hadPriorHead && sawNewDistinctHead) {
+          newHeadMoved = true;
+          break;
+        }
+        const openedBrandNewPr = !hadPriorHead && mergedEvents.some(
+          (ev) =>
+            ev.event === "pr.opened"
+            && ev.thread_id === threadId
+            && `${ev.repo}#${ev.pr}` === prId
+            && ev.head_oid !== null
+            && (eventTimeMs(ev) ?? -1) > anchorMs
+            && (eventTimeMs(ev) ?? Infinity) <= now,
+        );
+        if (openedBrandNewPr) {
+          newHeadMoved = true;
+          break;
+        }
+      }
+      const explicitHeadChange = mergedEvents.some(
         (ev) =>
           ev.event === "pr.updated"
           && ev.thread_id === threadId
           && ev.head_oid !== null
-          && (ev.payload.change === "head" || ev.payload.change === "multiple")
+          && ev.payload.change === "head"
           && (eventTimeMs(ev) ?? -1) > anchorMs
           && (eventTimeMs(ev) ?? Infinity) <= now,
       );
-      const newDistinctHead = hadPriorHead && headEntries.some(([, firstAt]) => firstAt > anchorMs && firstAt <= now);
-      progressed = newReport || openedAfterAnchor || movedHeadAfterAnchor || newDistinctHead;
+
+      progressed = newReport || newHeadMoved || explicitHeadChange;
     }
 
     const isCritical = in30m.length >= W06_CRIT_RESTARTS && !progressed;
@@ -1270,14 +1847,6 @@ export function evaluateRules(
     });
   }
 
-  // Prune restart/launch events far outside the 30-min rolling window (keep >= 2h for safety) when clock moves forward.
-  const retainCutoff = now - 2 * HOUR;
-  const retainedEvents = mergedEvents.filter((ev) => {
-    if (ev.event !== "thread.restarted" && ev.event !== "launch.observed") return true;
-    const atMs = eventTimeMs(ev);
-    return atMs === null || atMs >= retainCutoff;
-  });
-
   const stepped = advanceIncidents(prior.incidents, {
     project,
     now,
@@ -1292,11 +1861,133 @@ export function evaluateRules(
     enabled_channels: snapshot.enabled_channels,
   });
 
+  // ---- Bounded retention & 32 MiB capacity protection (item 12) --------------------------------
+  const incidentPrScopes = new Set<string>();
+  const incidentThreads = new Set<string>();
+  const activePrScopes = new Set<string>();
+  const activeThreads = new Set<string>(liveOpenThreads);
+  for (const inc of Object.values(stepped.state.incidents)) {
+    if (inc.phase === "candidate" || isActivePhase(inc.phase)) {
+      if (inc.rule === "W03" && typeof inc.scope === "string") {
+        const parts = inc.scope.split("/");
+        if (parts.length >= 3) {
+          const tKey = `${parts[0]}/${parts[1]}#${parts[2]}`;
+          incidentPrScopes.add(tKey);
+          activePrScopes.add(tKey);
+        }
+      } else if (typeof inc.scope === "string" && threadPattern.test(inc.scope)) {
+        incidentThreads.add(inc.scope);
+        activeThreads.add(inc.scope);
+      }
+    }
+  }
+  for (const [tKey, m] of Object.entries(merges)) {
+    if (!m.baseline && now - m.first_observed_at <= INACTIVE_RETENTION_MS) activePrScopes.add(tKey);
+    else if (!activePrScopes.has(tKey) && now - m.first_observed_at > INACTIVE_RETENTION_MS) m.baseline = true;
+  }
+  for (const [tid, r] of Object.entries(resolutions)) {
+    if (!r.baseline && now - r.first_observed_at <= INACTIVE_RETENTION_MS) activeThreads.add(tid);
+    else if (!activeThreads.has(tid) && now - r.first_observed_at > INACTIVE_RETENTION_MS) r.baseline = true;
+  }
+
+  const restartCutoff = now - RESTART_RETENTION_MS;
+  const inactiveCutoff = now - INACTIVE_RETENTION_MS;
+
+  for (const [lid, seenAt] of Object.entries(plannedHandoffs)) {
+    if (seenAt < restartCutoff) delete plannedHandoffs[lid];
+  }
+
+  let retainedEvents = mergedEvents.filter((ev) => {
+    if (!STORED_EVENTS.has(ev.event)) return false;
+    // Non-PR worker reports are only needed for W06's 30m report progress map, never in state.events.
+    if (ev.event === "report.captured" && (ev.repo === null || ev.pr === null)) return false;
+    const atMs = eventTimeMs(ev);
+    if (ev.event === "thread.restarted" || ev.event === "launch.observed") {
+      return atMs === null || atMs >= restartCutoff;
+    }
+    if (atMs !== null && atMs < inactiveCutoff) {
+      if (ev.repo !== null && ev.pr !== null && activePrScopes.has(`${ev.repo}#${ev.pr}`)) return true;
+      if (ev.thread_id !== null && activeThreads.has(ev.thread_id)) return true;
+      return false;
+    }
+    return true;
+  });
+
+  if (retainedEvents.length > MAX_RETAINED_EVENTS) {
+    const protectedEvents = retainedEvents
+      .filter(
+        (ev) =>
+          (ev.repo !== null && ev.pr !== null && incidentPrScopes.has(`${ev.repo}#${ev.pr}`))
+          || (ev.thread_id !== null && incidentThreads.has(ev.thread_id)),
+      )
+      .slice(-MAX_RETAINED_EVENTS);
+    const protectedSet = new Set(protectedEvents);
+    const evictable = retainedEvents.filter((ev) => !protectedSet.has(ev));
+    const budget = Math.max(0, MAX_RETAINED_EVENTS - protectedEvents.length);
+    retainedEvents = [...protectedEvents, ...evictable.slice(-budget)].sort(
+      (a, b) => (a.ts ?? a.observed_at).localeCompare(b.ts ?? b.observed_at) || a.event_id.localeCompare(b.event_id),
+    );
+  }
+
+  const retainedIds = new Set(retainedEvents.map((e) => e.event_id));
+  const nextConflicts: Record<string, number> = {};
+  for (const [id, rank] of Object.entries(folded.conflicts)) {
+    if (retainedIds.has(id)) nextConflicts[id] = rank;
+  }
+
+  // Prune stale report hashes (> 2h) and inactive thread metadata (> 14d).
+  const reportCutoff = now - PROGRESS_REPORT_RETENTION_MS;
+  for (const tid of Object.keys(threadProgress)) {
+    const entry = threadProgress[tid];
+    const recentReports: Record<string, number> = {};
+    let latestOldHash: string | null = null;
+    let latestOldAt = -1;
+    for (const [h, firstAt] of Object.entries(entry.reports)) {
+      if (firstAt >= reportCutoff) {
+        recentReports[h] = firstAt;
+      } else if (firstAt > latestOldAt) {
+        latestOldAt = firstAt;
+        latestOldHash = h;
+      }
+    }
+    const metaAt = threadMeta[tid]?.updated_at ?? 0;
+    const keepBaselineReport = activeThreads.has(tid) || metaAt >= inactiveCutoff;
+    if (keepBaselineReport && latestOldHash !== null && Object.keys(recentReports).length === 0) {
+      recentReports[latestOldHash] = latestOldAt;
+    }
+    entry.reports = recentReports;
+
+    if (!keepBaselineReport && Object.keys(entry.reports).length === 0) {
+      const hasRecentHead = Object.values(entry.heads).some((at) => at >= inactiveCutoff);
+      if (!hasRecentHead) delete threadProgress[tid];
+    }
+  }
+
+  for (const tid of Object.keys(threadMeta)) {
+    if (!activeThreads.has(tid) && threadMeta[tid].updated_at < inactiveCutoff && !threadProgress[tid]) {
+      delete threadMeta[tid];
+      delete initialLaunches[tid];
+    }
+  }
+
+  const serializedInitialLaunches: Record<string, string[]> = {};
+  for (const tid of Object.keys(initialLaunches).sort()) {
+    const arr = [...initialLaunches[tid]].sort();
+    if (arr.length) serializedInitialLaunches[tid] = arr;
+  }
+
+  const revokedList = [...signalIndex.revokedReceipts].sort().slice(-MAX_REVOKED_RECEIPTS);
+
   const nextState: RulesState = {
     project,
     at: now,
     incidents: stepped.state,
     events: retainedEvents,
+    fact_conflicts: nextConflicts,
+    revoked_receipts: revokedList,
+    planned_handoffs: plannedHandoffs,
+    initial_launches: serializedInitialLaunches,
+    target_threads: targetThreads,
     pr_views: projected.prViews,
     resolved_threads: projected.resolvedThreads,
     thread_meta: threadMeta,
@@ -1325,11 +2016,18 @@ export function evaluateRules(
   };
 }
 
-// ---- Persistence & integrity verification for cross-restart RulesState -------------------------
+// ---- Persistence & strict integrity verification for cross-restart RulesState ------------------
+
+function assertOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) throw new Error(`${label}含未知字段: ${key}`);
+  }
+}
 
 export function validateRulesState(value: unknown, expectedProject?: string): RulesState {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("无法核对规则状态");
   const raw = value as Record<string, unknown>;
+  assertOnlyKeys(raw, RULES_STATE_KEYS, "规则状态");
   if (typeof raw.project !== "string") throw new Error("规则状态缺少项目标识");
   validateSlug(raw.project);
   if (expectedProject !== undefined && raw.project !== expectedProject) throw new Error("规则状态项目不匹配");
@@ -1339,11 +2037,67 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
   if (!Array.isArray(raw.events)) throw new Error("规则事件缓存格式异常");
   const events = raw.events.map((ev) => {
     const validated = parseEventLine(serializeEventLine(ev));
-    if (validated.project !== raw.project || !RETAINED_EVENTS.has(validated.event)) {
+    if (validated.project !== raw.project || !STORED_EVENTS.has(validated.event)) {
       throw new Error("规则事件缓存包含越界事件");
     }
     return validated;
   });
+
+  if (!raw.fact_conflicts || typeof raw.fact_conflicts !== "object" || Array.isArray(raw.fact_conflicts)) {
+    throw new Error("事件冲突索引格式异常");
+  }
+  const factConflicts: Record<string, number> = {};
+  for (const key of Object.keys(raw.fact_conflicts as Record<string, unknown>).sort()) {
+    const rank = (raw.fact_conflicts as Record<string, unknown>)[key];
+    if (!HASH_PATTERN.test(key) || typeof rank !== "number" || !Number.isSafeInteger(rank) || rank < 0 || rank > 12) {
+      throw new Error("事件冲突条目无效");
+    }
+    factConflicts[key] = rank;
+  }
+
+  if (!Array.isArray(raw.revoked_receipts) || !raw.revoked_receipts.every((h) => typeof h === "string" && HASH_PATTERN.test(h))) {
+    throw new Error("已撤销回执集合格式异常");
+  }
+
+  if (!raw.planned_handoffs || typeof raw.planned_handoffs !== "object" || Array.isArray(raw.planned_handoffs)) {
+    throw new Error("计划交接水位格式异常");
+  }
+  const plannedHandoffs: Record<string, number> = {};
+  for (const key of Object.keys(raw.planned_handoffs as Record<string, unknown>).sort()) {
+    const ts = (raw.planned_handoffs as Record<string, unknown>)[key];
+    if (!UUID_PATTERN.test(key) || typeof ts !== "number" || !Number.isSafeInteger(ts) || ts < 0) {
+      throw new Error("计划交接条目无效");
+    }
+    plannedHandoffs[key] = ts;
+  }
+
+  if (!raw.initial_launches || typeof raw.initial_launches !== "object" || Array.isArray(raw.initial_launches)) {
+    throw new Error("初始启动索引格式异常");
+  }
+  const initialLaunches: Record<string, string[]> = {};
+  for (const tid of Object.keys(raw.initial_launches as Record<string, unknown>).sort()) {
+    const list = (raw.initial_launches as Record<string, unknown>)[tid];
+    if (!threadPattern.test(tid) || !Array.isArray(list) || !list.every((id) => typeof id === "string" && UUID_PATTERN.test(id))) {
+      throw new Error("初始启动条目无效");
+    }
+    initialLaunches[tid] = [...list];
+  }
+
+  if (!raw.target_threads || typeof raw.target_threads !== "object" || Array.isArray(raw.target_threads)) {
+    throw new Error("目标线程索引格式异常");
+  }
+  const targetThreads: Record<string, Record<string, string>> = {};
+  for (const tKey of Object.keys(raw.target_threads as Record<string, unknown>).sort()) {
+    const inner = (raw.target_threads as Record<string, unknown>)[tKey];
+    if (!inner || typeof inner !== "object" || Array.isArray(inner)) throw new Error("目标线程映射无效");
+    const cleanInner: Record<string, string> = {};
+    for (const tid of Object.keys(inner as Record<string, unknown>).sort()) {
+      const st = (inner as Record<string, unknown>)[tid];
+      if (!threadPattern.test(tid) || typeof st !== "string") throw new Error("目标线程状态无效");
+      cleanInner[tid] = st;
+    }
+    targetThreads[tKey] = cleanInner;
+  }
 
   if (!raw.pr_views || typeof raw.pr_views !== "object" || Array.isArray(raw.pr_views)) throw new Error("PR 视图水位格式异常");
   if (!raw.resolved_threads || typeof raw.resolved_threads !== "object" || Array.isArray(raw.resolved_threads)) {
@@ -1366,12 +2120,16 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
   const merges: Record<string, MergeWatch> = {};
   for (const key of Object.keys(raw.merges as Record<string, unknown>).sort()) {
     const m = (raw.merges as Record<string, unknown>)[key] as Record<string, unknown>;
-    if (!m || typeof m !== "object" || typeof m.repo !== "string" || !REPO_PATTERN.test(m.repo)
+    if (!m || typeof m !== "object" || Array.isArray(m)) throw new Error("合并观察条目无效");
+    assertOnlyKeys(m, MERGE_WATCH_KEYS, "合并观察条目");
+    if (
+      typeof m.repo !== "string" || !REPO_PATTERN.test(m.repo)
       || typeof m.pr !== "number" || !Number.isSafeInteger(m.pr) || m.pr < 1
       || typeof m.first_observed_at !== "number" || !Number.isSafeInteger(m.first_observed_at) || m.first_observed_at < 0
       || (m.initial_poll_at !== null && (typeof m.initial_poll_at !== "number" || !Number.isSafeInteger(m.initial_poll_at)))
       || !Array.isArray(m.poll_stamps) || !m.poll_stamps.every((s) => typeof s === "number" && Number.isSafeInteger(s))
-      || typeof m.baseline !== "boolean") {
+      || typeof m.baseline !== "boolean"
+    ) {
       throw new Error("合并观察条目无效");
     }
     merges[key] = {
@@ -1387,9 +2145,13 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
   const resolutions: Record<string, ResolutionWatch> = {};
   for (const key of Object.keys(raw.resolutions as Record<string, unknown>).sort()) {
     const r = (raw.resolutions as Record<string, unknown>)[key] as Record<string, unknown>;
-    if (!r || typeof r !== "object" || typeof r.thread_id !== "string" || !threadPattern.test(r.thread_id)
+    if (!r || typeof r !== "object" || Array.isArray(r)) throw new Error("调研结案观察条目无效");
+    assertOnlyKeys(r, RESOLUTION_WATCH_KEYS, "调研结案观察条目");
+    if (
+      typeof r.thread_id !== "string" || !threadPattern.test(r.thread_id)
       || typeof r.first_observed_at !== "number" || !Number.isSafeInteger(r.first_observed_at) || r.first_observed_at < 0
-      || typeof r.baseline !== "boolean") {
+      || typeof r.baseline !== "boolean"
+    ) {
       throw new Error("调研结案观察条目无效");
     }
     resolutions[key] = {
@@ -1409,39 +2171,51 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
   const threadMeta: Record<string, ThreadMeta> = {};
   for (const key of Object.keys(raw.thread_meta as Record<string, unknown>).sort()) {
     const m = (raw.thread_meta as Record<string, unknown>)[key] as Record<string, unknown>;
-    if (!threadPattern.test(key) || !m || typeof m !== "object"
-      || (m.explicit_role !== null && !ROLES.includes(m.explicit_role as never))
+    if (!threadPattern.test(key) || !m || typeof m !== "object" || Array.isArray(m)) {
+      throw new Error("线程角色条目无效");
+    }
+    assertOnlyKeys(m, THREAD_META_KEYS, "线程角色条目");
+    if (
+      (m.explicit_role !== null && !ROLES.includes(m.explicit_role as never))
       || (m.profile !== null && (typeof m.profile !== "string" || !NAME_PATTERN.test(m.profile)))
       || typeof m.has_reviews !== "boolean"
-      || (m.has_research !== undefined && typeof m.has_research !== "boolean")) {
+      || typeof m.has_research !== "boolean"
+      || typeof m.updated_at !== "number" || !Number.isSafeInteger(m.updated_at) || m.updated_at < 0
+    ) {
       throw new Error("线程角色条目无效");
     }
     threadMeta[key] = {
       explicit_role: m.explicit_role as ThreadMeta["explicit_role"],
       profile: m.profile as string | null,
       has_reviews: m.has_reviews,
-      ...(m.has_research !== undefined ? { has_research: m.has_research } : {}),
+      has_research: m.has_research,
+      updated_at: m.updated_at,
     };
   }
 
   const threadProgress: Record<string, ThreadProgress> = {};
   for (const key of Object.keys(raw.thread_progress as Record<string, unknown>).sort()) {
     const p = (raw.thread_progress as Record<string, unknown>)[key] as Record<string, unknown>;
-    if (!threadPattern.test(key) || !p || typeof p !== "object"
-      || !p.reports || typeof p.reports !== "object" || Array.isArray(p.reports)
+    if (!threadPattern.test(key) || !p || typeof p !== "object" || Array.isArray(p)) {
+      throw new Error("线程进展条目无效");
+    }
+    assertOnlyKeys(p, THREAD_PROGRESS_KEYS, "线程进展条目");
+    if (!p.reports || typeof p.reports !== "object" || Array.isArray(p.reports)
       || !p.heads || typeof p.heads !== "object" || Array.isArray(p.heads)) {
       throw new Error("线程进展条目无效");
     }
     const reports: Record<string, number> = {};
-    for (const [rk, rv] of Object.entries(p.reports as Record<string, unknown>)) {
+    for (const rk of Object.keys(p.reports as Record<string, unknown>).sort()) {
+      const rv = (p.reports as Record<string, unknown>)[rk];
       if (!HASH_PATTERN.test(rk) || typeof rv !== "number" || !Number.isSafeInteger(rv) || rv < 0) {
         throw new Error("报告进展记录无效");
       }
       reports[rk] = rv;
     }
     const heads: Record<string, number> = {};
-    for (const [hk, hv] of Object.entries(p.heads as Record<string, unknown>)) {
-      if (!OID.test(hk) || typeof hv !== "number" || !Number.isSafeInteger(hv) || hv < 0) {
+    for (const hk of Object.keys(p.heads as Record<string, unknown>).sort()) {
+      const hv = (p.heads as Record<string, unknown>)[hk];
+      if (!HEAD_KEY_PATTERN.test(hk) || typeof hv !== "number" || !Number.isSafeInteger(hv) || hv < 0) {
         throw new Error("提交进展记录无效");
       }
       heads[hk] = hv;
@@ -1451,12 +2225,19 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
 
   const prViews: Record<string, PrView> = {};
   for (const key of Object.keys(raw.pr_views as Record<string, unknown>).sort()) {
-    const v = (raw.pr_views as Record<string, unknown>)[key] as PrView;
-    if (!v || typeof v !== "object" || typeof v.repo !== "string" || !REPO_PATTERN.test(v.repo)
-      || typeof v.pr !== "number" || !Number.isSafeInteger(v.pr) || typeof v.thread !== "string" || !threadPattern.test(v.thread)) {
+    const v = (raw.pr_views as Record<string, unknown>)[key] as unknown as Record<string, unknown>;
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("PR 视图条目无效");
+    assertOnlyKeys(v, PR_VIEW_KEYS, "PR 视图条目");
+    if (
+      typeof v.repo !== "string" || !REPO_PATTERN.test(v.repo)
+      || typeof v.pr !== "number" || !Number.isSafeInteger(v.pr)
+      || typeof v.thread !== "string" || !threadPattern.test(v.thread)
+      || !v.identity || typeof v.identity !== "object" || Array.isArray(v.identity)
+    ) {
       throw new Error("PR 视图条目无效");
     }
-    prViews[key] = structuredClone(v);
+    assertOnlyKeys(v.identity as Record<string, unknown>, PR_VIEW_IDENTITY_KEYS, "PR 视图身份");
+    prViews[key] = structuredClone(v as unknown as PrView);
   }
 
   return {
@@ -1464,6 +2245,11 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
     at: raw.at,
     incidents,
     events,
+    fact_conflicts: factConflicts,
+    revoked_receipts: [...(raw.revoked_receipts as string[])].sort(),
+    planned_handoffs: plannedHandoffs,
+    initial_launches: initialLaunches,
+    target_threads: targetThreads,
     pr_views: prViews,
     resolved_threads: resolvedThreads,
     thread_meta: threadMeta,
@@ -1475,8 +2261,6 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
 }
 
 function encodeRulesValue(state: RulesState): unknown {
-  // TelemetryEvent payloads can carry fractional score_pct / remaining_pct, so serialize events via codec lines
-  // or preserve canonical JSON for pure integer/string structures while validating full digest over wire JSON.
   return {
     ...state,
     events: state.events.map((ev) => serializeEventLine(ev).slice(0, -1)),
@@ -1499,9 +2283,7 @@ export function deserializeRulesState(input: string | unknown, expectedProject?:
   const raw = typeof input === "string" ? parseStrictJson(input) : input;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("无法核对规则持久化水位");
   const envelope = raw as Record<string, unknown>;
-  if (Object.keys(envelope).some((key) => !["version", "project", "digest", "state"].includes(key))) {
-    throw new Error("规则持久化水位含未知字段");
-  }
+  assertOnlyKeys(envelope, new Set(["version", "project", "digest", "state"]), "规则持久化信封");
   if (envelope.version !== 1 || typeof envelope.project !== "string" || typeof envelope.digest !== "string") {
     throw new Error("规则持久化水位版本或摘要缺失");
   }
@@ -1512,6 +2294,7 @@ export function deserializeRulesState(input: string | unknown, expectedProject?:
   if (!wireState || typeof wireState !== "object" || Array.isArray(wireState) || !Array.isArray(wireState.events)) {
     throw new Error("规则持久化内容异常");
   }
+  // Verify raw canonical digest BEFORE decoding or stripping unknown fields.
   if (envelope.digest !== sha256(canonicalJson(wireState))) {
     throw new Error("规则持久化水位完整性摘要不匹配");
   }

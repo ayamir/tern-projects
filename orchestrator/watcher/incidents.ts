@@ -1,6 +1,7 @@
 // Unified cross-restart incident state machine (spec 5.1, 5.2 and 5.3).
 // Pure deterministic transitions: normal -> candidate -> open -> escalated -> recovered.
-// Zero model calls, zero network I/O, zero external side effects.
+// Separates episode peak phase from current notifiable severity, preserves per-severity
+// cooldown timers across episodes, and enforces strict rule-scoped identities and checkpoints.
 import { sha256, validateSlug } from "../lib.ts";
 import { canonicalJson, isUtc, threadPattern, type TelemetryEvent } from "../telemetry/codec.ts";
 import { checkedEvent, observation } from "./health.ts";
@@ -12,6 +13,12 @@ export type AlertSeverity = "info" | "warning" | "critical";
 export type IncidentPhase = "normal" | "candidate" | "open" | "escalated" | "recovered";
 export type ScopeAtom = string | number | null;
 export type AlertScope = string | number | readonly ScopeAtom[];
+
+export interface NotifiedBySeverity {
+  info: number | null;
+  warning: number | null;
+  critical: number | null;
+}
 
 export interface IncidentContext {
   thread_id?: string | null;
@@ -39,7 +46,9 @@ export interface IncidentRecord {
   subject: string;
   scope: AlertScope;
   subject_id: string;
+  /** Historical lifecycle phase of the current/last episode (open -> escalated never re-emits escalate in the same episode). */
   phase: IncidentPhase;
+  /** Current active & notifiable severity (null when normal/candidate/recovered; downgrades if critical evidence is revoked while warning remains). */
   severity: AlertSeverity | null;
   channels: AlertChannel[];
   episode: number;
@@ -50,6 +59,7 @@ export interface IncidentRecord {
   opened_at: number | null;
   updated_at: number;
   last_notified_at: number | null;
+  notified_at: NotifiedBySeverity;
 }
 
 export interface IncidentCard {
@@ -105,12 +115,37 @@ export const SCAN_GAP_RESET_MS = 90_000;
 
 const RULE_PATTERN = /^W0[1-9]$/;
 const SUBJECT_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
-const TOKEN_PATTERN = /^[!-~]{1,256}$/;
+const IDENT_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
+const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const REPO_PATTERN = /^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/;
+const W03_SCOPE_PATTERN = /^([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/([1-9][0-9]{0,8})\/([a-f0-9]{40}(?:[a-f0-9]{24})?|unknown)$/;
+
 const CHANNEL_ORDER: readonly AlertChannel[] = ["local", "inbox", "lark"];
 const PHASES: readonly IncidentPhase[] = ["normal", "candidate", "open", "escalated", "recovered"];
 const SEVERITIES: readonly AlertSeverity[] = ["info", "warning", "critical"];
 const SEVERITY_RANK: Readonly<Record<AlertSeverity, number>> = { info: 1, warning: 2, critical: 3 };
+
+const RECORD_KEYS = new Set([
+  "alert_key",
+  "rule",
+  "subject",
+  "scope",
+  "subject_id",
+  "phase",
+  "severity",
+  "channels",
+  "episode",
+  "hits",
+  "warn",
+  "urgent",
+  "clear",
+  "opened_at",
+  "updated_at",
+  "last_notified_at",
+  "notified_at",
+]);
+const STATE_KEYS = new Set(["project", "at", "incidents"]);
+const NOTIFIED_KEYS = new Set(["info", "warning", "critical"]);
 
 const DEFAULT_POLICIES: Readonly<Record<RuleId, RulePolicy>> = {
   W01: { debounce_samples: 3, cooldown_ms: 30 * MINUTE },
@@ -147,32 +182,100 @@ export function phaseOf(state: IncidentState | undefined, alertKey: string): Inc
   return state?.incidents[alertKey]?.phase ?? "normal";
 }
 
-function validScopeAtom(atom: unknown): atom is ScopeAtom {
+function validIdentifierAtom(atom: unknown): atom is ScopeAtom {
   if (atom === null) return true;
   if (typeof atom === "number") return Number.isSafeInteger(atom) && atom >= 0;
-  return typeof atom === "string" && TOKEN_PATTERN.test(atom);
+  return typeof atom === "string" && IDENT_TOKEN_PATTERN.test(atom);
 }
 
 export function normalizeScope(scope: AlertScope): AlertScope {
   if (typeof scope === "string") {
-    if (!TOKEN_PATTERN.test(scope)) throw new TypeError("告警作用域必须是不含空白的稳定 ASCII 标识");
+    if (!IDENT_TOKEN_PATTERN.test(scope)) {
+      throw new TypeError("告警作用域必须是不含空白、键值号或自由标点的稳定标识");
+    }
     return scope;
   }
   if (typeof scope === "number") {
-    if (!Number.isSafeInteger(scope) || scope < 0) throw new TypeError("告警作用域编号必须为非负安全整数");
-    return scope;
+    throw new TypeError("裸数字不能单独作为告警作用域");
   }
-  if (!Array.isArray(scope) || scope.length < 1 || scope.length > 8 || !scope.every(validScopeAtom) || scope.every((item) => item === null)) {
-    throw new TypeError("告警作用域数组必须由稳定标量组成");
+  if (
+    !Array.isArray(scope)
+    || scope.length < 1
+    || scope.length > 8
+    || !scope.every(validIdentifierAtom)
+    || !scope.some((item) => typeof item === "string" && IDENT_TOKEN_PATTERN.test(item))
+  ) {
+    throw new TypeError("告警作用域数组必须由稳定标识组成");
   }
   return [...scope];
+}
+
+function validW03Scope(scope: AlertScope): boolean {
+  if (typeof scope === "string") {
+    const match = W03_SCOPE_PATTERN.exec(scope);
+    if (!match) return false;
+    const pr = Number(match[2]);
+    return Number.isSafeInteger(pr) && pr >= 1 && pr <= 999_999_999;
+  }
+  if (!Array.isArray(scope) || scope.length !== 3) return false;
+  const [repo, pr, head] = scope;
+  return typeof repo === "string"
+    && REPO_PATTERN.test(repo)
+    && typeof pr === "number"
+    && Number.isSafeInteger(pr)
+    && pr >= 1
+    && pr <= 999_999_999
+    && (head === null || head === "unknown" || (typeof head === "string" && OID.test(head)));
+}
+
+function assertRuleScope(rule: RuleId, subject: string, scope: AlertScope): AlertScope {
+  const clean = normalizeScope(scope);
+  switch (rule) {
+    case "W01":
+      if (subject !== "coordinator" || typeof clean !== "string" || !UUID_PATTERN.test(clean)) {
+        throw new TypeError("W01 作用域必须为协调者启动 UUID");
+      }
+      return clean;
+    case "W02":
+      if (subject !== "inbox" || clean !== "project") {
+        throw new TypeError("W02 作用域必须为 project");
+      }
+      return clean;
+    case "W03":
+      if (subject !== "pr" || !validW03Scope(clean)) {
+        throw new TypeError("W03 作用域必须为 repo/pr/H 稳定标识");
+      }
+      return clean;
+    case "W04":
+    case "W06":
+      if (subject !== "thread" || typeof clean !== "string" || !threadPattern.test(clean)) {
+        throw new TypeError(`${rule} 作用域必须为稳定 thread_id`);
+      }
+      return clean;
+    case "W09":
+      if (subject === "coordinator") {
+        if (typeof clean !== "string" || !UUID_PATTERN.test(clean)) throw new TypeError("W09 协调者作用域必须为启动 UUID");
+        return clean;
+      }
+      if ((subject !== "ticker" && subject !== "source") || clean !== "project") {
+        throw new TypeError("W09 ticker/source 作用域必须为 project");
+      }
+      return clean;
+    case "W05":
+    case "W07":
+    case "W08":
+      if (subject === "thread" && (typeof clean !== "string" || !threadPattern.test(clean))) {
+        throw new TypeError("thread 对象作用域必须为稳定 thread_id");
+      }
+      return clean;
+  }
 }
 
 function assertIdentity(project: string, rule: RuleId, subject: string, scope: AlertScope): AlertScope {
   validateSlug(project);
   if (!isRuleId(rule)) throw new TypeError(`无效的规则编号: ${String(rule)}`);
   if (typeof subject !== "string" || !SUBJECT_PATTERN.test(subject)) throw new TypeError(`无效的告警对象类型: ${String(subject)}`);
-  return normalizeScope(scope);
+  return assertRuleScope(rule, subject, scope);
 }
 
 /** `alert_key = sha256(canonicalJson([project, rule, subject, scope]))` (spec 5.3). */
@@ -184,6 +287,12 @@ export function computeAlertKey(project: string, rule: RuleId, subject: string, 
 export function computeSubjectId(project: string, subject: string, scope: AlertScope): string {
   validateSlug(project);
   if (typeof subject !== "string" || !SUBJECT_PATTERN.test(subject)) throw new TypeError(`无效的告警对象类型: ${String(subject)}`);
+  if (subject === "thread" && (typeof scope !== "string" || !threadPattern.test(scope))) {
+    throw new TypeError("thread 对象作用域必须为稳定 thread_id");
+  }
+  if (subject === "pr" && !validW03Scope(scope)) {
+    throw new TypeError("pr 对象作用域必须为 repo/pr/H");
+  }
   const cleanScope = normalizeScope(scope);
   return sha256(canonicalJson([project, subject, cleanScope]));
 }
@@ -228,15 +337,19 @@ function toSet(items?: ReadonlySet<string> | readonly string[]): Set<string> {
   return !items ? new Set() : items instanceof Set ? new Set(items) : new Set(items);
 }
 
+function emptyNotified(): NotifiedBySeverity {
+  return { info: null, warning: null, critical: null };
+}
+
+function stampNotified(notified: NotifiedBySeverity, sentSeverity: AlertSeverity, now: number): void {
+  const rank = SEVERITY_RANK[sentSeverity];
+  for (const level of SEVERITIES) {
+    if (SEVERITY_RANK[level] <= rank) notified[level] = now;
+  }
+}
+
 /**
  * Advance the unified incident state machine by one observation step.
- *
- * Guarantees:
- * - Same anomaly across restarts opens only one episode (`alert_key` bound to stable scope);
- * - Supplementary evidence during grace cancels `candidate` without emitting `open` or `recover`;
- * - Missing/frozen data freezes existing phases and counters without false recovery;
- * - Host sleep, clock rollback, or scan gap > 90s resets consecutive vote counters;
- * - Clearing an active incident requires 2 consecutive valid samples; recurrence increments `episode`.
  */
 export function advanceIncidents(
   previous: IncidentState | undefined,
@@ -264,7 +377,12 @@ export function advanceIncidents(
 
   const nextIncidents: Record<string, IncidentRecord> = {};
   for (const [key, rec] of Object.entries(prior?.incidents ?? {})) {
-    nextIncidents[key] = { ...rec, scope: normalizeScope(rec.scope), channels: [...rec.channels] };
+    nextIncidents[key] = {
+      ...rec,
+      scope: assertIdentity(project, rec.rule, rec.subject, rec.scope),
+      channels: [...rec.channels],
+      notified_at: { ...rec.notified_at },
+    };
   }
   for (const [key, sig] of signalsByKey) {
     if (!nextIncidents[key]) {
@@ -272,7 +390,7 @@ export function advanceIncidents(
         alert_key: key,
         rule: sig.rule,
         subject: sig.subject,
-        scope: normalizeScope(sig.scope),
+        scope: assertIdentity(project, sig.rule, sig.subject, sig.scope),
         subject_id: computeSubjectId(project, sig.subject, sig.scope),
         phase: "normal",
         severity: null,
@@ -285,6 +403,7 @@ export function advanceIncidents(
         opened_at: null,
         updated_at: now,
         last_notified_at: null,
+        notified_at: emptyNotified(),
       };
     }
   }
@@ -307,7 +426,6 @@ export function advanceIncidents(
       incident.clear = 0;
     }
     if (frozen || options.maintenance) {
-      // Never retain an un-opened transient seed created solely on a frozen/maintenance tick.
       if (incident.phase === "normal" && incident.episode === 0) delete nextIncidents[key];
       continue;
     }
@@ -382,38 +500,55 @@ export function advanceIncidents(
     if (!isActivePhase(incident.phase)) {
       incident.phase = "candidate";
       if (incident.hits < threshold) continue;
+      // Opening a new episode preserves `incident.notified_at` across episodes (spec 5.2 cooldown invariant).
       incident.episode += 1;
       const openSeverity: AlertSeverity = incident.urgent >= threshold ? "critical" : incident.warn >= threshold ? "warning" : "info";
       incident.phase = openSeverity === "critical" ? "escalated" : "open";
       incident.severity = openSeverity;
       incident.opened_at = now;
-      incident.last_notified_at = null;
       const channels = normalizeChannels(incident.rule, openSeverity, openSeverity === signal.severity ? signal.channels : undefined, options);
       incident.channels = channels;
       openedKeys.add(key);
       emit("open", openSeverity, channels);
-    } else if (incident.phase === "open" && incident.urgent >= threshold) {
-      incident.phase = "escalated";
-      incident.severity = "critical";
-      const channels = normalizeChannels(incident.rule, "critical", signal.channels, options);
-      incident.channels = channels;
-      escalatedKeys.add(key);
-      emit("escalate", "critical", channels);
-    } else if (incident.phase === "open" && incident.severity === "info" && incident.warn >= threshold) {
-      incident.severity = "warning";
-      const channels = normalizeChannels(incident.rule, "warning", signal.severity === "warning" ? signal.channels : undefined, options);
-      incident.channels = channels;
-      escalatedKeys.add(key);
-      emit("escalate", "warning", channels);
     } else {
       const currentSeverity = incident.severity ?? (incident.phase === "escalated" ? "critical" : "warning");
-      incident.severity = currentSeverity;
-      incident.channels = normalizeChannels(
-        incident.rule,
-        currentSeverity,
-        currentSeverity === signal.severity ? signal.channels : undefined,
-        options,
-      );
+      if (SEVERITY_RANK[signal.severity] < SEVERITY_RANK[currentSeverity]) {
+        // Critical/warning evidence disappeared while a lower-level anomaly still holds:
+        // downgrade current notifiable severity immediately without faking a recover transition.
+        incident.severity = signal.severity;
+        incident.channels = normalizeChannels(incident.rule, signal.severity, signal.channels, options);
+      } else if (incident.urgent >= threshold && currentSeverity !== "critical") {
+        const firstEscalationInEpisode = incident.phase === "open";
+        incident.phase = "escalated";
+        incident.severity = "critical";
+        const channels = normalizeChannels(incident.rule, "critical", signal.channels, options);
+        incident.channels = channels;
+        if (firstEscalationInEpisode) {
+          escalatedKeys.add(key);
+          emit("escalate", "critical", channels);
+        }
+      } else if (currentSeverity === "info" && incident.warn >= threshold) {
+        incident.severity = "warning";
+        const channels = normalizeChannels(
+          incident.rule,
+          "warning",
+          signal.severity === "warning" ? signal.channels : undefined,
+          options,
+        );
+        incident.channels = channels;
+        if (incident.phase === "open") {
+          escalatedKeys.add(key);
+          emit("escalate", "warning", channels);
+        }
+      } else {
+        incident.severity = currentSeverity;
+        incident.channels = normalizeChannels(
+          incident.rule,
+          currentSeverity,
+          currentSeverity === signal.severity ? signal.channels : undefined,
+          options,
+        );
+      }
     }
   }
 
@@ -433,14 +568,20 @@ export function advanceIncidents(
     const severity = incident.severity ?? (incident.phase === "escalated" ? "critical" : "warning");
     const channels = normalizeChannels(incident.rule, severity, incident.channels, options);
     incident.channels = channels;
-    const raised = openedKeys.has(key) || escalatedKeys.has(key);
+
+    const lastAtLevel = incident.notified_at[severity];
     const due = !suppressed
       && incident.hits >= threshold
-      && (raised || incident.last_notified_at === null || now - incident.last_notified_at >= cooldownMs);
-    if (due) incident.last_notified_at = now;
-    const transition: "open" | "escalate" = escalatedKeys.has(key) || (incident.phase === "escalated" && !openedKeys.has(key))
-      ? "escalate"
-      : "open";
+      && (lastAtLevel === null || now - lastAtLevel >= cooldownMs);
+    if (due) {
+      incident.last_notified_at = now;
+      stampNotified(incident.notified_at, severity, now);
+    }
+
+    const transition: "open" | "escalate" =
+      escalatedKeys.has(key) || (severity === "critical" && incident.phase === "escalated" && !openedKeys.has(key))
+        ? "escalate"
+        : "open";
     const durationMs = incident.opened_at !== null && now >= incident.opened_at ? now - incident.opened_at : null;
     cards.push({
       alert_key: key,
@@ -471,12 +612,34 @@ export function advanceIncidents(
 
 // ---- Strict persistence & integrity verification -----------------------------------------------
 
+function assertOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) throw new Error(`${label}含未知字段: ${key}`);
+  }
+}
+
+function validateNotifiedAt(value: unknown): NotifiedBySeverity {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("事件单通知计时格式异常");
+  const raw = value as Record<string, unknown>;
+  assertOnlyKeys(raw, NOTIFIED_KEYS, "事件单通知计时");
+  const check = (v: unknown) => v === null || (typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
+  if (!check(raw.info) || !check(raw.warning) || !check(raw.critical)) {
+    throw new Error("事件单通知计时数值无效");
+  }
+  return {
+    info: raw.info as number | null,
+    warning: raw.warning as number | null,
+    critical: raw.critical as number | null,
+  };
+}
+
 function validateRecord(project: string, key: string, value: unknown): IncidentRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("事件单水位格式异常");
   const rec = value as Record<string, unknown>;
+  assertOnlyKeys(rec, RECORD_KEYS, "事件单记录");
   if (typeof rec.rule !== "string" || !isRuleId(rec.rule)) throw new Error("事件单规则编号无效");
   if (typeof rec.subject !== "string" || !SUBJECT_PATTERN.test(rec.subject)) throw new Error("事件单对象类型无效");
-  const scope = normalizeScope(rec.scope as AlertScope);
+  const scope = assertIdentity(project, rec.rule, rec.subject, rec.scope as AlertScope);
   const expectedKey = computeAlertKey(project, rec.rule, rec.subject, scope);
   const expectedSubjectId = computeSubjectId(project, rec.subject, scope);
   if (rec.alert_key !== key || rec.alert_key !== expectedKey || rec.subject_id !== expectedSubjectId) {
@@ -503,6 +666,7 @@ function validateRecord(project: string, key: string, value: unknown): IncidentR
     || (rec.last_notified_at !== null && !nonNegInt(rec.last_notified_at))) {
     throw new Error("事件单计数或时间字段无效");
   }
+  const notified_at = validateNotifiedAt(rec.notified_at);
   return {
     alert_key: expectedKey,
     rule: rec.rule,
@@ -520,12 +684,14 @@ function validateRecord(project: string, key: string, value: unknown): IncidentR
     opened_at: rec.opened_at as number | null,
     updated_at: rec.updated_at as number,
     last_notified_at: rec.last_notified_at as number | null,
+    notified_at,
   };
 }
 
 export function validateIncidentState(value: unknown, expectedProject?: string): IncidentState {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("无法核对事件单状态");
   const raw = value as Record<string, unknown>;
+  assertOnlyKeys(raw, STATE_KEYS, "事件单状态");
   if (typeof raw.project !== "string") throw new Error("事件单状态缺少项目标识");
   validateSlug(raw.project);
   if (expectedProject !== undefined && raw.project !== expectedProject) throw new Error("事件单项目归属不匹配");
@@ -569,18 +735,16 @@ export function deserializeIncidentState(input: string | unknown, expectedProjec
   const raw = typeof input === "string" ? parseStrictJson(input) : input;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("无法核对事件单持久化水位");
   const envelope = raw as Record<string, unknown>;
-  if (Object.keys(envelope).some((key) => !["version", "project", "digest", "state"].includes(key))) {
-    throw new Error("持久化水位含未知字段");
-  }
+  assertOnlyKeys(envelope, new Set(["version", "project", "digest", "state"]), "持久化水位信封");
   if (envelope.version !== 1 || typeof envelope.project !== "string" || typeof envelope.digest !== "string") {
     throw new Error("持久化水位版本或摘要缺失");
   }
   if (expectedProject !== undefined && envelope.project !== expectedProject) {
     throw new Error("持久化水位项目不匹配");
   }
-  const normalized = validateIncidentState(envelope.state, envelope.project);
-  if (envelope.digest !== sha256(canonicalJson(normalized))) {
+  // Verify raw canonical digest BEFORE normalizing, so extra/foreign properties cannot slip past digest checks.
+  if (envelope.digest !== sha256(canonicalJson(envelope.state))) {
     throw new Error("持久化水位完整性摘要不匹配");
   }
-  return normalized;
+  return validateIncidentState(envelope.state, envelope.project);
 }
