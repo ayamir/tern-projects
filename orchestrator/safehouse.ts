@@ -6,7 +6,7 @@ import { REPO, sh, type ShellResult } from "./lib.ts";
 import { pathsOverlap, protectedReleasePath } from "./release-paths.ts";
 import { prepareReleasePackaging, type ReleasePackaging } from "./release-runtime.ts";
 import { prepareTestRuntime, ideRuntimeInputs, type TestRuntime } from "./test-runtime.ts";
-import { startWorkerServices, type WorkerServices } from "./worker-services.ts";
+import { observeWorkerFailure, startWorkerServices, type WorkerServices } from "./worker-services.ts";
 import { dockerInstanceName, grantedLaunch } from "./worker-permissions.ts";
 import type { LaunchConfig } from "./types.ts";
 
@@ -192,25 +192,38 @@ export function sandboxWorker(config: LaunchConfig, projectDir: string, env: Env
 export async function withWorkerSandbox<T>(config: LaunchConfig, location: string, env: Env, run: (launch: SandboxLaunch) => Promise<T> | T,
   prepareRelease: PrepareRelease = prepareReleasePackaging): Promise<T> {
   let services: WorkerServices | undefined, runtime: TestRuntime | undefined;
+  let step: "grant" | "release" | "docker" | "test_runtime" | "workspace" | "services" | "run" = "grant";
   try {
     config = grantedLaunch(config);
     const home = realpathSync.native(homedir());
     const projectDir = resolve(location, "../../..");
+    step = "release";
     const release = config.releasePackaging === true ? prepareRelease(config, home, env, undefined,
       [...baseReadonly(config, projectDir), config.cwd, ...(config.additionalDirectories ?? [])]) : undefined;
+    step = "docker";
     const docker = release ? { host: release.env.DOCKER_HOST as string, policy: writeDockerPolicy(location, config.releaseInstance) }
       : config.docker === true ? workerDocker(config, home, location) : undefined;
+    step = "test_runtime";
     if (config.testRuntime || release) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined, release?.policy);
     if (config.browser || config.internalSsh || config.hostTest || release) {
+      step = "workspace";
       const roots = config.browser || config.hostTest || release ? workerWritableDirectories(config, home, release?.workDir) : [];
       if (runtime && roots.length) roots.push(runtime.dir);
+      step = "services";
       services = await startWorkerServices(config, {
         uploadRoots: roots, hdiutilRoots: roots, hdiutilOptions: { developerDir: release?.env.DEVELOPER_DIR },
         hostTestRoots: roots, hostTestRuntime: runtime,
       });
     }
+    step = "workspace";
     const launch = sandboxWorker(config, projectDir, env, services, runtime, release, docker);
+    step = "run";
     return await run(launch);
+  } catch (error) {
+    // Adapter errors have a separate source. Keep the original exception and cleanup path.
+    if (step !== "run") observeWorkerFailure("preflight", step === "grant" || step === "services" ? "unknown" : step,
+      step === "test_runtime" || step === "services" ? "environment_init" : "capability_denied", error);
+    throw error;
   } finally {
     let closed: { leaked: number[] } | undefined;
     try { closed = await services?.close(); } finally { runtime?.close(closed); }
