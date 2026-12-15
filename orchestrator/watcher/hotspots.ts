@@ -12,7 +12,7 @@ import type { TelemetryEvent, TelemetryFact } from "../telemetry/codec.ts";
 
 const MIN = 60_000;
 export const MAX_FILES = 256;
-const CHUNK = 64, FRESH = 5 * MIN, SUSTAIN = 3 * MIN, GAP = 2 * MIN;
+const CHUNK = 64, FRESH = 5 * MIN, SUSTAIN = 3 * MIN, GAP = 90_000;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 // Generated output, dependency locks and vendored trees are not hand-written sources.
@@ -204,8 +204,11 @@ export async function projectChanges(slug: string, changes: readonly ObservedCha
 }
 
 export interface HotspotState {
-  /** since is null after a valid sample without co-activity: the next one starts a new run. */
-  pairs: Record<string, { since: number | null; last: number; threads: [string, string] }>;
+  /**
+   * The continuous run of each pair, up to its last counted sample. since is null after a valid
+   * sample without co-activity. sampled and launches hold one entry per side.
+   */
+  pairs: Record<string, { since: number | null; last: number; sampled: number[]; launches: (string | undefined)[]; threads: [string, string] }>;
   alerts: Record<string, AlertState>;
 }
 
@@ -252,7 +255,10 @@ export async function detectHotspots(slug: string, options: DetectOptions): Prom
     else if (known[0].observed_at === change.observed_at) known.push(change);
   }
   const fresh = [...latest.values()].flat();
-  const observed = new Set(fresh.filter(change => change.method === "measured").map(change => change.thread_id));
+  const observed = new Map<string, number>();
+  for (const { method, thread_id, observed_at } of fresh) {
+    if (method === "measured") observed.set(thread_id, Math.max(observed_at, observed.get(thread_id) ?? 0));
+  }
   const touched = { measured: new Map<string, Set<string>>(), planned: new Map<string, Set<string>>() };
   for (const change of fresh) {
     if (!eligible.has(change.thread_id)) continue;
@@ -270,6 +276,16 @@ export async function detectHotspots(slug: string, options: DetectOptions): Prom
     const sorted = [...owners].sort();
     return sorted.flatMap((a, i) => sorted.slice(i + 1).map(b => [a, b] as [string, string]));
   };
+  const launchesOf = (pair: [string, string]) => pair.map(thread => launches.get(thread));
+  // When each side was last sampled. A plan, or a thread that stopped working, is current at every scan.
+  const sampledAt = (pair: [string, string], kind: string) =>
+    pair.map(thread => kind === "activity" && eligible.has(thread) ? observed.get(thread) ?? 0 : at);
+  type Run = HotspotState["pairs"][string];
+  // One side's earlier list read again is no new sample of the pair, so the pair freezes.
+  const repeated = (run: Run, sampled: number[]) => at >= run.last && sampled.some((time, i) => time <= run.sampled[i]);
+  // A new launch or a missed sample on either side, a sleep or a clock step back breaks continuity.
+  const interrupted = (run: Run, sampled: number[]) => at < run.last || at - run.last > GAP
+    || sampled.some((time, i) => time - run.sampled[i] > GAP) || launchesOf(run.threads).some((launch, i) => launch !== run.launches[i]);
   const hotspots: Hotspot[] = [];
   const active = new Set<string>();
   for (const [kind, map] of [["activity", touched.measured], ["scope", touched.planned]] as const) {
@@ -281,15 +297,20 @@ export async function detectHotspots(slug: string, options: DetectOptions): Prom
         const subject = sha256(codec.canonicalJson(["W05", slug, repo_id, file_id, ...pair]));
         const id = subject + " " + kind;
         active.add(id);
-        const run = state.pairs[id];
-        const since = run && run.since !== null && at - run.last <= GAP ? run.since : at;
-        state.pairs[id] = { since, last: at, threads: pair };
+        const run = state.pairs[id], sampled = sampledAt(pair, kind);
+        if (run && repeated(run, sampled)) {
+          hotspots.push({ subject, file_id, threads: pair, kind, sustained_ms: run.last - (run.since ?? run.last) });
+          continue;
+        }
+        const restart = !!run && interrupted(run, sampled);
+        const since = run && run.since !== null && !restart ? run.since : at;
+        state.pairs[id] = { since, last: at, sampled, launches: launchesOf(pair), threads: pair };
         const sustained = at - since;
         hotspots.push({ subject, file_id, threads: pair, kind, sustained_ms: sustained });
         // Only sustained measured activity warns. A scope overlap stays a local notice. Activity
         // that resumed but is not yet sustained is no all-clear either.
         const level = kind === "activity" ? (sustained >= SUSTAIN ? "warning" : "hold") : "info";
-        stepper.step("W05", subject, kind, { level, sample: observedAt, at }, kind === "activity" ? ["local", "inbox"] : ["local"]);
+        stepper.step("W05", subject, kind, { level, sample: observedAt, at, restart }, kind === "activity" ? ["local", "inbox"] : ["local"]);
       }
     }
   }
@@ -299,9 +320,11 @@ export async function detectHotspots(slug: string, options: DetectOptions): Prom
     if (active.has(id)) continue;
     const [subject, kind] = id.split(" ");
     const valid = kind === "scope" || run.threads.every(thread => !eligible.has(thread) || observed.has(thread));
-    if (valid) run.since = null;
-    const alert = stepper.step("W05", subject, kind as Hotspot["kind"], valid ? { level: null, sample: observedAt, at } : null);
-    if (at - run.last > 60 * MIN && alert.phase === "normal") delete state.pairs[id];
+    const sampled = sampledAt(run.threads, kind);
+    if (!valid || repeated(run, sampled)) continue;
+    const alert = stepper.step("W05", subject, kind as Hotspot["kind"], { level: null, sample: observedAt, at, restart: interrupted(run, sampled) });
+    if (alert.phase === "normal") delete state.pairs[id];
+    else Object.assign(run, { since: null, last: at, sampled, launches: launchesOf(run.threads) });
   }
   return { events: sink.events, state, hotspots };
 }

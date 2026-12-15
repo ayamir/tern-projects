@@ -4,11 +4,12 @@
 import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { lstatSync, type BigIntStats } from "node:fs";
-import { basename, dirname, join } from "node:path";
-import { inside, sameCreatedIdentity } from "../git-disposal.ts";
+import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { sameCreatedIdentity } from "../git-disposal.ts";
 import { readJson, sha256 } from "../lib.ts";
 import { candidateQuota, quotaPool, windowShape, type QuotaCandidate, type QuotaSnapshot, type QuotaSource, type QuotaSubscription } from "../quota.ts";
-import { scratchPath, scratchRoot } from "../reclamation.ts";
+import { reclamation, scratchPath, scratchRoot } from "../reclamation.ts";
 import { canonicalDirectory } from "../reclamation/directory.ts";
 import { isOpen, list, metadata } from "../thread-records.ts";
 import type { GcReport } from "../gc.ts";
@@ -105,6 +106,8 @@ export interface AlertSample {
   at: number;
   /** Recover at once, e.g. a new quota window confirmed available. */
   recover?: boolean;
+  /** Continuity broke before this sample, so consecutive counts start again. The cooldown stays. */
+  restart?: boolean;
 }
 
 export interface AlertTransition { transition: "open" | "escalate" | "recover"; severity: Severity; episode: number }
@@ -121,6 +124,7 @@ export function stepAlert(previous: AlertState | undefined, sample: AlertSample 
   const state: AlertState = previous ? structuredClone(previous) : initial();
   if (!sample || sample.sample === state.last_sample) return { next: state };
   state.last_sample = sample.sample;
+  if (sample.restart) Object.assign(state, { counts: {}, clear: 0 });
   const active = state.phase === "open" || state.phase === "escalated";
   const { level, at } = sample;
   if (level === null || level === "hold") {
@@ -368,7 +372,8 @@ export interface ResidueItem {
   bytes: number | null;
   /** When the size was established: the estimate's time, or this inventory for a size in the thread record. */
   measured_at: number | null;
-  keep: boolean;
+  /** Whether the thread asked to keep it. Null while its declaration cannot be read. */
+  keep: boolean | null;
   status: "residual" | "blocked";
   reason: Reason;
 }
@@ -395,6 +400,14 @@ export interface ResidueResult {
 
 type Candidate = ResidueItem & { path: string; identity: string; recorded: number | null };
 
+// The identity of the canonical directory now at a path, or undefined when there is none.
+function identityAt(path: string): string | undefined {
+  try {
+    const stat = canonicalDirectory(path);
+    return stat && `${stat.dev}:${stat.ino}`;
+  } catch { return undefined; }
+}
+
 // Whether the directory and its Git registration still carry the identities TP recorded. Adopted
 // worktrees also record birth times and match exactly, as in working-copy.ts.
 export function registeredWorktree(copy: WorkingCopyRecord): boolean {
@@ -420,25 +433,18 @@ function ownedScratch(project: Project, thread: ThreadRecord): string | undefine
   return canonicalDirectory(scratchRoot(project)) && canonicalDirectory(path) && path;
 }
 
-// Only a direct child named for this thread, as release.ts indexes a release root. An entry for
-// the project directory or a release root is a placeholder for a failure and is never measured.
-function ownedRelease(project: Project, thread: ThreadRecord, path: string): string | undefined {
-  const root = dirname(path);
-  if (basename(path).split("-", 2).join("-") !== thread.id || inside(project.dir, root)) throw new Error("release entry is not a thread directory");
-  return canonicalDirectory(root) && canonicalDirectory(path) && path;
-}
-
-function requestsKeep(thread: ThreadRecord): boolean | "invalid" {
-  // Only the declaration's shape counts. keep[].why is never read.
+// The declared retention, or null when the declaration is damaged: neither kept nor leaked.
+// Only its shape counts. keep[].why is never read.
+function requestsKeep(thread: ThreadRecord): boolean | null {
   const hold = join(metadata(thread), "cleanup.json");
   const stat = lstatSync(hold, { throwIfNoEntry: false });
   if (!stat) return false;
-  if (!stat.isFile()) return "invalid";
+  if (!stat.isFile()) return null;
   let declaration: { keep?: unknown } | null;
-  try { declaration = readJson<{ keep?: unknown }>(hold); } catch { return "invalid"; }
-  if (!declaration || typeof declaration !== "object" || Array.isArray(declaration)) return "invalid";
+  try { declaration = readJson<{ keep?: unknown }>(hold); } catch { return null; }
+  if (!declaration || typeof declaration !== "object" || Array.isArray(declaration)) return null;
   if (declaration.keep === undefined) return false;
-  return Array.isArray(declaration.keep) ? declaration.keep.length > 0 : "invalid";
+  return Array.isArray(declaration.keep) ? declaration.keep.length > 0 : null;
 }
 
 export async function inventoryResidue(project: Project, options: ResidueOptions): Promise<ResidueResult> {
@@ -452,14 +458,18 @@ export async function inventoryResidue(project: Project, options: ResidueOptions
 
   const byIdentity = new Map<string, Candidate>();
   const gapped = new Set<string>();
+  // GC's own ownership rule. It reads the other projects' records only when there is a release entry.
+  const { confirmOwner } = reclamation(project).release;
+  const ownedRelease = (thread: ThreadRecord, path: string): string | undefined => {
+    if (!canonicalDirectory(dirname(path)) || !canonicalDirectory(path)) return;
+    confirmOwner(thread, path);
+    return path;
+  };
   const accept = (thread: ThreadRecord, resource: Candidate["resource"], resolve: () => string | undefined,
-    stored: Attempt | undefined, keep: boolean | "invalid") => {
+    stored: Attempt | undefined, keep: boolean | null) => {
     try {
-      const path = resolve();
-      if (!path) return;
-      const stat = lstatSync(path, { bigint: true });
-      const identity = `${stat.dev}:${stat.ino}`;
-      if (byIdentity.has(identity)) return;
+      const path = resolve(), identity = path && identityAt(path);
+      if (!path || !identity || byIdentity.has(identity)) return;
       const resource_id = privateId(key, ["cleanup", slug, resource, path]);
       const blocked = stored?.blocked ?? stored?.error;
       // A stored size describes the residue only while the outcome is not gone.
@@ -468,8 +478,8 @@ export async function inventoryResidue(project: Project, options: ResidueOptions
       byIdentity.set(identity, {
         resource_id, resource, thread_id: thread.id, path, identity, recorded, bytes: estimated?.bytes ?? recorded,
         measured_at: estimated && estimated.bytes !== null ? estimated.at : recorded !== null ? at : null,
-        keep: keep === true, status: blocked ? "blocked" : "residual",
-        reason: keep === "invalid" ? "invalid_keep" : keep ? "keep" : blocked ? classify(blocked) : "none",
+        keep, status: blocked ? "blocked" : "residual",
+        reason: keep === null ? "invalid_keep" : keep ? "keep" : blocked ? classify(blocked) : "none",
       });
     } catch { gapped.add(thread.id); }
   };
@@ -482,10 +492,11 @@ export async function inventoryResidue(project: Project, options: ResidueOptions
       const closed = Date.parse(thread.archived_at ?? "");
       if (!Number.isFinite(closed) || at - closed < 60 * MIN) continue;
       const keep = requestsKeep(thread);
+      if (keep === null) gapped.add(thread.id);
       const { scratch, release_work: release, ...worktree } = thread.cleanup ?? {};
       if (thread.working_copy && !worktree.gone) accept(thread, "worktree", () => ownedWorktree(thread), worktree, keep);
       accept(thread, "scratch", () => ownedScratch(project, thread), scratch, keep);
-      for (const entry of release?.directories ?? []) accept(thread, "release_work", () => ownedRelease(project, thread, entry.path), entry, keep);
+      for (const entry of release?.directories ?? []) accept(thread, "release_work", () => ownedRelease(thread, entry.path), entry, keep);
     } catch { gapped.add(thread.id); }
   }
 
@@ -508,11 +519,19 @@ export async function inventoryResidue(project: Project, options: ResidueOptions
     }
     if (due.length) state.estimated_at = at;
   }
+  // Measuring takes time. Neither an estimate nor a recorded size describes a directory that was
+  // replaced since it was resolved.
+  for (const item of candidates) {
+    if (identityAt(item.path) === item.identity) continue;
+    Object.assign(item, { bytes: null, measured_at: null });
+    delete state.estimates[item.resource_id];
+    gapped.add(item.thread_id);
+  }
   const live = new Set(candidates.map(item => item.resource_id));
   for (const id of Object.keys(state.estimates)) if (!live.has(id)) delete state.estimates[id];
 
   const gaps = gapped.size;
-  const leaked = candidates.filter(item => !item.keep);
+  const leaked = candidates.filter(item => item.keep === false);
   const sized = leaked.filter(item => item.bytes !== null);
   const total = sized.reduce((sum, item) => sum + item.bytes!, 0), largest = Math.max(0, ...sized.map(item => item.bytes!));
   // A size stays current for one full rotation plus one interval.
@@ -538,7 +557,7 @@ export async function inventoryResidue(project: Project, options: ResidueOptions
   // thread freezes it.
   const keepSubject = (thread: string) => privateId(key, ["W07-keep", slug, thread]);
   const kept = new Map<string, Candidate[]>(state.kept.map(subject => [subject, []]));
-  for (const item of candidates.filter(item => item.keep)) {
+  for (const item of candidates.filter(item => item.keep === true)) {
     const subject = keepSubject(item.thread_id);
     kept.set(subject, [...kept.get(subject) ?? [], item]);
   }
@@ -562,16 +581,35 @@ type Sampled = TelemetryFact<"quota.sampled">["payload"];
 type Client = Sampled["quota_provider"];
 const clients = new Set<string>(["codex", "claude", "antigravity"]);
 const QUOTA_TTL = 10 * MIN, DEADLINE = 15_000;
+// Providers report one reset a moment earlier or later on each read.
+const JITTER = MIN;
 
 export type QuotaSampler = (options: { providers: string[]; signal: AbortSignal }) => Promise<QuotaSnapshot>;
 
-/** One real quota window: the family is its provider, pool and name, and the slot is its reset time. */
-interface Meter { family: string; subject: string; scope: string; slot: number | null }
+/** One real quota window of one account, anchored at the reset time it was first seen with. */
+interface Meter {
+  subject: string;
+  /** Provider, pool and window name. */
+  kind: string;
+  /**
+   * The account by name, then by position among the accounts sharing that name, and how many do.
+   * shortcut: unnamed accounts that swap places look replaced, until readers report stable ids.
+   */
+  account: string;
+  peers: number;
+  scope: string;
+  reset: number | null;
+}
+
+// The same window as the anchored one, judged by distance and never by a fixed time grid. A window
+// anchored without a reset time, or briefly reported without one, stays itself until it has reset.
+const sameWindow = (anchor: number | null, reset: number | null, at: number): boolean =>
+  anchor === null || (reset === null ? anchor > at : Math.abs(anchor - reset) <= JITTER);
 
 export interface QuotaState {
   sampled_at: number | null;
   alerts: Record<string, AlertState>;
-  /** Windows behind an open alert, by alert key, so that a later window can recover them. */
+  /** The windows behind each alert, by alert key: they anchor later readings and tie recovery to their account. */
   windows: Record<string, Meter[]>;
 }
 
@@ -614,7 +652,7 @@ type Failure = NonNullable<Sampled["failure"]>;
 // that ignores the signal cannot hold up the next sample.
 const inflight = new WeakMap<QuotaSampler, Map<string, Promise<QuotaSnapshot>>>();
 
-async function sharedSample(sample: QuotaSampler, providers: string[], deadlineMs: number): Promise<QuotaSnapshot> {
+function sharedSample(sample: QuotaSampler, providers: string[], deadlineMs: number): Map<string, Promise<QuotaSnapshot>> {
   const requests = inflight.get(sample) ?? new Map<string, Promise<QuotaSnapshot>>();
   inflight.set(sample, requests);
   const missing = providers.filter(provider => !requests.has(provider));
@@ -632,13 +670,19 @@ async function sharedSample(sample: QuotaSampler, providers: string[], deadlineM
     request.then(done, done);
     for (const provider of missing) requests.set(provider, request);
   }
-  const snapshots = await Promise.all(new Set(providers.map(provider => requests.get(provider)!)));
-  return { sources: snapshots.flatMap(({ sources }) => sources), updated: snapshots.map(({ updated }) => updated).sort()[0] };
+  return new Map(providers.map(provider => [provider, requests.get(provider)!]));
 }
 
-async function readQuota(options: QuotaOptions, providers: string[], at: number):
-  Promise<{ snapshot?: QuotaSnapshot; failure?: Failure; skipped?: "no_snapshot" }> {
-  const { snapshot, sample } = options;
+/** What was read for one provider. A read without a source or failure did not include that provider. */
+interface Read { source?: QuotaSource; updated?: string; failure?: Failure }
+
+// Drop windows that already reset: the cached remaining no longer describes them.
+const unexpired = (source: QuotaSource | undefined, at: number): QuotaSubscription[] => (source?.subscriptions ?? []).map(account => ({
+  ...account, windows: account.windows.filter(window => !(Date.parse(window.resetsAt ?? "") <= at)),
+}));
+
+async function readQuota(options: QuotaOptions, providers: string[], at: number): Promise<Map<string, Read> | undefined> {
+  const { snapshot, sample, candidates } = options;
   const deadlineMs = bounded(options.deadlineMs, DEADLINE, DEADLINE);
   // The same freshness rule for both sources: read at most 10 minutes before this observation.
   // A sampled snapshot may finish after the observation started, within the deadline.
@@ -646,12 +690,41 @@ async function readQuota(options: QuotaOptions, providers: string[], at: number)
     const age = at - Date.parse(candidate.updated);
     return age >= -slack && age <= QUOTA_TTL;
   };
-  if (snapshot && fresh(snapshot, 0)) return { snapshot };
-  if (!sample) return { skipped: "no_snapshot" };
-  try {
-    const result = await sharedSample(sample, providers, deadlineMs);
-    return fresh(result, deadlineMs) ? { snapshot: result } : { failure: "unavailable" };
-  } catch (error) { return { failure: (error as Error | undefined)?.name === "TimeoutError" ? "timeout" : "unavailable" }; }
+  const pick = ({ sources, updated }: QuotaSnapshot, provider: string): Read => ({ source: sources.find(({ id }) => id === provider), updated });
+  const cached = snapshot && fresh(snapshot, 0) ? snapshot : undefined;
+  if (!cached && !sample) return;
+  const reads = new Map<string, Read>();
+  for (const provider of cached ? providers : []) {
+    const read = pick(cached!, provider);
+    // Every window that rates a candidate has reset since the read, so only a new sample can tell.
+    const outdated = candidates.some(candidate => candidate.quota_provider === provider
+      && candidateQuota(candidate, read.source?.subscriptions ?? [], at) && !candidateQuota(candidate, unexpired(read.source, at), at));
+    if (!sample || !outdated) reads.set(provider, read);
+  }
+  const missing = providers.filter(provider => !reads.has(provider));
+  if (sample && missing.length) {
+    await Promise.all([...sharedSample(sample, missing, deadlineMs)].map(async ([provider, request]) => {
+      try {
+        const result = await request;
+        reads.set(provider, fresh(result, deadlineMs) ? pick(result, provider) : { failure: "unavailable" });
+      } catch (error) {
+        reads.set(provider, { failure: (error as Error | undefined)?.name === "TimeoutError" ? "timeout" : "unavailable" });
+      }
+    }));
+  }
+  return reads;
+}
+
+// A read is identified by its time and the normalized fields this observation uses. Other providers,
+// object key order and the order of accounts or windows never make it a new sample.
+function readVersion({ source, updated, failure }: Read, observedAt: string): string {
+  if (failure) return `${failure}:${observedAt}`;
+  const ordered = (rows: unknown[][]) => rows.map(row => JSON.stringify(row)).sort();
+  return sha256(JSON.stringify([updated, source && [source.id, source.error ?? null, ordered(source.subscriptions.map(account => [
+    account.provider, account.name ?? null, account.error ?? null, ordered(account.windows.map(window => [
+      window.name, window.remaining, window.resetsAt ?? null, !!window.unlimited, window.pool ?? null,
+    ])),
+  ]))]]));
 }
 
 type Level = AlertSample["level"];
@@ -670,19 +743,12 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   // Dispatch returns a single candidate without reading quota, and so does this observation.
   const single = candidates.length === 1;
   const providers = [...new Set(candidates.map(({ quota_provider }) => quota_provider))].sort();
-  const read = single ? {} : await readQuota(options, providers, at);
-  if (read.skipped) return { events: [], state, readings: [], group: null, skipped: read.skipped };
+  const reads = single ? new Map<string, Read>() : await readQuota(options, providers, at);
+  if (!reads) return { events: [], state, readings: [], group: null, skipped: "no_snapshot" };
   state.sampled_at = at;
 
-  const snapshot = read.snapshot;
-  const sources = snapshot?.sources ?? [];
-  // Drop windows that already reset: the cached remaining no longer describes them.
-  const accounts: QuotaSubscription[] = sources.flatMap(({ subscriptions }) => subscriptions).map(account => ({
-    ...account, windows: account.windows.filter(window => !(Date.parse(window.resetsAt ?? "") <= at)),
-  }));
-  // A snapshot is identified by its read time and the sources used, never by when it was consumed.
-  const sampleId = snapshot ? sha256(JSON.stringify([snapshot.updated, providers.map(id => sources.find(source => source.id === id) ?? null)]))
-    : `${read.failure ?? "single"}:${observedAt}`;
+  const accounts = [...reads.values()].flatMap(({ source }) => unexpired(source, at));
+  const versions = new Map(providers.map(provider => [provider, single ? `single:${observedAt}` : readVersion(reads.get(provider)!, observedAt)]));
 
   const readings: QuotaReading[] = candidates.map(candidate => {
     const provider = candidate.quota_provider;
@@ -693,9 +759,8 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
     };
     // Dispatch returns the only candidate without reading quota. Never report it as measured.
     if (single) return { ...reading, availability: "single_candidate" };
-    if (read.failure) return { ...reading, failure: read.failure };
-    const source = sources.find(entry => entry.id === provider);
-    if (source?.error) return { ...reading, failure: source.error };
+    const { source, failure = source?.error } = reads.get(provider)!;
+    if (failure) return { ...reading, failure };
     const rated = candidateQuota(candidate, accounts, at);
     if (!rated) {
       const own = accounts.filter(account => account.provider === provider);
@@ -711,8 +776,6 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   });
 
   const sink = collector(codec, slug, previous);
-  const updated = snapshot && codec.isUtc(snapshot.updated) && snapshot.updated <= observedAt ? snapshot.updated : null;
-  const base: Fields = updated ? { ...baseFields(slug, observedAt, "quota"), ts: updated, time_quality: "source" } : baseFields(slug, observedAt, "quota");
   for (const reading of readings) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(reading.profile) || !clients.has(reading.quota_provider)) continue;
     const window_min = reading.window ? Math.round((windowShape({ name: reading.window }).duration ?? 0) / MIN) || null : null;
@@ -721,8 +784,11 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
       remaining_pct: reading.remaining_pct, resets_at: reading.resets_at, availability: reading.availability, failure: reading.failure,
     };
     // The same snapshot read again yields the same sample. Percentages may be fractional.
-    payload.sample_id = sha256(codec.canonicalJson([sampleId, reading.profile, reading.quota_provider, reading.pool, reading.window,
+    payload.sample_id = sha256(codec.canonicalJson([versions.get(reading.quota_provider)!, reading.profile, reading.quota_provider, reading.pool, reading.window,
       reading.resets_at, reading.availability, reading.failure, String(reading.remaining_pct)]));
+    const updated = reads.get(reading.quota_provider)?.updated;
+    const base = baseFields(slug, observedAt, "quota");
+    if (updated && codec.isUtc(updated) && updated <= observedAt) Object.assign(base, { ts: updated, time_quality: "source" });
     const candidate = candidates.find(entry => entry.name === reading.profile);
     const model = candidate?.model && /^[A-Za-z0-9][A-Za-z0-9._/\[\]-]{0,127}$/.test(candidate.model) ? candidate.model : null;
     sink.add({
@@ -734,43 +800,56 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   if (single) return { events: sink.events, state, readings, group: "single_candidate" };
 
   const stepper = alertStepper(codec, baseFields(slug, observedAt, "watcher"), state.alerts, sink.add);
-  // One alert object per real window: provider, pool, window name and reset. Providers report the
-  // same reset a moment earlier or later on each read, so resets within five minutes are one.
-  const meter = (provider: string, pool: string, scope: string, resets_at: string | null | undefined): Meter => {
-    const family = sha256(codec.canonicalJson(["W08", slug, provider, pool, scope]));
-    const time = Date.parse(resets_at ?? ""), slot = Number.isNaN(time) ? null : Math.round(time / (5 * MIN));
-    return { family, subject: sha256(codec.canonicalJson([family, slot])), scope, slot };
+  // Latest first, so a reading without a reset time continues the current window.
+  const known = Object.values(state.windows).flat().sort((a, b) => (b.reset ?? 0) - (a.reset ?? 0));
+  const metered = accounts.filter(account => !account.error && clients.has(account.provider)).flatMap(account => {
+    const peers = accounts.filter(({ provider, name }) => provider === account.provider && name === account.name);
+    const id = sha256(JSON.stringify([account.provider, account.name ?? null, peers.indexOf(account)]));
+    return account.windows.filter(window => windowShape(window).duration).map(window => {
+      const pool = account.provider === "antigravity" ? window.pool ?? "unknown" : windowShape(window).scopeModel ? "model" : "shared";
+      const kind = sha256(codec.canonicalJson(["W08", slug, account.provider, pool, window.name]));
+      const time = Date.parse(window.resetsAt ?? ""), reset = Number.isNaN(time) ? null : time;
+      const anchor = known.find(old => old.kind === kind && old.account === id && sameWindow(old.reset, reset, at));
+      const meter: Meter = {
+        subject: sha256(codec.canonicalJson([kind, id, reset])), kind, account: id, scope: window.name, reset, ...anchor, peers: peers.length,
+      };
+      return { meter, account, window, reset, remaining: window.unlimited ? Infinity : window.remaining };
+    });
+  });
+  // The window that limits a candidate within one account, as dispatch rates it.
+  const limiting = (candidate: QuotaCandidate, account: QuotaSubscription) => {
+    const rated = candidateQuota(candidate, [account], at);
+    const entry = rated && metered.find(({ account: own, window }) => own === account && window.name === rated.name && window.resetsAt === rated.resetsAt
+      && (account.provider !== "antigravity" || window.pool === quotaPool(candidate.quota_model ?? candidate.model ?? "")));
+    return entry && { ...entry, rated };
   };
-  // Every window in the snapshot, selected or not: after a reset another window is often the
-  // tightest one, and the renewed window must still end the alert on its predecessor.
-  const metered = accounts.filter(account => !account.error).flatMap(({ provider, windows }) => windows.filter(window => windowShape(window).duration).map(window => ({
-    ...meter(provider, provider === "antigravity" ? window.pool ?? "unknown" : windowShape(window).scopeModel ? "model" : "shared", window.name, window.resetsAt),
-    remaining: window.unlimited ? Infinity : window.remaining,
-  })));
-  const renewed = (old: Meter) => metered.some(({ family, slot, remaining }) => family === old.family && remaining > 10
-    && (remaining === Infinity || (slot !== null && (old.slot === null || slot > old.slot))));
-  // Readings of one window merge to the lowest remaining, so candidate order does not matter.
-  const windows = new Map<string, Meter & { remaining: number }>();
-  for (const reading of readings) {
-    if (!reading.window || !clients.has(reading.quota_provider)) continue;
-    const entry = meter(reading.quota_provider, reading.pool, reading.window, reading.resets_at);
-    const remaining = reading.availability === "unlimited" ? Infinity : reading.remaining_pct ?? 0;
-    windows.set(entry.subject, { ...entry, remaining: Math.min(remaining, windows.get(entry.subject)?.remaining ?? Infinity) });
-  }
-  // Step one alert and remember the windows behind it while it is open.
-  const follow = (subject: string, scope: string, sample: AlertSample | null, behind: Meter[]) => {
-    const key = alertKey(codec, slug, "W08", subject, scope);
-    const { phase } = stepper.step("W08", subject, scope, sample);
-    if (phase === "open" || phase === "escalated") state.windows[key] = behind;
+  // A window is over only when its own account now reports a later, usable one. Another account's
+  // window proves nothing, and neither does an account that is missing or cannot be identified.
+  const renewal = (old: Meter) => metered.some(({ meter, reset }) => meter.kind === old.kind && sameWindow(old.reset, reset, at)) ? undefined
+    : metered.find(({ meter, reset, remaining }) => meter.kind === old.kind && meter.account === old.account && meter.peers === old.peers
+      && remaining > 10 && (reset === null || reset > old.reset!));
+  const track = (meter: Meter, sample: AlertSample | null) => {
+    const key = alertKey(codec, slug, "W08", meter.subject, meter.scope);
+    const { phase } = stepper.step("W08", meter.subject, meter.scope, sample);
+    // The anchor lives as long as its alert, and without an open alert no longer than its window.
+    if (phase !== "open" && phase !== "escalated" && meter.reset !== null && meter.reset + JITTER < at) delete state.alerts[key];
+    if (state.alerts[key]) state.windows[key] = [meter];
     else delete state.windows[key];
   };
-  const tracked = new Map(Object.values(state.windows).flat().map(window => [window.subject, window]));
-  for (const [subject, { remaining, ...window }] of [...windows].sort(([a], [b]) => a.localeCompare(b))) {
-    follow(subject, window.scope, { level: quotaLevel(remaining), sample: sampleId, at }, [window]);
+  // Candidates limited by one window share one alert, so candidate order does not matter.
+  const windows = new Map(candidates.flatMap(candidate => {
+    const rated = candidateQuota(candidate, accounts, at);
+    const entry = rated && accounts.map(account => limiting(candidate, account)).find(own => isDeepStrictEqual(own?.rated, rated));
+    return entry ? [[entry.meter.subject, entry] as const] : [];
+  }));
+  for (const [, { meter, account, remaining }] of [...windows].sort(([a], [b]) => a.localeCompare(b))) {
+    track(meter, { level: quotaLevel(remaining), sample: versions.get(account.provider)!, at });
   }
-  for (const old of tracked.values()) {
-    // Not selected and not replaced by a usable later window: no evidence, so the alert freezes.
-    if (!windows.has(old.subject)) follow(old.subject, old.scope, renewed(old) ? { level: null, sample: sampleId, at, recover: true } : null, [old]);
+  // Not selected and not renewed: no evidence, so the alert freezes.
+  for (const old of new Map(known.map(meter => [meter.subject, meter])).values()) {
+    if (windows.has(old.subject)) continue;
+    const next = renewal(old);
+    track(old, next ? { level: null, sample: versions.get(next.account.provider)!, at, recover: true } : null);
   }
   // Three unreadable samples in a row only raise a local notice per provider.
   for (const provider of [...new Set(readings.map(reading => reading.quota_provider))].sort()) {
@@ -778,19 +857,28 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
     const own = readings.filter(reading => reading.quota_provider === provider);
     const unreadable = own.every(reading => reading.availability === "unavailable" && reading.failure !== null);
     const notice = sha256(codec.canonicalJson(["W08", slug, provider, "unreadable"]));
-    stepper.step("W08", notice, "unreadable", { level: unreadable ? "info" : null, sample: sampleId, at }, ["local"], { ...timings.W08, need: 3 });
+    stepper.step("W08", notice, "unreadable", { level: unreadable ? "info" : null, sample: versions.get(provider)!, at }, ["local"], { ...timings.W08, need: 3 });
   }
-  // Exhausted only when every allowed candidate is determinable and at zero. Recovery follows the
-  // same rule as a window: two samples above 15%, or a later window confirmed usable.
+  // Exhausted only when every allowed candidate is determinable and at zero. Recovery takes two
+  // samples above 15%, or a blocking window renewed in an account that can now serve a candidate.
   const usable = readings.filter(({ availability }) => availability === "available" || availability === "unlimited");
   const exhausted = readings.every(({ availability }) => availability === "exhausted");
   const group = exhausted ? "exhausted" : usable.length ? "available" : "undetermined";
   const groupSubject = sha256(codec.canonicalJson(["W08", slug, "group", candidates.map(({ name }) => name).sort()]));
-  const blocking = state.windows[alertKey(codec, slug, "W08", groupSubject, "group")] ?? [];
+  const groupKey = alertKey(codec, slug, "W08", groupSubject, "group");
+  const limits = () => accounts.flatMap(account => candidates.flatMap(candidate => limiting(candidate, account) ?? []));
+  const blocking = exhausted ? [...new Map(limits().map(({ meter }) => [meter.subject, meter])).values()] : state.windows[groupKey] ?? [];
+  const recover = blocking.some(old => {
+    const next = renewal(old);
+    return next && limits().some(({ account, remaining }) => account === next.account && remaining > 10);
+  });
   const best = Math.max(...usable.map(({ remaining_pct }) => remaining_pct ?? Infinity));
-  const recover = best > 10 && blocking.some(renewed);
-  const sample: AlertSample | null = exhausted ? { level: "critical", sample: sampleId, at }
-    : usable.length ? { level: recover || best > 15 ? null : "hold", sample: sampleId, at, recover } : null;
-  follow(groupSubject, "group", sample, exhausted ? [...windows.values()].map(({ remaining: _remaining, ...window }) => window) : blocking);
+  // A group sample is new only when every provider was read again.
+  const counted = state.alerts[groupKey]?.last_sample?.split(" ") ?? [];
+  const repeated = [...versions.values()].some(version => counted.includes(version));
+  const sample: AlertSample = { level: exhausted ? "critical" : recover || best > 15 ? null : "hold", sample: [...versions.values()].join(" "), at, recover };
+  const { phase } = stepper.step("W08", groupSubject, "group", (exhausted || usable.length) && (recover || !repeated) ? sample : null);
+  if (phase === "normal") delete state.windows[groupKey];
+  else state.windows[groupKey] = blocking;
   return { events: sink.events, state, readings, group };
 }

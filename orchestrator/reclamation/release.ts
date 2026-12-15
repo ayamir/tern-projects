@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { canonicalPrefix, inside } from "../git-disposal.ts";
 import { pathsOverlap, protectedReleasePath } from "../release-paths.ts";
 import { runIdPattern } from "../runs.ts";
@@ -46,12 +46,15 @@ function releaseHistory(project: Project): Map<string, ReleaseLaunch[]> {
   return history;
 }
 
-// Index each workspace once per pass. Thread IDs are delimited by '-' rather than a
-// numeric prefix match, so t-0001 never claims t-00010 or another release directory.
+// Thread IDs are delimited by '-' rather than a numeric prefix match, so t-0001 never claims
+// t-00010 or another release directory.
+const directoryThread = (name: string): string => name.split("-", 2).join("-");
+
+// Index each workspace once per pass.
 function workspaceChildren(root: string): Map<string, string[]> {
   const children = new Map<string, string[]>();
   for (const name of names(root)) {
-    const id = name.split("-", 2).join("-");
+    const id = directoryThread(name);
     if (!idPattern.test(id)) continue;
     const paths = children.get(id) ?? [];
     paths.push(join(root, name));
@@ -113,17 +116,33 @@ export function releaseReclamation(project: Project, registry: () => Registratio
     }
   }
 
-  return (thread: ThreadRecord, preview: boolean, authorize: () => void): NonNullable<CleanupOutcome["release_work"]> => {
-    const directories: DirectoryCleanup[] = [], roots = new Set<string>();
-    const prior: ReleaseLaunch[] = [];
+  // Every release root recorded for a thread: the workflow, its grants, its launch and earlier launches.
+  function recordedRoots(thread: ThreadRecord, unreadable: (error: unknown) => void) {
+    const roots = new Set<string>(), prior: ReleaseLaunch[] = [];
     for (const read of [() => declared(project), () => grantRoots(thread.grant), () => grantRoots(thread.launch?.grant), () => flatRoot(thread.launch?.releaseWorkspace),
       () => launchRoots(thread.launch ? readLaunchConfig(project, thread.launch) : null), () => {
         prior.push(...(history(project).get(thread.id) ?? []));
         return prior.flatMap(({ roots }) => roots);
       }]) {
       try { for (const root of read()) roots.add(root); }
-      catch (error) { directories.push({ path: project.dir, blocked: problem(error) }); }
+      catch (error) { unreadable(error); }
     }
+    return { roots, prior };
+  }
+
+  // Read-only: throws unless the directory is this thread's alone, under a root recorded for it
+  // that cleanup would accept. A formal archive, a shared root and a failure placeholder all fail.
+  function confirmOwner(thread: ThreadRecord, path: string): void {
+    const root = dirname(path);
+    if (directoryThread(basename(path)) !== thread.id || !recordedRoots(thread, () => {}).roots.has(root)) {
+      throw new Error(`release directory is not recorded for ${thread.id}: ${path}`);
+    }
+    checkWorkspace(root, path, thread.id);
+  }
+
+  const reclaim = (thread: ThreadRecord, preview: boolean, authorize: () => void): NonNullable<CleanupOutcome["release_work"]> => {
+    const directories: DirectoryCleanup[] = [];
+    const { roots, prior } = recordedRoots(thread, (error) => directories.push({ path: project.dir, blocked: problem(error) }));
     const verified = new Set<string>();
     for (const root of roots) {
       try {
@@ -149,4 +168,5 @@ export function releaseReclamation(project: Project, registry: () => Registratio
       error: directories.find(({ error }) => error)?.error,
     };
   };
+  return Object.assign(reclaim, { confirmOwner });
 }

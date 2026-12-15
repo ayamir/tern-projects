@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { readJson, writeJson } from "../../orchestrator/lib.ts";
 import { collect, observeGc, type GcReport } from "../../orchestrator/gc.ts";
 import { Project } from "../../orchestrator/project.ts";
@@ -282,7 +282,6 @@ test("W08 按真实重置窗口聚合，与候选顺序无关；新旧窗口各�
     [T0 + 10 * MIN, switched(T0 + 10 * MIN, 100, T0 + 310 * MIN)]]);
   assert.deepEqual(unselected.results.map(r => r.readings[0].window), ["5 hours", "5 hours", "7 days"]);
   assert.deepEqual(unselected.steps, [[], [["open", "warning", "local+inbox"]], [["recover", "warning", "local+inbox"]]]);
-  assert.deepEqual(unselected.results[2].state.windows, {});
 
   // The whole group recovers only after two samples above 15%, or a new window confirmed available.
   const lowAgain = await quotaRun([0, 0, 1, 1].map((remaining, i) => [T0 + i * 5 * MIN, codexOnly(T0 + i * 5 * MIN, remaining)] as Step));
@@ -297,6 +296,107 @@ test("W08 按真实重置窗口聚合，与候选顺序无关；新旧窗口各�
   const frozen = await quotaRun([[T0, codexOnly(T0, 0)], [T0 + 5 * MIN, codexOnly(T0 + 5 * MIN, 0)],
     [T0 + 10 * MIN, unknown(T0 + 10 * MIN)], [T0 + 15 * MIN, unknown(T0 + 15 * MIN)]]);
   assert.equal(alerts(frozen.previous).filter(e => e.payload.transition === "recover").length, 0);
+});
+
+// One codex snapshot per 5 minutes: each step lists the accounts, as windows or an error.
+const codexAccounts = (...steps: (QuotaWindow[] | "lost")[][]): Step[] => steps.map((accounts, i) => [T0 + i * 5 * MIN, snapshot(T0 + i * 5 * MIN, [{
+  id: "codex", subscriptions: accounts.map(windows => windows === "lost" ? { provider: "codex", windows: [], error: "unavailable" } : { provider: "codex", windows }),
+}])]);
+const briefly = (steps: string[][][]) => steps.map(step => step.map(([transition, severity]) => `${transition}-${severity}`));
+
+test("W08 重置时间按相对距离认定同一窗口：400 ms 抖动跨 5 分钟边界不拆分计数，也不误判为新窗口", async () => {
+  // 200 ms either side of every possible 5-minute grid boundary, rounded or truncated.
+  const edges = [0, 2.5 * MIN].map(offset => Math.ceil(RESET / (5 * MIN)) * 5 * MIN + offset);
+  for (const edge of edges) {
+    const counted = await quotaRun(codexAccounts([[win("7 days", 8, edge - 200)]], [[win("7 days", 8, edge + 200)]]));
+    assert.deepEqual(briefly(counted.steps), [[], ["open-warning"]]);
+    const held = await quotaRun(codexAccounts([[win("7 days", 8, edge - 300)]], [[win("7 days", 8, edge - 200)]], [[win("7 days", 12, edge + 200)]], [[win("7 days", 16, edge - 200)]], [[win("7 days", 17, edge + 200)]]));
+    assert.deepEqual(briefly(held.steps), [[], ["open-warning"], [], [], ["recover-warning"]], "only two samples above 15% recover an unchanged window");
+  }
+  // The anchor outlives a recovery, so the cooldown still applies to the jittered window.
+  const [edge] = edges;
+  const again = await quotaRun(codexAccounts(...[8, 8, 20, 20, 8, 8].map((remaining, i) => [[win("7 days", remaining, edge + (i % 2 ? 200 : -200))]])));
+  assert.deepEqual(briefly(again.steps), [[], ["open-warning"], [], ["recover-warning"], [], []]);
+  // A window that resets and then reports no reset time until it is used is a new one.
+  const idle = await quotaRun(codexAccounts([[win("5 hours", 2, T0 + 8 * MIN)]], [[win("5 hours", 2, T0 + 8 * MIN)]], [[win("5 hours", 100, undefined)]]));
+  assert.deepEqual(briefly(idle.steps), [[], ["open-critical"], ["recover-critical"]]);
+});
+
+test("W08 新窗口确证只认原阻断账户：其他账户的窗口不触发恢复，原账户丢失时冻结", async () => {
+  const other = [win("7 days", 40, RESET + 100 * MIN), win("7 days · gpt-6-2-astra", 0, RESET + 100 * MIN)];
+  const low = [win("7 days", 2, RESET)];
+  // astra is limited by the second account. Losing it, as an error or altogether, is no recovery:
+  // its alert freezes, and the first account's own exhausted window becomes a second alert.
+  for (const lost of [[other, "lost" as const], [other]]) {
+    const run = await quotaRun(codexAccounts([other, low], [other, low], lost, lost, [other, low], [other, [win("7 days", 90, RESET + 7 * 24 * 60 * MIN)]]));
+    assert.deepEqual(briefly(run.steps), [[], ["open-critical"], [], ["open-critical"], [], ["recover-critical"]]);
+    assert.equal(alerts(run.results[5].events)[0].payload.alert_key, alerts(run.results[1].events)[0].payload.alert_key);
+  }
+  // Both accounts keep their reset times while the group goes 0, 0, 12: a later window of the other
+  // account, or one in an account that is still limited, is no renewal.
+  const week = (remaining: number) => win("7 days", remaining, RESET);
+  const first = [win("5 hours", 0, T0 + 200 * MIN), week(40)], second = (weekly: number) => [win("5 hours", 80, T0 + 290 * MIN), week(weekly)];
+  const unchanged = await quotaRun(codexAccounts([first, second(0)], [first, second(0)], [first, second(12)]));
+  assert.deepEqual(unchanged.results.map(r => r.group), ["exhausted", "exhausted", "available"]);
+  assert.deepEqual(briefly(unchanged.steps), [[], ["open-critical", "open-critical"], []]);
+  const limited = [win("5 hours", 40, T0 + 290 * MIN), week(0)];
+  const constrained = await quotaRun(codexAccounts(...[0, 0, 12].map(remaining => [[win("5 hours", remaining, T0 + 200 * MIN)], limited])));
+  assert.deepEqual(briefly(constrained.steps), [[], ["open-critical", "open-critical"], []]);
+  const stuck = (hours: number, reset: number) => [win("5 hours", hours, reset), week(0)];
+  const partly = await quotaRun(codexAccounts(...[0, 0, 12].map((remaining, i) =>
+    [[win("5 hours", remaining, T0 + 200 * MIN)], i < 2 ? stuck(0, T0 + 200 * MIN) : stuck(100, T0 + 500 * MIN)])));
+  assert.deepEqual(briefly(partly.steps)[2], [], "the renewed account is still limited by its week");
+  // Accounts without names that only swap places are not renewed either.
+  const swapped = await quotaRun(codexAccounts([first, second(0)], [first, second(0)], [second(12), first]));
+  assert.deepEqual(briefly(swapped.steps)[2], []);
+  // The blocking account's own reset recovers its window and the group at once. Twice above 15%
+  // still recovers the group, while the first account's exhausted window keeps its own alert.
+  const reset = await quotaRun(codexAccounts([first, second(0)], [first, second(0)], [[win("5 hours", 90, T0 + 500 * MIN), week(40)], second(0)]));
+  assert.deepEqual(briefly(reset.steps)[2], ["recover-critical", "recover-critical"]);
+  const usual = await quotaRun(codexAccounts([first, second(0)], [first, second(0)], [first, second(16)], [first, second(17)]));
+  assert.deepEqual(briefly(usual.steps).slice(2), [[], ["recover-critical"]]);
+});
+
+test("W08 快照版本按来源规范化：候选来源增减、字段与数组换序都不重复计样", async () => {
+  const codex = { id: "codex", subscriptions: [{ provider: "codex", name: "main", windows: [win("5 hours", 60, T0 + 200 * MIN), win("7 days", 8, RESET)] }] };
+  const gemini = { id: "antigravity", subscriptions: [{ provider: "antigravity", windows: [win("Weekly", 80, RESET, { pool: "gemini" })] }] };
+  const reverse = (value: unknown): unknown => Array.isArray(value) ? value.map(reverse).reverse()
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).reverse().map(([key, entry]) => [key, reverse(entry)])) : value;
+  const read = snapshot(T0, [codex, gemini]);
+  let state: QuotaState | undefined, previous: TelemetryEvent[] = [];
+  const observe = async (minute: number, candidates: QuotaCandidate[], source: QuotaSnapshot) => {
+    const result = await observeQuota(slug, { candidates, snapshot: source, observedAt: iso(T0 + minute * MIN), state, previous });
+    state = result.state;
+    previous = [...previous, ...result.events];
+    return result.events.map(e => e.profile ?? e.event);
+  };
+  assert.deepEqual(await observe(0, [sol, astra], read), ["sol", "astra"]);
+  assert.deepEqual(await observe(5, [sol, neon], reverse(read) as QuotaSnapshot), ["neon"], "only the added provider is a new sample");
+  assert.deepEqual(await observe(10, [astra, neon], read), []);
+  assert.deepEqual(await observe(15, [sol, astra], snapshot(T0 + 15 * MIN, [codex])), ["sol", "astra", "watcher.alert"]);
+});
+
+test("W08 缓存窗口都已重置时，显式补采按来源补读；没有补采则照旧判为无法确定", async () => {
+  const expired = codexOnly(T0 - 2 * MIN, 0, T0 - MIN);
+  const asked: string[][] = [];
+  const sample = (answer: QuotaSnapshot): QuotaSampler => async ({ providers }) => { asked.push(providers); return answer; };
+  const observe = (options: Partial<QuotaOptions>) => observeQuota(slug, { candidates: [sol, astra], observedAt: iso(T0), snapshot: expired, ...options });
+  const sampled = await observe({ sample: sample(codexOnly(T0, 60)) });
+  assert.deepEqual([asked, sampled.group, sampled.readings[0].remaining_pct], [[["codex"]], "available", 60]);
+  assert.equal((await observe({})).group, "undetermined");
+  assert.equal((await observe({ sample: sample(codexOnly(T0, 60)), state: { ...sampled.state, sampled_at: T0 - MIN } })).skipped, "rate");
+  assert.equal(asked.length, 1);
+  // Only the provider that reset is read again, and its failure leaves the cached one usable.
+  const gemini = { id: "antigravity", subscriptions: [{ provider: "antigravity", windows: [win("Weekly", 80, RESET, { pool: "gemini" })] }] };
+  const both = { candidates: [sol, neon], snapshot: { ...expired, sources: [...expired.sources, gemini] } };
+  const merged = await observe({ ...both, sample: sample(codexOnly(T0, 60)) });
+  assert.deepEqual([asked[1], merged.readings.map(r => r.remaining_pct)], [["codex"], [60, 80]]);
+  assert.deepEqual(merged.events.map(e => e.ts), [iso(T0), iso(T0 - 2 * MIN)], "each reading keeps the time of its own source");
+  const failed = await observe({ ...both, sample: async () => { throw new Error("offline"); } });
+  assert.deepEqual(failed.readings.map(r => [r.availability, r.failure]), [["unavailable", "unavailable"], ["available", null]]);
+  // A cache that still rates every candidate is enough.
+  await observe({ snapshot: codexOnly(T0, 50), sample: sample(codexOnly(T0, 60)) });
+  assert.equal(asked.length, 2);
 });
 
 test("W08 仅当全部允许候选均可判断且为 0 才判全组耗尽", async () => {
@@ -473,8 +573,9 @@ test("W07 只测可确认归属的资源：发布错误占位与身份不符的�
   put(join(releases, "t-0001-build", "data"), Buffer.alloc(8192, 1));
   put(join(releases, "t-00010-build", "data"));
   symlinkSync(releases, join(temp, "linked"));
+  const grant = { resources: [{ kind: "colima-release", path: releases }, { kind: "colima-release", path: join(temp, "linked") }] } as never;
   const release = async (path: string) => {
-    record("t-0001", { cleanup: { release_work: { directories: [{ path, blocked: "x" }], removed: [] } } });
+    record("t-0001", { grant, cleanup: { release_work: { directories: [{ path, blocked: "x" }], removed: [] } } });
     const result = await inventoryResidue(project, { key: KEY, observedAt: iso(T0), estimate: { enabled: true } });
     return [result.items.length, result.gaps];
   };
@@ -513,6 +614,107 @@ test("W07 只测可确认归属的资源：发布错误占位与身份不符的�
   ]);
   assert.deepEqual(kept.results.map(r => r.items.length), [1, 1, 0, 0]);
   assert.deepEqual(kept.steps.map(step => step.filter(([, , channels]) => channels === "local")), [[], [["open", "warning", "local"]], [], [["recover", "warning", "local"]]]);
+});
+
+test("W07 发布目录归属与 GC 同源：共用发布根、正式线程档案、未登记的根都只记缺口，独占目录照常清点", async (context) => {
+  const { project, record, put, temp, tp, root } = residueFixture(context);
+  tp(["new", "beta"]);
+  const beta = Project.open(root, "beta");
+  const entry = (current: Project, workspace: string, change: Partial<ThreadRecord> = {}) => {
+    const thread_dir = current.agentPath("threads", "t-0001");
+    mkdirSync(thread_dir, { recursive: true });
+    writeJson(current.path("threads", "t-0001.json"), {
+      id: "t-0001", title: "pack", status: "resolved", kind: "tab", cwd: thread_dir, thread_dir, working_copy: null, launch: null,
+      created: iso(T0 - 5 * 3_600_000), archived_at: iso(T0 - 2 * 3_600_000), grant: { resources: [{ kind: "colima-release", path: workspace }] }, ...change,
+    } as never);
+  };
+  // GC itself reports each directory first, so the inventory reads the outcome that GC stored.
+  const inspect = async (current: Project) => {
+    const directories = collect(current).categories.release_work!.items.map(item => item.path);
+    const before = tree(current.dir);
+    const { items, gaps, total_bytes } = await inventoryResidue(current, { key: KEY, observedAt: iso(T0), estimate: { enabled: true } });
+    assert.deepEqual(tree(current.dir), before, "the inventory writes nothing");
+    return { directories, items: items.map(item => item.resource), gaps, measured: total_bytes > 0 };
+  };
+  const shared = join(temp, "shared"), child = join(shared, "t-0001-pack");
+  put(join(child, "data"), Buffer.alloc(1024 * 1024, 1));
+  entry(project, shared);
+  entry(beta, shared, { status: "open" });
+  assert.deepEqual(await inspect(project), { directories: [child], items: [], gaps: 1, measured: false });
+  entry(beta, shared);
+  for (const current of [project, beta]) assert.deepEqual(await inspect(current), { directories: [child], items: [], gaps: 1, measured: false });
+  // The formal archive is never residue, even when the release root points at it.
+  const archive = project.agentPath("threads");
+  put(join(archive, "t-0001", "report.md"), Buffer.alloc(32768, 1));
+  entry(project, archive);
+  assert.deepEqual(await inspect(project), { directories: [join(archive, "t-0001")], items: [], gaps: 1, measured: false });
+  // Once the other project uses its own root, the same directory has one owner.
+  entry(beta, join(temp, "beta-releases"));
+  entry(project, shared);
+  const stored = { release_work: { directories: [{ path: child, blocked: "dependency uses this directory: /x" }], removed: [] } };
+  record("t-0001", { cleanup: stored });
+  const owned = () => inventoryResidue(project, { key: KEY, observedAt: iso(T0), estimate: { enabled: true } });
+  const alone = await owned();
+  assert.deepEqual([alone.items.map(item => [item.resource, item.reason]), alone.gaps, alone.total_bytes >= 1024 * 1024], [[["release_work", "referenced"]], 0, true]);
+  // A stored path under a root nobody recorded for the thread is not evidence of ownership.
+  entry(project, join(temp, "elsewhere"), { cleanup: stored });
+  const unrecorded = await owned();
+  assert.deepEqual([unrecorded.items, unrecorded.gaps], [[], 1]);
+});
+
+test("W07 测量途中目录被整体替换时丢弃结果：不沿用旧估算或登记大小，只记未知与缺口，下次按新目录测量", async (context) => {
+  const { project, scratch, put, record, temp } = residueFixture(context);
+  const path = scratch("t-0001");
+  put(join(path, "before"), Buffer.alloc(1024 * 1024, 1));
+  record("t-0001", { cleanup: { scratch: { path, bytes: 6 * GiB, blocked: "dependency uses this directory: /x" } } });
+  // Runs inside the measuring child: it swaps the directory at the first listing.
+  const preload = put(join(temp, "preload", "swap.mjs"), `import fs from "node:fs";
+const target = ${JSON.stringify(path)}, list = fs.readdirSync;
+let swapped = process.argv[1] !== target;
+fs.readdirSync = (...args) => {
+  if (!swapped) { swapped = true; fs.renameSync(target, target + ".old"); fs.mkdirSync(target); }
+  return list(...args);
+};
+`);
+  const options = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--import=${pathToFileURL(preload).href}`;
+  let swapped;
+  try { swapped = await inventories(project, [[T0, { estimate: { enabled: true } }]]); }
+  finally { if (options === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = options; }
+  assert.deepEqual(readdirSync(path + ".old"), ["before"], "the directory was swapped while it was measured");
+  const [result] = swapped.results;
+  assert.deepEqual([result.items[0].bytes, result.items[0].measured_at, result.total_bytes, result.unknown, result.gaps, result.level], [null, null, 0, 1, 1, "unknown"]);
+  assert.deepEqual(result.state.estimates, {});
+  record("t-0001", { cleanup: {} });
+  const next = await inventories(project, [[T0 + 15 * MIN, { estimate: { enabled: true } }]], swapped);
+  assert.deepEqual([next.results[0].gaps, next.results[0].unknown, next.results[0].total_bytes < 1024 * 1024], [0, 0, true]);
+});
+
+test("W07 损坏的 keep 声明是未知状态：保留预警与漏回收告警都冻结且不换渠道，声明恢复有效后继续", async (context) => {
+  const { project, scratch, put, record, keep } = residueFixture(context);
+  const hold = join(project.agentPath("threads", "t-0001"), "cleanup.json");
+  put(join(scratch("t-0001"), "data"));
+  record("t-0001", { cleanup: { scratch: { path: scratch("t-0001"), bytes: 11 * GiB, blocked: "thread requested retention in cleanup.json" } } });
+  keep("t-0001");
+  const run = await inventories(project, [
+    [T0], [T0 + 15 * MIN],
+    [T0 + 30 * MIN, {}, () => writeFileSync(hold, '{"keep":[{"path":".","why":"trunc')], [T0 + 45 * MIN], [T0 + 60 * MIN, {}, () => writeFileSync(hold, '{"keep":true}')],
+    [T0 + 75 * MIN, {}, () => keep("t-0001")], [T0 + 90 * MIN],
+    [T0 + 105 * MIN, {}, () => writeFileSync(hold, "{}")], [T0 + 120 * MIN],
+  ]);
+  assert.deepEqual(run.results.map(r => [r.items[0].keep, r.items[0].reason, r.gaps, r.total_bytes / GiB]), [
+    [true, "keep", 0, 0], [true, "keep", 0, 0], ...Array(3).fill([null, "invalid_keep", 1, 0]), [true, "keep", 0, 0], [true, "keep", 0, 0],
+    [false, "keep", 0, 11], [false, "keep", 0, 11],
+  ]);
+  assert.deepEqual(run.steps.slice(0, 7), [[], [["open", "warning", "local"]], [], [], [], [], []]);
+  assert.deepEqual(run.steps.slice(7), [[], [["open", "warning", "local+inbox"], ["recover", "warning", "local"]]]);
+  // An open leak alert freezes as well while the declaration is damaged.
+  const leak = await inventories(project, [
+    [T0 + 135 * MIN, {}, () => writeFileSync(hold, "{")], [T0 + 150 * MIN], [T0 + 165 * MIN, {}, () => keep("t-0001")], [T0 + 180 * MIN],
+  ], run);
+  assert.deepEqual(leak.results.map(r => r.level), ["unknown", "unknown", null, null]);
+  assert.deepEqual(leak.steps.slice(0, 3), [[], [], []]);
+  assert.ok(leak.steps[3].some(step => step.join() === "recover,warning,local+inbox"));
 });
 
 test("W07 未知大小不按零计；授权清点每批 5 项、2 秒上限，不跟随软链，逐层核对目录，超时、路径替换与身份变更计为未知", async (context) => {
@@ -745,7 +947,7 @@ test("W05 有效空样本立即重新计时，缺样只冻结；旧启动或已�
     if (step === 8) assert.deepEqual(result.hotspots.map(h => h.sustained_ms), [90_000]);
   }
   assert.deepEqual(interrupted.steps.flat(), []);
-  // A missing sample only freezes: the run continues when the data returns within two minutes.
+  // A missing sample only freezes: the run continues when the data returns within 90 seconds.
   const lost = hotspotHarness(threads);
   for (let step = 0; step <= 8; step++) {
     const at = T0 + step * 30_000;
@@ -769,6 +971,67 @@ test("W05 有效空样本立即重新计时，缺样只冻结；旧启动或已�
     await stale.run(at, tick(at, ["src/hot.ts"], [launchA2, launchB]));
   }
   assert.deepEqual(stale.steps.flat(), []);
+});
+
+test("W05 任一侧换新启动或扫描间隔超过 90 秒都重新计连续样本与时长，冷却仍按同一对线程延续", async () => {
+  const at = (second: number) => T0 + second * 1000;
+  const both = (second: number, launches: string[]) => ["t-0001", "t-0002"].map((id, i) => measured(id, launches[i], ["src/hot.ts"], at(second)));
+  const observe = async (seconds: number[], launchesAt: (second: number) => string[] = () => [launchA, launchB]) => {
+    const h = hotspotHarness([]);
+    const sustained: number[] = [], opened: number[] = [];
+    for (const second of seconds) {
+      const launches = launchesAt(second);
+      h.update(() => [worker("t-0001", launches[0]), worker("t-0002", launches[1])]);
+      const result = await h.run(at(second), both(second, launches));
+      sustained.push(result.hotspots[0].sustained_ms / 1000);
+      if (h.steps.at(-1)!.some(([transition]) => transition === "open")) opened.push(second);
+    }
+    return { h, sustained, opened };
+  };
+  const every30 = (from: number, to: number) => Array.from({ length: (to - from) / 30 + 1 }, (_, i) => from + i * 30);
+  assert.deepEqual((await observe(every30(0, 240))).opened, [240]);
+  // A new launch on either side at 240 seconds starts the run and its counts again.
+  for (const side of [0, 1]) {
+    const launches = (second: number) => second < 240 ? [launchA, launchB] : side ? [launchA, launchA2] : [launchA2, launchB];
+    const { sustained, opened } = await observe(every30(0, 480), launches);
+    assert.equal(sustained[8], 0);
+    assert.deepEqual(opened, [480]);
+  }
+  // A 100 second gap does too, while 90 seconds is still continuous.
+  const slept = await observe([...every30(0, 210), ...every30(310, 550)]);
+  assert.deepEqual([slept.sustained[8], slept.opened], [0, [550]]);
+  const scanned = await observe([0, 90, 180, 270, 360]);
+  assert.deepEqual([scanned.sustained, scanned.opened], [[0, 90, 180, 270, 360], [360]]);
+  // Each side needs its own new list: one unexpired list read again beside a refreshed one is one
+  // sample, and a side missing for 100 seconds restarts the run even while scans go on.
+  const oneSided = async (refreshed: (second: number) => boolean) => {
+    const h = hotspotHarness([worker("t-0001", launchA), worker("t-0002", launchB)]);
+    const history: ObservedChange[] = [], opened: number[] = [];
+    for (const second of every30(0, 480)) {
+      history.push(...both(second, [launchA, launchB]).slice(refreshed(second) ? 0 : 1));
+      await h.run(at(second), history);
+      if (h.steps.at(-1)!.length) opened.push(second);
+    }
+    return opened;
+  };
+  assert.deepEqual(await oneSided(() => true), [240]);
+  assert.deepEqual(await oneSided(second => second === 0), []);
+  assert.deepEqual(await oneSided(second => second <= 120 || second >= 240), [480], "the run starts again at 240 seconds");
+  // Two samples either side of a sleep are no recovery, and a new launch does not reset the cooldown.
+  const { h } = await observe(every30(0, 240));
+  const empty = (second: number, launches: string[]) => ["t-0001", "t-0002"].map((id, i) => measured(id, launches[i], [], at(second)));
+  await h.run(at(270), empty(270, [launchA, launchB]));
+  await h.run(at(370), empty(370, [launchA, launchB]));
+  assert.deepEqual(h.steps.slice(-2), [[], []]);
+  await h.run(at(400), empty(400, [launchA, launchB]));
+  assert.deepEqual(h.steps.at(-1), [["recover", "warning", "local+inbox"]]);
+  h.update(() => [worker("t-0001", launchA2), worker("t-0002", launchB)]);
+  const reopened: number[] = [];
+  for (const second of every30(420, 3930)) {
+    await h.run(at(second), both(second, [launchA2, launchB]));
+    if (h.steps.at(-1)!.length) reopened.push(second);
+  }
+  assert.deepEqual(reopened, [3840], "60 minutes after the first warning at 240 seconds");
 });
 
 test("W05 只读清单器：干净检出不计活动，只列检出后真实编辑；未授权、非 worker、身份不符均拒绝且不写索引", async (context) => {
