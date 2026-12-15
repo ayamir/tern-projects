@@ -17,10 +17,13 @@ import { verifyLaunch, type LaunchPlacement } from "../orchestrator/working-copy
 import * as interactions from "../orchestrator/interactions.ts";
 import type { Decision, InteractionParams } from "../orchestrator/interactions.ts";
 import type { LaunchConfig, RuntimeRecord, SessionConfig } from "../orchestrator/types.ts";
+import { hostEmitter } from "../orchestrator/telemetry/emit.ts";
+import { setWorkerObserver } from "../orchestrator/worker-services.ts";
 import { hintLaunch } from "../orchestrator/watcher/launch.ts";
 
 // The host emitter has captured its endpoint. Even helper processes started during
 // sandbox preparation must not inherit it.
+const sendFailure = hostEmitter();
 delete process.env.TP_WATCHER_SOCKET;
 
 type Rpc = AcpMessage["id"];
@@ -90,6 +93,12 @@ const location = dirname(process.argv[2]);
 const binding = config.binding as { coordinator?: string; thread?: string } | undefined;
 const project = basename(resolve(location, "../../.."));
 const observe = config.executor === "run" && config.id && (binding?.thread || binding?.coordinator === project) ? hintLaunch : undefined;
+if (observe && sendFailure && binding?.thread) {
+  setWorkerObserver(({ reason, ...fields }) => sendFailure({
+    event: "agent.error", project, thread_id: binding.thread!, launch_id: config.id!,
+    ...fields, ...(reason && { failure: reason }),
+  }));
+}
 // An independent launch has no frontend on stdin/stdout; its runner is the ACP client.
 const client = config.executor === "run"
   ? headlessClient({ cwd: config.cwd, resume: config.resume, transcript: join(location, "events.jsonl") }) : undefined;

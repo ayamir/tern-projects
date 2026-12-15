@@ -62,9 +62,9 @@ async function dispatch(project: Project, options: NotifyOptions, collect: (queu
 // Use E06's grouped card as the source of severity and affected count. Its ledger
 // contains individual transitions, including changes hidden by a higher severity.
 export async function notifyDecision(project: Project, snapshot: Snapshot, { next, alerts }: ReturnType<typeof evaluate>,
-  options: NotifyOptions = {}) {
+  options: NotifyOptions = {}, additional: readonly Notice[] = []) {
   if (next.project !== project.slug || snapshot.project !== project.slug) return diagnostics(empty(), false);
-  const notices: Notice[] = [];
+  const notices: Notice[] = [...additional];
   const joined = (subject: string) => subject === "coordinator" || subject === "inbox";
   const incidents = Object.entries(next.incidents);
   const stalled = incidents.some(([, i]) => i.subject === "coordinator" && (i.phase === "open" || i.phase === "escalated"));
@@ -84,7 +84,7 @@ export async function notifyDecision(project: Project, snapshot: Snapshot, { nex
   return dispatch(project, { ...options, inbox: stalled ? undefined : options.inbox,
     maintenance: options.maintenance || snapshot.maintenance || snapshot.mute }, q => {
     // A change of leader in a still-critical group is not another emergency.
-    return notices.filter(n => n.severity !== "critical" || !joined(next.incidents[n.alert_key].subject)
+    return notices.filter(n => n.severity !== "critical" || !joined(next.incidents[n.alert_key]?.subject ?? "")
       || !incidents.some(([key, i]) => key !== n.alert_key && joined(i.subject) && i.phase === "escalated"
         && hasUrgent(q, next.project, i.rule, key, i.episode)));
   });

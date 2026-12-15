@@ -178,9 +178,10 @@ export async function backfillCommand(args: string[]): Promise<number> {
     } });
     const names = tokens.filter(t => t.kind === "option").map(t => t.name);
     if (names.length !== new Set(names).size || positionals.length !== 1 || values.root === ""
-      || !values.through || !values["as-of"] || values["dry-run"] && values.publish) throw new Error();
+      || values["dry-run"] && values.publish) throw new Error();
     json = !!values.json;
-    options = { through: values.through, asOf: values["as-of"], publish: values.publish, expectInput: values["expect-input"] };
+    options = { through: values.through ?? "t-999999999999", asOf: values["as-of"] ?? new Date().toISOString(),
+      publish: values.publish, expectInput: values["expect-input"] };
     const root = rootOf(values.root);
     const candidate = new Project(root, positionals[0]);
     assertDirectory(candidate.dir);

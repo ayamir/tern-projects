@@ -23,6 +23,10 @@ const fields = {
     "working", "blocked", "idle", "created", "seen", "done", "acked"),
   reason: oneOf("manual", "profile", "grant", "recover", "recheck", "resume_failed", "unknown"),
   outcome: oneOf("ok", "failed", "uncertain", "cancelled", "denied", "error", "blocked", "unknown"),
+  phase: oneOf("prepare", "service"), origin: oneOf("preflight", "service"),
+  capability: oneOf("workspace", "release", "docker", "test_runtime", "host_test", "browser", "ssh", "unknown"),
+  status: (v: unknown): v is 400 | 403 => v === 400 || v === 403,
+  failure: oneOf("capability_denied", "environment_init"), code: oneOf("EPERM", "EACCES"),
   fresh: (v: unknown): v is boolean => typeof v === "boolean",
   at_ms: count, duration_ms: count, sequence: count, progress_seq: count,
 };
@@ -51,7 +55,7 @@ function privatePath(path: string): boolean {
 }
 
 function instance(path: string) {
-  if (path !== process.env.TP_WATCHER_SOCKET || !privatePath(path)) return;
+  if (!privatePath(path)) return;
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (st?.isSocket() && st.uid === process.getuid?.() && st.nlink === 1) return [st.dev, st.ino].join(":");
 }
@@ -59,8 +63,17 @@ function instance(path: string) {
 type Batch = { path: string; packets: Buffer[]; expires: number };
 let pending: Batch | undefined, queued = 0;
 
-export function emitHint(hint: Hint): void {
+// 仅宿主在移除子进程环境变量之前捕获端点。入队后仍须复核私有目录与套接字身份。
+export function hostEmitter() {
   const path = process.env.TP_WATCHER_SOCKET;
+  return path ? (hint: Hint) => enqueue(path, hint) : undefined;
+}
+
+export function emitHint(hint: Hint): void {
+  enqueue(process.env.TP_WATCHER_SOCKET, hint);
+}
+
+function enqueue(path: string | undefined, hint: Hint): void {
   if (!path || queued >= limit) return;
   try {
     const copy = checked(hint);

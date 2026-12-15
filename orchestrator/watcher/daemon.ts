@@ -14,12 +14,14 @@ import * as runs from "../runs.ts";
 import { isUtc, type TelemetryEvent } from "../telemetry/codec.ts";
 import { startHintServer, type Hint } from "../telemetry/emit.ts";
 import { identity, readOnline, regular } from "../telemetry/segments.ts";
-import { withTelemetryStore } from "../telemetry/store.ts";
+import { Capacity, withTelemetryStore } from "../telemetry/store.ts";
 import { assertDirectory, list, pathExists } from "../thread-records.ts";
 import { status as tickerStatus, type TickerRecord, type TickerState } from "../ticker.ts";
 import type { CoordinatorRecord, LaunchRecord, RuntimeRecord } from "../types.ts";
 import { checkedEvent, HealthFiles, observation, type Health } from "./health.ts";
 import { scanInbox, sourceJson, type InboxCursor } from "./inbox.ts";
+import { grants, observeProject, type ObservationState } from "./index.ts";
+import { notifyDecision } from "./notify/index.ts";
 import { scanLaunches, type LaunchHint } from "./launch.ts";
 
 const minute = 60_000;
@@ -260,7 +262,8 @@ function owners(project: Project) {
   }
   const owner = (l?: LaunchRecord | null) => l && [l.id, l.ui, l.pid, l.confirmed];
   const stamp = sha256(JSON.stringify([bound, owner(launch), threads.map(t =>
-    [t.id, owner(t.launch), t.status, t.report_hash, t.acked_report_hash, t.state_sequence])]));
+    [t.id, owner(t.launch), t.status, t.report_hash, t.acked_report_hash, t.state_sequence, t.pr, t.pr_sequence,
+      t.pr_summary?.head_oid, t.pr_summary?.state, t.reviewed_pr, t.role, t.origin, t.repo, t.last_group])]));
   return { launch, threads, stamp, bound };
 }
 
@@ -336,6 +339,10 @@ interface Request {
   expectTicker?: boolean;
   hadCoordinator: boolean;
   previous?: TelemetryEvent[];
+  state?: ObservationState;
+  key: string;
+  suspended: boolean;
+  maintenance?: boolean;
 }
 
 function tickerSample(project: Project, request: Request): Ticker | null {
@@ -374,17 +381,20 @@ async function collect(request: Request) {
   const { mute } = project.read().settings;
   const previous = request.previous ?? [];
   if (!request.previous) readOnline(project, event => {
-    if (event.event.startsWith("thread.") || event.event === "coordinator.turn" || event.event === "launch.observed") previous.push(event);
+    if (event.event.startsWith("thread.") || event.event === "coordinator.turn" || event.event === "launch.observed" || event.event === "change.observed") previous.push(event);
   });
   let gaps = 0;
   // E03 validates each scalar hint against its on-disk owner and receipt before use.
   const launches = await scanLaunches(project, {
     observedAt: new Date(now).toISOString(), previous, hints: hints as LaunchHint[], onGap: () => gaps++,
   });
+  const poll = sourceJson<TickerState>(project.path(".state", "ticker.json"))?.last_pr_poll;
+  const observation = await observeProject(project, { ...request, previous, poll, launches, threads: first.threads });
+  gaps += observation.gaps;
   const active = first.threads.filter(t => t.status !== "resolved" && t.status !== "deferred").length;
   if (owners(project).stamp !== first.stamp) return;
   return { id, snapshot: { project: slug, coordinator, ticker, unseen: inbox.unseen, active, mute },
-    inbox, launches, previous: request.previous ? undefined : previous, gaps };
+    inbox, launches, observation, previous: request.previous ? undefined : previous, gaps };
 }
 
 type Sample = Awaited<ReturnType<typeof collect>>;
@@ -409,6 +419,7 @@ function sample(request: Request): Promise<Sample> {
 
 interface Checkpoint {
   watch?: WatchState;
+  observation?: ObservationState;
   inbox: InboxCursor;
   pending: Alert[];
   health: Health;
@@ -420,6 +431,8 @@ interface Monitor {
   status?: string;
   hints: Hint[];
   dropped: number;
+  fault?: string;
+  observed?: Set<string>;
 }
 
 export interface DaemonOptions {
@@ -440,7 +453,7 @@ function empty(at: string): Health {
 // E02 caches a writer until the store closes and close() performs a final flush.
 // Limit that lifetime to a synchronous commit under the outer, reentrant daemon.lock.
 // Thus no timer, queued batch or shutdown flush can outlive an active registration.
-async function commit(root: string, slug: string, events: TelemetryEvent[], health: Health) {
+async function commit(capacity: Capacity, root: string, slug: string, events: TelemetryEvent[], health: Health) {
   return withTelemetryStore(root, store => {
     const writer = store(slug);
     for (const event of events) {
@@ -453,12 +466,19 @@ async function commit(root: string, slug: string, events: TelemetryEvent[], heal
     health.gaps += result.gaps;
     health.dropped_known += result.dropped_known;
     health.bad_lines = result.bad_lines;
-    return ok && !result.dropped_known;
-  });
+    if (!ok || result.dropped_known) throw Object.assign(new Error("事件写入中断"), { code: result.fault });
+  }, capacity);
 }
 
-async function cycle(files: HealthFiles, options: DaemonOptions, slug: string, monitor: Monitor, now: number, suspended: boolean) {
+function reason(error: unknown) {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === "state_budget" || code === "low_space" || code === "root_budget" ? code : "io";
+}
+
+async function cycle(files: HealthFiles, capacity: Capacity, options: DaemonOptions, slug: string, monitor: Monitor,
+  now: number, suspended: boolean, deliveries: Promise<void>[]) {
   const { root, maintenance } = options, at = new Date(now).toISOString();
+  monitor.fault = undefined;
   const before = registered(root, slug);
   const resume = monitor.status !== undefined && monitor.status !== "active";
   if (before.status !== "active") {
@@ -467,7 +487,7 @@ async function cycle(files: HealthFiles, options: DaemonOptions, slug: string, m
         ? "archived" : "unsupported", gaps: Number(!["paused", "archived"].includes(before.status ?? "")) });
     }
     monitor.status = before.status;
-    monitor.history = undefined;
+    monitor.history = monitor.observed = undefined;
     monitor.hints.length = 0;
     return;
   }
@@ -476,10 +496,12 @@ async function cycle(files: HealthFiles, options: DaemonOptions, slug: string, m
     ?? { inbox: {}, pending: [], health: empty(at) };
   const health = { ...previous.health, heartbeat_at: at, dropped_known: previous.health.dropped_known + monitor.dropped };
   monitor.dropped = 0;
+  const flags = { maintenance, suspended: suspended || resume };
+  const key = files.privateKey(slug, !!previous.observation);
   let result: Sample;
   try {
     result = await sample({
-      root, slug, now, cursor: previous.inbox, previous: monitor.history, hints: monitor.hints.splice(0),
+      root, slug, now, ...flags, key, state: previous.observation, cursor: previous.inbox, previous: monitor.history, hints: monitor.hints.splice(0),
       hadCoordinator: !!previous.watch?.coordinator,
       expectTicker: options.expectTicker ?? (previous.watch?.ticker ? true : undefined),
     });
@@ -489,16 +511,18 @@ async function cycle(files: HealthFiles, options: DaemonOptions, slug: string, m
   if (after.status !== "active" || before.id !== after.id || (result && result.id !== after.id)) return;
   files.check();
 
-  const flags = { maintenance, suspended: suspended || resume };
   const fault: Snapshot = { project: slug, sourceError: true, ...flags, coordinator: null, ticker: null, active: 0, unseen: [] };
   let decision = evaluate(previous.watch, result ? { ...result.snapshot, ...flags } : fault, now);
-  const events = [...previous.pending, ...decision.alerts, ...(result?.inbox.events ?? []), ...(result?.launches ?? [])];
+  const events = [...previous.pending, ...decision.alerts, ...(result?.inbox.events ?? []), ...(result?.launches ?? []),
+    ...(result?.observation.events.filter(event => !monitor.observed?.has(event.event_id)) ?? [])];
   let pending: Alert[] = [];
   try {
+    capacity.check(after.project, 0);
     if (events.length || !monitor.history || previous.watch?.error_since !== undefined) {
-      if (!await commit(root, slug, events, health)) throw new Error("事件写入中断");
+      await commit(capacity, root, slug, events, health);
     }
-  } catch {
+  } catch (error) {
+    monitor.fault = reason(error);
     // Never advance input cursors on a failed append. Keep source transitions locally
     // until E02 can fold a retry by event_id, even across a daemon restart.
     health.gaps++;
@@ -509,13 +533,19 @@ async function cycle(files: HealthFiles, options: DaemonOptions, slug: string, m
   if (result) {
     health.last_ok = at;
     health.gaps += result.gaps;
-    monitor.history ??= result.previous ?? [];
-    monitor.history.push(...result.launches);
   }
   const { next } = decision;
-  const checkpoint = { watch: next, inbox: result?.inbox.cursor ?? previous.inbox, pending, health };
+  const checkpoint = { watch: next, inbox: result?.inbox.cursor ?? previous.inbox, pending, health,
+    observation: result?.observation.next ?? previous.observation };
   files.save(slug, checkpoint);
   monitor.checkpoint = checkpoint;
+  if (result) {
+    // 相邻快照常包含同一份报告和清理回执。这里只缓存一轮编号，冷启动仍由账本去重。
+    monitor.observed = new Set(result.observation.events.map(e => e.event_id));
+    monitor.history ??= result.previous ?? [];
+    monitor.history.push(...result.launches, ...result.observation.events.filter(e => e.event === "change.observed"));
+    monitor.history = monitor.history.filter(e => e.event !== "change.observed" || now - Date.parse(e.observed_at) < 5 * minute);
+  }
   const coordinator = next.coordinator;
   files.publish(slug, {
     ...health, status: result ? "active" : "source_error", maintenance: !!maintenance, muted: result?.snapshot.mute,
@@ -525,8 +555,17 @@ async function cycle(files: HealthFiles, options: DaemonOptions, slug: string, m
     inbox: result && { ...result.inbox.summary, unseen: result.inbox.unseen.length,
       oldest_unseen: result.inbox.unseen.reduce<number | null>((oldest, created) => Math.min(oldest ?? now, created), null),
       delivered_label: "已送达待处理", user_label: "等待用户答复" },
-    cards: next.cards,
+    cards: [...next.cards, ...result?.observation.cards ?? []],
+    observation: result?.observation.summary,
   });
+  // 先提交账本、状态与健康，再按当轮授权合并通知。失败不能回滚事实或阻塞 TP。
+  if (result || (!monitor.fault && decision.alerts.length)) {
+    const delivery = notifyDecision(after.project, result?.snapshot ?? fault, decision, {
+      ...result && grants(after.project), maintenance, now: () => now,
+    }, result?.observation.notices);
+    // 各项目不串行等待网络。进入下一轮或释放锁之前收齐本轮有时限的发送结果。
+    deliveries.push(delivery.then(d => { if (!d.available) monitor.fault = "io"; }));
+  }
   return health;
 }
 
@@ -544,24 +583,31 @@ async function serve(files: HealthFiles, options: DaemonOptions) {
     if (monitor.hints.length >= 128) monitor.dropped++;
     else monitor.hints.push(hint);
   });
+  const capacity = new Capacity();
+  const started = clock(), started_at = new Date(started).toISOString();
+  const registration = { instance, pid: process.pid, started_at };
+  let heartbeat = empty(started_at);
   try {
-    let started_at: string | undefined, last_ok: string | null = null, offset: number | undefined;
+    if (!options.once) files.heartbeat({ ...heartbeat, ...registration, running: true });
+    let last_ok: string | null = null, offset: number | undefined;
     const order = [...monitors.keys()];
     while (!signal.aborted && !files.stopRequested(instance)) {
-      const monotonic = performance.now(), due = monotonic + (options.intervalMs ?? 30_000);
-      const now = clock(), at = new Date(now).toISOString();
+      // W05 要求同一对线程两次实测间隔小于 90 秒，预留采样与提交时间。
+      const monotonic = performance.now(), due = monotonic + Math.min(options.intervalMs ?? 30_000, 60_000);
+      const now = offset === undefined ? started : clock(), at = new Date(now).toISOString();
       // The monotonic clock can stop during host sleep, including sleeps shorter
       // than the 90 s scan-gap guard. An injected clock owns its own timeline.
       const suspended = !options.now && offset !== undefined && Math.abs(now - monotonic - offset) > 1000;
       offset = now - monotonic;
-      started_at ??= at;
       const totals = empty(at);
+      const deliveries: Promise<void>[] = [];
+      const faults: Record<string, string> = {};
       let failed = false, unsupported = 0;
       for (const slug of order) {
         if (signal.aborted) break;
         const monitor = monitors.get(slug)!;
         try {
-          const health = await cycle(files, options, slug, monitor, now, suspended);
+          const health = await cycle(files, capacity, options, slug, monitor, now, suspended, deliveries);
           if (monitor.status === "unsupported") unsupported++;
           if (health) {
             totals.gaps += health.gaps;
@@ -569,15 +615,22 @@ async function serve(files: HealthFiles, options: DaemonOptions) {
             totals.bad_lines += health.bad_lines;
             if (monitor.checkpoint?.watch?.error_since !== undefined) failed = true;
           } else if (monitor.status === "active" || monitor.status === "unsupported") totals.gaps++;
-        } catch {
-          failed = true;
-          totals.gaps++;
+        } catch (error) {
+          monitor.fault = reason(error);
         }
       }
+      await Promise.all(deliveries);
+      for (const [slug, monitor] of monitors) {
+        if (!monitor.fault) continue;
+        failed = true;
+        totals.gaps++;
+        faults[slug] = monitor.fault;
+      }
       if (!failed && !unsupported) last_ok = at;
-      files.heartbeat({ ...totals, last_ok, instance, pid: process.pid, started_at });
+      heartbeat = { ...totals, last_ok, ...(Object.keys(faults).length && { faults }) };
+      files.heartbeat({ ...heartbeat, ...registration, running: options.once ? undefined : true });
       if (options.once) return failed ? 5 : unsupported === order.length ? 3 : 0;
-      order.push(order.shift()!);
+      if (order.length) order.push(order.shift()!);
       while (!signal.aborted && performance.now() < due && !files.stopRequested(instance)) {
         await sleep(Math.min(250, due - performance.now()), undefined, { signal }).catch(() => {});
       }
@@ -587,6 +640,7 @@ async function serve(files: HealthFiles, options: DaemonOptions) {
     if (server) await new Promise<void>(resolve => server.close(() => resolve()));
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
+    if (!options.once) files.heartbeat({ ...heartbeat, ...registration, running: false });
   }
 }
 
