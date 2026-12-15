@@ -358,7 +358,7 @@ test("W08 新窗口确证只认原阻断账户：其他账户的窗口不触发�
 });
 
 // Rows of one weekly Gemini window, or of several, in one Antigravity account.
-const group = (name: string | undefined, remaining: number, reset = RESET) => win("Weekly", remaining, reset, { pool: "gemini", ...(name && { group: name }) });
+const group = (name: string | undefined, remaining: number, reset: number | null = RESET) => win("Weekly", remaining, reset ?? undefined, { pool: "gemini", ...(name && { group: name }) });
 const geminiRun = (...steps: QuotaWindow[][]) => quotaRun(steps.map((windows, i): Step =>
   [T0 + i * 5 * MIN, snapshot(T0 + i * 5 * MIN, [{ id: "antigravity", subscriptions: [{ provider: "antigravity", name: "Antigravity", windows }] }])]),
   { candidates: [neon, { ...neon, name: "neon-2" }] });
@@ -428,6 +428,117 @@ test("W08 新窗口确证用同一归并结果：新窗仍有一行耗尽就不�
   const [window, whole] = alerts(crossed.results[1].events).map(e => e.payload.alert_key);
   assert.deepEqual(alerts(crossed.results[2].events).map(e => [e.payload.transition, e.payload.alert_key]), [["recover", whole]], "B serves the group again, A's window stays open");
   assert.notEqual(window, whole);
+});
+
+// Two rows of different groups, of one group and without a group, in either order.
+const pairs = [["a", "b"], ["base", "base"], [undefined, undefined]].flatMap(([a, b]) => [false, true].map(flip => ({
+  label: JSON.stringify([a, b, flip]), a, b,
+  rows: (left: number, right: number, reset: number | null, other = reset) => flip ? [group(b, right, other), group(a, left, reset)] : [group(a, left, reset), group(b, right, other)],
+})));
+
+test("W08 重置时间不同的行不共用缺时间的旧锚点：选档读数健康就不开紧急告警", async () => {
+  const soon = T0 + 9 * MIN, late = T0 + 10089 * MIN;
+  const critical = [[], ["open-critical"], []];
+  for (const { label, a, b, rows } of pairs) {
+    const twice = (first: QuotaWindow[], next: QuotaWindow[]) => geminiRun(first, next, next);
+    // 2% for the last minutes of one window outlasts 80% of a whole week, so dispatch rates the 80%.
+    for (const first of [rows(2, 80, null), rows(2, 80, soon, null), rows(2, 80, soon, late)]) {
+      const next = first.some(row => row.resetsAt === iso(soon)) ? first : rows(2, 80, soon, late);
+      const run = await twice(first, next);
+      assert.deepEqual(run.results.slice(1).map(r => r.readings[0].remaining_pct), [80, 80], label);
+      assert.deepEqual(briefly(run.steps), [[], [], []], label);
+    }
+    // The window whose low row dispatch rates keeps its count when its reset time shows up.
+    assert.deepEqual(briefly((await twice(rows(2, 80, null), rows(2, 80, late))).steps), critical, label);
+    assert.deepEqual(briefly((await twice(rows(2, 80, null), rows(2, 80, T0 + 1000 * MIN, late))).steps), critical, label);
+    // A row that loses its reset time for a while still belongs to its window: no second alert. It
+    // never raises one for another row of that window either, while dispatch rates 60%.
+    const blink = await geminiRun(rows(2, 80, late), rows(2, 80, late), rows(2, 80, null, late), rows(2, 80, null, late), rows(80, 80, late), rows(80, 80, late));
+    assert.deepEqual(briefly(blink.steps), [[], ["open-critical"], [], [], [], ["recover-critical"]], label);
+    // Another group never takes over the count, or the cooldown, of a window it was not seen in.
+    if (a !== b) {
+      const both = [group(a, 80, T0 + 900 * MIN), group(b, 2, late)];
+      const other = await geminiRun(...[2, 2, 80, 80].map(remaining => [group(a, remaining, null)]), both, both);
+      assert.deepEqual(briefly(other.steps), [[], ["open-critical"], [], ["recover-critical"], [], ["open-critical"]], label);
+    }
+    const early = T0 + 300 * MIN, healthy = await geminiRun(rows(0, 80, early), rows(60, 2, null, early), rows(60, 2, null, early));
+    assert.deepEqual(healthy.results.map(r => r.readings[0].remaining_pct), [0, 60, 60], label);
+    assert.deepEqual(briefly(healthy.steps), [[], [], []], label);
+  }
+});
+
+test("W08 原窗口的行分到不同新窗口：各行都在且可用就立即恢复，缺行或仍耗尽则冻结", async () => {
+  // The old window is over, or the provider moved its rows on before it was due.
+  for (const before of [T0 + 9 * MIN, T0 + 5000 * MIN]) for (const { label, a, rows } of pairs) {
+    const after = T0 + 10089 * MIN, other = after + 60 * MIN, old = rows(80, 0, before);
+    const opened = [[], ["open-critical", "open-critical"]], both = ["recover-critical", "recover-critical"];
+    const then = async (...steps: QuotaWindow[][]) => briefly((await geminiRun(old, old, ...steps)).steps).slice(2);
+    assert.deepEqual(briefly((await geminiRun(old, old)).steps), opened, label);
+    for (const [left, right] of [[80, 70], [12, 70], [70, 12]]) assert.deepEqual(await then(rows(left, right, after, other)), [both], label);
+    for (const [left, right] of [[80, 0], [0, 80]]) assert.deepEqual((await then(rows(left, right, after, other)))[0], [], label);
+    // The same when only the low row moved on, whichever row the old window still holds.
+    const partly = rows(80, 0, before, after), healed = rows(80, 70, before, after);
+    if (before > T0 + 60 * MIN) assert.deepEqual((await then(partly, partly, healed, healed)).map(step => step.filter(entry => entry === "recover-critical").length), [0, 0, 0, 3], label);
+    // The row that was at zero is gone. Neither the window nor the group it blocked recovers until
+    // it is back, however healthy the other row is.
+    for (const reset of [before, after]) {
+      if (reset === before && before < T0 + 25 * MIN) continue;
+      const gone = [group(a, 80, reset)];
+      assert.deepEqual(await then(gone, gone, gone), [[], [], []], label);
+      assert.deepEqual(await then(gone, gone, rows(80, 70, after), rows(80, 70, after)).then(steps => steps.flat()), both, label);
+    }
+    // A row without a reset time does not tell which of the two windows it came from.
+    const apart = rows(80, 0, T0 + 9 * MIN, after), unknown = [group(a, 80, null)];
+    assert.deepEqual(briefly((await geminiRun(apart, apart, unknown, unknown, unknown)).steps), [...opened, [], [], []], label);
+    // Rows first seen without a reset time may all turn up in a window that is known already.
+    const merged = await geminiRun(rows(80, 2, null), rows(80, 0, null), rows(80, 0, null, after), rows(80, 2, after), rows(80, 80, after), rows(80, 80, after));
+    assert.deepEqual(Object.values(merged.results.at(-1)!.state.alerts).filter(({ phase }) => phase !== "normal"), [], label);
+  }
+});
+
+test("W08 原阻断行消失时群组告警冻结，另一账户、另一候选池可用则照常恢复", async () => {
+  const account = (name: string, ...windows: QuotaWindow[]) => ({ provider: "antigravity", name, windows });
+  const run = async (candidates: QuotaCandidate[], ...steps: ReturnType<typeof account>[][]) => {
+    const { results } = await quotaRun(steps.map((subscriptions, i): Step => [T0 + i * 5 * MIN, snapshot(T0 + i * 5 * MIN, [{ id: "antigravity", subscriptions }])]), { candidates });
+    const opened = alerts(results[1].events).filter(e => e.payload.transition === "open").map(e => e.payload.alert_key);
+    return { opened, recovered: results.map(r => alerts(r.events).filter(e => e.payload.transition === "recover").length), open: Object.values(results.at(-1)!.state.alerts).filter(({ phase }) => phase === "open").length };
+  };
+  const twins = [neon, { ...neon, name: "neon-2" }], full = [group("a", 0), group("b", 80)], rest = [group("b", 80)];
+  const alone = await run(twins, [account("A", ...full)], [account("A", ...full)], [account("A", ...rest)], [account("A", ...rest)], [account("A", ...rest)]);
+  assert.deepEqual([alone.opened.length, alone.recovered, alone.open], [2, [0, 0, 0, 0, 0], 2]);
+  // B serves the group again. A's own window still waits for its row.
+  const helped = (remaining: number) => [account("A", ...(remaining ? rest : full)), account("B", group("a", remaining))];
+  const second = await run(twins, helped(0), helped(0), helped(90), helped(90));
+  assert.deepEqual(second.recovered.reduce((sum, n) => sum + n), second.opened.length - 1);
+  assert.equal(second.open, 1);
+  // So does the other pool, which never lost a row.
+  const claude = (remaining: number) => win("Weekly", remaining, RESET, { pool: "3p" });
+  const pools = await run([neon, sonnet], ...[0, 0, 90, 90].map(remaining => [account("A", ...(remaining ? rest : full), claude(remaining))]));
+  assert.deepEqual([pools.opened.length, pools.recovered, pools.open], [3, [0, 0, 0, 2], 1]);
+  // Another window that is exhausted in between does not make the group forget the missing row.
+  const hours = (remaining: number) => win("5 hours", remaining, T0 + 200 * MIN, { pool: "gemini" });
+  const steps = [...[full, full].map(rows => [account("A", ...rows, hours(80))]), ...[0, 0, 80, 80, 80].map(remaining => [account("A", ...rest, hours(remaining))])];
+  const between = await run(twins, ...steps);
+  assert.deepEqual([between.recovered, between.open], [[0, 0, 0, 0, 0, 1, 0], 2], "only the 5 hour window recovers");
+  // That window has recovered, so it is not waited for when only the missing row comes back.
+  const back = [account("A", group("a", 80), group("b", 80))], returned = await run(twins, ...steps, back, back);
+  assert.deepEqual([returned.recovered.slice(7), returned.open], [[0, 2], 0]);
+});
+
+test("W08 低值行按告警周期收集：首轮恢复后离开的组不阻止下一轮恢复", async () => {
+  const run = async (second: (remaining: number) => QuotaWindow[]) => {
+    const steps: [number, QuotaWindow[]][] = [[0, [group("a", 2), group("b", 80)]], [5, [group("a", 2), group("b", 80)]], [10, [group("a", 80), group("b", 80)]], [15, [group("a", 80), group("b", 80)]],
+      [70, second(2)], [75, second(2)], [80, second(80)], [85, second(80)]];
+    const { previous } = await quotaRun(steps.map(([minute, windows]): Step => [T0 + minute * MIN, snapshot(T0 + minute * MIN, [{ id: "antigravity", subscriptions: [{ provider: "antigravity", name: "Antigravity", windows }] }])]),
+      { candidates: [neon, { ...neon, name: "neon-2" }] });
+    assert.equal(new Set(alerts(previous).map(e => e.payload.alert_key)).size, 1);
+    return alerts(previous).map(e => [e.payload.transition, e.payload.episode]);
+  };
+  const twice = [["open", 1], ["recover", 1], ["open", 2], ["recover", 2]];
+  assert.deepEqual(await run(remaining => [group("b", remaining)]), twice);
+  assert.deepEqual(await run(remaining => [group("a", 80), group("b", remaining)]), twice);
+  // Within one episode the missing row still counts.
+  assert.deepEqual(await run(remaining => remaining === 2 ? [group("a", 2), group("b", 80)] : [group("b", 80)]), twice.slice(0, 3));
 });
 
 test("W08 已开告警按窗口自身读数恢复，不受其他窗口成为最紧影响；旧窗口是否仍在只看同一账户", async () => {
