@@ -76,6 +76,14 @@ local function quota_window(window, key)
 	if scope then
 		table.insert(nodes, ui.text({ ui.span(scope, "muted") }))
 	end
+	if reset ~= "" then
+		table.insert(nodes, ui.node("text", {
+			role = "tp.quota.reset",
+			spans = { ui.span(translate("quota.resets", {
+				time = snapshot.local_time(window.resetsAt, { compact = true, offset = false }),
+			}), "muted") },
+		}))
+	end
 	return ui.node("col", { key = key, role = "tp.quota.window", gap = "xs", align = "center" }, nodes)
 end
 

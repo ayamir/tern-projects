@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { runDashboard } from "../herdr-plugin/dashboard.ts";
+import { projectRows } from "../herdr-plugin/dashboard-format.ts";
 import { focusedProject } from "../herdr-plugin/index.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import { herdrEndpointKey, hostAt } from "../orchestrator/frontends/herdr-host.ts";
@@ -62,6 +63,40 @@ async function send(io: ReturnType<typeof terminalIO>, text: string) {
   io.send(text);
   await settleTTY();
 }
+
+test("Quota rows show compact local resets without opening details", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 15, 0, 30).getTime() });
+  const cases = [
+    { name: "same day", resetsAt: new Date(2026, 11, 15, 1, 5).toISOString(), reset: "01:05" },
+    { name: "next day", resetsAt: new Date(2026, 11, 20, 6, 59).toISOString(), reset: "12-20 06:59" },
+    { name: "next year", resetsAt: new Date(2027, 0, 1, 6, 59).toISOString(), reset: "2027-01-01 06:59" },
+    { name: "no reset" },
+    { name: "invalid reset", resetsAt: "not-a-date" },
+  ];
+  const quota = { updated: "", sources: [{ id: "claude", subscriptions: [{
+    provider: "claude", name: "Claude", windows: cases.map(({ name, resetsAt }) => ({ name, remaining: 64, resetsAt })),
+  }] }] };
+  const rows = projectRows(undefined, "Quota", quota);
+  for (const [index, { reset, resetsAt }] of cases.entries()) {
+    assert.equal(rows[index].summary.map(({ text }) => text).join(""),
+      "Claude · " + cases[index].name + " · 64% left" + (reset ? " · Resets " + reset : ""));
+    assert.deepEqual(rows[index].detail, ["claude", ...(resetsAt ? ["Resets " + resetsAt] : [])]);
+  }
+  const io = terminalIO(100, 16);
+  const fixture = dashboardFixture();
+  fixture.tp.quota = async () => quota;
+  const done = runDashboard(fixture.tp, "first", io);
+  context.after(async () => { io.send("\x03"); await done; });
+  await settleTTY();
+  await send(io, "4");
+  assert.match(io.screen(), /same day · 64% left · Resets 01:05/);
+  assert.match(io.screen(), /next day · 64% left · Resets 12-20 06:59/);
+  assert.match(io.screen(), /next year · 64% left · Resets 2027-01-01 06:59/);
+  await send(io, "\r");
+  assert.ok(io.screen().includes("Resets " + cases[0].resetsAt));
+  await send(io, "q");
+  await done;
+});
 
 test("dashboard pages, switches tabs and projects, preserves the selected ID on refresh and restores the terminal on q", async (context) => {
   context.mock.timers.enable({ apis: ["setInterval"] });

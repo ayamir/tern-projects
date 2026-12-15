@@ -93,6 +93,16 @@ export function projectRows(project: DashboardProject | undefined, section: Sect
   }
 }
 
+function compactResetTime(stamp: string): string {
+  const date = new Date(stamp), now = new Date();
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const time = pad(date.getHours()) + ":" + pad(date.getMinutes());
+  const sameYear = date.getFullYear() === now.getFullYear();
+  if (sameYear && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()) return time;
+  return (sameYear ? "" : date.getFullYear() + "-") + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + time;
+}
+
 function quotaRows(quota: QuotaSnapshot | undefined): BoardRow[] {
   if (!quota) return [];
   const rows: BoardRow[] = [];
@@ -106,7 +116,9 @@ function quotaRows(quota: QuotaSnapshot | undefined): BoardRow[] {
       const name = [account.name ?? account.provider, account.plan].filter(Boolean).join(" · ");
       if (!account.windows.length) add(id, name, account.error ?? "No quota windows", account.error ? "warning" : "muted", [source.id]);
       for (const [window, { name: label, remaining, unlimited, resetsAt }] of account.windows.entries()) {
-        add(id + "-" + window, name + " · " + label, unlimited ? "Unlimited" : remaining + "% left",
+        const reset = resetsAt ? compactResetTime(resetsAt) : "";
+        const value = (unlimited ? "Unlimited" : remaining + "% left") + (reset ? " · Resets " + reset : "");
+        add(id + "-" + window, name + " · " + label, value,
           unlimited || remaining > 20 ? "good" : "warning", [source.id, resetsAt ? "Resets " + resetsAt : ""].filter(Boolean));
       }
     }
