@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { commands, viewCommand } from "../herdr-plugin/commands.ts";
+import { focusedProject } from "../herdr-plugin/index.ts";
 import { herdrAdapter } from "../orchestrator/frontends/herdr.ts";
-import { herdrDescriptor } from "../orchestrator/frontends/herdr-settings.ts";
-import { readJson, readText, writeJson } from "../orchestrator/lib.ts";
+import { herdrEndpointKey, hostAt } from "../orchestrator/frontends/herdr-host.ts";
+import { herdrDescriptor, type HerdrSettings } from "../orchestrator/frontends/herdr-settings.ts";
+import { projectWorkspace, workspaceProject } from "../orchestrator/frontends/herdr-workspaces.ts";
+import { displayWidth } from "../orchestrator/frontends/tui-format.ts";
+import { readJson, readText, sha256, writeJson } from "../orchestrator/lib.ts";
 import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { Project } from "../orchestrator/project.ts";
 import type { ViewRef } from "../orchestrator/frontends/contract.ts";
@@ -29,14 +33,15 @@ const parse = <T>(result: BackgroundResult): T => {
 };
 const register = (s: Fixture, id: string, settings: object) =>
   s.tp(["frontend", "add", id, "--adapter", "herdr", "--settings", JSON.stringify(settings)]);
-const attach = (s: Fixture, id: string, alias = frontend) =>
-  s.background(["thread", "attach", slug, id, "--frontend", alias, "--json"]).then(parse<Attached>);
+const attach = (s: Fixture, id: string, alias = frontend, project = slug) =>
+  s.background(["thread", "attach", project, id, "--frontend", alias, "--json"]).then(parse<Attached>);
 const snapshot = (s: Fixture, id: string): TerminalSnapshot => s.json(["view", "snapshot", slug, id]);
 const recordPath = (s: Fixture, launchId: string, key: string) => join(s.root, slug, ".state", "views", "herdr", launchId, key, "view.json");
+const workspaceFile = (s: Fixture, socket: string, project = slug) => join(s.root, project, ".state", "herdr-workspaces", herdrEndpointKey(socket) + ".json");
 const closedView = (s: Fixture, id: string) =>
   s.background(["view", "close", slug, id, "--frontend", frontend, "--json"]).then(parse<ViewRef[]>);
 
-async function setup(context: TestContext, settings: { workspace?: string } = {}) {
+async function setup(context: TestContext, settings: HerdrSettings = {}) {
   const s = fixture(context), host = await mockHerdr(context, s);
   const source = s.repo("source");
   s.tp(["new", slug, "--repo", source]);
@@ -54,9 +59,15 @@ test("Herdr settings validate offline, and the probe reports only the operations
     { socket: "herdr.sock" }, { socket: "ssh://user:pass@localhost" }, { socket: "/tmp/user@socket" },
     { socket: "/tmp/herdr.sock?auth=secret" }, { socket: "/tmp/herdr.sock\n" }, { socket: "/tmp/\0herdr.sock" },
     { session: "--version" }, { session: "name\n" }, { session: "user:password" }, { workspace: "/bin/sh" }, { workspace: false },
+    { workspace_mode: "auto" }, { workspace_mode: "PROJECT" }, { workspace_mode: false }, { workspace_mode: null },
+    { workspace: "w2", workspace_mode: "project" },
   ]) {
     assert.throws(() => herdrDescriptor.settings(settings), /Herdr/);
     assert.match(s.fail(["frontend", "add", "bad", "--adapter", "herdr", "--settings", JSON.stringify(settings)]).stderr, /Herdr/);
+  }
+  assert.throws(() => herdrDescriptor.settings({ workspace: "w1", workspace_mode: "project" }), /workspace cannot be combined.*"project"/);
+  for (const settings of [{}, { workspace: "w2", session: "fixture" }, { workspace_mode: "project" }, { workspace_mode: "shared", workspace: "w2" }]) {
+    assert.deepEqual(herdrDescriptor.settings(settings), settings);
   }
   register(s, frontend, { socket: host.socket, workspace: "w2" });
   assert.equal(host.connections, 0);
@@ -104,12 +115,370 @@ test("four aliased attaches create one Herdr pane and two threads sharing cwd re
     assert.deepEqual(viewCommand(pane.env!).slice(1), ["--root", s.root, "view", "tui", slug,
       view.target.owner.kind === "thread" && view.target.owner.id, "--launch-id", view.target.launchId, "--herdr-binding", view.viewId]);
     assert.equal(pane.workspace_id, "w2");
+    assert.equal(pane.cwd, a.cwd);
     assert.equal(readJson<{ bindingId: string }>(file)?.bindingId, view.viewId);
   }
   const list = await s.background(["view", "list", slug, "--frontend", "socket-alias", "--json"]).then(parse<ViewRef[]>);
   assert.deepEqual(list.map(({ viewId }) => viewId), [first.viewId, second.viewId]);
   assert.equal((await closedView(s, a.id))[0].viewId, first.viewId);
   assert.deepEqual([...host.panes.keys()], [second.locator.pane]);
+  const connection = hostAt(host.socket);
+  assert.equal(await workspaceProject(s.root, connection, "w2"), slug);
+  host.panes.get(second.locator.pane)!.terminal_title = "Unverified title";
+  assert.equal(await workspaceProject(s.root, connection, "w2"), undefined);
+});
+
+test("project workspaces separate same-name projects sharing a repo and choose the initial shell cwd by repository count", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const first = start("worktree");
+  s.tp(["set", slug, "name", "Shared\x1b[31m name\x1b[0m"]);
+  const alias = join(s.temp, "source-link");
+  symlinkSync(first.repo, alias);
+  s.tp(["new", "same-name", "--name", "Shared name", "--repo", alias]);
+  const second = s.json<ThreadRecord>([...startArgs("same-name", first.repo, "checkout"), "--kind", "checkout"], { input: "Test" });
+  const multi = s.repo("multi");
+  s.tp(["new", "multi", "--repo", first.repo, "--repo", multi]);
+  s.tp(["new", "no-repo"]);
+  const firstTwo = await Promise.all([attach(s, first.id), attach(s, second.id, frontend, "same-name")]);
+  const owners = [["multi", first.repo], ["no-repo", undefined], ["missing-repo", undefined]] as const;
+  const gone = s.repo("gone");
+  s.tp(["new", "missing-repo", "--repo", gone]);
+  renameSync(gone, gone + "-moved");
+  const rest = await Promise.all(owners.map(async ([project, repo]) => {
+    const thread = s.json<ThreadRecord>(["thread", "start", project, "--kind", "tab", "--title", "Scratch", "--task-file", "-",
+      ...(repo ? ["--repo", repo] : [])], { input: "Test" });
+    return { ...(await attach(s, thread.id, frontend, project)), thread };
+  }));
+  for (const [index, { view }] of [...firstTwo, ...rest].entries()) {
+    const project = view.target.project;
+    const expectedDir = index < 2 ? realpathSync(first.repo) : join(s.root, project);
+    const viewPane = host.panes.get(view.locator.pane)!;
+    const initial = [...host.panes.values()].find((pane) => pane.workspace_id === view.locator.workspace && pane.env === undefined);
+    assert.equal(initial?.cwd, expectedDir);
+    assert.equal(viewPane.cwd, [first, second, ...rest.map(({ thread }) => thread)][index].cwd);
+    const mapping = readJson<Record<string, unknown>>(workspaceFile(s, host.socket, project))!;
+    assert.equal(mapping.version, 1);
+    assert.equal(mapping.state, "attached");
+    assert.equal(mapping.socketPath, host.socket);
+    assert.equal(mapping.server, hostAt(host.socket).instance);
+    assert.equal(mapping.expectedDir, expectedDir);
+    assert.equal(mapping.workspaceId, view.locator.workspace);
+    assert.deepEqual(host.workspaces.get(view.locator.workspace)?.tokens, {
+      tp_project: project, tp_root: sha256(realpathSync(s.root)), tp_ref: mapping.nonce,
+    });
+    assert.equal(readJson<{ workspace?: string }>(join(s.root, project, ".state", "views", "herdr", view.target.launchId, view.endpointKey, "view.json"))?.workspace,
+      view.locator.workspace);
+  }
+  const ids = [...firstTwo, ...rest].map(({ view }) => view.locator.workspace);
+  assert.equal(new Set(ids).size, 5);
+  assert.deepEqual(ids.slice(0, 2).map((id) => host.workspaces.get(id)?.label), [`Shared name [${slug}]`, "Shared name [same-name]"]);
+  assert.ok(host.calls.filter(({ method }) => method === "workspace.create").every(({ params }) => params.focus === false));
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 5);
+});
+
+test("project-mode simultaneous first attaches share one workspace and preserve its initial shell and user names", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const a = start("a"), b = start("b");
+  const threadPath = join(s.root, slug, "threads", a.id + ".json");
+  const longTitle = "修复\x1b[31m彩色\x1b[0m\u202e " + "👩‍💻中文é".repeat(25);
+  writeJson(threadPath, { ...a, title: longTitle });
+  host.beforeRequest = ({ method, params }) => {
+    if (method !== "workspace.create" && method !== "workspace.report_metadata") return;
+    withLifecycleLock({ root: join(s.root, slug, ".state") }, () => {}, ".project.lock", { wait: 500 });
+    const mapping = readJson<{ state: string; nonce: string; workspaceId?: string }>(workspaceFile(s, host.socket));
+    assert.equal(mapping?.state, "creating");
+    if (method === "workspace.create") assert.ok(params.label.includes(mapping!.nonce));
+    else assert.equal(mapping?.workspaceId, params.workspace_id);
+  };
+  const [{ view: first }, { view: second }] = await Promise.all([attach(s, a.id), attach(s, b.id)]);
+  assert.equal(first.locator.workspace, second.locator.workspace);
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 1);
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.report_metadata").length, 1);
+  host.beforeRequest = () => {};
+  const pane = host.panes.get(first.locator.pane)!;
+  assert.match(pane.label!, new RegExp(`^${a.id} · 修复彩色 👩‍💻.*…$`));
+  assert.ok(displayWidth(pane.label!) <= 64);
+  assert.equal(host.tabs.get(first.locator.tab)?.label, pane.label);
+  assert.equal(pane.terminal_title, "TP view " + first.viewId);
+  const entry = host.workspaces.get(first.locator.workspace)!;
+  entry.label = "My workspace";
+  pane.label = "My pane";
+  s.tp(["set", slug, "name", "New project name"]);
+  writeJson(threadPath, { ...a, title: "New thread title" });
+  assert.equal((await attach(s, a.id)).view.viewId, first.viewId);
+  assert.equal(pane.label, "My pane");
+  assert.equal(host.tabs.get(first.locator.tab)?.label, `${a.id} · New thread title`);
+  host.tabs.get(first.locator.tab)!.label = "My tab";
+  assert.equal((await attach(s, a.id)).view.viewId, first.viewId);
+  assert.equal(host.tabs.get(first.locator.tab)?.label, "My tab");
+
+  // A verified pane lets TP repair missing tokens for its own workspace.
+  entry.tokens = {};
+  host.naming = false;
+  s.tp(["open", slug, "--frontend", "cli", "--no-ticker"]);
+  const coordinator = parse<Attached>(await s.background(["coordinator", "attach", slug, "--frontend", frontend, "--json"])).view;
+  assert.equal(coordinator.locator.workspace, first.locator.workspace);
+  assert.equal(host.panes.get(coordinator.locator.pane)?.cwd, join(s.root, slug));
+  assert.equal(entry.tokens.tp_project, slug);
+  assert.equal(entry.label, "My workspace");
+  host.naming = true;
+  assert.equal(parse<Attached>(await s.background(["coordinator", "attach", slug, "--frontend", frontend, "--json"])).view.viewId, coordinator.viewId);
+  assert.equal(host.panes.get(coordinator.locator.pane)?.label, "coordinator");
+  assert.equal(host.tabs.get(coordinator.locator.tab)?.label, "coordinator");
+  await Promise.all([closedView(s, a.id), closedView(s, b.id)]);
+  await s.background(["view", "close", slug, "coordinator", "--frontend", frontend, "--json"]).then(parse<ViewRef[]>);
+  assert.equal(host.workspaces.get(coordinator.locator.workspace)?.label, "My workspace");
+  assert.deepEqual([...host.panes.values()].map(({ terminal_title, cwd }) => [terminal_title, cwd]), [["Initial user shell", a.repo]]);
+  assert.ok(!host.calls.some(({ method }) => method === "workspace.close" || method === "tab.close"));
+});
+
+test("project workspace mappings are endpoint-specific and restarted servers cannot inherit ownership by ID or label", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const otherDir = join(s.temp, "alternate");
+  mkdirSync(otherDir);
+  const alternate = await mockHerdr(context, { temp: otherDir, tools: otherDir });
+  register(s, "other", { socket: alternate.socket, workspace_mode: "project" });
+  const thread = start("scope");
+  const [{ view: first }, { view: second }] = await Promise.all([attach(s, thread.id), attach(s, thread.id, "other")]);
+  assert.equal(first.locator.workspace, "w1");
+  assert.equal(second.locator.workspace, "w1");
+  assert.notEqual(first.endpointKey, second.endpointKey);
+  const label = host.workspaces.get("w1")!.label;
+  const file = workspaceFile(s, host.socket);
+  const previous = readJson<{ server: string; nonce: string }>(file)!;
+  assert.notEqual(previous.nonce, readJson<{ nonce: string }>(workspaceFile(s, alternate.socket))?.nonce);
+  await host.stop();
+  await host.start();
+  const shell = host.userWorkspace(thread.repo, label);
+  host.calls.length = 0;
+  const after = (await attach(s, thread.id)).view;
+  assert.equal(shell.workspace_id, "w1");
+  assert.equal(after.locator.workspace, "w2");
+  assert.deepEqual(shell.tokens, {});
+  assert.equal(shell.label, label);
+  assert.ok(!host.calls.some(({ method, params }) => params.workspace_id === "w1" && ["workspace.rename", "workspace.report_metadata", "workspace.focus"].includes(method)));
+  assert.notEqual(readJson<{ server: string }>(file)?.server, previous.server);
+  assert.notEqual(readJson<{ nonce: string }>(file)?.nonce, previous.nonce);
+});
+
+test("workspace receipts recover by nonce and ambiguous creation is never retried", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const thread = start("lost-workspace");
+  const file = workspaceFile(s, host.socket);
+  const create = host.createWorkspace;
+  host.createWorkspace = async (entry, shell) => {
+    const intent = readJson<{ nonce: string; state: string; workspaceId?: string }>(file)!;
+    assert.equal(intent.state, "creating");
+    assert.equal(intent.workspaceId, undefined);
+    assert.ok(entry.label.includes(intent.nonce));
+    await create(entry, shell);
+    return { drop: true };
+  };
+  const { view } = await attach(s, thread.id);
+  assert.equal(view.locator.workspace, readJson<{ workspaceId: string }>(file)?.workspaceId);
+  assert.equal((await attach(s, thread.id)).view.viewId, view.viewId);
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 1);
+  assert.ok(host.calls.some(({ method }) => method === "workspace.list"));
+
+  await closedView(s, thread.id);
+  host.workspaces.delete(view.locator.workspace);
+  host.createWorkspace = async () => ({ skip: true });
+  const failed = () => s.background(["thread", "attach", slug, thread.id, "--frontend", frontend, "--json"]);
+  assert.match(JSON.parse((await failed()).stdout).viewError, /workspace creation.*unconfirmed/);
+  const intent = readJson<Record<string, unknown>>(file)!;
+  assert.equal(intent.state, "creating");
+  const pendingLabel = host.calls.filter(({ method }) => method === "workspace.create").at(-1)!.params.label;
+  const first = host.userWorkspace(thread.repo, pendingLabel), second = host.userWorkspace(thread.repo, pendingLabel);
+  const agedIntent = { ...intent, createdAt: Date.now() - 60_000 };
+  writeJson(file, agedIntent);
+  const error = JSON.parse((await failed()).stdout).viewError;
+  assert.match(error, /workspace creation.*unconfirmed.*Multiple workspaces/);
+  assert.ok(error.includes(pendingLabel));
+  assert.ok(error.includes(file));
+  assert.deepEqual(readJson(file), agedIntent);
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 2);
+  assert.deepEqual([first.tokens, second.tokens], [{}, {}]);
+});
+
+test("an unprocessed workspace create is retried only after the grace period", async (context) => {
+  const { s, host } = await setup(context);
+  const project = Project.open(s.root, slug), connection = hostAt(host.socket), file = workspaceFile(s, host.socket);
+  let time = 1_000;
+  const open = () => projectWorkspace(project, connection, () => time);
+  const create = host.createWorkspace;
+  const requests = () => host.calls.filter(({ method }) => method === "workspace.create");
+  host.createWorkspace = async () => ({ skip: true });
+  await assert.rejects(open, /workspace creation.*unconfirmed/);
+  const prior = readJson<{ nonce: string; state: string; createdAt: number }>(file)!;
+  host.createWorkspace = create;
+  time += 29_999;
+  const waiting = await open().then(() => assert.fail("retried during the grace period"), (error: Error) => error.message);
+  assert.equal(requests().length, 1);
+  assert.deepEqual(readJson(file), prior);
+  time += 2;
+  const id = await open();
+  assert.equal(prior.state, "creating");
+  assert.equal(prior.createdAt, 1_000);
+  assert.ok(waiting.includes(requests()[0].params.label));
+  assert.ok(waiting.includes(file));
+  assert.equal(requests().length, 2);
+  assert.notEqual(requests()[0].params.label, requests()[1].params.label);
+  const next = readJson<{ nonce: string; state: string }>(file)!;
+  assert.equal(next.state, "attached");
+  assert.notEqual(next.nonce, prior.nonce);
+  assert.equal(host.workspaces.get(id)?.tokens.tp_ref, next.nonce);
+});
+
+test("a lost receipt and a closed temporary workspace require a successful inventory before retrying", async (context) => {
+  const { s, host } = await setup(context);
+  const project = Project.open(s.root, slug), connection = hostAt(host.socket), file = workspaceFile(s, host.socket);
+  let time = 1_000;
+  const open = () => projectWorkspace(project, connection, () => time);
+  const create = host.createWorkspace;
+  host.createWorkspace = async (entry, shell) => {
+    await create(entry, shell);
+    host.online = false;
+    return { drop: true };
+  };
+  await assert.rejects(open, /workspace creation.*unconfirmed/);
+  const prior = readJson(file);
+  const [temporary] = host.workspaces.values();
+  assert.ok(temporary);
+  host.workspaces.delete(temporary.workspace_id);
+  for (const [id, pane] of host.panes) {
+    if (pane.workspace_id === temporary.workspace_id) {
+      host.panes.delete(id);
+      host.tabs.delete(pane.tab_id);
+    }
+  }
+  host.createWorkspace = create;
+  time += 30_001;
+  await assert.rejects(open, /workspace creation.*unconfirmed/);
+  assert.deepEqual(readJson(file), prior);
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 1);
+  host.online = true;
+  const id = await open();
+  assert.notEqual(id, temporary.workspace_id);
+  assert.equal(host.workspaces.size, 1);
+  assert.equal(host.workspaces.get(id)?.tokens.tp_project, slug);
+});
+
+test("an older pending mapping starts its grace period when first reconciled", async (context) => {
+  const { s, host } = await setup(context);
+  const project = Project.open(s.root, slug), connection = hostAt(host.socket), file = workspaceFile(s, host.socket);
+  let time = 1_000;
+  const open = () => projectWorkspace(project, connection, () => time);
+  const create = host.createWorkspace;
+  host.createWorkspace = async () => ({ skip: true });
+  await assert.rejects(open, /workspace creation.*unconfirmed/);
+  const { createdAt: _createdAt, ...legacy } = readJson<Record<string, unknown>>(file)!;
+  writeJson(file, legacy);
+  host.createWorkspace = create;
+  time += 60_000;
+  await assert.rejects(open, /workspace creation.*unconfirmed/);
+  assert.deepEqual(readJson(file), { ...legacy, createdAt: time });
+  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 1);
+  time += 30_001;
+  assert.equal(host.workspaces.get(await open())?.tokens.tp_project, slug);
+});
+
+test("a verified workspace still opens views and locates its project beside an invalid mapping", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const connection = hostAt(host.socket);
+  const { view } = await attach(s, start("owner").id);
+  const id = view.locator.workspace;
+  s.tp(["new", "beta"]);
+  const betaId = await projectWorkspace(Project.open(s.root, "beta"), connection);
+  const file = workspaceFile(s, host.socket, "beta");
+  const good = readJson<Record<string, unknown>>(file)!;
+  const alpha = Project.open(s.root, slug), entry = host.workspaces.get(id)!;
+  const tokens = { ...entry.tokens };
+  for (const [name, invalid] of [["future", JSON.stringify({ ...good, version: 2 })], ["truncated", '{"version":']] as const) {
+    writeFileSync(file, invalid);
+    const { view: next } = await attach(s, start(name).id);
+    assert.equal(next.locator.workspace, id);
+    assert.equal(await focusedProject(s.root, host.socket, { TP_HERDR_TRIGGER_WORKSPACE: id }), slug);
+    await assert.rejects(() => focusedProject(s.root, host.socket, { TP_HERDR_TRIGGER_WORKSPACE: betaId }), /mapping.*beta/i);
+    entry.tokens = {};
+    await assert.rejects(() => projectWorkspace(alpha, connection), /mapping.*beta/i);
+    assert.deepEqual(entry.tokens, {});
+    entry.tokens = { ...tokens };
+    assert.equal(readFileSync(file, "utf8"), invalid);
+  }
+  s.tp(["new", "gamma"]);
+  const fresh = await projectWorkspace(Project.open(s.root, "gamma"), connection);
+  assert.equal(await workspaceProject(s.root, connection, fresh), "gamma");
+});
+
+test("moving the project root invalidates the mapping even on the same Herdr server", async (context) => {
+  const { s, host } = await setup(context);
+  const connection = hostAt(host.socket);
+  const id = await projectWorkspace(Project.open(s.root, slug), connection);
+  const prior = host.workspaces.get(id)!;
+  const priorTokens = { ...prior.tokens };
+  const moved = s.root + "-moved";
+  renameSync(s.root, moved);
+  try {
+    host.calls.length = 0;
+    const next = await projectWorkspace(Project.open(moved, slug), connection);
+    assert.notEqual(next, id);
+    assert.deepEqual(prior.tokens, priorTokens);
+    assert.ok(host.calls.every(({ params }) => params.workspace_id !== id));
+    const record = readJson<{ rootHash: string; server: string; workspaceId: string; nonce: string }>(
+      join(moved, slug, ".state", "herdr-workspaces", herdrEndpointKey(host.socket) + ".json"))!;
+    assert.equal(record.rootHash, sha256(realpathSync(moved)));
+    assert.equal(record.server, connection.instance);
+    assert.equal(record.workspaceId, next);
+    assert.notEqual(record.nonce, priorTokens.tp_ref);
+    assert.equal(await workspaceProject(moved, connection, id), undefined);
+    assert.equal(await workspaceProject(moved, connection, next), slug);
+  } finally { renameSync(moved, s.root); }
+});
+
+test("a successful rename whose mapping write was lost can follow the next project name", async (context) => {
+  const { s, host } = await setup(context);
+  const connection = hostAt(host.socket), project = Project.open(s.root, slug);
+  const file = workspaceFile(s, host.socket);
+  const id = await projectWorkspace(project, connection);
+  const prior = readFileSync(file, "utf8");
+  s.tp(["set", slug, "name", "Second"]);
+  assert.equal(await projectWorkspace(project, connection), id);
+  assert.equal(host.workspaces.get(id)?.label, `Second [${slug}]`);
+  writeFileSync(file, prior);
+  await projectWorkspace(project, connection);
+  s.tp(["set", slug, "name", "Third"]);
+  await projectWorkspace(project, connection);
+  assert.equal(host.workspaces.get(id)?.label, `Third [${slug}]`);
+  assert.equal(readJson<{ defaultLabel: string }>(file)?.defaultLabel, `Third [${slug}]`);
+});
+
+test("another live project claim prevents reusing a workspace, even with matching metadata", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const a = start("owner"), b = start("claim-check");
+  const { view } = await attach(s, a.id);
+  const claimed = readJson<Record<string, unknown>>(workspaceFile(s, host.socket))!;
+  s.tp(["new", "other-claim"]);
+  const other = workspaceFile(s, host.socket, "other-claim");
+  mkdirSync(join(other, ".."));
+  writeJson(other, { ...claimed, slug: "other-claim" });
+  const result = await s.background(["thread", "attach", slug, b.id, "--frontend", frontend, "--json"]);
+  assert.equal(result.status, 1);
+  assert.match(JSON.parse(result.stdout).viewError, /claimed by another project/);
+  assert.equal(host.calls.filter(({ method }) => method === "plugin.pane.open").length, 1);
+  assert.equal(host.workspaces.get(view.locator.workspace)?.tokens.tp_project, slug);
+});
+
+test("a missing launch directory fails before creating a workspace or opening a pane", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const thread = start("missing-cwd");
+  await eventually(() => snapshot(s, thread.id).state === "idle");
+  renameSync(thread.cwd, thread.cwd + "-parked");
+  try {
+    const result = await s.background(["thread", "attach", slug, thread.id, "--frontend", frontend, "--json"]);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(JSON.parse(result.stdout).viewError, /launch working directory is missing or invalid/);
+    assert.ok(!host.calls.some(({ method }) => method === "workspace.create" || method === "plugin.pane.open"));
+  } finally { renameSync(thread.cwd + "-parked", thread.cwd); }
 });
 
 test("Herdr restart and numeric pane ID reuse never list, focus, or close the unrelated pane", async (context) => {
@@ -237,22 +606,25 @@ test("an offline named Herdr session keeps only the selected frontend's compatib
   assert.deepEqual(old.map(({ viewId }) => viewId), [view.viewId]);
 });
 
-test("Herdr rolls back a confirmed pane in the wrong workspace without polling for a match", async (context) => {
+test("Herdr rolls back misplaced panes using the exact receipt or a unique marker", async (context) => {
   const { s, host, start } = await setup(context, { workspace: "w2" });
   const thread = start("misplaced");
   await eventually(() => snapshot(s, thread.id).state === "idle");
   const unrelated = host.unrelated(thread.cwd);
-  host.create = async (pane) => {
-    pane.workspace_id = "w1";
-    host.panes.set(pane.pane_id, pane);
-    return {};
-  };
-  const result = await s.background(["thread", "attach", slug, thread.id, "--frontend", frontend, "--json"]);
-  assert.equal(result.status, 1);
-  assert.match(JSON.parse(result.stdout).viewError, /different workspace/);
-  assert.equal(host.calls.filter(({ method }) => method === "pane.list").length, 2, "probe and receipt verification only");
-  assert.equal(host.closed.length, 1);
-  assert.deepEqual([...host.panes.values()], [unrelated]);
+  for (const drop of [false, true]) {
+    host.calls.length = 0;
+    host.create = async (pane) => {
+      pane.workspace_id = "w1";
+      host.panes.set(pane.pane_id, pane);
+      return { drop };
+    };
+    const result = await s.background(["thread", "attach", slug, thread.id, "--frontend", frontend, "--json"]);
+    assert.equal(result.status, 1);
+    assert.match(JSON.parse(result.stdout).viewError, /different workspace/);
+    assert.equal(host.calls.filter(({ method }) => method === "pane.list").length, drop ? 3 : 2);
+    assert.deepEqual([...host.panes.values()], [unrelated]);
+  }
+  assert.equal(host.closed.length, 2);
   assert.deepEqual(parse<ViewRef[]>(await s.background(["view", "list", slug, thread.id, "--frontend", frontend, "--json"])), []);
   assert.equal(snapshot(s, thread.id).state, "idle");
 });

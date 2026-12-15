@@ -83,13 +83,13 @@ export function socketInstance(path: string): string {
   throw new HerdrUnavailable(`Herdr endpoint at ${path} is not a Unix socket`);
 }
 
-type Request = (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+export type HerdrRequest = (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
 // Each Herdr connection handles one request. A guarded operation opens its mutation
 // connection before the inventory check, so replacing the socket cannot redirect the write.
-async function connected<T>(path: string, instance: string, action: (request: Request) => Promise<T>): Promise<T> {
+async function connected<T>(path: string, instance: string, action: (request: HerdrRequest) => Promise<T>): Promise<T> {
   const check = () => {
-    if (socketInstance(path) !== instance) throw new HerdrUnavailable("Herdr server changed while checking the pane");
+    if (socketInstance(path) !== instance) throw new HerdrUnavailable("Herdr server changed during an RPC");
   };
   check();
   const socket = createConnection(path);
@@ -112,6 +112,7 @@ async function connected<T>(path: string, instance: string, action: (request: Re
         if (Buffer.byteLength(reply) > maxReply) throw new Error("Herdr reply exceeds the size limit");
         const end = reply.indexOf("\n");
         if (end < 0) continue;
+        check();
         const response = record(JSON.parse(reply.slice(0, end)));
         if (response.id !== id) throw new Error("Herdr returned a mismatched RPC receipt");
         if (response.error) {
@@ -128,25 +129,34 @@ async function connected<T>(path: string, instance: string, action: (request: Re
 
 export function hostAt(path: string) {
   const instance = socketInstance(path);
-  const guarded = <T>(action: (request: Request) => Promise<T>) => connected(path, instance, action);
+  const guarded = <T>(action: (request: HerdrRequest) => Promise<T>) => connected(path, instance, action);
   return {
-    instance, guarded,
-    request: (...args: Parameters<Request>) => guarded((request) => request(...args)),
+    path, instance, guarded,
+    request: (...args: Parameters<HerdrRequest>) => guarded((request) => request(...args)),
   };
 }
 
 export type HerdrHost = ReturnType<typeof hostAt>;
 export interface PaneAddress { pane: string; terminal: string; workspace: string; tab: string }
-export interface HerdrPane extends PaneAddress { title?: string }
+export interface HerdrPane extends PaneAddress { title?: string; label?: string }
 
 const paneId = /^w[0-9a-f]+:p[0-9a-f]+$/i;
 const tabId = /^w[0-9a-f]+:t[0-9a-f]+$/i;
-const workspaceId = /^w[0-9a-f]+$/i;
 const terminalId = /^term_[0-9a-f]+$/i;
+export const isWorkspaceId = (value: unknown): value is string => typeof value === "string" && /^w[0-9a-f]{1,16}$/i.test(value);
+
+export function contextWorkspace(json: string | undefined): string | undefined {
+  if (!json) return;
+  try {
+    const { workspace_id } = record(JSON.parse(json));
+    if (isWorkspaceId(workspace_id)) return workspace_id;
+  } catch { /* An absent or malformed context leaves workspace discovery to the popup. */ }
+}
+
 export function paneAddress(value: unknown): PaneAddress {
   const { pane_id: pane, terminal_id: terminal, workspace_id: workspace, tab_id: tab } = record(value);
   if (typeof pane !== "string" || !paneId.test(pane) || typeof terminal !== "string" || !terminalId.test(terminal) ||
-      typeof workspace !== "string" || !workspaceId.test(workspace) || typeof tab !== "string" || !tabId.test(tab)) {
+      !isWorkspaceId(workspace) || typeof tab !== "string" || !tabId.test(tab)) {
     throw new Error("Herdr returned an invalid pane address");
   }
   return { pane, terminal, workspace, tab };
@@ -156,9 +166,89 @@ export async function panes(host: HerdrHost): Promise<HerdrPane[]> {
   const result = await host.request("pane.list");
   if (result.type !== "pane_list" || !Array.isArray(result.panes)) throw new Error("Herdr did not return a pane inventory");
   return result.panes.map((value: unknown) => {
-    const { terminal_title: title } = record(value);
-    return { ...paneAddress(value), ...(typeof title === "string" && { title }) };
+    const { terminal_title: title, label } = record(value);
+    return { ...paneAddress(value), ...(typeof title === "string" && { title }), ...(typeof label === "string" && { label }) };
   });
+}
+
+interface WorkspaceInfo { id: string; label: string; tokens: Record<string, unknown> }
+
+function workspaceInfo(value: unknown): WorkspaceInfo {
+  const { workspace_id: id, label, tokens } = record(value);
+  if (!isWorkspaceId(id) || typeof label !== "string") throw new Error("Herdr returned an invalid workspace");
+  return { id, label, tokens: record(tokens) };
+}
+
+export async function workspaces(host: HerdrHost): Promise<WorkspaceInfo[]> {
+  const result = await host.request("workspace.list");
+  if (result.type !== "workspace_list" || !Array.isArray(result.workspaces)) throw new Error("Herdr did not return a workspace inventory");
+  return result.workspaces.map(workspaceInfo);
+}
+
+export async function workspace(host: HerdrHost, id: string): Promise<WorkspaceInfo | undefined> {
+  try {
+    const result = await host.request("workspace.get", { workspace_id: id });
+    const found = workspaceInfo(result.workspace);
+    if (result.type !== "workspace_info" || found.id !== id) throw new Error("Herdr did not confirm the requested workspace");
+    return found;
+  } catch (error) {
+    if (error instanceof HerdrRpcError && error.code === "workspace_not_found") return;
+    throw error;
+  }
+}
+
+export async function createWorkspace(host: HerdrHost, label: string, cwd: string): Promise<WorkspaceInfo> {
+  const result = await host.request("workspace.create", { label, cwd, focus: false });
+  const created = workspaceInfo(result.workspace);
+  if (result.type !== "workspace_created" || created.label !== label) throw new Error("Herdr did not confirm the workspace creation");
+  return created;
+}
+
+export async function renameWorkspace(request: HerdrRequest, id: string, label: string): Promise<void> {
+  const result = await request("workspace.rename", { workspace_id: id, label });
+  const renamed = workspaceInfo(result.workspace);
+  if (result.type !== "workspace_info" || renamed.id !== id || renamed.label !== label) throw new Error("Herdr did not confirm the workspace rename");
+}
+
+export async function reportWorkspaceMetadata(request: HerdrRequest, id: string, tokens: Record<string, string>): Promise<void> {
+  const result = await request("workspace.report_metadata", { workspace_id: id, source: "tp:projects", tokens });
+  if (result.type !== "ok") throw new Error("Herdr did not confirm the workspace metadata");
+}
+
+export async function focusedWorkspace(host: HerdrHost): Promise<string | undefined> {
+  const result = await host.request("session.snapshot");
+  if (result.type !== "session_snapshot") throw new Error("Herdr did not return a session snapshot");
+  const { focused_workspace_id } = record(result.snapshot);
+  if (isWorkspaceId(focused_workspace_id)) return focused_workspace_id;
+}
+
+export async function tabInfo(host: HerdrHost, pane: PaneAddress) {
+  const result = await host.request("tab.get", { tab_id: pane.tab });
+  const { tab_id, workspace_id, label, number, pane_count } = record(result.tab);
+  if (result.type !== "tab_info" || tab_id !== pane.tab || workspace_id !== pane.workspace ||
+      typeof label !== "string" || typeof number !== "number" || typeof pane_count !== "number") {
+    throw new Error("Herdr did not confirm the requested tab");
+  }
+  return { label, number, paneCount: pane_count };
+}
+
+export async function renameTab(request: HerdrRequest, pane: PaneAddress, label: string): Promise<void> {
+  const result = await request("tab.rename", { tab_id: pane.tab, label });
+  const tab = record(result.tab);
+  if (result.type !== "tab_info" || tab.tab_id !== pane.tab || tab.workspace_id !== pane.workspace || tab.label !== label) {
+    throw new Error("Herdr did not confirm the tab rename");
+  }
+}
+
+export async function renamePane(request: HerdrRequest, pane: PaneAddress, label: string): Promise<void> {
+  const result = await request("pane.rename", { pane_id: pane.pane, label });
+  if (result.type !== "pane_info" || record(result.pane).label !== label || !samePane(pane, paneAddress(result.pane))) {
+    throw new Error("Herdr did not confirm the pane rename");
+  }
+}
+
+export function samePane(a: PaneAddress, b: PaneAddress): boolean {
+  return a.pane === b.pane && a.terminal === b.terminal && a.workspace === b.workspace && a.tab === b.tab;
 }
 
 export function pluginPane(result: Record<string, unknown>, type: "plugin_pane_opened" | "plugin_pane_focused", entrypoint: string): PaneAddress {

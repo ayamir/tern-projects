@@ -280,16 +280,20 @@ paseo agent open <viewId> --host 127.0.0.1:6767
 在看板中按 `Tab` 或 `1`–`5` 切换标签，按方向键或 `j` / `k` 选择，按 `PgUp` / `PgDn` 翻页，按 `p` 切换项目。在 Threads 中按 `Enter` 打开对话，按 `a` 回答待决请求，按 `s` 停止当前轮次。在 Threads 或 Activity 中按 `n` 发送消息或记笔记，在 Inbox 中按 `d` 标记已读。按 `?` 查看快捷键，按 `Esc` 先关闭浮层，或按 `q` 退出看板。
 
 ```sh
-tp frontend add herdr-local --adapter herdr --settings '{"session":"default"}'
+tp frontend add herdr-local --adapter herdr --settings '{"session":"default","workspace_mode":"project"}'
 tp dashboard install --frontend herdr-local
 tp thread attach <slug> <id> --frontend herdr-local
 tp coordinator attach <slug> --frontend herdr-local
 tp thread focus <slug> <id> --frontend herdr-local
 ```
 
-用 `herdr session list --json` 查看 session 和 Unix socket。显式 `socket` 优先于 `session`。两者都省略时，TP 使用当前 Herdr 窗格的 socket 或默认 session。指向同一 socket 的前端 ID 共用视图。用 `herdr workspace list` 查看 workspace ID。可选的 `workspace` 设置决定新标签页的放置位置，省略时由 Herdr 选择当前 workspace。每个端点的看板使用最近一次安装所指定的数据根，也可用 `tp dashboard install <slug> --frontend herdr-local` 指定初始项目。
+用 `herdr session list --json` 查看 session 和 Unix socket。显式 `socket` 优先于 `session`。两者都省略时，TP 使用当前 Herdr 窗格的 socket 或默认 session。指向同一 socket 的前端 ID 共用视图。
 
-每个启动在该端点上有独立的绑定 ID。手动关窗或 `tp view close <slug> <id|coordinator> --frontend herdr-local` 只分离视图，独立 runner、工作树和待决交互保持原样。再次 attach 可接着处理同一启动。创建回执丢失时，TP 用绑定标记恢复已出现的窗格。仍待确认时，可用同一条 `view close` 命令显式清理。清理旧启动时加 `--launch-id OLD_ID`。Herdr 重启后，TP 核对 socket 实例、终端实例和绑定标记，旧窗格 ID 即使被复用也可安全重新附着。用 `tp view list <slug> [<id>|coordinator] --frontend herdr-local --json` 查看视图，离线时仍可读取登记的绑定。
+`workspace_mode: "project"` 为每个 TP 项目在该端点创建独立 Workspace，显示为 `项目名 [slug]`。初始 shell 使用项目唯一有效的本地仓库目录，零仓库、多仓库或仓库已失效时使用项目目录。共享模式（`"shared"` 或省略该设置）可用 `workspace` 固定新标签页的目标 ID，省略 `workspace` 时由 Herdr 选择当前 Workspace。项目模式与固定 ID 互斥。配置变动会在新开视图时生效。用 `herdr workspace list` 查看 Workspace ID。
+
+协调员和线程视图使用各自启动的工作目录，标签分别为 `coordinator` 和 `t-xxxx · 标题`。TP 保留手动修改的名称。每个端点的看板使用最近一次安装所指定的数据根。打开时根据触发 **TP Projects** 的 Workspace 选择项目，未关联时显示提示，可按 `p` 切换。`tp dashboard install <slug> --frontend herdr-local` 为每次打开指定项目。弹窗内的手动选择在当次打开期间有效。
+
+每个启动在该端点上有独立的绑定 ID。手动关窗或 `tp view close <slug> <id|coordinator> --frontend herdr-local` 只分离视图。Workspace 的初始 shell 仍可使用，再次 attach 可接着处理同一启动。窗格创建回执丢失时，TP 用绑定标记恢复已出现的窗格。仍待确认时，可用同一条 `view close` 命令显式清理。清理旧启动时加 `--launch-id OLD_ID`。Herdr 重启后，TP 核对 socket 实例、终端实例和绑定标记，旧窗格 ID 即使被复用也可安全重新附着。用 `tp view list <slug> [<id>|coordinator] --frontend herdr-local --json` 查看视图，离线时仍可读取登记的绑定。
 
 ### 无 Tern 时用 CLI 派工
 
