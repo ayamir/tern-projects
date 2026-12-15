@@ -1,69 +1,35 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { LifecycleBusy } from "../lifecycle-lock.ts";
-import { readJson, writeJson } from "../lib.ts";
+import { writeJson } from "../lib.ts";
 import { Project } from "../project.ts";
 import { runIdPattern } from "../runs.ts";
+import { load as loadThread } from "../thread-records.ts";
+import type { LaunchConfig } from "../types.ts";
+import { dirIdentity } from "../working-copy.ts";
+import { isBindingId, location, matching, savedBinding, title, type Binding } from "./herdr-bindings.ts";
 import {
   canonicalSocket, endpoint, herdrEndpointKey, herdrPluginId, herdrPluginSource, herdrProtocol, herdrVersion,
   HerdrRpcError, HerdrUnavailable, hostAt, installedPlugin, ownPlugin, panes, pluginConfigDir, pluginEntrypoint,
-  pluginPane, socketInstance,
+  pluginPane, renamePane, renameTab, samePane, socketInstance, tabInfo,
 } from "./herdr-host.ts";
-import { herdrDescriptor, herdrSocket, type HerdrSettings } from "./herdr-settings.ts";
+import { herdrDescriptor, type HerdrSettings } from "./herdr-settings.ts";
+import { projectWorkspace } from "./herdr-workspaces.ts";
+import { inlineText, truncate } from "./tui-format.ts";
 import { current, endpointPattern, owner, prepare, projectFor, serialized, viewFile } from "./view-bindings.ts";
 import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, LaunchTarget, Operation, ViewObservation, ViewQuery, ViewRef } from "./contract.ts";
 import type { HerdrHost, HerdrPane, PaneAddress } from "./herdr-host.ts";
 
-interface Binding {
-  launchId: string;
-  owner: string;
-  frontendId: string;
-  socket: string;
-  server: string;
-  bindingId: string;
-  session?: string;
-  workspace?: string;
-  state: "creating" | "attached";
-  pane?: PaneAddress;
-}
-
 const id = herdrDescriptor.id;
-const location = (project: Project, launchId: string) => project.path(".state", "views", id, launchId);
-const title = (binding: Binding) => "TP view " + binding.bindingId;
-const isBindingId = (value: unknown): value is string => typeof value === "string" && value.length === 36 && runIdPattern.test(value);
 
-function savedBinding(target: LaunchTarget, key: string, dir: string): Binding | undefined {
-  const binding = readJson<Binding>(viewFile(dir));
-  if (!binding) return;
-  const { launchId, frontendId, socket, server, bindingId, state, pane } = binding;
-  if (launchId !== target.launchId || binding.owner !== owner(target) || !isBindingId(bindingId) ||
-      typeof frontendId !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(frontendId) ||
-      typeof server !== "string" || !/^\d+:\d+:\d+:\d+$/.test(server) ||
-      !(state === "creating" || (state === "attached" && pane)) || herdrEndpointKey(herdrSocket(socket)) !== key) {
-    throw new Error("invalid Herdr view binding");
-  }
-  return binding;
-}
-
-function samePane(a: PaneAddress, b: PaneAddress): boolean {
-  return a.pane === b.pane && a.terminal === b.terminal && a.workspace === b.workspace && a.tab === b.tab;
-}
-
-function matching(binding: Binding, shown: HerdrPane[], markerRequired = true): HerdrPane | undefined {
-  // A create receipt can identify the exact pane even if the host placed it in the wrong workspace.
-  const matches = shown.filter((pane) => (!binding.workspace || binding.workspace === pane.workspace || (binding.pane && !markerRequired)) &&
-    (binding.pane ? samePane(pane, binding.pane) && (!markerRequired || pane.title === title(binding)) : pane.title === title(binding)));
-  if (matches.length > 1) throw new Error("Multiple Herdr panes claim this TP view binding");
-  return matches[0];
-}
-
-function viewRef(target: LaunchTarget, binding: Binding, pane?: PaneAddress, state = binding.state): ViewRef {
+function viewRef(target: LaunchTarget, binding: Binding, pane?: HerdrPane, state = binding.state): ViewRef {
   const { socket, frontendId, bindingId } = binding;
+  const { label: _label, ...address } = pane ?? {};
   return {
     target, adapter: id, frontendId, endpointKey: herdrEndpointKey(socket), viewId: bindingId,
-    locator: { socket, state, ...(pane && { ...pane }) },
+    locator: { socket, state, ...address },
   };
 }
 
@@ -133,7 +99,7 @@ function readdirSyncIfPresent(dir: string): string[] {
 async function findCreated(host: HerdrHost, binding: Binding): Promise<HerdrPane | undefined> {
   const deadline = Date.now() + 4_000;
   do {
-    const pane = matching(binding, await panes(host));
+    const pane = matching({ ...binding, workspace: undefined }, await panes(host));
     if (pane) return pane;
     await sleep(75);
   } while (Date.now() < deadline);
@@ -161,19 +127,66 @@ async function operate(host: HerdrHost, binding: Binding, action: "focus" | "clo
   });
 }
 
+function launchDirectory({ cwd, identity }: LaunchConfig): string {
+  try {
+    if (!isAbsolute(cwd)) throw new Error("expected an absolute directory");
+    const dir = realpathSync(cwd);
+    const actual = dirIdentity(dir);
+    if (identity !== undefined && (dir !== cwd || actual !== identity)) throw new Error("the directory was replaced");
+    return dir;
+  } catch (error) {
+    throw new Error(`Cannot attach the Herdr view: launch working directory is missing or invalid at ${cwd}`, { cause: error });
+  }
+}
+
+async function nameView(host: HerdrHost, binding: Binding, label: string): Promise<Binding> {
+  if (binding.tabLabel === label && binding.paneLabel === label) return binding;
+  const [tab, pane] = await Promise.allSettled([
+    host.guarded(async (request) => {
+      const found = matching(binding, await panes(host));
+      if (!found) return;
+      const tab = await tabInfo(host, found);
+      if (tab.paneCount !== 1 || tab.label !== (binding.tabLabel ?? String(tab.number)) || tab.label === label) return;
+      await renameTab(request, found, label);
+      return label;
+    }),
+    host.guarded(async (request) => {
+      const found = matching(binding, await panes(host));
+      if (!found || found.label !== (binding.paneLabel ?? "TP conversation") || found.label === label) return;
+      await renamePane(request, found, label);
+      return label;
+    }),
+  ]);
+  return {
+    ...binding,
+    ...(tab.status === "fulfilled" && tab.value && { tabLabel: tab.value }),
+    ...(pane.status === "fulfilled" && pane.value && { paneLabel: pane.value }),
+  };
+}
+
 async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget): Promise<AttachedView> {
   const project = projectFor(target, ctx);
   const socket = await endpoint(ctx.settings), key = herdrEndpointKey(socket);
   const dir = join(location(project, target.launchId), key), file = viewFile(dir);
   const reconcile = `Run tp view close ${project.slug} ${owner(target)} --frontend ${ctx.frontendId} --launch-id ${target.launchId} to reconcile it.`;
   const saveCurrent = (binding: Binding) => project.lock(() => {
-    current(project, target);
+    const cwd = launchDirectory(current(project, target));
     writeJson(file, binding, true);
+    return cwd;
   });
   prepare(project, target, dir);
   return serialized(dir, async () => {
-    project.lock(() => current(project, target));
+    project.lock(() => launchDirectory(current(project, target)));
     const host = hostAt(socket);
+    const labelView = async (binding: Binding) => {
+      try {
+        const { owner } = target;
+        const text = owner.kind === "thread" && inlineText(loadThread(project, owner.id).title).toWellFormed();
+        const label = text ? truncate(`${binding.owner} · ${text}`, 64) : binding.owner;
+        const named = await nameView(host, binding, label);
+        if (named.tabLabel !== binding.tabLabel || named.paneLabel !== binding.paneLabel) saveCurrent(named);
+      } catch { /* The verified view remains attached if naming fails. */ }
+    };
     const previous = savedBinding(target, key, dir);
     if (previous?.server === host.instance) {
       const shown = await panes(host);
@@ -182,6 +195,7 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
         const binding = { ...previous, frontendId: ctx.frontendId, session: ctx.settings.session, state: "attached", pane: existing } as const;
         saveCurrent(binding);
         if (!await operate(host, binding, "focus")) throw new Error("The Herdr view closed during attach. Retry to open a new view.");
+        await labelView(binding);
         return { view: viewRef(target, binding, existing), reused: true };
       }
       if (previous.state === "creating" && (!previous.pane || matching(previous, shown, false))) {
@@ -191,15 +205,16 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
     if (!pluginEntrypoint(await installedPlugin(host), "view")) {
       throw new Error(`Install the TP plugin first with tp dashboard install --frontend ${ctx.frontendId}`);
     }
+    const workspace = ctx.settings.workspace_mode === "project" ? await projectWorkspace(project, host) : ctx.settings.workspace;
     const attempt: Binding = {
       launchId: target.launchId, owner: owner(target), frontendId: ctx.frontendId, socket, server: host.instance,
-      bindingId: randomUUID(), session: ctx.settings.session, workspace: ctx.settings.workspace, state: "creating",
+      bindingId: randomUUID(), session: ctx.settings.session, workspace, state: "creating",
     };
-    saveCurrent(attempt);
+    const cwd = saveCurrent(attempt);
     let failure: unknown;
     try {
       const result = await host.request("plugin.pane.open", {
-        plugin_id: herdrPluginId, entrypoint: "view", placement: "tab", cwd: herdrPluginSource,
+        plugin_id: herdrPluginId, entrypoint: "view", placement: "tab", cwd,
         workspace_id: attempt.workspace, focus: true,
         env: {
           TP_HERDR_ROOT: target.root, TP_HERDR_PROJECT: target.project, TP_HERDR_OWNER: owner(target),
@@ -214,7 +229,14 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
       }
       failure = error;
     }
-    if (attempt.pane && attempt.workspace && attempt.workspace !== attempt.pane.workspace) {
+    const misplaced = () => attempt.pane && attempt.workspace && attempt.workspace !== attempt.pane.workspace;
+    let found: HerdrPane | undefined;
+    if (!misplaced()) {
+      try { found = await findCreated(host, attempt); }
+      catch (error) { failure ??= error; }
+      if (found) attempt.pane = found;
+    }
+    if (misplaced()) {
       const error = "Herdr opened the view in a different workspace";
       // Keep the receipt until the close succeeds, so a retry can identify the exact pane.
       try { project.lock(() => writeJson(file, attempt, true)); }
@@ -225,13 +247,13 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
       } catch { throw new Error(`${error}. ${reconcile}`); }
       throw new Error(error);
     }
-    let found: HerdrPane | undefined;
-    try { found = await findCreated(host, attempt); }
-    catch (error) { failure ??= error; }
-    if (found) attempt.pane = found;
     try {
-      saveCurrent(found ? { ...attempt, state: "attached" } : attempt);
-      if (found) return { view: viewRef(target, attempt, found, "attached"), reused: false };
+      const binding = found ? { ...attempt, state: "attached" } as const : attempt;
+      saveCurrent(binding);
+      if (found) {
+        await labelView(binding);
+        return { view: viewRef(target, binding, found), reused: false };
+      }
     } catch (error) {
       failure = error;
       if (attempt.pane) {

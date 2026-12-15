@@ -13,6 +13,7 @@ import type { BoardRow, Selection } from "./dashboard-format.ts";
 
 type TP = Pick<ReturnType<typeof commands>, "projects" | "board" | "quota" | "snapshot" | "activity" | "note" | "open" | "prompt" | "stop" | "done" | "answer">;
 interface Choice { id: string; label: string; run: () => void }
+interface Refresh { version: number; again: boolean }
 type Dialog =
   | { kind: "choices"; title: string; description?: string; choices: Choice[]; position: Selection }
   | { kind: "detail"; title: string; lines: string[]; offset: number }
@@ -31,6 +32,10 @@ class Dashboard {
   readonly #terminal: TerminalSession;
   readonly #positions = sections.map(selection);
   #project: string | undefined;
+  #projectLocked: boolean;
+  #version = 0;
+  #workspaceProject: { slug: string | undefined } | undefined;
+  #workspaceNotice: string | undefined;
   #board: DashboardProject | undefined;
   #quota: QuotaSnapshot | undefined;
   #boardError: string | undefined;
@@ -41,14 +46,13 @@ class Dashboard {
   #feedback: string | undefined;
   #lastFrame = "";
   #busy = false;
-  #reading = false;
-  #readAgain = false;
-  #readingQuota = false;
-  #readQuotaAgain = false;
+  #boardRead: Refresh | undefined;
+  #quotaRead: Refresh | undefined;
 
   constructor(tp: TP, project: string | undefined, terminal: TerminalSession) {
     this.#tp = tp;
     this.#project = project;
+    this.#projectLocked = project !== undefined;
     this.#terminal = terminal;
   }
 
@@ -56,61 +60,83 @@ class Dashboard {
   get #position() { return this.#positions[this.#section]; }
   get #canRefresh() { return !this.#busy && !this.#dialog && !this.#terminal.closed; }
 
+  locateProject(slug: string | undefined): void {
+    if (this.#projectLocked || this.#terminal.closed) return;
+    this.#workspaceProject = { slug };
+    this.refresh();
+  }
+
+  #selectProject(project: string | undefined): void {
+    if (project === this.#project) return;
+    this.#project = project;
+    this.#version++;
+    this.#board = undefined;
+    this.#boardError = undefined;
+    this.#positions.forEach((position) => Object.assign(position, { index: 0, offset: 0, id: undefined }));
+  }
+
   refresh(force = false): void {
     if (!this.#canRefresh) return;
+    const opening = this.#workspaceProject;
+    if (opening) {
+      this.#workspaceProject = undefined;
+      if (opening.slug !== undefined) this.#selectProject(opening.slug);
+      else this.#workspaceNotice = "Workspace is unlinked. Press p to switch projects.";
+    }
     void this.#refreshBoard(force).catch((error) => this.#terminal.close(error));
     if (this.#tab === "Quota") void this.#refreshQuota(force).catch((error) => this.#terminal.close(error));
+    if (opening) this.draw();
   }
 
   async #refreshBoard(force: boolean): Promise<void> {
-    if (this.#reading) {
-      this.#readAgain ||= force;
+    const version = this.#version;
+    if (this.#boardRead?.version === version) {
+      this.#boardRead.again ||= force;
       return;
     }
-    this.#reading = true;
-    const scope = this.#project;
-    const stillCurrent = () => this.#canRefresh && this.#project === scope;
+    const read = this.#boardRead = { version, again: false };
+    const stillCurrent = () => this.#canRefresh && this.#version === version;
     try {
-      const project = scope ?? (await this.#tp.projects())[0]?.slug;
+      const project = this.#project ?? (await this.#tp.projects())[0]?.slug;
       if (!stillCurrent()) return;
       const board = project ? dashboardProject(await this.#tp.board(project)) : undefined;
       if (!stillCurrent()) return;
-      this.#project = project;
+      this.#selectProject(project);
       this.#board = board;
       this.#boardError = board?.error;
     } catch (error) {
       if (stillCurrent()) this.#boardError = (error as Error).message;
     } finally {
-      this.#reading = false;
-      if (this.#canRefresh) this.draw();
-      if (this.#readAgain) {
-        this.#readAgain = false;
-        if (this.#canRefresh) await this.#refreshBoard(false);
+      if (this.#boardRead === read) {
+        this.#boardRead = undefined;
+        if (this.#canRefresh) this.draw();
+        if (read.again && stillCurrent()) await this.#refreshBoard(false);
       }
     }
   }
 
   async #refreshQuota(force: boolean): Promise<void> {
-    if (this.#readingQuota) {
-      this.#readQuotaAgain ||= force;
+    const version = this.#version;
+    if (this.#quotaRead?.version === version) {
+      this.#quotaRead.again ||= force;
       return;
     }
-    this.#readingQuota = true;
+    const read = this.#quotaRead = { version, again: false };
+    const stillCurrent = () => this.#canRefresh && this.#version === version;
     try {
       const quota = quotaSnapshot(await this.#tp.quota());
-      if (this.#canRefresh) {
+      if (stillCurrent()) {
         this.#quota = quota;
         this.#quotaError = undefined;
       }
     } catch (error) {
-      if (this.#canRefresh) this.#quotaError = (error as Error).message;
+      if (stillCurrent()) this.#quotaError = (error as Error).message;
     } finally {
-      this.#readingQuota = false;
-      if (this.#canRefresh && this.#tab === "Quota") {
-        this.draw();
-        if (this.#readQuotaAgain) {
-          this.#readQuotaAgain = false;
-          await this.#refreshQuota(false);
+      if (this.#quotaRead === read) {
+        this.#quotaRead = undefined;
+        if (this.#canRefresh && this.#tab === "Quota") {
+          this.draw();
+          if (read.again && stillCurrent()) await this.#refreshQuota(false);
         }
       }
     }
@@ -122,13 +148,13 @@ class Dashboard {
     const tab = this.#tab;
     const rows = projectRows(this.#board, tab, this.#quota);
     const empty = tab === "Quota" && !this.#quota && !this.#quotaError ? "Loading quotas…"
-      : !this.#board && tab !== "Quota" ? this.#reading ? "Loading project…" : "No active TP project."
+      : !this.#board && tab !== "Quota" ? this.#boardRead ? "Loading project…" : "No active TP project."
       : emptyRows[tab];
     const frame = boardFrame({
       project: this.#board?.name ?? this.#project ?? "Projects",
       status: this.#board?.status,
       section: tab, rows, position: this.#position,
-      notice: this.#notice ?? this.#feedback ?? (tab === "Quota" ? this.#quotaError : this.#boardError ?? this.#board?.warning),
+      notice: this.#notice ?? this.#feedback ?? (tab === "Quota" ? this.#quotaError : this.#boardError ?? this.#board?.warning) ?? this.#workspaceNotice,
       empty,
     }, columns, height);
     if (this.#dialog) this.#drawDialog(frame, columns, height, this.#dialog);
@@ -258,12 +284,10 @@ class Dashboard {
         id: slug, label: `${name} · ${slug} · ${status}`,
         run: () => {
           this.#dialog = undefined;
-          if (this.#project !== slug) {
-            this.#project = slug;
-            this.#board = undefined;
-            this.#boardError = undefined;
-            this.#positions.forEach((position) => Object.assign(position, { index: 0, offset: 0, id: undefined }));
-          }
+          this.#projectLocked = true;
+          this.#workspaceProject = undefined;
+          this.#workspaceNotice = undefined;
+          this.#selectProject(slug);
           this.refresh(true);
         },
       }));
@@ -361,12 +385,13 @@ function movement(key: Key, text: string, page: number): number {
   return 0;
 }
 
-export async function runDashboard(tp: TP, project: string | undefined, io: TerminalIO): Promise<void> {
+export async function runDashboard(tp: TP, project: string | undefined, io: TerminalIO, workspaceProject?: Promise<string | undefined>): Promise<void> {
   const terminal = new TerminalSession(io, true);
   const board = new Dashboard(tp, project, terminal);
   let timer: NodeJS.Timeout | undefined;
   try {
     terminal.start({ key: (text, key) => board.key(text, key), resize: () => board.draw() });
+    void workspaceProject?.catch(() => undefined).then((slug) => board.locateProject(slug)).catch((error) => terminal.close(error));
     board.refresh();
     board.draw();
     timer = setInterval(() => board.refresh(), 2_000);

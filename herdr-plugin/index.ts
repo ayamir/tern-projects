@@ -4,7 +4,10 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { canonicalSocket, herdrEndpointKey, herdrPluginId, herdrPluginSource, hostAt, record } from "../orchestrator/frontends/herdr-host.ts";
+import {
+  canonicalSocket, contextWorkspace, focusedWorkspace, herdrEndpointKey, herdrPluginId, herdrPluginSource, hostAt, isWorkspaceId, record,
+} from "../orchestrator/frontends/herdr-host.ts";
+import { workspaceProject } from "../orchestrator/frontends/herdr-workspaces.ts";
 import { readJson } from "../orchestrator/lib.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
@@ -29,6 +32,14 @@ const help = [
   "activity THREAD · note THREAD TEXT · inbox · done ITEM · quit",
   "OWNER is a thread ID or coordinator. Enter /decline as VALUE to decline a question.",
 ].join("\n");
+
+export async function focusedProject(root: string, socket: string, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+  const host = hostAt(socket);
+  const trigger = env.TP_HERDR_TRIGGER_WORKSPACE;
+  const workspace = isWorkspaceId(trigger) ? trigger
+    : contextWorkspace(env.HERDR_PLUGIN_CONTEXT_JSON) ?? await focusedWorkspace(host);
+  if (workspace) return workspaceProject(root, host, workspace);
+}
 
 export function dashboardLines(data: unknown): string[] {
   const board = dashboardProject(data);
@@ -95,15 +106,16 @@ async function dashboard(socket: string): Promise<void> {
   const { root, frontend, project } = record(readJson(join(configDir, `tp-${herdrEndpointKey(socket)}.json`)));
   if (typeof frontend !== "string") throw new Error("Install TP Projects for this session with tp dashboard install --frontend ID");
   const installation = { root: dataRoot(root), frontend, project: project === undefined ? undefined : projectName(project) };
+  const suggestion = installation.project === undefined ? focusedProject(installation.root, socket).catch(() => undefined) : undefined;
   if (process.stdin.isTTY && process.stdout.isTTY) {
     const reads = new AbortController();
     try {
-      await runDashboard(commands(installation, reads.signal), installation.project, { input: process.stdin, output: process.stdout });
+      await runDashboard(commands(installation, reads.signal), installation.project, { input: process.stdin, output: process.stdout }, suggestion);
     } finally { reads.abort(); }
     return;
   }
   const tp = commands(installation);
-  let selected = installation.project;
+  let selected = installation.project ?? await suggestion;
   async function showProjects() {
     const projects = await tp.projects();
     print(projects.map(({ slug, name, status }) => `${slug} · ${name} · ${status}`).join("\n") || "No active TP projects.");
@@ -117,6 +129,7 @@ async function dashboard(socket: string): Promise<void> {
   try {
     print("TP Projects");
     print(help);
+    if (suggestion && !selected) print("Workspace is unlinked. Use project SLUG to switch projects.");
     if (!selected) await showProjects();
     if (selected) await showBoard(selected);
     const closed = new AbortController();
@@ -172,8 +185,10 @@ async function main() {
   const socket = canonicalSocket(process.env.HERDR_SOCKET_PATH);
   switch (process.argv[2]) {
     case "open": {
+      const workspace = contextWorkspace(process.env.HERDR_PLUGIN_CONTEXT_JSON);
       const result = await hostAt(socket).request("plugin.pane.open", {
         plugin_id: herdrPluginId, entrypoint: "dashboard", cwd: herdrPluginSource, focus: true,
+        ...(workspace && { env: { TP_HERDR_TRIGGER_WORKSPACE: workspace } }),
       });
       if (result.type !== "ok" && result.type !== "plugin_pane_opened") throw new Error("Herdr did not open TP Projects");
       break;

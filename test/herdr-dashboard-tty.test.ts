@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { runDashboard } from "../herdr-plugin/dashboard.ts";
+import { focusedProject } from "../herdr-plugin/index.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
+import { hostAt } from "../orchestrator/frontends/herdr-host.ts";
+import { projectWorkspace } from "../orchestrator/frontends/herdr-workspaces.ts";
 import { displayWidth } from "../orchestrator/frontends/tui-format.ts";
 import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
+import { Project } from "../orchestrator/project.ts";
+import { mockHerdr } from "./fixtures/herdr.ts";
+import { terminalProcess } from "./fixtures/paseo.ts";
+import { base, eventually, fixture } from "./fixtures/runs.ts";
 import { settleTTY, terminalIO } from "./fixtures/tui.ts";
 
 type TP = Parameters<typeof runDashboard>[0];
@@ -35,7 +43,7 @@ function dashboardFixture() {
     async board(project) { refreshes++; return { project: project === "first" ? board : { ...board, name: "Project Two", slug: "second" } }; },
     async projects() { return [board, { name: "Project Two", slug: "second", status: "active" }].map(({ slug, name, status }) => ({ slug, name, status: status! })); },
     async quota() { return { sources: [{ id: "fixture-quota", subscriptions: [] }] }; },
-    async snapshot(_project, owner) { return snapshot(owner); },
+    async snapshot(project, owner) { return { ...snapshot(owner), project }; },
     async activity(_project, id) { const row = threads.find((thread) => thread.id === id)!; return { ...row, count: 0, status: "open", pinned: false }; },
     async open(...args) { calls.push(["open", ...args]); return { view: { viewId: "focused" } }; },
     async prompt(...args) { calls.push(["prompt", ...args]); return { state: "queued" }; },
@@ -157,4 +165,138 @@ test("Escape closes the dashboard at the top level and a pasted command cannot c
   await done;
   assert.deepEqual(io.modes, [true, false]);
   assert.match(io.writes.at(-1)!, /\x1b\[\?1049l/);
+});
+
+test("the dashboard uses action context, popup context and session focus in order within its installed root", async (context) => {
+  const s = fixture(context), host = await mockHerdr(context, s), connection = hostAt(host.socket);
+  s.tp(["new", "first"]);
+  s.tp(["new", "second"]);
+  const elsewhere = join(s.temp, "other-root");
+  s.tp(["--root", elsewhere, "new", "outside"]);
+  const first = await projectWorkspace(Project.open(s.root, "first"), connection);
+  const second = await projectWorkspace(Project.open(s.root, "second"), connection);
+  const outside = await projectWorkspace(Project.open(elsewhere, "outside"), connection);
+  const contextJson = (workspace_id: string) => JSON.stringify({ workspace_id, cwd: elsewhere, tp_project: "outside" });
+  host.focusedWorkspace = first;
+  const action = terminalProcess(context, process.execPath, [join(base, "herdr-plugin", "index.ts"), "open"], {
+    ...s.env, HERDR_SOCKET_PATH: host.socket, HERDR_PLUGIN_CONTEXT_JSON: contextJson(second),
+  });
+  assert.deepEqual(await action.closed, [0, null], action.output());
+  const open = host.calls.at(-1)!;
+  assert.equal(open.method, "plugin.pane.open");
+  assert.equal(open.params.entrypoint, "dashboard");
+  assert.deepEqual(open.params.env, { TP_HERDR_TRIGGER_WORKSPACE: second });
+  assert.equal(open.params.workspace_id, undefined);
+
+  const snapshots = () => host.calls.filter(({ method }) => method === "session.snapshot").length;
+  const examples = [
+    { env: { ...open.params.env, HERDR_PLUGIN_CONTEXT_JSON: contextJson(first) }, focus: first, selected: second, snapshot: 0 },
+    { env: { TP_HERDR_TRIGGER_WORKSPACE: "../w1", HERDR_PLUGIN_CONTEXT_JSON: contextJson(second) }, focus: first, selected: second, snapshot: 0 },
+    { env: { HERDR_PLUGIN_CONTEXT_JSON: '{"workspace_id":true}' }, focus: second, selected: second, snapshot: 1 },
+    { env: { ...open.params.env, TP_HERDR_TRIGGER_WORKSPACE: outside, HERDR_PLUGIN_CONTEXT_JSON: contextJson(second) }, focus: second, selected: first, snapshot: 0 },
+  ];
+  for (const example of examples) {
+    host.focusedWorkspace = example.focus;
+    const before = snapshots();
+    const io = terminalIO();
+    const { tp } = dashboardFixture();
+    const suggestion = focusedProject(s.root, host.socket, example.env);
+    const done = runDashboard(tp, undefined, io, suggestion);
+    context.after(async () => { io.send("\x03"); await done; });
+    if (example.selected === second) await eventually(() => io.screen().includes("Project Two"));
+    else await eventually(() => /中文项目.*Workspace is unlinked/.test(io.screen()));
+    assert.equal(snapshots() - before, example.snapshot);
+    host.focusedWorkspace = example.selected === second ? first : second;
+    await send(io, "r");
+    assert.equal(/Project Two/.test(io.screen()), example.selected === second);
+    assert.equal(snapshots() - before, example.snapshot, "the popup resolves its opening workspace once");
+    await send(io, "q");
+    await done;
+  }
+
+  const fixed = terminalIO(), { tp } = dashboardFixture();
+  const fixedDone = runDashboard(tp, "first", fixed, focusedProject(s.root, host.socket, open.params.env));
+  context.after(async () => { fixed.send("\x03"); await fixedDone; });
+  await settleTTY();
+  assert.match(fixed.screen(), /中文项目/);
+  assert.doesNotMatch(fixed.screen(), /Project Two/);
+  await send(fixed, "q");
+  await fixedDone;
+});
+
+test("a manual project choice resets selection and invalidates older results even after switching back", async (context) => {
+  const io = terminalIO();
+  const { tp, board } = dashboardFixture();
+  const opening = Promise.withResolvers<string>();
+  const stale = Promise.withResolvers<Awaited<ReturnType<TP["board"]>>>();
+  const read = tp.board;
+  let holdFirst = false;
+  tp.board = (project) => holdFirst && project === "first" ? stale.promise : read(project);
+  const done = runDashboard(tp, undefined, io, opening.promise);
+  context.after(async () => { io.send("\x03"); await done; });
+  await settleTTY();
+  await send(io, "\x1b[B");
+  assert.match(selected(io.screen()), /^t-0001/);
+  holdFirst = true;
+  await send(io, "r");
+  await send(io, "p");
+  await send(io, "j\r");
+  assert.match(io.screen(), /Project Two/);
+  assert.match(selected(io.screen()), /^coordinator/);
+  holdFirst = false;
+  await send(io, "p");
+  await send(io, "k\r");
+  assert.match(io.screen(), /中文项目/);
+  stale.resolve({ project: { ...board, name: "Stale project" } });
+  opening.resolve("second");
+  await settleTTY();
+  assert.match(io.screen(), /中文项目/);
+  assert.doesNotMatch(io.screen(), /Stale project|Project Two/);
+  assert.match(selected(io.screen()), /^coordinator/);
+  await send(io, "q");
+  await done;
+});
+
+test("delayed workspace selection waits through approval, input, help and in-flight writes", async (context) => {
+  for (const mode of ["approval", "prompt", "help"] as const) {
+    const io = terminalIO();
+    const { tp, calls } = dashboardFixture();
+    const opening = Promise.withResolvers<string>();
+    const finish = Promise.withResolvers<void>();
+    const answer = tp.answer, prompt = tp.prompt;
+    tp.answer = async (...args) => {
+      const result = await answer(...args);
+      await finish.promise;
+      return result;
+    };
+    tp.prompt = async (...args) => {
+      const result = await prompt(...args);
+      await finish.promise;
+      return result;
+    };
+    const done = runDashboard(tp, undefined, io, opening.promise);
+    context.after(async () => { finish.resolve(); io.send("\x03"); await done; });
+    await settleTTY();
+    await send(io, "\x1b[B" + ({ approval: "a", prompt: "n", help: "?" }[mode]));
+    assert.match(io.screen(), { approval: /Approval · t-0001/, prompt: /Prompt · t-0001/, help: /Keyboard shortcuts/ }[mode]);
+    opening.resolve("second");
+    await settleTTY();
+    assert.doesNotMatch(io.screen(), /Project Two/);
+    if (mode === "help") await send(io, "\x1b");
+    else {
+      await send(io, mode === "approval" ? "j\r" : "reply\r");
+      await eventually(() => calls.length);
+      assert.deepEqual(calls, [mode === "approval"
+        ? ["answer", "first", "t-0001", "permission", { option: "deny" }, launchId]
+        : ["prompt", "first", "t-0001", "reply", launchId]]);
+      await send(io, "p");
+      assert.match(io.screen(), /中文项目/);
+      assert.doesNotMatch(io.screen(), /Switch project|Project Two/);
+      finish.resolve();
+    }
+    await eventually(() => io.screen().includes("Project Two"));
+    assert.match(selected(io.screen()), /^coordinator/);
+    await send(io, "q");
+    await done;
+  }
 });
