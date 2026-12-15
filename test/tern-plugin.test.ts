@@ -162,6 +162,34 @@ test("tern-plugin manifest references existing entrypoints and styles", () => {
   }
 });
 
+test("quota ring sizing outranks Tern's scoped large-meter defaults", () => {
+  const css = readFileSync(join(PLUGIN_DIR, "quota.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const specificity = (selector: string): number => {
+    const simpleSelectors = /\[[^\]]+\]|\.[\w-]+/g;
+    const count = [...selector.matchAll(simpleSelectors)].length;
+    assert.equal(selector.replace(simpleSelectors, "").trim(), "", `unsupported selector syntax: ${selector}`);
+    return count;
+  };
+  const builtin = ".sf-meter[data-size='lg'] .sf-mt-ring";
+  const builtinSpecificity = specificity(builtin);
+  assert.equal(builtinSpecificity, 3);
+  const ringRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, selectors, declarations]) =>
+    selectors.includes(".sf-mt-ring") && /(?:^|;)\s*(?:width|height)\s*:/.test(declarations),
+  );
+  assert.ok(ringRules.length > 0, "quota.css must override ring dimensions");
+  const dimensions = new Set<string>();
+  for (const [, selectors, declarations] of ringRules) {
+    assert.doesNotMatch(declarations, /!important\b/i);
+    for (const [, property] of declarations.matchAll(/(?:^|;)\s*(width|height)\s*:/g)) {
+      dimensions.add(property);
+    }
+    for (const selector of selectors.split(",")) {
+      assert.ok(specificity(selector) > builtinSpecificity, `${selector.trim()} must outrank ${builtin} (0, 3, 0)`);
+    }
+  }
+  assert.deepEqual([...dimensions].sort(), ["height", "width"]);
+});
+
 test("real Luau dashboard and quota projections accept the versioned frontend contract", { skip: !TERN_BIN }, async (context) => {
   const harness = realpathSync(mkdtempSync(join(tmpdir(), "tp-luau-dto-")));
   context.after(() => rmSync(harness, { recursive: true, force: true }));
