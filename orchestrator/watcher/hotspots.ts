@@ -1,13 +1,13 @@
 // W05 same-repository hotspots and the change.observed projection. Files are only ever
 // compared as private-domain digests per repository; paths, contents and diffs never leave here.
 import { spawnSync } from "node:child_process";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { sha256 } from "../lib.ts";
 import { isDeferred, isOpen } from "../thread-records.ts";
 import { threadRole } from "../thread-role.ts";
-import { alertStepper, baseFields, collector, loadCodec, privateId, type AlertState } from "./resources.ts";
-import type { ThreadRecord } from "../types.ts";
+import { alertStepper, baseFields, bounded, collector, loadCodec, privateId, registeredWorktree, type AlertState } from "./resources.ts";
+import type { ThreadRecord, ThreadRole } from "../types.ts";
 import type { TelemetryEvent, TelemetryFact } from "../telemetry/codec.ts";
 
 const MIN = 60_000;
@@ -45,6 +45,9 @@ export interface ChangeSet {
   /** measured: active edits from the managed-worktree lister. planned: dispatch scope or a PR file list. */
   method: "planned" | "measured";
   origin: "assignment" | "ci" | "inventory";
+  /** The thread's verified role and where it came from. Only workers can form a hotspot. */
+  role: ThreadRole | null;
+  role_source: "explicit" | "inferred" | "binding" | "unknown";
 }
 
 export interface ObservedChange {
@@ -54,6 +57,8 @@ export interface ObservedChange {
   file_ids: string[];
   method: ChangeSet["method"];
   origin: ChangeSet["origin"];
+  role: ChangeSet["role"];
+  role_source: ChangeSet["role_source"];
   observed_at: number;
   expires_at: number;
   /** Share of eligible files represented, below 1 when more than MAX_FILES changed. */
@@ -66,7 +71,7 @@ export function hashChanges(key: string | Buffer, set: ChangeSet, at: number): O
     .map(file => privateId(key, ["file", set.repo, file])))].sort();
   return {
     thread_id: set.thread_id, launch_id: set.launch_id, repo_id: privateId(key, ["repo", set.repo]),
-    file_ids: ids.slice(0, MAX_FILES), method: set.method, origin: set.origin,
+    file_ids: ids.slice(0, MAX_FILES), method: set.method, origin: set.origin, role: set.role ?? null, role_source: set.role_source ?? "unknown",
     observed_at: at, expires_at: at + FRESH, coverage: ids.length > MAX_FILES ? MAX_FILES / ids.length : 1,
   };
 }
@@ -78,43 +83,74 @@ export interface ListerOptions {
   timeoutMs?: number;
 }
 
-const idOf = (stat: { dev: bigint; ino: bigint }) => `${stat.dev}:${stat.ino}`;
-const sameId = (registered: string | undefined, stat: { dev: bigint; ino: bigint } | undefined) =>
-  !!registered && !!stat && registered.split(":").slice(0, 2).join(":") === idOf(stat);
+// Index entries record each tracked file's mtime and size as of checkout or staging. Git only
+// refreshes that stat for files whose content still matches, so an edit keeps a different stat.
+function checkedOut(output: string): Map<string, { sec: bigint; nsec: bigint; size: bigint }> {
+  const entries = new Map<string, { sec: bigint; nsec: bigint; size: bigint }>();
+  const parts = output.split("\0");
+  let name = parts[0];
+  for (const part of parts.slice(1)) {
+    const block = /^((?: {2}[a-z]+: [^\n]*\n)+)([\s\S]*)$/.exec(part);
+    const mtime = / {2}mtime: (\d+):(\d+)\n/.exec(block?.[1] ?? ""), size = / {2}size: (\d+)\b/.exec(block?.[1] ?? "");
+    // Without a baseline an edit and a fresh checkout look the same, so the listing is unusable.
+    if (!block || !mtime || !size) throw new Error("unexpected index listing");
+    entries.set(name, { sec: BigInt(mtime[1]), nsec: BigInt(mtime[2]), size: BigInt(size[1]) });
+    name = block[2];
+  }
+  return entries;
+}
 
-// Optional measured source: relative names of recently edited files in one managed worktree.
-// The owner, directory and registration must all match the record. It runs no fetch, never
-// refreshes or writes the index, does not recurse into submodules and reads no file contents.
+// Optional measured source: relative names of files edited in one managed worktree within the last
+// five minutes. A tracked file counts when its stat differs from the index baseline, or when it is
+// staged or was just committed here, so a checkout, pull or rebase alone lists nothing. The owner,
+// directory and registration must all match the record. It runs no fetch, never refreshes or writes
+// the index, does not recurse into submodules and reads no file contents. Reviews, research and
+// other non-worker threads are not listed.
 export function listActiveChanges(thread: ThreadRecord, { authorized, at = Date.now(), timeoutMs = 2000 }: ListerOptions): ChangeSet | null {
   const copy = thread.working_copy, launch = thread.launch?.id;
-  if (authorized !== true || !copy || !launch || !uuid.test(launch) || !isOpen(thread)) return null;
+  if (authorized !== true || !copy || !launch || !uuid.test(launch) || !isOpen(thread) || threadRole(thread) !== "worker") return null;
   if (copy.owner !== thread.id || copy.phase !== "ready" || !copy.identity || copy.machine) return null;
   try {
     const { path, identity } = copy;
-    if (realpathSync.native(path) !== path) return null;
-    const directory = lstatSync(path, { bigint: true });
-    const link = lstatSync(join(path, ".git"), { bigint: true, throwIfNoEntry: false });
-    const registration = lstatSync(identity.git_dir, { bigint: true, throwIfNoEntry: false });
     // A .git directory belongs to a main checkout, never to a managed worktree.
-    if (!directory.isDirectory() || !sameId(identity.directory, directory) || !link?.isFile()
-      || !registration?.isDirectory() || !sameId(identity.registration, registration)) return null;
+    if (!registeredWorktree(copy) || !lstatSync(join(path, ".git")).isFile()) return null;
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH, HOME: process.env.HOME, GIT_DIR: identity.git_dir, GIT_WORK_TREE: path, GIT_OPTIONAL_LOCKS: "0",
       GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", GIT_CEILING_DIRECTORIES: dirname(path), GIT_CONFIG_NOSYSTEM: "1",
     };
-    const result = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-      "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-      cwd: path, env, encoding: "buffer", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (result.status !== 0 || result.error) return null;
-    const files: string[] = [];
-    for (const name of new Set(result.stdout.toString("utf8").split("\0"))) {
+    const deadline = Date.now() + bounded(timeoutMs, 2000, 2000);
+    const git = (...args: string[]): string => {
+      const result = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "log.showSignature=false", ...args], {
+        cwd: path, env, encoding: "utf8", timeout: Math.max(1, deadline - Date.now()), killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (result.status !== 0 || result.error) throw result.error ?? new Error("Git listing failed");
+      return result.stdout;
+    };
+    const names = (output: string) => output.split("\0").filter(Boolean);
+    const baseline = checkedOut(git("ls-files", "-z", "--cached", "--debug"));
+    // Staging and committing refresh the index entry. Only names are compared: no renames, no blobs.
+    const recorded = new Set([
+      ...names(git("diff-index", "-z", "--cached", "--name-only", "--no-renames", "--ignore-submodules=all", "HEAD")),
+      ...names(git("log", "-z", "--walk-reflogs", "--grep-reflog=^commit", `--since=${new Date(at - FRESH).toISOString()}`,
+        "--name-only", "--no-renames", "--ignore-submodules=all", "--format=", "HEAD")),
+    ]);
+    const files = new Set<string>();
+    const recent = (name: string) => {
+      const stat = lstatSync(join(path, name), { bigint: true, throwIfNoEntry: false });
+      return stat?.isFile() && Number(stat.mtimeMs) >= at - FRESH && Number(stat.mtimeMs) <= at + MIN ? stat : undefined;
+    };
+    for (const [name, entry] of baseline) {
       if (!relative(name) || !handWritten(name)) continue;
-      // Metadata only: a regular file edited in the last five minutes.
-      const stat = lstatSync(join(path, name), { throwIfNoEntry: false });
-      if (stat?.isFile() && stat.mtimeMs >= at - FRESH && stat.mtimeMs <= at + MIN) files.push(name);
+      const stat = recent(name);
+      // Indexes store the size modulo 2^32, and nanoseconds may be zero when Git lacks them.
+      if (stat && (recorded.has(name) || stat.size % 2n ** 32n !== entry.size || stat.mtimeNs / 1_000_000_000n !== entry.sec
+        || (entry.nsec !== 0n && stat.mtimeNs % 1_000_000_000n !== entry.nsec))) files.add(name);
     }
-    return { thread_id: thread.id, launch_id: launch, repo: copy.source ?? thread.repo, files, method: "measured", origin: "inventory" };
+    for (const name of names(git("ls-files", "-z", "--others", "--exclude-standard"))) {
+      if (relative(name) && handWritten(name) && recent(name)) files.add(name);
+    }
+    return { thread_id: thread.id, launch_id: launch, repo: copy.source ?? thread.repo, files: [...files].sort(), method: "measured", origin: "inventory",
+      role: "worker", role_source: thread.role ? "explicit" : "inferred" };
   } catch { return null; }
 }
 
@@ -154,8 +190,8 @@ export async function projectChanges(slug: string, changes: readonly ObservedCha
     for (let chunk = 0; chunk < chunks; chunk++) {
       const file_ids = change.file_ids.slice(chunk * CHUNK, (chunk + 1) * CHUNK);
       sink.add({
-        ...baseFields(slug, observedAt, change.origin), thread_id: change.thread_id, launch_id: change.launch_id, role: "worker",
-        role_source: "explicit", outcome: "ok", quality: change.coverage < 1 ? "partial" : "derived",
+        ...baseFields(slug, observedAt, change.origin), thread_id: change.thread_id, launch_id: change.launch_id, role: change.role,
+        role_source: change.role ? change.role_source : "unknown", outcome: "ok", quality: change.coverage < 1 ? "partial" : "derived",
         event: "change.observed", payload: {
           scope_digest: sha256(codec.canonicalJson([batch_id, change.repo_id, change.method, chunk])), batch_id, chunk, chunks,
           file_ids, method: change.method, expires_at,
@@ -168,7 +204,8 @@ export async function projectChanges(slug: string, changes: readonly ObservedCha
 }
 
 export interface HotspotState {
-  pairs: Record<string, { since: number; last: number; threads: [string, string] }>;
+  /** since is null after a valid sample without co-activity: the next one starts a new run. */
+  pairs: Record<string, { since: number | null; last: number; threads: [string, string] }>;
   alerts: Record<string, AlertState>;
 }
 
@@ -202,8 +239,19 @@ export async function detectHotspots(slug: string, options: DetectOptions): Prom
   const sink = collector(codec, slug, previous);
   const stepper = alertStepper(codec, baseFields(slug, observedAt, "watcher"), state.alerts, sink.add);
   const eligible = new Set(threads.filter(working).map(({ id }) => id));
-  // Unexpired observations only. Other launches or views of one thread merge into that thread.
-  const fresh = changes.filter(change => change.expires_at > at && change.observed_at <= at);
+  const launches = new Map(threads.map(thread => [thread.id, thread.launch?.id]));
+  // Unexpired observations of each thread's current launch only. An interrupted or replaced launch
+  // never carries its activity over. Views of one thread merge into that thread.
+  // A source's latest list supersedes its earlier ones, so an emptied list ends the activity at once.
+  const latest = new Map<string, ObservedChange[]>();
+  for (const change of changes) {
+    if (change.expires_at <= at || change.observed_at > at || launches.get(change.thread_id) !== change.launch_id) continue;
+    const source = [change.thread_id, change.method, change.origin, change.repo_id].join(" ");
+    const known = latest.get(source);
+    if (!known || known[0].observed_at < change.observed_at) latest.set(source, [change]);
+    else if (known[0].observed_at === change.observed_at) known.push(change);
+  }
+  const fresh = [...latest.values()].flat();
   const observed = new Set(fresh.filter(change => change.method === "measured").map(change => change.thread_id));
   const touched = { measured: new Map<string, Set<string>>(), planned: new Map<string, Set<string>>() };
   for (const change of fresh) {
@@ -234,24 +282,26 @@ export async function detectHotspots(slug: string, options: DetectOptions): Prom
         const id = subject + " " + kind;
         active.add(id);
         const run = state.pairs[id];
-        const since = run && at - run.last <= GAP ? run.since : at;
+        const since = run && run.since !== null && at - run.last <= GAP ? run.since : at;
         state.pairs[id] = { since, last: at, threads: pair };
         const sustained = at - since;
         hotspots.push({ subject, file_id, threads: pair, kind, sustained_ms: sustained });
-        // Only sustained measured activity warns. A scope overlap stays a local notice.
-        const level = kind === "activity" ? (sustained >= SUSTAIN ? "warning" : null) : "info";
+        // Only sustained measured activity warns. A scope overlap stays a local notice. Activity
+        // that resumed but is not yet sustained is no all-clear either.
+        const level = kind === "activity" ? (sustained >= SUSTAIN ? "warning" : "hold") : "info";
         stepper.step("W05", subject, kind, { level, sample: observedAt, at }, kind === "activity" ? ["local", "inbox"] : ["local"]);
       }
     }
   }
-  // A pair no longer co-active clears only on valid data: a lost observation freezes it.
+  // A pair no longer co-active clears only on valid data, and that valid sample also ends the
+  // continuous run. A lost observation freezes both the alert and the run.
   for (const [id, run] of Object.entries(state.pairs)) {
     if (active.has(id)) continue;
     const [subject, kind] = id.split(" ");
     const valid = kind === "scope" || run.threads.every(thread => !eligible.has(thread) || observed.has(thread));
-    stepper.step("W05", subject, kind, valid ? { level: null, sample: observedAt, at } : null);
-    const alert = state.alerts[sha256(codec.canonicalJson([slug, "W05", subject, kind]))];
-    if (at - run.last > 60 * MIN && alert?.phase === "normal") delete state.pairs[id];
+    if (valid) run.since = null;
+    const alert = stepper.step("W05", subject, kind as Hotspot["kind"], valid ? { level: null, sample: observedAt, at } : null);
+    if (at - run.last > 60 * MIN && alert.phase === "normal") delete state.pairs[id];
   }
   return { events: sink.events, state, hotspots };
 }

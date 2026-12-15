@@ -17,9 +17,10 @@ interface Summary { items: Item[]; counts: Record<Status, number>; bytes: number
 export interface GcReport { project: string; dryRun: boolean; categories: Record<Category, Summary> }
 
 // Read-only observers, installed explicitly. Each runs after the locks unwind and receives a copy.
-// It cannot change the report, the exit status or anything GC removed.
-const observers = new Set<(report: GcReport) => void>();
-export function observeGc(observer: (report: GcReport) => void): () => void {
+// It cannot change the report, the exit status or anything GC removed, not even by rejecting later.
+type GcObserver = (report: GcReport) => void | PromiseLike<unknown>;
+const observers = new Set<GcObserver>();
+export function observeGc(observer: GcObserver): () => void {
   observers.add(observer);
   return () => { observers.delete(observer); };
 }
@@ -160,7 +161,10 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
     return { project: project.slug, dryRun: preview, categories: summaries };
   }, { root: true, readOnly: preview });
   for (const observer of observers) {
-    try { observer(structuredClone(report)); } catch { /* Observation cannot fail GC. */ }
+    try {
+      const pending = observer(structuredClone(report));
+      if (pending && typeof pending.then === "function") pending.then(undefined, () => {});
+    } catch { /* Observation cannot fail GC. */ }
   }
   return report;
 }
