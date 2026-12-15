@@ -23,6 +23,8 @@ import {
   type TelemetryFact,
 } from "../../orchestrator/telemetry/codec.ts";
 import { withTelemetryStore } from "../../orchestrator/telemetry/store.ts";
+import { list as listThreadRecords } from "../../orchestrator/thread-records.ts";
+import { markResolved } from "../../orchestrator/threads.ts";
 import { tick } from "../../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../../orchestrator/types.ts";
 import { dirIdentity } from "../../orchestrator/working-copy.ts";
@@ -2260,6 +2262,244 @@ test("R4 回归（P1-2 真实 ticker.ts 轮询计票对齐与同目标多线程�
     last_pr_poll_at: T0 + 360_000,
   });
   assert.equal(multiDedup.state.merges[`${REPO}#${PR_NUM}`].poll_stamps.length, 2);
+});
+
+test("R5 回归（P1-1 旧线程遗留 pr_unknown 隔离 & P2-1 >365 天开放审者伴随待核捕获同存）：旧结案/同步跳过线程不污染健康新线程计票（330s=2票/630s=5票），跨年开放审者不独自残留旧通过", () => {
+  const labelOf = (res: ReturnType<typeof evaluateRules>) =>
+    res.w03.cleared.length
+      ? "cleared"
+      : res.w03.exceptions.length
+        ? "exception"
+        : res.w03.findings.map((f) => (f.grace ? "grace" : `${f.severity}/${f.reason}`)).join(",");
+
+  const sameFam = reviewSubmittedEvent({
+    atMs: T0 - 5000,
+    head: H2,
+    authorFamily: "gpt",
+    reviewerFamily: "gpt",
+    evidence: "verified",
+    reportTag: "r5-same-fam",
+  });
+
+  // (1) R5 P1-1: Real tick() + markResolved() + listThreadRecords() in disposable temp root:
+  //     old thread fails query (`pr_unknown: true`) then either resolves (`unknown-resolved`) or goes offline (`unknown-skipped`),
+  //     while healthy new thread polls same PR -> 330s = 2 polls & critical/same_family; 630s = 5 polls & critical/same_family!
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-e08-r5-multi-")));
+  const tools = join(root, "tools");
+  mkdirSync(tools);
+  const ghJson = JSON.stringify({
+    state: "MERGED",
+    reviewDecision: "",
+    statusCheckRollup: [],
+    comments: [],
+    reviews: [],
+    headRefName: "tp-r5-branch",
+    headRefOid: H2,
+    headRepository: { name: "gateway" },
+    headRepositoryOwner: { login: "example" },
+  });
+  writeFileSync(
+    join(tools, "gh"),
+    `#!${process.execPath}\nif (process.argv[2] === "api") { console.log("tester"); process.exit(0); }\nconsole.log(${JSON.stringify(ghJson)});\n`,
+    { mode: 0o755 },
+  );
+  const origPath = process.env.PATH;
+  const origSocket = process.env.TP_WATCHER_SOCKET;
+  process.env.PATH = `${tools}:${origPath ?? ""}`;
+  delete process.env.TP_WATCHER_SOCKET;
+
+  try {
+    for (const mode of ["unknown-resolved", "unknown-skipped"] as const) {
+      const modeDir = join(root, mode);
+      mkdirSync(modeDir);
+      const proj = create(modeDir, SLUG);
+      const prevId = "t-0901";
+      const liveId = "t-0902";
+      const mkRec = (id: string): Record<string, unknown> => ({
+        id,
+        title: id,
+        repo: "",
+        origin: "",
+        branch: "",
+        base: "",
+        status: "open",
+        kind: "tab",
+        cwd: "",
+        thread_dir: "",
+        directory: "",
+        working_copy: null,
+        launch: null,
+        created: iso(T0 - HOUR),
+        role: "reviewer",
+        profile: "reviewer-gpt",
+        reviews: PR_URL,
+      });
+      const prevRec = mkRec(prevId);
+      let prevCwd = "";
+      if (mode === "unknown-skipped") {
+        prevCwd = join(modeDir, "original");
+        const meta = join(modeDir, "meta");
+        mkdirSync(prevCwd);
+        mkdirSync(meta);
+        Object.assign(prevRec, { kind: "checkout", repo: prevCwd, cwd: prevCwd, thread_dir: meta, directory: dirIdentity(prevCwd) });
+      }
+      writeJson(proj.path("threads", `${prevId}.json`), prevRec);
+
+      // Fail gh once at T0 - 120s so prevId retains `pr_unknown: true`.
+      renameSync(join(tools, "gh"), join(tools, "ok-gh"));
+      writeFileSync(join(tools, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      tick(proj, { at: T0 - 120_000 });
+      renameSync(join(tools, "ok-gh"), join(tools, "gh"));
+      assert.equal(Boolean((JSON.parse(readFileSync(proj.path("threads", `${prevId}.json`), "utf8")) as ThreadRecord).pr_unknown), true);
+
+      if (mode === "unknown-resolved") markResolved(proj, prevId, "manual");
+      else renameSync(prevCwd, `${prevCwd}-offline`);
+
+      writeJson(proj.path("threads", `${liveId}.json`), mkRec(liveId));
+
+      const sampleAt = (sec: number) => {
+        tick(proj, { at: T0 + sec * 1000 });
+        const threads = listThreadRecords(proj);
+        const stamp = (JSON.parse(readFileSync(proj.path(".state", "ticker.json"), "utf8")) as { last_pr_poll: string }).last_pr_poll;
+        const oldThread = threads.find((th) => th.id === prevId)!;
+        assert.equal(Boolean(oldThread.pr_unknown), true, "stale pr_unknown remains on inactive/skipped old thread");
+        return { threads, last_pr_poll_at: stamp };
+      };
+
+      const r = createRunner();
+      r.step(0, { ...sampleAt(0), events: [prMergedEvent(T0, H2, "receipt"), sameFam] });
+      r.step(120_000, sampleAt(120));
+      r.step(240_000, sampleAt(240));
+      r.step(300_000);
+      const at330 = r.step(330_000);
+      assert.deepEqual(
+        [at330.w03.findings[0].polls, labelOf(at330), at330.cards.map((c) => c.severity)],
+        [2, "critical/same_family", ["critical"]],
+        `${mode} at 330s`,
+      );
+
+      r.step(360_000, sampleAt(360));
+      r.step(480_000, sampleAt(480));
+      r.step(600_000, sampleAt(600));
+      const at630 = r.step(630_000);
+      assert.deepEqual(
+        [at630.w03.findings[0].polls, labelOf(at630), at630.cards.map((c) => c.severity)],
+        [5, "critical/same_family", ["critical"]],
+        `${mode} at 630s`,
+      );
+    }
+  } finally {
+    if (origPath === undefined) delete process.env.PATH;
+    else process.env.PATH = origPath;
+    if (origSocket !== undefined) process.env.TP_WATCHER_SOCKET = origSocket;
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // (2) R5 P2-1: Reviewer thread remaining `open` past 365/366 days keeps blocking companion `report.captured` alongside `review.submitted`.
+  const authorOpen = (seq = 1, state: "OPEN" | "MERGED" = "OPEN"): ThreadRecord => ({
+    id: "t-0527",
+    title: "author",
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "open",
+    kind: "worktree",
+    role: "worker",
+    profile: "worker-l0-gpt",
+    agent_settings: { agent: "codex", model: "gpt-6.1-terra" } as ThreadRecord["agent_settings"],
+    pr: PR_URL,
+    pr_sequence: seq,
+    pr_state: state,
+    pr_summary: {
+      state,
+      review_decision: "",
+      failing_checks: [],
+      comment_count: 0,
+      commenters: [],
+      activity: {},
+      head_oid: H2,
+    },
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  });
+  const reviewerRec = (status: "open" | "resolved", prState: "OPEN" | "MERGED"): ThreadRecord => ({
+    id: "t-0529",
+    title: "reviewer",
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status,
+    kind: "worktree",
+    role: "reviewer",
+    profile: "reviewer-claude",
+    agent_settings: { agent: "claude", model: "claude-opus-5-5" } as ThreadRecord["agent_settings"],
+    reviews: PR_URL,
+    reviewed_pr: { url: PR_URL, state: prState, merged_at: "" },
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  });
+
+  const md = (round: "R1" | "R2", text: string) =>
+    `Reviewed-PR: ${PR_URL}\n\n## Report\n\n### 独立复审 ${round}：${text}\n\n| 锚点 | SHA |\n|---|---|\n| H | \`${H2}\` |\n`;
+  const parsedR1 = reviewEvents(
+    reviewerRec("open", "OPEN"),
+    { thread: "t-0529", hash: sha256(md("R1", "放行")), at: iso(T0 - 10_000), text: md("R1", "放行") },
+    { project: SLUG, threads: [authorOpen(), reviewerRec("open", "OPEN")], observedAt: iso(T0 + 4 * MIN) },
+  );
+  const parsedR1Cap = parsedR1.find((e): e is TelemetryEvent<"report.captured"> => e.event === "report.captured")!;
+  const verifiedBase = reviewSubmittedEvent({ atMs: T0 - 10_000, head: H2, round: 1, evidence: "verified" });
+  const verifiedR1 = makeEvent<"review.submitted">({
+    ...verifiedBase,
+    payload: { ...verifiedBase.payload, report_hash: parsedR1Cap.payload.report_hash },
+  });
+  const tiedPendingR1 = reviewEvents(
+    reviewerRec("open", "OPEN"),
+    { thread: "t-0529", hash: sha256(md("R1", "证据待核")), at: iso(T0 - 10_000), text: md("R1", "证据待核") },
+    { project: SLUG, threads: [authorOpen(), reviewerRec("open", "OPEN")], observedAt: iso(T0 + 4 * MIN) },
+  ).find((e): e is TelemetryEvent<"report.captured"> => e.event === "report.captured")!;
+  const newerPendingR2 = reviewEvents(
+    reviewerRec("open", "OPEN"),
+    { thread: "t-0529", hash: sha256(md("R2", "证据待核")), at: iso(T0 - 5000), text: md("R2", "证据待核") },
+    { project: SLUG, threads: [authorOpen(), reviewerRec("open", "OPEN")], observedAt: iso(T0 + 4 * MIN) },
+  ).find((e): e is TelemetryEvent<"report.captured"> => e.event === "report.captured")!;
+
+  for (const status of ["open", "resolved"] as const) {
+    for (const evs of [
+      [...parsedR1, verifiedR1, tiedPendingR1],
+      [...parsedR1, verifiedR1, newerPendingR2],
+    ]) {
+      for (const horizon of [365 * DAY, 366 * DAY]) {
+        const snapOpen = { threads: [authorOpen(1, "OPEN"), reviewerRec(status, "OPEN")] };
+        const yr = createRunner();
+        yr.step(4 * MIN, { ...snapOpen, events: evs });
+        yr.step(horizon, snapOpen);
+        const retainedEvents = yr.state.events;
+        const hasIsolatedPass =
+          retainedEvents.some((e) => e.event === "review.submitted")
+          && !retainedEvents.some((e) => e.event === "report.captured" && e.payload.parse === "insufficient");
+        assert.equal(hasIsolatedPass, false, `${status} at ${horizon}ms must never leave isolated old pass`);
+
+        yr.step(horizon + 30_000, {
+          threads: [authorOpen(2, "MERGED"), reviewerRec(status, "MERGED")],
+          events: [prMergedEvent(T0 + horizon + 30_000, H2, "receipt")],
+        });
+        yr.step(horizon + 150_000, { last_pr_poll_at: T0 + horizon + 150_000 });
+        yr.step(horizon + 270_000, { last_pr_poll_at: T0 + horizon + 270_000 });
+        yr.step(horizon + 330_000);
+        assert.equal(labelOf(yr.step(horizon + 360_000)), "warning/missing_pass");
+      }
+    }
+  }
 });
 
 test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 账本落盘，TP 原目录与收件箱零改动且零泄密", async (t) => {

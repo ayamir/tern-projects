@@ -649,7 +649,8 @@ function projectThreadTransitions(
     for (const tKey of boundTargets) {
       const map = (targetThreads[tKey] ??= {});
       map[thread.id] = pollState;
-      if (thread.pr_unknown) unknownPrTargets.add(tKey);
+      // Only threads actively participating in this cycle's PR query can report a live query failure (R5 P1-1).
+      if (pollState === "active" && thread.pr_unknown) unknownPrTargets.add(tKey);
     }
 
     for (const [label, view] of [["author", authorView(thread)], ["reviewer", reviewerView(thread)]] as const) {
@@ -2367,11 +2368,22 @@ export function evaluateRules(
   };
 
   const prsWithReviews = new Set<string>();
+  const prsWithRetainedReviews = new Set<string>();
   const submittedReportKeys = new Set<string>();
   for (const ev of mergedEvents) {
     if (ev.event === "review.submitted") {
-      prsWithReviews.add(`${ev.repo}#${ev.pr}`);
-      submittedReportKeys.add(`${ev.repo}#${ev.pr}:${ev.thread_id}:${ev.payload.report_hash}`);
+      const prKey = `${ev.repo}#${ev.pr}`;
+      prsWithReviews.add(prKey);
+      submittedReportKeys.add(`${prKey}:${ev.thread_id}:${ev.payload.report_hash}`);
+      const revAtMs = eventTimeMs(ev);
+      if (
+        revAtMs === null
+        || revAtMs >= governanceCutoff
+        || activePrScopes.has(prKey)
+        || (ev.thread_id !== null && activeThreads.has(ev.thread_id))
+      ) {
+        prsWithRetainedReviews.add(prKey);
+      }
     }
   }
 
@@ -2425,7 +2437,16 @@ export function evaluateRules(
       const specialCapture = ev.quality === "conflict" || ev.payload.parse === "conflict" || !isUtc(ev.ts);
       if (!specialCapture && !keptTimedCaptureIds.has(ev.event_id)) return false;
       const atMs = eventTimeMs(ev);
-      if (atMs !== null && atMs < governanceCutoff && !activePrScopes.has(`${ev.repo}#${ev.pr}`)) return false;
+      const prKey = `${ev.repo}#${ev.pr}`;
+      if (
+        atMs !== null
+        && atMs < governanceCutoff
+        && !activePrScopes.has(prKey)
+        && !(ev.thread_id !== null && activeThreads.has(ev.thread_id))
+        && !prsWithRetainedReviews.has(prKey)
+      ) {
+        return false;
+      }
       return true;
     }
 
