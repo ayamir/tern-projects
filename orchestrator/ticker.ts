@@ -58,6 +58,23 @@ export interface TickerState {
   outage?: string;
 }
 
+// Optional watcher hints: scalars copied after a commit. A sender runs in a later unref'd
+// macrotask, outside the project lock. Both a synchronous throw and a rejected promise are
+// consumed; nothing waits for the sender or retries it. Nothing is copied or queued unless
+// TP_WATCHER_SOCKET is set and a sender is installed. Records stay the source of truth.
+export type TickerHint =
+  | { kind: "pr"; project: string; thread: string; sequence: number; state: "OPEN" | "MERGED" | "CLOSED" | null; head_oid: string | null }
+  | { kind: "tick"; project: string; at: string };
+let hintSender: ((hint: TickerHint) => void | Promise<unknown>) | undefined;
+export function setTickerHintSender(sender?: (hint: TickerHint) => void | Promise<unknown>): void { hintSender = sender; }
+function hint(scalars: () => TickerHint): void {
+  const sender = hintSender;
+  if (!sender || !process.env.TP_WATCHER_SOCKET) return;
+  const value = scalars();
+  // A lost hint only lowers coverage.
+  setImmediate(() => { Promise.resolve().then(() => sender(value)).catch(() => {}); }).unref();
+}
+
 // A routine run that still needs attention (tp routine list).
 export interface PendingRoutine {
   name: string;
@@ -321,11 +338,17 @@ function followOwnPr(project: Project, thread: ThreadRecord, settings: ProjectSe
     }
   }
   inbox.write(project, "pr", thread.id, pr.prEventPhrase(events, summary), `${url}: ${pr.describeChange(previous, summary)}`, "", `own:${sequence}`);
-  return threads.save(project, thread, {
+  const saved = threads.save(project, thread, {
     pr: url, pr_state: summary.state, pr_review: summary.review_decision, pr_summary: summary,
     merged_at: summary.state === "MERGED" ? thread.merged_at || now() : "",
     pr_sequence: sequence, pr_followups: followups,
   });
+  hint(() => ({
+    kind: "pr", project: project.slug, thread: thread.id, sequence,
+    state: (["OPEN", "MERGED", "CLOSED"] as const).find((state) => state === summary.state) ?? null,
+    head_oid: /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(summary.head_oid) ? summary.head_oid : null,
+  }));
+  return saved;
 }
 
 function followReviewedPr(project: Project, thread: ThreadRecord): ThreadRecord {
@@ -450,6 +473,7 @@ export function tick(project: Project, options: TickOptions = {}): void {
     try { runCommand(project, name, at); }
     catch (error) { console.error(`${now()} ${project.slug}/routine ${name}: ${(error as Error).message}`); }
   }
+  hint(() => ({ kind: "tick", project: project.slug, at: new Date(at).toISOString() }));
 }
 
 function tickRecords(project: Project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() }: TickOptions = {}): { observer: Observer; commands: string[] } | undefined {
