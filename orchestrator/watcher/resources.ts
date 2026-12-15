@@ -101,9 +101,11 @@ export interface AlertState {
 export interface AlertSample {
   /**
    * A qualifying level, null for a valid sample below the threshold, "hold" inside a hysteresis band,
-   * or "low" for a reading past the threshold that limits nothing: it only interrupts a recovery.
+   * "low" for a reading past the threshold that limits nothing: it only interrupts a recovery, or
+   * "unproven" when all is well as far as reported but data is missing: it only ends a run of
+   * qualifying samples.
    */
-  level: Severity | null | "hold" | "low";
+  level: Severity | null | "hold" | "low" | "unproven";
   /** Distinct sample identity: a repeated snapshot or measurement never counts twice. */
   sample: string;
   at: number;
@@ -117,6 +119,7 @@ export interface AlertTransition { transition: "open" | "escalate" | "recover"; 
 
 const severities: Severity[] = ["info", "warning", "critical"];
 const rank: Record<Severity, number> = { info: 0, warning: 1, critical: 2 };
+const isActive = (state?: AlertState): boolean => state?.phase === "open" || state?.phase === "escalated";
 const initial = (): AlertState => ({ phase: "normal", episode: 0, severity: null, counts: {}, last_sample: null, clear: 0, sent: {} });
 
 // Deterministic: (previous, sample) -> next. A missing sample (lost data) freezes the state.
@@ -126,10 +129,15 @@ export function stepAlert(previous: AlertState | undefined, sample: AlertSample 
   { next: AlertState; transition?: AlertTransition } {
   const state: AlertState = previous ? structuredClone(previous) : initial();
   if (!sample || sample.sample === state.last_sample) return { next: state };
+  const active = isActive(state);
+  const { level, at } = sample;
+  if (level === "unproven") {
+    state.counts = {};
+    if (!active) state.phase = "normal";
+    return { next: state };
+  }
   state.last_sample = sample.sample;
   if (sample.restart) Object.assign(state, { counts: {}, clear: 0 });
-  const active = state.phase === "open" || state.phase === "escalated";
-  const { level, at } = sample;
   if (level === "low") {
     state.clear = 0;
     return { next: state };
@@ -611,6 +619,13 @@ const JITTER = MIN;
 
 export type QuotaSampler = (options: { providers: string[]; signal: AbortSignal }) => Promise<QuotaSnapshot>;
 
+/** Rows of one provider group: in this window, in all windows of its kind, and in those due earlier (null: unknown). */
+interface Tally {
+  own: number; total: number; early: number | null;
+  /** This window is no longer reported, and all rows of the group were since seen in others. */
+  gone?: true;
+}
+
 /**
  * One real quota window of one account, anchored at the reset time it was first seen with. The rows a
  * provider lists for one pool, window and reset are one window, and the lowest of them is its reading.
@@ -629,14 +644,18 @@ interface Meter {
   peers: number;
   scope: string;
   reset: number | null;
+  /** The rows last confirmed in this window by provider group, healthy or not. */
+  rows: Record<string, Tally>;
   /**
-   * What the current alert has to see again before good news counts, by provider group: whether the
-   * group had a low row, its rows in this window, and its rows in all windows of this kind. Rows of
-   * one group have no identity of their own, so losing any of them leaves the low one unaccounted for.
+   * What the current alert has to see again before good news counts: the groups with a row that was
+   * not clear at the last low reading. Rows of one group have no identity of their own, so losing
+   * any of them leaves the low one unaccounted for.
    */
-  rows: Record<string, { low: boolean; own: number; total: number }>;
-  /** In a group alert: the candidates this window kept at zero. */
-  limits?: string[];
+  awaits: Record<string, Tally>;
+  /** The candidates this window decided last. In a group alert, those it kept at zero. */
+  limits: string[];
+  /** Other alerts opened before they proved to be about this window. They close with this one. */
+  merged?: Record<string, AlertState>;
 }
 
 // Judged by distance, never by a fixed time grid. An unknown reset time equals no known one.
@@ -858,6 +877,34 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   for (const [key, meters] of Object.entries(state.windows)) {
     for (const meter of meters) if (key === keyOf(meter) || !tracked.has(meter.subject)) tracked.set(meter.subject, meter);
   }
+  // Two alerts prove to be about one window. The more severe open one goes on, with the counts and
+  // the cooldown of both.
+  const merge = (from: Meter, into: Meter): Meter => {
+    const weight = (meter: Meter, alert = state.alerts[keyOf(meter)]) => !alert ? -1 : isActive(alert) ? 1 + rank[alert.severity!] : 0;
+    const [kept, gone] = weight(from) > weight(into) ? [from, into] : [into, from];
+    const alert = state.alerts[keyOf(kept)], other = state.alerts[keyOf(gone)];
+    if (other) {
+      for (const severity of severities) {
+        const [x, y] = [alert.counts[severity], other.counts[severity]];
+        if (y && (!x || y.n > x.n)) alert.counts[severity] = y;
+        if (other.sent[severity] !== undefined) alert.sent[severity] = Math.max(alert.sent[severity] ?? 0, other.sent[severity]!);
+      }
+      alert.clear = Math.min(alert.clear, other.clear);
+    }
+    delete state.alerts[keyOf(gone)];
+    delete state.windows[keyOf(gone)];
+    const sum = (x: Record<string, Tally>, y: Record<string, Tally>) => Object.fromEntries([...new Set([...Object.keys(x), ...Object.keys(y)])].map(group =>
+      [group, x[group] && y[group] ? { own: x[group].own + y[group].own, total: Math.max(x[group].total, y[group].total), early: null } : x[group] ?? y[group]]));
+    const join = (x: Meter, y: Meter): Meter => ({
+      ...into, subject: kept.subject, rows: sum(x.rows, y.rows), awaits: sum(x.awaits, y.awaits), limits: [...new Set([...x.limits, ...y.limits])],
+      merged: { ...x.merged, ...y.merged, ...(isActive(other) && { [gone.subject]: other }) },
+    });
+    for (const [key, meters] of Object.entries(state.windows)) {
+      const same = meters.filter(({ subject }) => subject === from.subject || subject === into.subject);
+      if (same.length) state.windows[key] = [...meters.filter(meter => !same.includes(meter)), same.length > 1 ? join(same[0], same[1]) : { ...same[0], subject: kept.subject }];
+    }
+    return join(from, into);
+  };
   const left = (window: QuotaWindow) => window.unlimited ? Infinity : window.remaining;
   const resetOf = (window: QuotaWindow) => Number.isNaN(Date.parse(window.resetsAt ?? "")) ? null : Date.parse(window.resetsAt!);
   const groupOf = (window: QuotaWindow) => JSON.stringify([window.group ?? null]);
@@ -867,12 +914,14 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   const metered = counted.filter(account => !account.error).flatMap(account => {
     const peers = counted.filter(({ provider, name }) => provider === account.provider && name === account.name);
     const owner = sha256(JSON.stringify([account.provider, account.name ?? null])), position = peers.indexOf(account);
-    const anchors = [...tracked.values()].filter(meter => meter.owner === owner && meter.position === position);
+    let anchors = [...tracked.values()].filter(meter => meter.owner === owner && meter.position === position);
     const rows = account.windows.filter(window => windowShape(window).duration).map(window => {
       const pool = account.provider === "antigravity" ? window.pool ?? "unknown" : windowShape(window).scopeModel ? "model" : "shared";
       return { window, kind: sha256(JSON.stringify(["W08", slug, account.provider, pool, window.name])), reset: resetOf(window) };
     }).sort((a, b) => left(a.window) - left(b.window) || 0);
     const found: { kind: string; reset: number | null; anchor?: Meter; windows: QuotaWindow[] }[] = [];
+    const owned = (anchor: Meter | undefined, group: string) => anchor?.rows[group]?.gone ? 0 : anchor?.rows[group]?.own ?? 0;
+    const undated = (kind: string, group: string) => rows.filter(row => row.kind === kind && row.reset === null && groupOf(row.window) === group).length;
     const place = ({ window, kind, reset }: typeof rows[number], anchor?: Meter) => {
       const entry = found.find(entry => entry.kind === kind && (anchor ? entry.anchor === anchor : sameReset(entry.reset, reset)));
       if (entry) entry.windows.push(window);
@@ -880,39 +929,51 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
     };
     // Reset times tell windows apart first.
     for (const row of rows) if (row.reset !== null) place(row, anchors.find(({ kind, reset }) => kind === row.kind && sameReset(reset, row.reset)));
-    // A row without one belongs to a running window that still misses a row of its group.
-    const unknown = rows.filter(row => {
-      const group = groupOf(row.window);
-      const anchor = row.reset === null && anchors.find(anchor => anchor.kind === row.kind && anchor.reset !== null && anchor.reset > at
-        && count(found.filter(entry => entry.anchor === anchor), group) < (anchor.rows[group]?.own ?? 0));
-      if (anchor) place(row, anchor);
-      return row.reset === null && !anchor;
-    });
-    // All others are one window, never part of one with a reset time. A window first seen without a
-    // reset time takes the one now reported for its low group, the lowest if there are several.
+    // A window first seen without a reset time takes the one now reported for a low row of it, the
+    // lowest if there are several. If that window is known already and has gained the row, both are one.
     for (const anchor of anchors.filter(({ reset }) => reset === null)) {
-      const known = Object.keys(anchor.rows), low = known.filter(group => anchor.rows[group].low);
-      const holds = (window: QuotaWindow) => (low.length ? low : known).includes(groupOf(window));
-      const still = unknown.filter(({ kind }) => kind === anchor.kind);
-      const next = still.some(({ window }) => holds(window)) ? undefined
-        : found.find(entry => !entry.anchor && entry.kind === anchor.kind && entry.windows.some(holds));
-      if (next) next.anchor = anchor;
-      else for (const row of still) place(row, anchor);
+      const waits = Object.keys(anchor.awaits).length ? anchor.awaits : anchor.rows;
+      const dated = Object.keys(waits).filter(group => undated(anchor.kind, group) < waits[group].own);
+      const next = found.find(entry => entry.kind === anchor.kind && dated.some(group => count([entry], group) > owned(entry.anchor, group)));
+      if (!next) continue;
+      const one = next.anchor ? merge(anchor, next.anchor) : { ...anchor, reset: next.reset };
+      anchors = [one, ...anchors.filter(other => other !== anchor && other !== next.anchor)];
+      next.anchor = one;
     }
-    for (const row of unknown) if (!found.some(({ windows }) => windows.includes(row.window))) place(row);
+    // A row without a reset time belongs to a running window that still misses a row of its group. All
+    // others are one window, never part of one with a reset time.
+    for (const row of rows) if (row.reset === null) {
+      const group = groupOf(row.window), same = anchors.filter(({ kind }) => kind === row.kind);
+      place(row, same.find(anchor => anchor.reset !== null && anchor.reset > at
+        && count(found.filter(entry => entry.anchor === anchor), group) < owned(anchor, group)) ?? same.find(({ reset }) => reset === null));
+    }
+    for (const anchor of anchors) if (!found.some(entry => entry.anchor === anchor)) {
+      for (const [group, row] of Object.entries(anchor.rows)) {
+        if (!undated(anchor.kind, group) && count(found.filter(({ kind }) => kind === anchor.kind), group) >= row.total) row.gone = true;
+      }
+    }
     return found.map(({ kind, reset, anchor, windows }) => {
       const remaining = Math.min(...windows.map(left)), groups = new Set(windows.map(groupOf));
-      const rows = { ...anchor?.rows };
-      if (isLow(remaining)) for (const group of groups) {
-        const total = count(found.filter(entry => entry.kind === kind), group);
-        if (rows[group]?.low && rows[group].total > total) continue;
-        const own = windows.filter(window => groupOf(window) === group);
-        rows[group] = { low: own.some(window => quotaLevel(left(window)) !== null), own: own.length, total };
+      const rows = { ...anchor?.rows }, awaits = { ...anchor?.awaits };
+      for (const group of new Set([...Object.keys(rows), ...groups])) {
+        const all = found.filter(entry => entry.kind === kind);
+        const now: Tally = {
+          own: count([{ windows }], group), total: count(all, group),
+          // Rows without a reset time do not tell what is due earlier, so the last known count stays.
+          early: undated(kind, group) ? rows[group]?.early ?? null : count(all.filter(entry => entry.reset! < reset!), group),
+        };
+        // While a row of the group is missing, it may still belong here.
+        if (now.total >= (rows[group]?.total ?? 0)) rows[group] = now;
+        if (awaits[group]?.early === null && now.total >= awaits[group].total) awaits[group] = { ...awaits[group], early: now.early };
+        if (!isLow(remaining) || !groups.has(group) || awaits[group]?.total > now.total) continue;
+        if (windows.some(window => groupOf(window) === group && quotaLevel(left(window)) !== null)) awaits[group] = now;
+        else delete awaits[group];
       }
       // Without a reset time the window is named by its first observation, so the next one differs.
       const meter: Meter = {
         subject: anchor?.subject ?? sha256(JSON.stringify([kind, owner, position, reset ?? observedAt])),
-        kind, owner, position, peers: anchor?.peers ?? peers.length, scope: windows[0].name, reset, rows,
+        kind, owner, position, peers: anchor?.peers ?? peers.length, scope: windows[0].name, reset, rows, awaits,
+        limits: anchor?.limits ?? [], ...(anchor?.merged && { merged: anchor.merged }),
       };
       return { meter, account, windows, groups, peers: peers.length, remaining };
     });
@@ -920,7 +981,10 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   type Metered = typeof metered[number];
   const own = new Map(metered.map(entry => [entry.meter.subject, entry]));
   for (const [key, meters] of Object.entries(state.windows)) {
-    state.windows[key] = meters.map(old => ({ ...old, reset: own.get(old.subject)?.meter.reset ?? old.reset }));
+    state.windows[key] = meters.map(old => {
+      const now = own.get(old.subject)?.meter ?? tracked.get(old.subject);
+      return now ? { ...old, reset: now.reset, rows: now.rows } : old;
+    });
   }
   // The window that limits a candidate within one account, found by the exact row dispatch rates.
   const limiting = (candidate: QuotaCandidate, account: QuotaSubscription) => {
@@ -931,13 +995,22 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
     return entry && { ...entry, rated, candidate };
   };
   const alike = (old: Meter) => metered.filter(({ meter }) => meter.kind === old.kind && meter.owner === old.owner && meter.position === old.position);
-  // The low groups with fewer rows in their window, as told by reset time. Good news then needs every
-  // row of the group, wherever it is.
-  const moved = (old: Meter) => Object.keys(old.rows).filter(group => old.rows[group].low
-    && (own.get(old.subject)?.windows ?? []).filter(window => resetOf(window) !== null && groupOf(window) === group).length < old.rows[group].own);
-  const complete = (old: Meter) => moved(old).every(group => count(alike(old), group) >= old.rows[group].total);
-  const later = (old: Meter, names: string[]) => alike(old).filter(({ meter, groups }) => meter.subject !== old.subject
-    && (meter.reset === null || meter.reset > old.reset!) && names.some(group => groups.has(group)));
+  // The rows an alert waits for, wherever they are reported now: whether all are there, whether that
+  // proves anything about its window, and the windows that hold them, its own included. Rows still
+  // in their window, as told by reset time, speak for themselves. One that is now due earlier than
+  // its window was has not been renewed, so it proves nothing. Nor does one in an unknown window
+  // before the old one is due.
+  const evidence = (old: Meter) => {
+    const here = own.get(old.subject), all = alike(old);
+    const moved = Object.keys(old.awaits).filter(group => count([{ windows: here?.windows.filter(window => resetOf(window) !== null) ?? [] }], group) < old.awaits[group].own);
+    const early = all.filter(({ meter }) => old.reset !== null && meter.subject !== old.subject && (meter.reset === null ? old.reset > at : meter.reset < old.reset));
+    const present = moved.every(group => count(all, group) >= old.awaits[group].total);
+    const holders = all.filter(entry => entry === here || moved.some(group => entry.groups.has(group)));
+    return {
+      present, holders, lowest: Math.min(...holders.map(({ remaining }) => remaining)),
+      proven: present && moved.every(group => count(early, group) <= (old.awaits[group].early ?? Infinity)),
+    };
+  };
   // A window is over only when its own account no longer reports it and reports usable later ones
   // for its groups. Accounts sharing a name cannot be told apart for certain, so any of them may
   // still hold it, as may one without a reset time before the old one is due. Another account, or
@@ -945,40 +1018,58 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   const renewal = (old: Meter): Metered | undefined => {
     if (metered.some(({ meter }) => meter.kind === old.kind && meter.owner === old.owner
       && (sameReset(old.reset, meter.reset) || meter.reset === null && old.reset! > at))) return;
-    const next = later(old, Object.keys(old.rows));
-    return next.length && complete(old) && next.every(({ peers, remaining }) => peers === old.peers && !isLow(remaining)) ? next[0] : undefined;
+    const next = alike(old).filter(({ meter, groups }) => (meter.reset === null || meter.reset > old.reset!) && Object.keys(old.rows).some(group => old.rows[group].own && groups.has(group)));
+    const { proven, lowest } = evidence(old);
+    return next.length && proven && !isLow(lowest) && next.every(({ peers, remaining }) => peers === old.peers && !isLow(remaining)) ? next[0] : undefined;
   };
+  // Whether dispatch now reads enough quota for every candidate a window decided last. That ends a
+  // run of low readings, whatever else is reported.
+  const relieved = ({ limits }: Meter) => limits.every(name => {
+    const reading = readings.find(({ profile }) => profile === name);
+    return reading && !replayed.has(reading.quota_provider) && (reading.availability === "unlimited" || reading.availability === "available" && !isLow(reading.remaining_pct!));
+  });
   // A window's reading as a sample. Only the row dispatch rates opens or escalates. Any other low row
   // of the window, or one that moved on from it, just rules out recovery.
-  const sampleOf = ({ meter, account, peers, remaining }: Metered, rated = Infinity): AlertSample | null => {
-    const sample = versions.get(account.provider)!, lowest = Math.min(remaining, ...later(meter, moved(meter)).map(entry => entry.remaining));
-    if (isLow(lowest)) return { level: isLow(rated) ? quotaLevel(rated) : "low", sample, at };
-    return peers !== meter.peers || !complete(meter) ? null : { level: quotaLevel(lowest), sample, at };
+  const sampleOf = ({ meter, account, peers }: Metered, rated = Infinity): AlertSample | null => {
+    const sample = versions.get(account.provider)!, { proven, lowest } = evidence(meter);
+    if (isLow(rated)) return { level: quotaLevel(rated), sample, at };
+    if (isLow(lowest)) return { level: relieved(meter) ? "hold" : "low", sample, at };
+    if (proven && peers === meter.peers) return { level: quotaLevel(lowest), sample, at };
+    return relieved(meter) ? { level: "unproven", sample, at } : null;
   };
   const track = (meter: Meter, sample: AlertSample | null) => {
     const key = keyOf(meter), { phase } = stepper.step("W08", meter.subject, meter.scope, sample);
     // The anchor lives as long as its alert, and without an open alert no longer than its window.
     if (phase !== "open" && phase !== "escalated" && meter.reset !== null && meter.reset + JITTER < at) delete state.alerts[key];
+    const { merged = {}, ...rest } = meter;
+    if (phase === "normal") for (const [subject, alert] of Object.entries(merged)) {
+      const twin = keyOf({ ...meter, subject });
+      state.alerts[twin] = alert;
+      stepper.step("W08", subject, meter.scope, { ...sample!, recover: true });
+      delete state.alerts[twin];
+    }
+    // A window that proved usable no longer holds the group alert back either.
+    if (phase === "normal" && sample?.level === null) for (const old of Object.values(state.windows).flat()) if (old.subject === meter.subject) old.awaits = {};
     // A closed alert keeps its anchor for the cooldown, and the next one collects its own low rows.
-    // Its window no longer holds the group alert back either.
-    const rows = phase === "normal" ? Object.fromEntries(Object.entries(meter.rows).map(([group, row]) => [group, { ...row, low: false }])) : meter.rows;
-    if (phase === "normal") for (const old of Object.values(state.windows).flat()) if (old.subject === meter.subject) old.rows = rows;
-    if (state.alerts[key]) state.windows[key] = [{ ...meter, rows }];
+    if (state.alerts[key]) state.windows[key] = [phase === "normal" ? { ...rest, awaits: {} } : meter];
     else delete state.windows[key];
   };
   // Candidates limited by one window share one alert, so candidate order does not matter.
-  const selected = new Map(candidates.flatMap(candidate => {
+  const decided = candidates.flatMap(candidate => {
     const rated = candidateQuota(candidate, accounts, at);
-    const row = rated && accounts.map(account => limiting(candidate, account)).find(entry => isDeepStrictEqual(entry?.rated, rated));
-    return row ? [[row.meter.subject, row] as const] : [];
-  }));
+    return rated && accounts.map(account => limiting(candidate, account)).find(entry => isDeepStrictEqual(entry?.rated, rated)) || [];
+  });
+  const selected = new Map(decided.map(row => [row.meter.subject, row]));
+  for (const [subject, { meter }] of selected) meter.limits = decided.filter(row => row.meter.subject === subject).map(({ candidate }) => candidate.name);
   for (const [, row] of [...selected].sort(([a], [b]) => a.localeCompare(b))) track(row.meter, sampleOf(row, row.rated.remaining ?? undefined));
   // A tracked window that limits nobody now still recovers by its own readings. One that is neither
   // read nor renewed has no evidence, so its alert freezes.
   for (const old of tracked.values()) {
     if (selected.has(old.subject) || !state.alerts[keyOf(old)]) continue;
     const reading = own.get(old.subject), next = reading ? undefined : renewal(old);
-    track(reading?.meter ?? old, reading ? sampleOf(reading) : next ? { level: null, sample: versions.get(next.account.provider)!, at, recover: true } : null);
+    if (reading) track(reading.meter, sampleOf(reading));
+    else if (next) track(old, { level: null, sample: versions.get(next.account.provider)!, at, recover: true });
+    else track(old, relieved(old) ? { level: "unproven", sample: observedAt, at } : null);
   }
   // Three unreadable samples in a row only raise a local notice per provider.
   for (const provider of [...new Set(readings.map(reading => reading.quota_provider))].sort()) {
@@ -999,19 +1090,24 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   const last = state.alerts[groupKey]?.last_sample?.split(" ") ?? [];
   const repeated = replayed.size > 0 || [...versions.values()].some(version => last.includes(version));
   const limits = accounts.flatMap(account => candidates.flatMap(candidate => limiting(candidate, account) ?? []));
-  // A blocking window that lost its low row still counts while another one keeps the group exhausted.
+  // Every window at zero blocks, not only the one dispatch rates. So does an earlier one while its
+  // rows are missing, or any window that holds them until it reads usable.
   let blocking = state.windows[groupKey] ?? [];
   if (exhausted && !replayed.size) {
-    const all = [...blocking.filter(old => !complete(old)), ...limits.map(({ meter, candidate }) => ({ ...meter, limits: [candidate.name] }))];
+    const all = [...blocking.flatMap(old => {
+      const { present, holders } = evidence(old);
+      return present ? holders.filter(({ remaining }) => isLow(remaining)).map(({ meter }) => ({ ...meter, limits: old.limits })) : [old];
+    }), ...candidates.flatMap(candidate => metered
+      .filter(({ account, windows }) => candidateQuota(candidate, [{ ...account, windows }], at)?.score === 0).map(({ meter }) => ({ ...meter, limits: [candidate.name] })))];
     blocking = [...new Map(all.map(old => [old.subject, {
-      ...old, limits: [...new Set(all.filter(({ subject }) => subject === old.subject).flatMap(({ limits }) => limits ?? []))],
+      ...old, limits: [...new Set(all.filter(({ subject }) => subject === old.subject).flatMap(({ limits }) => limits))],
     }])).values()];
   }
   // An account serves a candidate again only if what blocked it there is accounted for. Another
   // account or candidate is not affected.
   const serves = (candidate: QuotaCandidate, account: QuotaSubscription) => {
     const held = metered.find(entry => entry.account === account)?.meter;
-    return !blocking.some(old => old.limits?.includes(candidate.name) && old.owner === held?.owner && old.position === held.position && !complete(old));
+    return !blocking.some(old => old.limits.includes(candidate.name) && old.owner === held?.owner && old.position === held.position && !evidence(old).present);
   };
   const recover = blocking.some(old => {
     const next = renewal(old);
@@ -1021,8 +1117,8 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
     const rated = usable.includes(readings[i]) ? candidateQuota(candidate, accounts.filter(account => serves(candidate, account)), at) : undefined;
     return !rated?.score ? -Infinity : rated.unlimited ? Infinity : rated.remaining!;
   }));
-  const sample: AlertSample | null = exhausted || best > -Infinity
-    ? { level: exhausted ? "critical" : recover || quotaLevel(best) === null ? null : "hold", sample: [...versions.values()].join(" "), at, recover } : null;
+  const sample: AlertSample | null = exhausted || usable.length
+    ? { level: exhausted ? "critical" : best === -Infinity ? "unproven" : recover || quotaLevel(best) === null ? null : "hold", sample: [...versions.values()].join(" "), at, recover } : null;
   const { phase } = stepper.step("W08", groupSubject, "group", recover || !repeated ? sample : null);
   if (phase === "normal") delete state.windows[groupKey];
   else state.windows[groupKey] = blocking;
