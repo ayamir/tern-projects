@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- 仅供手动选用。替换仓库和数据根的绝对路径、项目名，每个数据根使用独立的 Label。 -->
+<dict>
+  <key>Label</key>
+  <string>local.tern-projects.watcher</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/absolute/path/to/tern-projects/bin/tp</string>
+    <string>--node</string>
+    <string>/absolute/path/to/tern-projects/orchestrator/watcher/daemon.ts</string>
+    <string>--root</string>
+    <string>/absolute/path/to/projects</string>
+    <string>--project</string>
+    <string>sample</string>
+  </array>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+</dict>
+</plist>
