@@ -150,10 +150,15 @@ export interface MergeWatch {
   failed_polls: number[];
   baseline: boolean;
   head_oid: string | null;
+  head_receipt: string | null;
   head_conflict: boolean;
   source_merge_ts: string | null;
+  source_merge_from_event: boolean;
+  source_merge_receipts: string[];
   author_threads: string[];
+  exception_head: string | null;
   exception_receipt: string | null;
+  cleared_head: string | null;
   cleared_receipts: string[];
 }
 
@@ -191,6 +196,7 @@ export interface RulesState {
   revoked_receipts: string[];
   planned_handoffs: Record<string, number>;
   initial_launches: Record<string, string[]>;
+  threads_observed: boolean;
   target_threads: Record<string, Record<string, string>>;
   pr_views: Record<string, PrView>;
   resolved_threads: Record<string, boolean>;
@@ -295,6 +301,7 @@ const RULES_STATE_KEYS = new Set([
   "revoked_receipts",
   "planned_handoffs",
   "initial_launches",
+  "threads_observed",
   "target_threads",
   "pr_views",
   "resolved_threads",
@@ -313,10 +320,15 @@ const MERGE_WATCH_KEYS = new Set([
   "failed_polls",
   "baseline",
   "head_oid",
+  "head_receipt",
   "head_conflict",
   "source_merge_ts",
+  "source_merge_from_event",
+  "source_merge_receipts",
   "author_threads",
+  "exception_head",
   "exception_receipt",
+  "cleared_head",
   "cleared_receipts",
 ]);
 const RESOLUTION_WATCH_KEYS = new Set([
@@ -382,6 +394,7 @@ function emptyState(project: string, at: number): RulesState {
     revoked_receipts: [],
     planned_handoffs: {},
     initial_launches: {},
+    threads_observed: false,
     target_threads: {},
     pr_views: {},
     resolved_threads: {},
@@ -1284,6 +1297,7 @@ export function evaluateRules(
         first_observed_at: m.first_observed_at + freezeDelta,
         poll_stamps: [...m.poll_stamps],
         failed_polls: [...m.failed_polls],
+        source_merge_receipts: [...m.source_merge_receipts],
         author_threads: [...m.author_threads],
         cleared_receipts: [...m.cleared_receipts],
       };
@@ -1398,6 +1412,7 @@ export function evaluateRules(
   const signals: IncidentSignal[] = [];
 
   // ---- W03: Merge & cross-family review clearance ----------------------------------------------
+  const threadsObserved = prior.threads_observed || snapshot.threads !== undefined;
   const merges: Record<string, MergeWatch> = {};
   for (const k of Object.keys(prior.merges).sort()) {
     const m = prior.merges[k];
@@ -1406,6 +1421,7 @@ export function evaluateRules(
       first_observed_at: m.first_observed_at + freezeDelta,
       poll_stamps: [...m.poll_stamps],
       failed_polls: [...m.failed_polls],
+      source_merge_receipts: [...m.source_merge_receipts],
       author_threads: [...m.author_threads],
       cleared_receipts: [...m.cleared_receipts],
     };
@@ -1445,11 +1461,9 @@ export function evaluateRules(
 
   for (const [targetKey, { repo, pr, onlineSeen }] of [...mergedTargets.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const targetUnknown = Boolean(snapshot.pr_poll_failed) || projected.unknownPrTargets.has(targetKey);
-    const hasTargetMapping = Object.hasOwn(targetThreads, targetKey);
     const knownStatuses = Object.values(targetThreads[targetKey] ?? {});
-    const tickerPollsTarget = hasTargetMapping
-      ? knownStatuses.some((st) => st === "open")
-      : !(snapshot.threads !== undefined && snapshot.threads.length === 0);
+    // When thread inventory snapshots have been observed, ONLY targets with at least one open thread are polled by ticker (R3 P1-2).
+    const tickerPollsTarget = threadsObserved ? knownStatuses.some((st) => st === "open") : true;
 
     let watch = merges[targetKey];
     if (!watch) {
@@ -1463,16 +1477,33 @@ export function evaluateRules(
         failed_polls: candidatePollStamp !== null && (targetUnknown || !tickerPollsTarget) ? [candidatePollStamp] : [],
         baseline: isBaseline,
         head_oid: null,
+        head_receipt: null,
         head_conflict: false,
         source_merge_ts: null,
+        source_merge_from_event: false,
+        source_merge_receipts: [],
         author_threads: [],
+        exception_head: null,
         exception_receipt: null,
+        cleared_head: null,
         cleared_receipts: [],
       };
     }
     if (watch.baseline) continue;
 
-    // Count at most ONE valid, target-eligible PR observation cycle on this step, and remember failed/ineligible stamps (R2 P1-2).
+    // Share per-target failed/skipped watermarks across BOTH global poll watermarks and pr.observed event inputs (R3 P1-2).
+    const incomingTargetObsStamps = incomingEvents
+      .filter(
+        (ev): ev is TelemetryEvent<"pr.observed"> =>
+          ev.event === "pr.observed"
+          && !ev.backfilled
+          && !priorEventIds.has(ev.event_id)
+          && ev.repo === repo
+          && ev.pr === pr,
+      )
+      .map((ev) => parseStamp(ev.ts ?? ev.observed_at, now))
+      .filter((ms): ms is number => ms !== null && ms > watch.first_observed_at);
+
     if (snapshot.last_pr_poll_at !== undefined && snapshot.last_pr_poll_at !== null) {
       if (candidatePollStamp !== null) {
         const alreadySeen =
@@ -1487,22 +1518,29 @@ export function evaluateRules(
           }
         }
       }
-    } else if (!targetUnknown) {
-      // Pure event feed without last_pr_poll_at: accept at most one new, non-backfilled incoming pr.observed stamp.
-      const freshObsStamps = incomingEvents
-        .filter(
-          (ev): ev is TelemetryEvent<"pr.observed"> =>
-            ev.event === "pr.observed"
-            && !ev.backfilled
-            && !priorEventIds.has(ev.event_id)
-            && ev.repo === repo
-            && ev.pr === pr,
-        )
-        .map((ev) => parseStamp(ev.ts ?? ev.observed_at, now))
-        .filter((ms): ms is number => ms !== null && ms > watch.first_observed_at);
+      if (targetUnknown) {
+        for (const ms of incomingTargetObsStamps) {
+          if (!watch.failed_polls.includes(ms) && !watch.poll_stamps.includes(ms)) {
+            watch.failed_polls.push(ms);
+          }
+        }
+      }
+    } else if (targetUnknown || !tickerPollsTarget) {
+      for (const ms of incomingTargetObsStamps) {
+        if (!watch.failed_polls.includes(ms) && !watch.poll_stamps.includes(ms)) {
+          watch.failed_polls.push(ms);
+        }
+      }
+    } else {
+      // Pure event feed without last_pr_poll_at: accept at most one new, non-backfilled incoming pr.observed stamp not in failed_polls.
+      const freshObsStamps = incomingTargetObsStamps.filter(
+        (ms) =>
+          ms !== watch.initial_poll_at
+          && !watch.poll_stamps.includes(ms)
+          && !watch.failed_polls.includes(ms),
+      );
       if (freshObsStamps.length) {
-        const stamp = Math.max(...freshObsStamps);
-        if (!watch.poll_stamps.includes(stamp)) watch.poll_stamps.push(stamp);
+        watch.poll_stamps.push(Math.max(...freshObsStamps));
       }
     }
     watch.poll_stamps.sort((a, b) => a - b);
@@ -1517,6 +1555,9 @@ export function evaluateRules(
         && e.repo === repo
         && e.pr === pr
         && e.quality === "conflict",
+    );
+    const hasLiveMergeSignalForPr = mergedEvents.some(
+      (sig) => sig.event === "external.signal" && sig.payload.kind === "merge" && sig.repo === repo && sig.pr === pr,
     );
     const receiptMerges = [
       ...(signalIndex.mergeSignals.get(targetKey) ?? []),
@@ -1545,31 +1586,92 @@ export function evaluateRules(
     let headConflict = false;
     if (hasConflictedMergeFact || receiptHeads.length > 1) {
       headConflict = true;
+      watch.head_receipt = null;
     } else if (receiptHeads.length === 1) {
       mergedHead = receiptHeads[0];
+      const matchingHeadReceipts = receiptMerges.filter((e) => e.head_oid === mergedHead);
+      const fromMergeEvent = matchingHeadReceipts.some((e) => e.event !== "external.signal");
+      watch.head_receipt = fromMergeEvent
+        ? null
+        : ((matchingHeadReceipts[0] as TelemetryEvent<"external.signal">).payload.receipt_id);
     } else if (authorHeads.length > 1) {
       headConflict = true;
+      watch.head_receipt = null;
     } else if (authorHeads.length === 1) {
       mergedHead = authorHeads[0];
-    } else if (receiptMerges.length === 0 && authorMerges.length === 0) {
-      mergedHead = watch.head_oid;
-      headConflict = watch.head_conflict;
+      watch.head_receipt = null;
+    } else if (receiptMerges.length === 0 && authorMerges.length === 0 && !hasLiveMergeSignalForPr) {
+      if (watch.head_receipt !== null && signalIndex.revokedReceipts.has(watch.head_receipt)) {
+        mergedHead = null;
+        headConflict = false;
+        watch.head_receipt = null;
+      } else {
+        mergedHead = watch.head_oid;
+        headConflict = watch.head_conflict;
+      }
+    } else {
+      watch.head_receipt = null;
+    }
+
+    // Invalidate any cached exception or clearance bound to a different H before updating watch.head_oid (R3 P1-3).
+    if (headConflict || mergedHead === null || mergedHead !== watch.exception_head) {
+      watch.exception_head = null;
+      watch.exception_receipt = null;
+    }
+    if (headConflict || mergedHead === null || mergedHead !== watch.cleared_head) {
+      watch.cleared_head = null;
+      watch.cleared_receipts = [];
     }
     watch.head_oid = mergedHead;
     watch.head_conflict = headConflict;
 
-    // Trusted merge source time ONLY from verified source-timed merge receipts (item 2 L10-11).
-    const distinctSourceMergeTimes = [
-      ...new Set(receiptMerges.filter((e) => e.time_quality === "source" && isUtc(e.ts)).map((e) => e.ts!)),
-    ].sort();
-    const sourceMergeTs = distinctSourceMergeTimes.length > 1
-      ? null
-      : distinctSourceMergeTimes.length === 1
-        ? distinctSourceMergeTimes[0]
-        : receiptMerges.length === 0 && !hasConflictedMergeFact
-          ? watch.source_merge_ts
-          : null;
+    // Trusted merge source time ONLY from verified source-timed merge receipts, bound to issuing receipt_id (R3 P1-3).
+    const validTimedReceiptMerges = receiptMerges.filter(
+      (e) =>
+        e.time_quality === "source"
+        && isUtc(e.ts)
+        && (e.head_oid === null || mergedHead === null || e.head_oid === mergedHead),
+    );
+    const distinctSourceMergeTimes = [...new Set(validTimedReceiptMerges.map((e) => e.ts!))].sort();
+    let sourceMergeTs: string | null = null;
+    if (distinctSourceMergeTimes.length > 1 || hasConflictedMergeFact) {
+      sourceMergeTs = null;
+      watch.source_merge_from_event = false;
+      watch.source_merge_receipts = [];
+    } else if (distinctSourceMergeTimes.length === 1) {
+      sourceMergeTs = distinctSourceMergeTimes[0];
+      watch.source_merge_from_event = validTimedReceiptMerges.some((e) => e.event !== "external.signal");
+      watch.source_merge_receipts = [
+        ...new Set(
+          validTimedReceiptMerges
+            .filter((e): e is TelemetryEvent<"external.signal"> => e.event === "external.signal")
+            .map((e) => e.payload.receipt_id),
+        ),
+      ].sort();
+    } else if (
+      receiptMerges.length === 0
+      && !hasLiveMergeSignalForPr
+      && watch.source_merge_ts !== null
+      && (
+        watch.source_merge_from_event
+        || (
+          watch.source_merge_receipts.length > 0
+          && watch.source_merge_receipts.some((id) => !signalIndex.revokedReceipts.has(id))
+        )
+      )
+    ) {
+      sourceMergeTs = watch.source_merge_ts;
+      watch.source_merge_receipts = watch.source_merge_receipts.filter((id) => !signalIndex.revokedReceipts.has(id));
+    } else {
+      sourceMergeTs = null;
+      watch.source_merge_from_event = false;
+      watch.source_merge_receipts = [];
+    }
     watch.source_merge_ts = sourceMergeTs;
+    if (sourceMergeTs === null) {
+      watch.cleared_head = null;
+      watch.cleared_receipts = [];
+    }
 
     const observedMergeTimes = [
       ...(sourceMergeTs ? [sourceMergeTs] : []),
@@ -1599,30 +1701,34 @@ export function evaluateRules(
     watch.author_threads = [...authorThreads].sort();
     const singleAuthor = authorThreads.size === 1 ? [...authorThreads][0] : null;
 
-    // Check confirmed pure-test / mock exception receipts bound to [project, repo, pr, mergedHead] (item 4 L18-21, L74).
-    const hasAnyExceptionEvent = mergedEvents.some(
+    // Check confirmed pure-test / mock exception receipts bound strictly to [project, repo, pr, mergedHead] (R3 P1-3).
+    const hasAnyExceptionEventForHead = mergedEvents.some(
       (sig): sig is TelemetryEvent<"external.signal"> =>
         sig.event === "external.signal"
         && sig.payload.kind === "exception"
         && matchesPrException(project, repo, pr, mergedHead, sig),
     );
     const exception = signalIndex.exceptionSignals.find((sig) => matchesPrException(project, repo, pr, mergedHead, sig));
-    if (exception) {
+    if (exception && mergedHead) {
+      watch.exception_head = mergedHead;
       watch.exception_receipt = exception.payload.receipt_id;
       w03Exceptions.push({ repo, pr, head_oid: mergedHead, receipt_id: exception.payload.receipt_id });
       continue;
     }
-    if (hasAnyExceptionEvent) {
+    if (hasAnyExceptionEventForHead) {
+      watch.exception_head = null;
       watch.exception_receipt = null;
     } else if (
       mergedHead
       && !headConflict
+      && watch.exception_head === mergedHead
       && watch.exception_receipt !== null
       && !signalIndex.revokedReceipts.has(watch.exception_receipt)
     ) {
       w03Exceptions.push({ repo, pr, head_oid: mergedHead, receipt_id: watch.exception_receipt });
       continue;
     } else {
+      watch.exception_head = null;
       watch.exception_receipt = null;
     }
 
@@ -1648,21 +1754,26 @@ export function evaluateRules(
       : null;
 
     if (mergedHead && headDecision && headDecision.status === "pass" && headDecision.crossFamilyPass) {
+      watch.cleared_head = mergedHead;
       watch.cleared_receipts = headDecision.clearingReceiptIds;
       w03Cleared.push({ repo, pr, head_oid: mergedHead });
       continue;
     }
     if (hasLiveReviewFacts) {
+      watch.cleared_head = null;
       watch.cleared_receipts = [];
     } else if (
       mergedHead
       && !headConflict
+      && sourceMergeTs !== null
+      && watch.cleared_head === mergedHead
       && watch.cleared_receipts.length > 0
       && watch.cleared_receipts.every((id) => !signalIndex.revokedReceipts.has(id))
     ) {
       w03Cleared.push({ repo, pr, head_oid: mergedHead });
       continue;
     } else {
+      watch.cleared_head = null;
       watch.cleared_receipts = [];
     }
 
@@ -2233,25 +2344,46 @@ export function evaluateRules(
     if (seenAt < restartCutoff) delete plannedHandoffs[lid];
   }
 
+  const isW04TrackedResolution = (ev: TelemetryEvent): boolean =>
+    ev.event === "thread.resolved" && Object.hasOwn(resolutions, ev.thread_id);
+
+  const isActiveW06Event = (ev: TelemetryEvent): boolean => {
+    const atMs = eventTimeMs(ev);
+    const inW06Window = atMs === null || atMs >= restartCutoff;
+    return inW06Window && (
+      ev.event === "thread.restarted"
+      || ev.event === "launch.observed"
+      || ev.event === "pr.opened"
+      || (ev.event === "pr.updated" && ev.payload.change === "head")
+      || (ev.event === "external.signal" && ev.payload.kind === "replay")
+    );
+  };
+
   const isCoreGovernanceEvent = (ev: TelemetryEvent): boolean =>
     ev.event === "external.signal"
     || ev.event === "review.submitted"
     || ev.event === "pr.merged"
     || (ev.event === "pr.observed" && ev.payload.state === "MERGED")
-    || ev.event === "thread.resolved";
+    || isW04TrackedResolution(ev);
 
-  // Compact superseded non-conflict timed PR report.captured events per (repo, pr, thread_id, head_oid, round).
-  const latestPrCaptures = new Map<string, TelemetryEvent<"report.captured">>();
+  // Compact strictly OLDER non-conflict timed PR report.captured events per (repo, pr, thread_id, head_oid, round),
+  // while keeping ALL tied versions at the latest timestamp so unresolved ties never vanish on reload/empty scan (R3 P1-1).
+  const latestPrCaptures = new Map<string, { maxTs: string; ids: Set<string> }>();
   for (const ev of mergedEvents) {
     if (ev.event !== "report.captured" || ev.repo === null || ev.pr === null) continue;
     if (ev.quality === "conflict" || ev.payload.parse === "conflict" || !isUtc(ev.ts)) continue;
     const bucket = `${ev.repo}#${ev.pr}:${ev.thread_id ?? ""}:${ev.head_oid ?? ""}:${ev.round ?? ""}`;
     const prev = latestPrCaptures.get(bucket);
-    if (!prev || ev.ts > prev.ts! || (ev.ts === prev.ts && ev.event_id > prev.event_id)) {
-      latestPrCaptures.set(bucket, ev);
+    if (!prev || ev.ts > prev.maxTs) {
+      latestPrCaptures.set(bucket, { maxTs: ev.ts, ids: new Set([ev.event_id]) });
+    } else if (ev.ts === prev.maxTs) {
+      prev.ids.add(ev.event_id);
     }
   }
-  const keptTimedCaptureIds = new Set([...latestPrCaptures.values()].map((e) => e.event_id));
+  const keptTimedCaptureIds = new Set<string>();
+  for (const entry of latestPrCaptures.values()) {
+    for (const id of entry.ids) keptTimedCaptureIds.add(id);
+  }
 
   let retainedEvents = mergedEvents.filter((ev) => {
     if (!STORED_EVENTS.has(ev.event)) return false;
@@ -2272,11 +2404,12 @@ export function evaluateRules(
       || ev.event === "pr.opened"
       || ev.event === "pr.updated"
       || (ev.event === "pr.observed" && ev.payload.state !== "MERGED")
+      || (ev.event === "thread.resolved" && !isW04TrackedResolution(ev))
     ) {
       return atMs === null || atMs >= restartCutoff;
     }
 
-    // Core governance events (`pr.merged`, `pr.observed(MERGED)`, `review.submitted`, `thread.resolved`, `external.signal`).
+    // Core governance events (`pr.merged`, `pr.observed(MERGED)`, `review.submitted`, W04 `thread.resolved`, `external.signal`).
     if (atMs !== null && atMs < governanceCutoff) {
       if (ev.repo !== null && ev.pr !== null && activePrScopes.has(`${ev.repo}#${ev.pr}`)) return true;
       if (ev.thread_id !== null && activeThreads.has(ev.thread_id)) return true;
@@ -2293,25 +2426,38 @@ export function evaluateRules(
     (ev.repo !== null && ev.pr !== null && incidentPrScopes.has(`${ev.repo}#${ev.pr}`))
     || (ev.thread_id !== null && incidentThreads.has(ev.thread_id));
 
-  // Order Tier-2 core events so clearances/signals (`external.signal`, `review.submitted`) outlive older triggers when tail-sliced.
+  // Order Tier-3 core events so clearances/signals (`external.signal`, `review.submitted`) outlive older triggers when tail-sliced.
   const coreRetentionOrder = (ev: TelemetryEvent): number =>
     ev.event === "external.signal" ? 2 : ev.event === "review.submitted" ? 1 : 0;
 
+  // Priority hierarchy (R3 P1-4):
+  // Tier 1: Active W06 rolling-window restart/launch/replay evidence + active/candidate incident core governance facts;
+  // Tier 2: Active/candidate incident pending capture evidence;
+  // Tier 3: Other core governance facts (approvals, reviews, merges, W04 researcher resolutions — never polluted by worker resolutions);
+  // Tier 4: Remaining operational & unrelated PR capture events.
   const trimEventsToLimit = (source: readonly TelemetryEvent[], maxCount: number): TelemetryEvent[] => {
     if (source.length <= maxCount) return [...source];
-    const tier1 = source.filter((ev) => isCoreGovernanceEvent(ev) && isIncidentBound(ev));
+    const tier1 = source
+      .filter((ev) => isActiveW06Event(ev) || (isCoreGovernanceEvent(ev) && isIncidentBound(ev)))
+      .sort(
+        (a, b) =>
+          Number(isCoreGovernanceEvent(a) && isIncidentBound(a)) - Number(isCoreGovernanceEvent(b) && isIncidentBound(b))
+          || (a.ts ?? a.observed_at).localeCompare(b.ts ?? b.observed_at)
+          || a.event_id.localeCompare(b.event_id),
+      );
     const tier1Set = new Set(tier1);
-    const tier2 = source
-      .filter((ev) => isCoreGovernanceEvent(ev) && !tier1Set.has(ev))
+    const tier2 = source.filter((ev) => !tier1Set.has(ev) && isIncidentBound(ev));
+    const tier2Set = new Set(tier2);
+    const tier3 = source
+      .filter((ev) => !tier1Set.has(ev) && !tier2Set.has(ev) && isCoreGovernanceEvent(ev))
       .sort(
         (a, b) =>
           coreRetentionOrder(a) - coreRetentionOrder(b)
           || (a.ts ?? a.observed_at).localeCompare(b.ts ?? b.observed_at)
           || a.event_id.localeCompare(b.event_id),
       );
-    const tier3 = source.filter((ev) => !isCoreGovernanceEvent(ev) && isIncidentBound(ev));
     const tier3Set = new Set(tier3);
-    const tier4 = source.filter((ev) => !isCoreGovernanceEvent(ev) && !tier3Set.has(ev));
+    const tier4 = source.filter((ev) => !tier1Set.has(ev) && !tier2Set.has(ev) && !tier3Set.has(ev));
 
     const picked: TelemetryEvent[] = [];
     for (const tier of [tier1, tier2, tier3, tier4]) {
@@ -2409,6 +2555,7 @@ export function evaluateRules(
       revoked_receipts: revokedList,
       planned_handoffs: sortRecord(plannedHandoffs),
       initial_launches: serializedInitialLaunches,
+      threads_observed: threadsObserved,
       target_threads: sortedTargetThreads,
       pr_views: sortRecord(projected.prViews),
       resolved_threads: sortRecord(projected.resolvedThreads),
@@ -2525,6 +2672,10 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
     initialLaunches[tid] = [...list];
   }
 
+  if (typeof raw.threads_observed !== "boolean") {
+    throw new Error("线程快照观测标记格式异常");
+  }
+
   if (!raw.target_threads || typeof raw.target_threads !== "object" || Array.isArray(raw.target_threads)) {
     throw new Error("目标线程索引格式异常");
   }
@@ -2573,10 +2724,15 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
       || !Array.isArray(m.failed_polls) || !m.failed_polls.every((s) => typeof s === "number" && Number.isSafeInteger(s))
       || typeof m.baseline !== "boolean"
       || (m.head_oid !== null && (typeof m.head_oid !== "string" || !OID.test(m.head_oid)))
+      || (m.head_receipt !== null && (typeof m.head_receipt !== "string" || !HASH_PATTERN.test(m.head_receipt)))
       || typeof m.head_conflict !== "boolean"
       || (m.source_merge_ts !== null && !isUtc(m.source_merge_ts))
+      || typeof m.source_merge_from_event !== "boolean"
+      || !Array.isArray(m.source_merge_receipts) || !m.source_merge_receipts.every((id) => typeof id === "string" && HASH_PATTERN.test(id))
       || !Array.isArray(m.author_threads) || !m.author_threads.every((id) => typeof id === "string" && threadPattern.test(id))
+      || (m.exception_head !== null && (typeof m.exception_head !== "string" || !OID.test(m.exception_head)))
       || (m.exception_receipt !== null && (typeof m.exception_receipt !== "string" || !HASH_PATTERN.test(m.exception_receipt)))
+      || (m.cleared_head !== null && (typeof m.cleared_head !== "string" || !OID.test(m.cleared_head)))
       || !Array.isArray(m.cleared_receipts) || !m.cleared_receipts.every((id) => typeof id === "string" && HASH_PATTERN.test(id))
     ) {
       throw new Error("合并观察条目无效");
@@ -2590,10 +2746,15 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
       failed_polls: [...(m.failed_polls as number[])],
       baseline: m.baseline,
       head_oid: m.head_oid as string | null,
+      head_receipt: m.head_receipt as string | null,
       head_conflict: m.head_conflict,
       source_merge_ts: m.source_merge_ts as string | null,
+      source_merge_from_event: m.source_merge_from_event,
+      source_merge_receipts: [...(m.source_merge_receipts as string[])].sort(),
       author_threads: [...(m.author_threads as string[])].sort(),
+      exception_head: m.exception_head as string | null,
       exception_receipt: m.exception_receipt as string | null,
+      cleared_head: m.cleared_head as string | null,
       cleared_receipts: [...(m.cleared_receipts as string[])].sort(),
     };
   }
@@ -2715,6 +2876,7 @@ export function validateRulesState(value: unknown, expectedProject?: string): Ru
     revoked_receipts: [...(raw.revoked_receipts as string[])].sort(),
     planned_handoffs: plannedHandoffs,
     initial_launches: initialLaunches,
+    threads_observed: raw.threads_observed,
     target_threads: targetThreads,
     pr_views: prViews,
     resolved_threads: resolvedThreads,

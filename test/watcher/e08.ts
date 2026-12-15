@@ -37,7 +37,7 @@ import {
 } from "../../orchestrator/watcher/incidents.ts";
 import { scanLaunches } from "../../orchestrator/watcher/launch.ts";
 import { authorView, finish, prEvents } from "../../orchestrator/watcher/pr.ts";
-import { launchBinder, launchModels, scanReviews } from "../../orchestrator/watcher/review.ts";
+import { launchBinder, launchModels, reviewEvents, scanReviews } from "../../orchestrator/watcher/review.ts";
 import {
   STATE_BYTE_BUDGET,
   W03_COOLDOWN_MS,
@@ -1585,6 +1585,327 @@ test("R2 回归（保留裁剪 & W06）：保护有效授权不因无关报告�
       ["critical", "critical"],
     );
   }
+});
+
+test("R3 回归（W03 同刻待核保留、跨路径轮询水位与 H/回执绑定失效）：空扫描/重载/反序不误放行、迟到 pr.observed 与异 PR 快照不补票、换 H 作废旧例外且撤销合并回执退回 unknown_time", () => {
+  const labelOf = (res: ReturnType<typeof evaluateRules>) =>
+    res.w03.cleared.length
+      ? "cleared"
+      : res.w03.exceptions.length
+        ? "exception"
+        : `${res.w03.findings[0].severity}/${res.w03.findings[0].reason}`;
+
+  // (1) R3 P1-1: Same-reviewer, same-PR, same-H, same-round, same-ms verified pass + pending report.captured
+  //     must stay warning/missing_pass across subsequent empty scan, checkpoint reload, and reverse input order (both E01 & E04 reviewEvents).
+  const authorThread: ThreadRecord = {
+    id: "t-0527",
+    title: "author",
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "open",
+    kind: "worktree",
+    role: "worker",
+    profile: "worker-l0-gpt",
+    agent_settings: { agent: "codex", model: "gpt-6.1-terra" } as ThreadRecord["agent_settings"],
+    pr: PR_URL,
+    pr_sequence: 1,
+    pr_state: "MERGED",
+    pr_summary: {
+      state: "MERGED",
+      review_decision: "",
+      failing_checks: [],
+      comment_count: 0,
+      commenters: [],
+      activity: {},
+      head_oid: H2,
+    },
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  };
+  const reviewerThread: ThreadRecord = {
+    id: "t-0529",
+    title: "reviewer",
+    repo: "",
+    origin: "",
+    branch: "",
+    base: "",
+    status: "open",
+    kind: "worktree",
+    role: "reviewer",
+    profile: "reviewer-claude",
+    agent_settings: { agent: "claude", model: "claude-opus-5-5" } as ThreadRecord["agent_settings"],
+    reviews: PR_URL,
+    cwd: "",
+    thread_dir: "",
+    directory: "",
+    working_copy: null,
+    launch: null,
+    created: iso(T0 - HOUR),
+  };
+
+  const mdReport = (heading: string) =>
+    `Reviewed-PR: ${PR_URL}\n\n## Report\n\n### 独立复审 R1：${heading}\n\n| 锚点 | SHA |\n|---|---|\n| H | \`${H2}\` |\n`;
+  const parsedPair = reviewEvents(
+    reviewerThread,
+    { thread: "t-0529", hash: sha256(mdReport("放行")), at: iso(T0 - 10_000), text: mdReport("放行") },
+    { project: SLUG, threads: [authorThread, reviewerThread], observedAt: iso(T0 + 4 * MIN) },
+  );
+  const parsedCap = parsedPair.find((e): e is TelemetryEvent<"report.captured"> => e.event === "report.captured")!;
+  const verifiedForParsed = reviewSubmittedEvent({
+    atMs: T0 - 10_000,
+    head: H2,
+    round: 1,
+    evidence: "verified",
+  });
+  const matchedVerified = makeEvent<"review.submitted">({
+    ...verifiedForParsed,
+    payload: { ...verifiedForParsed.payload, report_hash: parsedCap.payload.report_hash },
+  });
+
+  for (let i = 0; i < 24; i++) {
+    const pendingCap = reviewEvents(
+      reviewerThread,
+      { thread: "t-0529", hash: sha256(mdReport(`证据待核 ${i}`)), at: iso(T0 - 10_000), text: mdReport(`证据待核 ${i}`) },
+      { project: SLUG, threads: [authorThread, reviewerThread], observedAt: iso(T0 + 4 * MIN) },
+    ).find((e): e is TelemetryEvent<"report.captured"> => e.event === "report.captured")!;
+    assert.equal(pendingCap.payload.parse, "insufficient");
+    assert.equal(pendingCap.head_oid, H2);
+    assert.equal(pendingCap.round, 1);
+
+    for (const batch of [
+      [...parsedPair, matchedVerified, pendingCap],
+      [pendingCap, matchedVerified, ...[...parsedPair].reverse()],
+    ]) {
+      const r = createRunner();
+      r.step(0, { events: [prMergedEvent(T0, H2, "receipt")] });
+      r.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+      r.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+      const at300 = r.step(5 * MIN, { events: batch });
+      assert.equal(labelOf(at300), "warning/missing_pass");
+      // Empty scan on continuous state AND after checkpoint reload must both stay warning/missing_pass!
+      const at330 = r.step(5 * MIN + 30_000);
+      assert.equal(labelOf(at330), "warning/missing_pass");
+      r.restart();
+      const at360 = r.step(6 * MIN);
+      assert.equal(labelOf(at360), "warning/missing_pass");
+    }
+  }
+
+  // (2) R3 P1-2: Late pr.observed carrying a failed poll timestamp must not count; unrelated-PR thread snapshot counts 0 polls on PR_NUM.
+  const sameFam = reviewSubmittedEvent({
+    atMs: T0 - 5000,
+    head: H2,
+    authorFamily: "gpt",
+    reviewerFamily: "gpt",
+    evidence: "verified",
+    reportTag: "r3-same",
+  });
+  const lateFailedObs = makeEvent<"pr.observed">({
+    ...baseFields(T0 + 2 * MIN),
+    event: "pr.observed",
+    time_quality: "observed",
+    thread_id: "t-0527",
+    role: "worker",
+    role_source: "explicit",
+    repo: REPO,
+    pr: PR_NUM,
+    head_oid: H2,
+    source: "ticker",
+    payload: { state: "MERGED", sequence: 3, change: "metadata", evidence: "author" },
+  });
+  const mixedPoll = createRunner();
+  mixedPoll.step(0, { events: [prMergedEvent(T0, H2, "receipt"), sameFam] });
+  mixedPoll.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN, pr_poll_failed: true });
+  mixedPoll.step(2 * MIN + 30_000, { events: [lateFailedObs] }); // Event input path without last_pr_poll_at!
+  mixedPoll.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  mixedPoll.step(5 * MIN);
+  const mixedOut = mixedPoll.step(5 * MIN + 30_000);
+  assert.deepEqual([mixedOut.w03.findings[0].polls, mixedOut.w03.findings[0].grace, mixedOut.alerts.length], [1, true, 0]);
+
+  const otherPrThread: ThreadRecord = { ...authorThread, pr: `${PR_URL}0`, pr_state: "OPEN", pr_summary: { ...authorThread.pr_summary!, state: "OPEN" } };
+  const unrelatedOnly = createRunner();
+  unrelatedOnly.step(0, { threads: [otherPrThread], events: [prMergedEvent(T0, H2, "receipt"), sameFam] });
+  unrelatedOnly.step(2 * MIN, { threads: [otherPrThread], last_pr_poll_at: T0 + 2 * MIN });
+  unrelatedOnly.step(4 * MIN, { threads: [otherPrThread], last_pr_poll_at: T0 + 4 * MIN });
+  unrelatedOnly.step(5 * MIN);
+  const unrelatedAt330 = unrelatedOnly.step(5 * MIN + 30_000);
+  assert.deepEqual([unrelatedAt330.w03.findings[0].polls, unrelatedAt330.w03.findings[0].grace], [0, true]);
+  unrelatedOnly.step(10 * MIN);
+  assert.equal(unrelatedOnly.step(10 * MIN + 30_000).w03.findings[0].reason, "poll_timeout_evidence_missing");
+
+  // (3) R3 P1-3: Cached exception & source_merge_ts strictly bind merged H and issuing receipt_id.
+  const exOldH1 = externalSignalEvent({
+    atMs: T0 - 5000,
+    kind: "exception",
+    receiptId: hash("ex-old-h1"),
+    decision: "confirmed",
+    repo: REPO,
+    pr: PR_NUM,
+    head: H1,
+    targetId: sha256(canonicalJson([SLUG, REPO, PR_NUM, H1])),
+  });
+  const mergeProofH2 = makeEvent<"external.signal">({
+    ...externalSignalEvent({
+      atMs: T0,
+      kind: "merge",
+      receiptId: hash("merge-proof-h2"),
+      decision: "confirmed",
+      repo: REPO,
+      pr: PR_NUM,
+      head: H2,
+      targetId: sha256(canonicalJson([SLUG, REPO, PR_NUM, H2])),
+    }),
+    observed_at: iso(T0 + 30_000),
+    payload: {
+      kind: "merge",
+      receipt_id: hash("merge-proof-h2"),
+      decision: "confirmed",
+      target_id: sha256(canonicalJson([SLUG, REPO, PR_NUM, H2])),
+      merge_oid: H3,
+      severity: null,
+    },
+  });
+  const authorOldMirror: ThreadRecord = { ...authorThread, pr_summary: { ...authorThread.pr_summary!, head_oid: H1 } };
+
+  const splitHeadChange = createRunner();
+  splitHeadChange.step(0, { threads: [authorOldMirror], events: [exOldH1] });
+  assert.equal(labelOf(splitHeadChange.step(10_000)), "exception");
+  splitHeadChange.step(30_000, { events: [mergeProofH2] });
+  splitHeadChange.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  splitHeadChange.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  splitHeadChange.step(5 * MIN);
+  const afterHeadCorrected = splitHeadChange.step(5 * MIN + 30_000);
+  assert.deepEqual([labelOf(afterHeadCorrected), afterHeadCorrected.alerts.length], ["warning/missing_pass", 1]);
+
+  // Revoking mergeProofH2 via `kind: "correction", decision: "rejected"` invalidates cached source_merge_ts -> warning/unknown_time!
+  const rejectMergeProof = externalSignalEvent({
+    atMs: T0 + 50_000,
+    kind: "correction",
+    receiptId: hash("reject-merge-proof-h2"),
+    decision: "rejected",
+    targetId: mergeProofH2.payload.receipt_id,
+  });
+  const revokedMergeTime = createRunner();
+  const validCrossReview = reviewSubmittedEvent({ atMs: T0 - 10_000, head: H2, round: 1, evidence: "verified", reportTag: "r3-cross" });
+  revokedMergeTime.step(0, { threads: [authorThread], events: [validCrossReview] });
+  revokedMergeTime.step(30_000, { events: [mergeProofH2] });
+  assert.equal(labelOf(revokedMergeTime.step(40_000)), "cleared");
+  revokedMergeTime.step(60_000, { events: [rejectMergeProof] });
+  revokedMergeTime.step(2 * MIN, { last_pr_poll_at: T0 + 2 * MIN });
+  revokedMergeTime.step(4 * MIN, { last_pr_poll_at: T0 + 4 * MIN });
+  revokedMergeTime.step(5 * MIN);
+  const afterMergeRevoked = revokedMergeTime.step(5 * MIN + 30_000);
+  assert.equal(afterMergeRevoked.state.revoked_receipts.includes(mergeProofH2.payload.receipt_id), true);
+  assert.equal(labelOf(afterMergeRevoked), "warning/unknown_time");
+});
+
+test("R3 回归（W06 活跃窗口优先保护）：7,995 / 7,996 / 8,000 条历史结案成对边界下 5 次确认重启完整留存并跨重载触发 critical", () => {
+  const workerHistory = Array.from({ length: 8000 }, (_, i) =>
+    resolvedEvent({
+      atMs: T0 - 1000 - i * HOUR,
+      threadId: `t-${50000 + i}`,
+      role: "worker",
+      roleSource: "explicit",
+      reason: "merged",
+    }),
+  );
+  const lid = (n: number) => `00000000-0000-4000-8000-${String(800 + n).padStart(12, "0")}`;
+
+  for (const n of [7995, 7996, 8000]) {
+    let prev = evaluateRules(undefined, { project: SLUG, events: workerHistory.slice(0, n) }, T0).state;
+    const stepSeverities: string[] = [];
+    for (let i = 1; i <= 5; i++) {
+      const step = evaluateRules(
+        prev,
+        {
+          project: SLUG,
+          events: [
+            restartedEvent({
+              atMs: T0 + i * MIN,
+              threadId: "t-0888",
+              launchId: lid(i),
+              previousLaunch: lid(i - 1),
+            }),
+          ],
+        },
+        T0 + i * MIN,
+      );
+      stepSeverities.push(step.w06.findings[0]?.severity ?? "-");
+      prev = step.state;
+    }
+    assert.deepEqual(stepSeverities, ["-", "-", "warning", "warning", "critical"], `n=${n} step severities`);
+    assert.equal(prev.events.filter((e) => e.event === "thread.restarted").length, 5, `n=${n} retained restarts`);
+
+    const wire = serializeRulesState(prev);
+    const fromReload = evaluateRules(deserializeRulesState(wire, SLUG), { project: SLUG }, T0 + 5 * MIN + 30_000);
+    const fromMemory = evaluateRules(prev, { project: SLUG }, T0 + 5 * MIN + 30_000);
+    assert.deepEqual(fromReload, fromMemory);
+    assert.deepEqual(fromReload.cards.map((c) => c.severity), ["critical"], `n=${n} final card`);
+  }
+
+  // Even when 8,000 protected researcher resolutions fill Tier 3, active 30m W06 restarts & unconfirmed launch exclusions in Tier 1 survive intact!
+  const researcherHistory = Array.from({ length: 8000 }, (_, i) =>
+    resolvedEvent({
+      atMs: T0 - 1000 - i * MIN,
+      threadId: `t-${60000 + i}`,
+      role: "researcher",
+      roleSource: "explicit",
+      profile: "pm-gpt",
+      reason: "auto",
+    }),
+  );
+  let resState = evaluateRules(undefined, { project: SLUG, events: researcherHistory, seed_baseline: true }, T0).state;
+  const unconfirmed6 = makeEvent<"launch.observed">({
+    ...baseFields(T0 + 5 * MIN),
+    event: "launch.observed",
+    thread_id: "t-0889",
+    launch_id: lid(16),
+    outcome: "uncertain",
+    source: "run",
+    payload: { executor: "run", stage: "unconfirmed", planned: null },
+  });
+  for (let i = 1; i <= 5; i++) {
+    resState = evaluateRules(
+      resState,
+      {
+        project: SLUG,
+        events: [
+          restartedEvent({
+            atMs: T0 + i * MIN,
+            threadId: "t-0889",
+            launchId: lid(10 + i),
+            previousLaunch: lid(9 + i),
+          }),
+          ...(i === 5
+            ? [
+                restartedEvent({
+                  atMs: T0 + 5 * MIN,
+                  threadId: "t-0889",
+                  launchId: lid(16),
+                  previousLaunch: lid(15),
+                }),
+                unconfirmed6,
+              ]
+            : []),
+        ],
+      },
+      T0 + i * MIN,
+    ).state;
+  }
+  const checkRes = evaluateRules(
+    deserializeRulesState(serializeRulesState(resState), SLUG),
+    { project: SLUG },
+    T0 + 5 * MIN + 30_000,
+  );
+  const w06Card = checkRes.cards.find((c) => c.rule === "W06");
+  assert.equal(w06Card?.severity, "critical");
+  assert.equal(checkRes.w06.findings[0].count_30m, 5, "unconfirmed 6th launch exclusion also preserved under 8,000 researcher resolutions");
 });
 
 test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 账本落盘，TP 原目录与收件箱零改动且零泄密", async (t) => {
