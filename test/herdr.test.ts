@@ -274,6 +274,36 @@ test("Herdr rechecks a temporarily covered blocked label and resumes without wri
   assert.equal(mutations().at(-1)?.method, "pane.release_agent");
 });
 
+test("Herdr rechecks covered ownership before releasing an ended runner", async (context) => {
+  for (const restore of [true, false]) await context.test(restore ? "restored label" : "view exits first", async (context) => {
+    const { host, state, attach, mutations, startView } = await reporterFixture(context);
+    state("working");
+    const { view } = await attach();
+    const pane = host.panes.get(view.locator.pane)!;
+    const tui = startView(pane);
+    const connected = hostAt(host.socket);
+    await eventually(() => host.agents.get(pane.terminal_id)?.state === "working");
+    await connected.request("pane.report_metadata", {
+      pane_id: pane.pane_id, source: "fixture:labels", state_labels: { blocked: "Needs you" }, seq: 1,
+    });
+    state("exited", { ended: true });
+    const start = host.calls.length;
+    const releases = () => mutations().filter(({ method }) => method === "pane.release_agent");
+    await eventually(() => host.calls.slice(start).filter(({ method }) => method === "pane.get").length >= 2, 4_000);
+    assert.equal(releases().length, 0);
+    assert.equal(host.agents.get(pane.terminal_id)?.state, "working");
+    if (restore) {
+      await connected.request("pane.report_metadata", {
+        pane_id: pane.pane_id, source: "fixture:labels", state_labels: {}, seq: 2,
+      });
+      await eventually(() => !host.agents.has(pane.terminal_id));
+    }
+    tui.send("/quit");
+    assert.deepEqual(await tui.closed, [0, null]);
+    assert.equal(releases().length, restore ? 1 : 0);
+  });
+});
+
 test("Herdr tries a failed release once on view exit", async (context) => {
   const { host, state, attach, mutations, startView } = await reporterFixture(context);
   state("working");

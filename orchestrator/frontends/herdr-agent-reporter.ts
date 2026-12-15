@@ -213,18 +213,19 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
     do {
       try {
         if (!stillBound() || socketInstance(socket) !== binding.server) return;
-        await connected.guarded(async (request) => {
+        const covered = await connected.guarded(async (request) => {
           const pane = await inspect(connected, false);
-          if (pane && pane !== "covered" && pane.agent === agentName) {
+          if (pane === "covered") return true;
+          if (pane?.agent === agentName) {
             await releaseAgent(request, { ...authority(pane.pane), seq: nextSeq() });
           }
+          return false;
         });
-        return;
-      } catch {
-        if (signal.aborted) return;
-        await pause(retryMs, signal);
-        retryMs = backoff(retryMs);
-      }
+        if (!covered) return;
+      } catch { /* Recheck ownership before retrying a failed release. */ }
+      if (signal.aborted) return;
+      await pause(retryMs, signal);
+      retryMs = backoff(retryMs);
     } while (!signal.aborted);
   }, ".agent-report.lock", 3_000);
 }
