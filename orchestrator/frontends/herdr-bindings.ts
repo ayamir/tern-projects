@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import type { Project } from "../project.ts";
 import { readJson } from "../lib.ts";
 import { owns, runIdPattern } from "../runs.ts";
@@ -59,4 +60,3 @@ export function hasBoundView(project: Project, host: HerdrHost, shown: HerdrPane
   return (owns(coordinator) && bound({ kind: "coordinator" }, coordinator.id)) ||
     list(project).some((thread) => isOpen(thread) && owns(thread.launch) && bound({ kind: "thread", id: thread.id }, thread.launch.id));
 }
-import { join } from "node:path";

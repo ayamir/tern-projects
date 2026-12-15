@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { runDashboard } from "../herdr-plugin/dashboard.ts";
 import { focusedProject } from "../herdr-plugin/index.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
-import { hostAt } from "../orchestrator/frontends/herdr-host.ts";
+import { herdrEndpointKey, hostAt } from "../orchestrator/frontends/herdr-host.ts";
 import { projectWorkspace } from "../orchestrator/frontends/herdr-workspaces.ts";
 import { displayWidth } from "../orchestrator/frontends/tui-format.ts";
 import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
+import { writeJson } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
 import { mockHerdr } from "./fixtures/herdr.ts";
 import { terminalProcess } from "./fixtures/paseo.ts";
@@ -255,6 +257,41 @@ test("a manual project choice resets selection and invalidates older results eve
   assert.match(selected(io.screen()), /^coordinator/);
   await send(io, "q");
   await done;
+});
+
+test("dashboard lookup errors keep the project picker available and are distinct from an unlinked workspace", async (context) => {
+  const s = fixture(context), host = await mockHerdr(context, s);
+  s.tp(["new", "first"]);
+  s.tp(["new", "second"]);
+  const id = await projectWorkspace(Project.open(s.root, "second"), hostAt(host.socket));
+  const env = { TP_HERDR_TRIGGER_WORKSPACE: id };
+  const key = herdrEndpointKey(host.socket);
+  writeFileSync(join(s.root, "second", ".state", "herdr-workspaces", key + ".json"), '{"version":');
+  for (const online of [true, false]) {
+    host.online = online;
+    const io = terminalIO(), { tp, board } = dashboardFixture();
+    board.warning = "A frontend is offline.";
+    const done = runDashboard(tp, undefined, io, focusedProject(s.root, host.socket, env));
+    context.after(async () => { io.send("\x03"); await done; });
+    await eventually(() => /Workspace (?:lookup failed|is unlinked)/.test(io.screen()));
+    assert.match(io.screen(), online ? /Workspace lookup failed.*second/ : /Workspace lookup failed.*Herdr connection lost/);
+    assert.doesNotMatch(io.screen(), /Workspace is unlinked|Project Two/);
+    await send(io, "p");
+    assert.match(io.screen(), /Switch project/);
+    await send(io, "q");
+    await done;
+  }
+
+  mkdirSync(host.config, { recursive: true });
+  writeJson(join(host.config, "tp-" + key + ".json"), { root: s.root, frontend: "herdr-test" });
+  const lineMode = terminalProcess(context, process.execPath, [join(base, "herdr-plugin", "index.ts"), "dashboard"], {
+    ...s.env, ...env, HERDR_SOCKET_PATH: host.socket, HERDR_PLUGIN_CONFIG_DIR: host.config,
+  });
+  await eventually(() => lineMode.output().includes("TP> "));
+  assert.match(lineMode.output(), /Workspace lookup failed.*Herdr connection lost/);
+  assert.doesNotMatch(lineMode.output(), /Workspace is unlinked/);
+  lineMode.send("quit");
+  assert.deepEqual(await lineMode.closed, [0, null]);
 });
 
 test("delayed workspace selection waits through approval, input, help and in-flight writes", async (context) => {

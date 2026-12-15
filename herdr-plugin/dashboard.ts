@@ -14,6 +14,15 @@ import type { BoardRow, Selection } from "./dashboard-format.ts";
 type TP = Pick<ReturnType<typeof commands>, "projects" | "board" | "quota" | "snapshot" | "activity" | "note" | "open" | "prompt" | "stop" | "done" | "answer">;
 interface Choice { id: string; label: string; run: () => void }
 interface Refresh { version: number; again: boolean }
+type WorkspaceLookup = { slug: string | undefined } | { error: string };
+
+export function workspaceLookup(pending: Promise<string | undefined>): Promise<WorkspaceLookup> {
+  return pending.then(
+    (slug) => ({ slug }),
+    (error: unknown) => ({ error: "Workspace lookup failed. " + (error instanceof Error ? error.message : String(error)) }),
+  );
+}
+
 type Dialog =
   | { kind: "choices"; title: string; description?: string; choices: Choice[]; position: Selection }
   | { kind: "detail"; title: string; lines: string[]; offset: number }
@@ -34,7 +43,7 @@ class Dashboard {
   #project: string | undefined;
   #projectLocked: boolean;
   #version = 0;
-  #workspaceProject: { slug: string | undefined } | undefined;
+  #workspaceProject: WorkspaceLookup | undefined;
   #workspaceNotice: string | undefined;
   #board: DashboardProject | undefined;
   #quota: QuotaSnapshot | undefined;
@@ -60,9 +69,9 @@ class Dashboard {
   get #position() { return this.#positions[this.#section]; }
   get #canRefresh() { return !this.#busy && !this.#dialog && !this.#terminal.closed; }
 
-  locateProject(slug: string | undefined): void {
+  locateProject(result: WorkspaceLookup): void {
     if (this.#projectLocked || this.#terminal.closed) return;
-    this.#workspaceProject = { slug };
+    this.#workspaceProject = result;
     this.refresh();
   }
 
@@ -80,7 +89,8 @@ class Dashboard {
     const opening = this.#workspaceProject;
     if (opening) {
       this.#workspaceProject = undefined;
-      if (opening.slug !== undefined) this.#selectProject(opening.slug);
+      if ("error" in opening) this.#workspaceNotice = opening.error;
+      else if (opening.slug !== undefined) this.#selectProject(opening.slug);
       else this.#workspaceNotice = "Workspace is unlinked. Press p to switch projects.";
     }
     void this.#refreshBoard(force).catch((error) => this.#terminal.close(error));
@@ -154,7 +164,8 @@ class Dashboard {
       project: this.#board?.name ?? this.#project ?? "Projects",
       status: this.#board?.status,
       section: tab, rows, position: this.#position,
-      notice: this.#notice ?? this.#feedback ?? (tab === "Quota" ? this.#quotaError : this.#boardError ?? this.#board?.warning) ?? this.#workspaceNotice,
+      notice: this.#notice ?? this.#feedback ?? (tab === "Quota" ? this.#quotaError : this.#boardError) ?? this.#workspaceNotice
+        ?? (tab === "Quota" ? undefined : this.#board?.warning),
       empty,
     }, columns, height);
     if (this.#dialog) this.#drawDialog(frame, columns, height, this.#dialog);
@@ -391,7 +402,9 @@ export async function runDashboard(tp: TP, project: string | undefined, io: Term
   let timer: NodeJS.Timeout | undefined;
   try {
     terminal.start({ key: (text, key) => board.key(text, key), resize: () => board.draw() });
-    void workspaceProject?.catch(() => undefined).then((slug) => board.locateProject(slug)).catch((error) => terminal.close(error));
+    if (workspaceProject) {
+      void workspaceLookup(workspaceProject).then((result) => board.locateProject(result)).catch((error) => terminal.close(error));
+    }
     board.refresh();
     board.draw();
     timer = setInterval(() => board.refresh(), 2_000);

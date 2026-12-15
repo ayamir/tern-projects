@@ -12,7 +12,7 @@ import { readJson } from "../orchestrator/lib.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
 import { commands, dashboardProject, dataRoot, projectName, quotaSnapshot, viewCommand } from "./commands.ts";
-import { runDashboard } from "./dashboard.ts";
+import { runDashboard, workspaceLookup } from "./dashboard.ts";
 
 function plain(value: string): string {
   return stripVTControlCharacters(value).replace(/[\p{Cc}\p{Cf}]/gu, (char) => char === "\n" ? char : "");
@@ -106,7 +106,7 @@ async function dashboard(socket: string): Promise<void> {
   const { root, frontend, project } = record(readJson(join(configDir, `tp-${herdrEndpointKey(socket)}.json`)));
   if (typeof frontend !== "string") throw new Error("Install TP Projects for this session with tp dashboard install --frontend ID");
   const installation = { root: dataRoot(root), frontend, project: project === undefined ? undefined : projectName(project) };
-  const suggestion = installation.project === undefined ? focusedProject(installation.root, socket).catch(() => undefined) : undefined;
+  const suggestion = installation.project === undefined ? focusedProject(installation.root, socket) : undefined;
   if (process.stdin.isTTY && process.stdout.isTTY) {
     const reads = new AbortController();
     try {
@@ -115,7 +115,8 @@ async function dashboard(socket: string): Promise<void> {
     return;
   }
   const tp = commands(installation);
-  let selected = installation.project ?? await suggestion;
+  const lookup = suggestion && await workspaceLookup(suggestion);
+  let selected = installation.project ?? (lookup && "slug" in lookup ? lookup.slug : undefined);
   async function showProjects() {
     const projects = await tp.projects();
     print(projects.map(({ slug, name, status }) => `${slug} · ${name} · ${status}`).join("\n") || "No active TP projects.");
@@ -129,7 +130,8 @@ async function dashboard(socket: string): Promise<void> {
   try {
     print("TP Projects");
     print(help);
-    if (suggestion && !selected) print("Workspace is unlinked. Use project SLUG to switch projects.");
+    if (lookup && "error" in lookup) print(lookup.error);
+    else if (lookup && !selected) print("Workspace is unlinked. Use project SLUG to switch projects.");
     if (!selected) await showProjects();
     if (selected) await showBoard(selected);
     const closed = new AbortController();

@@ -34,9 +34,11 @@ Herdr 前端接受命名 `session` 或绝对本机 `socket`。`workspace_mode` �
 
 项目模式在每个端点按项目建立 Workspace。初始用户 shell 位于唯一有效的本地仓库根目录（规范路径），零仓库、多仓库或仓库已失效时位于项目目录。视图标签页和窗格使用对应启动的 `cwd`，目录失效时拒绝附着。协调员标为 `coordinator`，线程标为 `t-xxxx · 标题`。TP 核对默认名称后才更新标签，手动名称由用户保留。关闭视图保留 Workspace 和用户 shell。
 
-项目映射记录在项目的 `.state/herdr-workspaces/<endpointKey>.json`。复用前会核对服务实例、Workspace 元数据和归属。Herdr 重启时，可能需要创建新的 Workspace，已恢复的旧 shell 可继续使用。Workspace 创建回执丢失时，TP 用持久化 nonce 核对候选。有歧义时保留创建意图，重新 attach 会继续核对同一次创建，便于检查 Workspace 列表后处理。
+项目映射记录在项目的 `.state/herdr-workspaces/<endpointKey>.json`。复用前会核对服务实例、Workspace 元数据和归属。Herdr 重启后会丢失内存中的归属 token。TP 需要归属证据才会复用 Workspace，因此再次附着时会创建新 Workspace，恢复出来的同名空间及其 shell 会保留，并随重启累积。用户可按需手动关闭旧 Workspace。
 
-**TP Projects** 在最近一次安装指定的数据根内匹配项目。打开时优先采用触发动作的 Workspace，再检查弹窗上下文，最后查看当前 Herdr 服务的焦点。无匹配时显示默认项目和提示。安装时指定的项目及弹窗内按 `p` 选定的项目优先。审批、输入和其他浮层或命令执行期间，弹窗保持原项目，提交沿用打开操作时的启动和请求标识。
+Workspace 创建回执丢失时，TP 用持久化 nonce 核对临时标签。宽限期内保留创建意图。30 秒后重新 attach，只有成功取得清单且找不到候选时才会换 nonce 重建。多个候选或清单查询失败时继续保留原意图，错误提示会列出临时标签和映射文件路径。
+
+**TP Projects** 在最近一次安装指定的数据根内匹配项目。打开时优先采用触发动作的 Workspace，再检查弹窗上下文，最后查看当前 Herdr 服务的焦点。无匹配或查询失败时显示默认项目，并分别提示原因。安装时指定的项目及弹窗内按 `p` 选定的项目优先。审批、输入和其他浮层或命令执行期间，弹窗保持原项目，提交沿用打开操作时的启动和请求标识。
 
 `--launch-id` 把 `prompt`、`stop` 和 `interaction answer` 限定在已观察到的启动。特定轮次的中断另带 `--turn TURN`。`tp view close` 分离视图，`tp thread stop` 中断轮次，`tp thread resolve` 结束整个线程并归档。项目级 `tp gc billing --dry-run --json` 预览历史 run 和视图目录的回收。GC 根据归档归属、14 天保留期、退出证据、锁、挂载与引用检查历史 run。早期 GC 留下的视图目录在确认没有 run 或当前启动引用并通过路径与锁检查后也可回收。Tern 端点键更新时移除旧 `view.json`，供原窗格使用的 `.view.lock` 和 `tern/settings.json` 随 run 到期后回收。宿主窗格由 `view close` 或宿主操作处理。
 

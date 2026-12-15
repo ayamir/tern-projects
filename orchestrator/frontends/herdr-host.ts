@@ -185,9 +185,9 @@ export async function workspaces(host: HerdrHost): Promise<WorkspaceInfo[]> {
   return result.workspaces.map(workspaceInfo);
 }
 
-export async function workspace(host: HerdrHost, id: string, action: "get" | "focus" = "get"): Promise<WorkspaceInfo | undefined> {
+export async function workspace(host: HerdrHost, id: string): Promise<WorkspaceInfo | undefined> {
   try {
-    const result = await host.request(`workspace.${action}`, { workspace_id: id });
+    const result = await host.request("workspace.get", { workspace_id: id });
     const found = workspaceInfo(result.workspace);
     if (result.type !== "workspace_info" || found.id !== id) throw new Error("Herdr did not confirm the requested workspace");
     return found;

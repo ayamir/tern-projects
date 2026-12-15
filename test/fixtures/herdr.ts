@@ -138,12 +138,10 @@ else process.exit(1);
             case "session.snapshot": return send({ type: "session_snapshot", snapshot: { focused_workspace_id: host.focusedWorkspace } });
             case "workspace.list": return send({ type: "workspace_list", workspaces: [...workspaces.values()] });
             case "workspace.get":
-            case "workspace.focus":
             case "workspace.rename":
             case "workspace.report_metadata": {
               const entry = params.workspace_id && workspaces.get(params.workspace_id);
               if (!entry) return refuse("workspace_not_found");
-              if (method === "workspace.focus") host.focusedWorkspace = entry.workspace_id;
               if (method === "workspace.rename") entry.label = params.label;
               if (method === "workspace.report_metadata") {
                 Object.assign(entry.tokens, params.tokens);
