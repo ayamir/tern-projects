@@ -30,6 +30,7 @@ interface Request {
     applies_to_source?: string;
     display_agent?: string;
     state_labels?: Record<string, string>;
+    destination?: { type: "tab"; tab_id: string };
   };
 }
 
@@ -62,13 +63,16 @@ else process.exit(1);
 `, { mode: 0o755 });
   const calls: Request[] = [], panes = new Map<string, Pane>(), focused: string[] = [], closed: string[] = [];
   const workspaces = new Map<string, Workspace>(), tabs = new Map<string, Tab>();
-  const agents = new Map<string, Agent>(), metadata = new Map<string, Request["params"]>(), sequences = new Map<string, number>();
+  const agents = new Map<string, Agent>(), sequences = new Map<string, number>();
+  const metadata = new Map<string, Map<string, Request["params"]>>();
   const agentPane = (pane: Pane) => {
-    const agent = agents.get(pane.terminal_id), display = metadata.get(pane.terminal_id);
+    const agent = agents.get(pane.terminal_id), entries = [...metadata.get(pane.terminal_id)?.values() ?? []];
+    const visible = entries.filter((entry) => (!entry.agent || entry.agent === agent?.name)
+      && (!entry.applies_to_source || entry.applies_to_source === agent?.source));
     return {
-      ...pane, agent: agent?.name, agent_status: agent?.state ?? "unknown", tokens: display?.tokens,
-      ...(display && agent && display.applies_to_source === agent.source && display.agent === agent.name
-        && { display_agent: display.display_agent, state_labels: display.state_labels }),
+      ...pane, agent: agent?.name, agent_status: agent?.state ?? "unknown", tokens: Object.assign({}, ...entries.map(({ tokens }) => tokens)),
+      display_agent: visible.findLast(({ display_agent }) => display_agent)?.display_agent,
+      state_labels: Object.assign({}, ...visible.map(({ state_labels }) => state_labels)),
     };
   };
   let server: ReturnType<typeof createServer> | undefined;
@@ -163,6 +167,21 @@ else process.exit(1);
               const pane = panes.get(params.pane_id);
               return pane ? send({ type: "pane_info", pane: agentPane(pane) }) : refuse("pane_not_found");
             }
+            case "pane.move": {
+              const pane = panes.get(params.pane_id);
+              if (!pane) return refuse("pane_not_found");
+              const destination = params.destination?.type === "tab" && tabs.get(params.destination.tab_id);
+              if (!destination) return refuse("tab_not_found");
+              const source = tabs.get(pane.tab_id)!;
+              const workspace_id = destination.workspace_id;
+              const pane_id = pane.workspace_id === workspace_id ? pane.pane_id : `${workspace_id}:p${++next}`;
+              const moved = { ...pane, pane_id, workspace_id, tab_id: destination.tab_id };
+              panes.delete(pane.pane_id);
+              panes.set(pane_id, moved);
+              if (--source.pane_count === 0) tabs.delete(source.tab_id);
+              destination.pane_count++;
+              return send({ type: "pane_move", move_result: { changed: true, pane: agentPane(moved) } });
+            }
             case "agent.get": {
               const pane = panes.get(params.target);
               return pane && agents.has(pane.terminal_id) ? send({ type: "agent_info", agent: agentPane(pane) }) : refuse("agent_not_found");
@@ -181,7 +200,12 @@ else process.exit(1);
               if (params.seq > (sequences.get(key) ?? 0)) {
                 sequences.set(key, params.seq);
                 if (method === "pane.report_agent") agents.set(terminal, { source: params.source, name: params.agent, state: params.state });
-                if (method === "pane.report_metadata") metadata.set(terminal, params);
+                if (method === "pane.report_metadata") {
+                  const reports = metadata.get(terminal) ?? new Map<string, Request["params"]>();
+                  reports.delete(params.source);
+                  reports.set(params.source, params);
+                  metadata.set(terminal, reports);
+                }
                 if (method === "pane.release_agent") agents.delete(terminal);
               }
               return send({ type: "ok" });
@@ -210,6 +234,13 @@ else process.exit(1);
               if (drop || skip) return peer.end();
               if (params.focus) host.focusedWorkspace = workspace_id;
               return send({ type: "workspace_created", workspace: entry, tab: tabs.get(shell.tab_id), root_pane: shell });
+            }
+            case "tab.create": {
+              const workspace = params.workspace_id ?? host.focusedWorkspace;
+              if (!workspace || !workspaces.has(workspace)) return refuse("workspace_not_found");
+              const shell = host.unrelated(params.cwd, `${workspace}:p${++next}`);
+              placeTab(shell);
+              return send({ type: "tab_created", tab: tabs.get(shell.tab_id), root_pane: shell });
             }
             case "tab.get":
             case "tab.rename": {

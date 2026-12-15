@@ -9,7 +9,7 @@ import { commands, viewInvocation } from "../herdr-plugin/commands.ts";
 import { focusedProject } from "../herdr-plugin/index.ts";
 import { herdrAdapter } from "../orchestrator/frontends/herdr.ts";
 import { agentMetadata, reportHerdrView } from "../orchestrator/frontends/herdr-agent-reporter.ts";
-import { agents, herdrEndpointKey, hostAt } from "../orchestrator/frontends/herdr-host.ts";
+import { agents, getAgent, herdrEndpointKey, hostAt, paneAddress, record } from "../orchestrator/frontends/herdr-host.ts";
 import { herdrDescriptor, type HerdrSettings } from "../orchestrator/frontends/herdr-settings.ts";
 import { projectWorkspace, workspaceProject } from "../orchestrator/frontends/herdr-workspaces.ts";
 import { displayWidth } from "../orchestrator/frontends/tui-format.ts";
@@ -41,6 +41,8 @@ const attach = (s: Fixture, id: string, alias = frontend, project = slug) =>
   s.background(["thread", "attach", project, id, "--frontend", alias, "--json"]).then(parse<Attached>);
 const snapshot = (s: Fixture, id: string): TerminalSnapshot => s.json(["view", "snapshot", slug, id]);
 const recordPath = (s: Pick<Fixture, "root">, launchId: string, key: string) => join(s.root, slug, ".state", "views", "herdr", launchId, key, "view.json");
+const viewFile = (view: ViewRef) => recordPath({ root: view.target.root }, view.target.launchId, view.endpointKey);
+const sequenceFile = (view: ViewRef) => join(dirname(viewFile(view)), `agent-seq-${view.viewId}.json`);
 const workspaceFile = (s: Fixture, socket: string, project = slug) => join(s.root, project, ".state", "herdr-workspaces", herdrEndpointKey(socket) + ".json");
 const closedView = (s: Fixture, id: string) =>
   s.background(["view", "close", slug, id, "--frontend", frontend, "--json"]).then(parse<ViewRef[]>);
@@ -158,9 +160,8 @@ test("Herdr reports a committed binding from starting through blocked and idle, 
   assert.ok(sequences.every((seq, i) => Number.isSafeInteger(seq) && seq > (sequences[i - 1] ?? 0)));
   assert.ok(!host.calls.some(({ method }) => method === "notification.show"));
 
-  const bindingDir = dirname(recordPath({ root: view.target.root }, view.target.launchId, view.endpointKey));
   const future = Date.now() + 60_000;
-  writeJson(join(bindingDir, "agent-seq.json"), { bindingId: view.viewId, seq: future });
+  writeJson(sequenceFile(view), { bindingId: view.viewId, seq: future });
   const restarted = startView(pane);
   await current("idle");
   restarted.send("/quit");
@@ -168,6 +169,137 @@ test("Herdr reports a committed binding from starting through blocked and idle, 
   const replay = mutations().slice(sequences.length);
   assert.deepEqual(replay.map(({ method }) => method), ["pane.report_metadata", "pane.report_agent", "pane.release_agent"]);
   assert.deepEqual(replay.map(({ params }) => params.seq), [future + 1, future + 2, future + 3]);
+});
+
+test("Herdr follows a moved terminal and continues reporting when another source changes its display name", async (context) => {
+  for (const crossWorkspace of [false, true]) await context.test(crossWorkspace ? "another workspace" : "another tab", async (context) => {
+    const { host, run, attach, state, mutations, startView } = await reporterFixture(context);
+    state("working", { turn: "turn" });
+    const { view } = await attach();
+    const before = host.panes.get(view.locator.pane)!;
+    const tui = startView(before);
+    const current = (state: string) => eventually(() => host.agents.get(before.terminal_id)?.state === state);
+    await current("working");
+    const connected = hostAt(host.socket);
+    const workspace = crossWorkspace ? host.userWorkspace(before.cwd, "Destination").workspace_id : before.workspace_id;
+    const { tab, root_pane: rootPane } = await connected.request("tab.create", { workspace_id: workspace, cwd: before.cwd });
+    const unrelated = paneAddress(rootPane);
+    const result = await connected.request("pane.move", {
+      pane_id: before.pane_id, destination: { type: "tab", tab_id: record(tab).tab_id, split: "right" },
+    });
+    const moved = paneAddress(record(result.move_result).pane);
+    assert.equal(moved.terminal, before.terminal_id);
+    assert.notEqual(moved.tab, before.tab_id);
+    assert.equal(moved.workspace, workspace);
+    assert.equal(moved.pane === before.pane_id, !crossWorkspace);
+    await connected.request("pane.report_metadata", {
+      pane_id: moved.pane, source: "fixture:ui", display_agent: "Renamed in Herdr", seq: 1,
+    });
+    const start = host.calls.length;
+    const approval = openInteraction(run, { method: "session/request_permission", params: {} });
+    state("blocked", { turn: "turn" });
+    await current("blocked");
+    assert.equal((await getAgent(connected, moved.pane))?.displayAgent, "Renamed in Herdr");
+    if (crossWorkspace) {
+      assert.ok(host.calls.slice(start).some(({ method }) => method === "pane.list"));
+      assert.ok(host.calls.slice(start).some(({ method, params }) => method === "agent.get" && params.target === moved.pane));
+    }
+
+    const attached = (await attach()).view;
+    assert.equal(attached.reused, true);
+    assert.equal(attached.viewId, view.viewId);
+    assert.equal(attached.locator.pane, moved.pane);
+    decide(run, approval, { option: "allow" });
+    state("idle");
+    await current("idle");
+    tui.send("/quit");
+    assert.deepEqual(await tui.closed, [0, null]);
+    assert.deepEqual(await agents(connected), []);
+    const reports = mutations().filter(({ method }) => method === "pane.report_agent" || method === "pane.release_agent");
+    assert.equal(reports[0].params.state, "working");
+    assert.ok(reports.some(({ params }) => params.state === "blocked" && params.pane_id === moved.pane));
+    assert.equal(reports.at(-2)?.params.state, "idle");
+    assert.equal(reports.at(-1)?.method, "pane.release_agent");
+    assert.ok(reports.slice(1).every(({ params }) => params.pane_id === moved.pane && params.source === `tp:${view.viewId}`));
+    assert.ok(!mutations().some(({ params }) => params.pane_id === unrelated.pane));
+    assert.equal(host.panes.get(unrelated.pane)?.terminal_id, unrelated.terminal);
+  });
+});
+
+test("Herdr retries a release after the runner ends and verifies the pane again", async (context) => {
+  const { host, state, attach, mutations, startView } = await reporterFixture(context);
+  state("working", { turn: "turn" });
+  const { view } = await attach();
+  const pane = host.panes.get(view.locator.pane)!;
+  const tui = startView(pane);
+  await eventually(() => host.agents.get(pane.terminal_id)?.state === "working");
+  let attempts = 0;
+  host.beforeRequest = ({ method }) => {
+    if (method === "pane.release_agent" && ++attempts === 1) return "reject";
+  };
+  state("exited", { ended: true });
+  await eventually(() => !host.agents.has(pane.terminal_id));
+  assert.equal(attempts, 2);
+  const first = host.calls.findIndex(({ method }) => method === "pane.release_agent");
+  const second = host.calls.findLastIndex(({ method }) => method === "pane.release_agent");
+  assert.ok(host.calls.slice(first + 1, second).some(({ method, params }) => method === "pane.get" && params.pane_id === pane.pane_id));
+  assert.ok(host.calls[second].params.seq > host.calls[first].params.seq);
+  assert.deepEqual(mutations().filter(({ method }) => method === "pane.report_agent").map(({ params }) => params.state), ["working"]);
+  tui.send("/quit");
+  assert.deepEqual(await tui.closed, [0, null]);
+});
+
+test("Herdr tries a failed release once on view exit", async (context) => {
+  const { host, state, attach, mutations, startView } = await reporterFixture(context);
+  state("working");
+  const { view } = await attach();
+  const pane = host.panes.get(view.locator.pane)!;
+  const tui = startView(pane);
+  await eventually(() => host.agents.get(pane.terminal_id)?.state === "working");
+  host.beforeRequest = ({ method }) => { if (method === "pane.release_agent") return "reject"; };
+  tui.send("/quit");
+  assert.deepEqual(await tui.closed, [0, null]);
+  assert.equal(mutations().filter(({ method }) => method === "pane.release_agent").length, 1);
+});
+
+test("Herdr diagnoses an unreadable sequence for the same binding and starts fresh on reattach", async (context) => {
+  for (const legacy of [true, false]) await context.test(legacy ? "legacy checkpoint" : "binding checkpoint", async (context) => {
+    const { host, state, attach, mutations, startView } = await reporterFixture(context);
+    state("working");
+    const first = (await attach()).view;
+    const oldPane = host.panes.get(first.locator.pane)!;
+    let file = sequenceFile(first);
+    if (legacy) {
+      file = join(dirname(viewFile(first)), "agent-seq.json");
+      const { agentSequence: _agentSequence, ...binding } = readJson<Record<string, unknown>>(viewFile(first))!;
+      writeJson(viewFile(first), binding);
+    }
+    const damaged = legacy ? '{"bindingId":' : "";
+    writeFileSync(file, damaged);
+    const tui = startView(oldPane);
+    const diagnostic = join(dirname(file), "agent-report-error.json");
+    await eventually(() => existsSync(diagnostic));
+    const error = readJson<{ bindingId: string; message: string }>(diagnostic)!;
+    assert.equal(error.bindingId, first.viewId);
+    assert.match(error.message, /Cannot recover the Herdr agent sequence.*invalid JSON/);
+    assert.ok(error.message.includes(file));
+    tui.send("/cursor");
+    await eventually(() => tui.output().includes("Cursor "));
+    assert.deepEqual(mutations(), []);
+    tui.send("/quit");
+    assert.deepEqual(await tui.closed, [0, null]);
+
+    host.panes.delete(oldPane.pane_id);
+    const next = (await attach()).view;
+    assert.notEqual(next.viewId, first.viewId);
+    const start = Date.now();
+    const newView = startView(host.panes.get(next.locator.pane)!);
+    await eventually(() => host.agents.get(next.locator.terminal)?.state === "working");
+    assert.ok(mutations()[0].params.seq >= start);
+    assert.equal(readFileSync(file, "utf8"), damaged);
+    newView.send("/quit");
+    assert.deepEqual(await newView.closed, [0, null]);
+  });
 });
 
 test("Herdr reporting recovers lost receipts, RPC rejection, timeout and disconnection while the view remains usable", async (context) => {
@@ -188,7 +320,7 @@ test("Herdr reporting recovers lost receipts, RPC rejection, timeout and disconn
   const disconnected = host.calls.length;
   host.online = false;
   state("working", { turn: "turn" });
-  await eventually(() => host.calls.slice(disconnected).some(({ method }) => method === "agent.get"));
+  await eventually(() => host.calls.slice(disconnected).some(({ method }) => method === "pane.get"));
   tui.send("/cursor");
   await eventually(() => tui.output().includes("Cursor "));
   host.online = true;

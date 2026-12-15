@@ -17,6 +17,7 @@ export interface Binding {
   bindingId: string;
   session?: string;
   workspace?: string;
+  agentSequence?: "binding";
   state: "creating" | "attached";
   pane?: PaneAddress;
   tabLabel?: string;
@@ -34,16 +35,24 @@ export function savedBinding(target: LaunchTarget, key: string, dir: string): Bi
   if (launchId !== target.launchId || binding.owner !== owner(target) || !isBindingId(bindingId) ||
       typeof frontendId !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(frontendId) ||
       typeof server !== "string" || !/^\d+:\d+:\d+:\d+$/.test(server) ||
+      (binding.agentSequence !== undefined && binding.agentSequence !== "binding") ||
       !(state === "creating" || (state === "attached" && pane)) || herdrEndpointKey(herdrSocket(socket)) !== key) {
     throw new Error("invalid Herdr view binding");
   }
   return binding;
 }
 
+export const boundTerminal = (binding: Binding, pane: HerdrPane): boolean =>
+  pane.terminal === binding.pane?.terminal && pane.title === title(binding);
+
 export function matching(binding: Binding, shown: HerdrPane[], markerRequired = true): HerdrPane | undefined {
-  // A pending create can be closed by its exact receipt or unique marker even in the wrong workspace.
-  const matches = shown.filter((pane) => (!binding.workspace || binding.workspace === pane.workspace || !markerRequired) &&
-    (binding.pane ? samePane(pane, binding.pane) && (!markerRequired || pane.title === title(binding)) : pane.title === title(binding)));
+  const matches = shown.filter((pane) => {
+    // An attached terminal keeps its identity when Herdr moves it. Creation still checks placement.
+    if (binding.state === "attached") return boundTerminal(binding, pane);
+    if (markerRequired && binding.workspace && binding.workspace !== pane.workspace) return false;
+    if (binding.pane && !samePane(pane, binding.pane)) return false;
+    return (binding.pane && !markerRequired) || pane.title === title(binding);
+  });
   if (matches.length > 1) throw new Error("Multiple Herdr panes claim this TP view binding");
   return matches[0];
 }

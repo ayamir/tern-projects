@@ -196,8 +196,9 @@ function paneAgent(value: unknown): PaneAgent {
 export async function getPane(host: HerdrHost, id: string): Promise<(HerdrPane & PaneAgent) | undefined> {
   try {
     const result = await host.request("pane.get", { pane_id: id });
+    if (result.type !== "pane_info") throw new Error("Herdr did not return the requested pane");
+    // Herdr can resolve an old pane ID to the current address after a move.
     const found = paneAgent(result.pane);
-    if (result.type !== "pane_info" || found.pane !== id) throw new Error("Herdr did not confirm the requested pane");
     const { terminal_title: title } = record(result.pane);
     return { ...found, title: typeof title === "string" ? title : undefined };
   } catch (error) {

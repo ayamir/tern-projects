@@ -1,13 +1,14 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { list as interactions } from "../interactions.ts";
-import { readJson, writeJson } from "../lib.ts";
+import { writeJson } from "../lib.ts";
 import { live, owns, runPath } from "../runs.ts";
 import { isOpen, load } from "../thread-records.ts";
-import { isBindingId, location, matching, savedBinding } from "./herdr-bindings.ts";
+import { boundTerminal, isBindingId, location, matching, savedBinding } from "./herdr-bindings.ts";
 import {
-  canonicalSocket, getAgent, getPane, herdrEndpointKey, HerdrRpcError, hostAt, releaseAgent, reportAgent, reportPaneMetadata,
-  samePane, socketInstance, type HerdrHost, type PaneAgentState,
+  canonicalSocket, getAgent, getPane, herdrEndpointKey, hostAt, panes, record, releaseAgent, reportAgent, reportPaneMetadata,
+  socketInstance, type HerdrHost, type PaneAgentState,
 } from "./herdr-host.ts";
 import { inlineText } from "./tui-format.ts";
 import { owner, projectFor, serialized } from "./view-bindings.ts";
@@ -55,6 +56,21 @@ function observation(project: Project, target: LaunchTarget, confirmIdle = false
 
 const unchanged = (a: Report, b?: Report) => b !== undefined && a.state === b.state && a.message === b.message;
 const pause = (ms: number, signal: AbortSignal) => sleep(ms, undefined, { signal }).catch(() => {});
+const backoff = (ms: number) => Math.min(ms * 2, 2 * idleMs);
+
+function readSequence(file: string, bindingId: string, perBinding: boolean): number {
+  try {
+    const saved = record(JSON.parse(readFileSync(file, "utf8")));
+    if (!perBinding && isBindingId(saved.bindingId) && saved.bindingId !== bindingId) return 0;
+    if (saved.bindingId === bindingId && typeof saved.seq === "number" && Number.isSafeInteger(saved.seq) && saved.seq >= 0) {
+      return saved.seq;
+    }
+    throw new Error("Invalid Herdr agent sequence checkpoint");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
+  }
+}
 
 export async function reportHerdrView(target: LaunchTarget, bindingId: string, socket: string, paneId: string, signal: AbortSignal): Promise<void> {
   if (!isBindingId(bindingId) || !paneId) return;
@@ -72,35 +88,58 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
   }
   const binding = pending;
   const address = binding?.pane;
-  if (signal.aborted || binding?.state !== "attached" || !address || address.pane !== paneId) return;
+  if (signal.aborted || binding?.state !== "attached" || !address) return;
 
   const source = `tp:${bindingId}`;
-  const authority = { pane_id: paneId, source, agent: agentName };
+  const authority = (pane: string) => ({ pane_id: pane, source, agent: agentName });
   const metadata = agentMetadata(project.slug, owner(target));
   const stillBound = () => {
     const saved = registered();
-    return saved?.state === "attached" && saved.server === binding.server && saved.pane && samePane(saved.pane, address);
+    return saved?.state === "attached" && saved.server === binding.server && saved.pane?.terminal === address.terminal;
   };
-  // Protocol 22 exposes the effective presentation, which is only visible for applies_to_source.
+  // Protocol 22 omits the authority source for custom agents. Our blocked label is
+  // visible only while applies_to_source matches. Other metadata can rename the agent.
   const ownsAgent = (info: NonNullable<Awaited<ReturnType<typeof getAgent>>>) =>
-    info.agent === agentName && (info.sessionSource === undefined || info.sessionSource === source)
-    && info.displayAgent === metadata.display_agent && info.stateLabels.blocked === blockedLabel;
+    info.agent === agentName && (info.sessionSource === undefined ? info.stateLabels.blocked === blockedLabel : info.sessionSource === source);
+  let knownPaneId = paneId, callerVerified = paneId === address.pane;
   const inspect = async (host: HerdrHost, checkAgent: boolean) => {
-    const entry = checkAgent ? await getAgent(host, paneId) : undefined;
-    if (entry && (!samePane(entry, address) || !ownsAgent(entry))) return;
-    const pane = await getPane(host, paneId);
-    if (!pane || !matching(binding, [pane]) || !stillBound() ||
-        (checkAgent && entry?.agent !== pane.agent) ||
-        (pane.agent !== undefined ? !ownsAgent(pane) : pane.sessionSource !== undefined)) return;
+    let pane = await getPane(host, knownPaneId);
+    if (!callerVerified) {
+      if (!pane || !boundTerminal(binding, pane)) return;
+      callerVerified = true;
+    }
+    if (!pane || pane.pane !== knownPaneId || !boundTerminal(binding, pane)) {
+      const moved = matching(binding, await panes(host));
+      if (!moved) return;
+      pane = await getPane(host, moved.pane);
+      if (!pane || pane.pane !== moved.pane || !boundTerminal(binding, pane)) {
+        throw new Error("Herdr pane changed during lookup");
+      }
+    }
+    if (pane.agent !== undefined ? !ownsAgent(pane) : pane.sessionSource !== undefined) return;
+    if (checkAgent || pane.pane !== knownPaneId) {
+      const entry = await getAgent(host, pane.pane);
+      if (entry && (entry.terminal !== address.terminal || !ownsAgent(entry))) return;
+      if (entry?.agent !== pane.agent) throw new Error("Herdr agent changed during lookup");
+    }
+    if (!stillBound()) return;
+    knownPaneId = pane.pane;
     return pane;
   };
 
   await serialized(dir, async () => {
-    // Keep the sequence across wrapper restarts, including clock rollback and lost receipts.
-    const sequenceFile = join(dir, "agent-seq.json");
-    const previous = readJson<{ bindingId: string; seq: number }>(sequenceFile);
-    let seq = previous?.bindingId === bindingId ? previous.seq : 0;
-    if (!Number.isSafeInteger(seq) || seq < 0) throw new Error("Invalid Herdr agent sequence");
+    // A new binding can start fresh even if a previous binding's checkpoint is unreadable.
+    const perBinding = binding.agentSequence === "binding";
+    const sequenceFile = join(dir, perBinding ? `agent-seq-${bindingId}.json` : "agent-seq.json");
+    let seq: number;
+    try { seq = readSequence(sequenceFile, bindingId, perBinding); }
+    catch (error) {
+      const reason = error instanceof SyntaxError ? "invalid JSON" : (error as Error).message;
+      const message = `Cannot recover the Herdr agent sequence for binding ${bindingId} from ${sequenceFile}. ${reason}`;
+      try { writeJson(join(dir, "agent-report-error.json"), { bindingId, at: new Date().toISOString(), message }, true); }
+      catch { console.error(message); }
+      return;
+    }
     const nextSeq = () => {
       seq = Math.max(seq + 1, Date.now());
       if (!Number.isSafeInteger(seq)) throw new Error("Invalid Herdr agent sequence");
@@ -130,13 +169,13 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
             if (!staged) {
               // Herdr holds this presentation out of sight until this source owns the pane.
               // Staging it first also lets us identify a claim whose RPC receipt was lost.
-              await reportPaneMetadata(request, { ...authority, source: "tp:ui", applies_to_source: source, ...metadata, seq: nextSeq() });
+              await reportPaneMetadata(request, { ...authority(pane.pane), source: "tp:ui", applies_to_source: source, ...metadata, seq: nextSeq() });
               staged = true;
               return "verify";
             }
             if (pane.agent && unchanged(latest, sent)) return "ready";
             sent = undefined;
-            await reportAgent(request, { ...authority, ...latest, seq: nextSeq() });
+            await reportAgent(request, { ...authority(pane.pane), ...latest, seq: nextSeq() });
             sent = latest;
             return claimed ? "ready" : "verify";
           });
@@ -146,21 +185,29 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
           if (verify) delay = activeMs;
         }
         retryMs = activeMs;
-      } catch (error) {
-        if (error instanceof HerdrRpcError && error.code === "pane_not_found") return;
+      } catch {
         verify = true;
         delay = retryMs;
-        retryMs = Math.min(retryMs * 2, 2 * idleMs);
+        retryMs = backoff(retryMs);
       }
       await pause(delay, signal);
     }
-    if (host && staged && stillBound()) {
-      const connected = host;
-      await connected.guarded(async (request) => {
-        if ((await inspect(connected, false))?.agent === agentName) {
-          await releaseAgent(request, { ...authority, seq: nextSeq() });
-        }
-      });
-    }
+    if (!host || !staged) return;
+    const connected = host;
+    retryMs = activeMs;
+    do {
+      try {
+        if (!stillBound() || socketInstance(socket) !== binding.server) return;
+        await connected.guarded(async (request) => {
+          const pane = await inspect(connected, false);
+          if (pane?.agent === agentName) await releaseAgent(request, { ...authority(pane.pane), seq: nextSeq() });
+        });
+        return;
+      } catch {
+        if (signal.aborted) return;
+        await pause(retryMs, signal);
+        retryMs = backoff(retryMs);
+      }
+    } while (!signal.aborted);
   }, ".agent-report.lock", 3_000);
 }

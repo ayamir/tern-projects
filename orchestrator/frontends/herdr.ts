@@ -208,7 +208,7 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
     const workspace = ctx.settings.workspace_mode === "project" ? await projectWorkspace(project, host) : ctx.settings.workspace;
     const attempt: Binding = {
       launchId: target.launchId, owner: owner(target), frontendId: ctx.frontendId, socket, server: host.instance,
-      bindingId: randomUUID(), session: ctx.settings.session, workspace, state: "creating",
+      bindingId: randomUUID(), session: ctx.settings.session, workspace, agentSequence: "binding", state: "creating",
     };
     const cwd = saveCurrent(attempt);
     let failure: unknown;
