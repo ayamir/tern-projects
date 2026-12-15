@@ -123,13 +123,22 @@ function reconcile(candidates: TelemetryEvent[], previous?: Conflict[]) {
   const groups = new Map<string, TelemetryEvent[]>();
   // Hash order cannot resolve a simultaneous unbound withdrawal, even if
   // one version arrived online and the other is in the chosen baseline.
-  const unbound = new Set(candidates.filter(e => e.event === "report.captured" && !e.head_oid && e.ts)
-    .map(e => e.thread_id + "/" + e.ts));
+  const unbound = new Map<string, Set<string>>();
   for (const event of candidates) {
+    if (event.event !== "report.captured" || event.head_oid || !event.ts) continue;
+    const key = event.thread_id + "/" + event.ts;
+    const hashes = unbound.get(key) ?? new Set<string>();
+    hashes.add(event.payload.report_hash);
+    unbound.set(key, hashes);
+  }
+  for (let event of candidates) {
+    if (event.event === "review.submitted" && event.outcome === "pass") {
+      const hashes = unbound.get(event.thread_id + "/" + event.ts);
+      // A verdict and its own capture share a timestamp, even across sources.
+      if (hashes && (hashes.size > 1 || !hashes.has(event.payload.report_hash))) event = { ...event, quality: "conflict" };
+    }
     const own = groups.get(event.event_id) ?? [];
-    if (event.event === "review.submitted" && event.outcome === "pass" && unbound.has(event.thread_id + "/" + event.ts)) {
-      own.push({ ...event, quality: "conflict" });
-    } else own.push(event);
+    own.push(event);
     groups.set(event.event_id, own);
   }
   const events: TelemetryEvent[] = [];

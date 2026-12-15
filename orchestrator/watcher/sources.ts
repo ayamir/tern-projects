@@ -24,6 +24,7 @@ export const digestPattern = /^[a-f0-9]{64}$/;
 
 const stamp = (st: fs.Stats) => [identity(st), st.size, st.mtimeMs, st.ctimeMs].join(":");
 class Changed extends Error {}
+type Changes = Map<string, "retry" | "unstable">;
 
 // A second pass over the same byte range also detects in-place edits when size
 // and timestamps are unchanged. The pathname must still name the opened inode.
@@ -64,17 +65,17 @@ class Inputs {
   readonly eligible = { threads: 0, reports: 0, launches: 0 };
   readonly entries: [string, string, string][] = [];
   readonly stamps = new Map<string, string | undefined>();
-  readonly blocked: Set<string>;
+  readonly changes: Changes;
   readonly registry?: ReturnType<Project["read"]>;
 
-  constructor(project: Project, blocked: Set<string>) {
+  constructor(project: Project, changes: Changes) {
     this.project = project;
-    this.blocked = blocked;
+    this.changes = changes;
     // E03's registry is for redaction only. Include just the mapping that
     // affects the projection, never the instructions or other root settings.
     try {
       for (const path of [project.path("PROJECT.md"), join(project.root, "config.json")]) {
-        if (blocked.has(path)) throw new Changed();
+        if (changes.get(path) === "unstable") throw new Changed();
         this.stamps.set(path, readRegular(path, (_, st) => stamp(st)) ?? undefined);
       }
       const { settings, profiles } = project.read();
@@ -82,7 +83,14 @@ class Inputs {
         [...profiles.values()].map(p => [p.name, p.agent, p.model ?? null]).sort()];
       this.entries.push(["registry", "profiles", sha256(canonicalJson(allowed))]);
       this.registry = { settings, profiles, instructions: "" };
-    } catch { count(this.bad, "registry"); }
+    } catch (error) { count(this.bad, error instanceof Changed ? "unstable" : "registry"); }
+  }
+
+  // Reads and the E03 join share one retry per path across all scans.
+  retry(path: string) {
+    const first = !this.changes.has(path);
+    this.changes.set(path, first ? "retry" : "unstable");
+    return first;
   }
 
   changed() {
@@ -111,19 +119,21 @@ class Inputs {
 
   projectFile<T>(source: string, file: string, project: (fd: number, size: number) => { data: T; digest: string }, required = false) {
     const path = this.project.path(file);
-    for (let attempt = 0; attempt <= 1; attempt++) {
+    for (;;) {
       let before: fs.Stats | undefined;
       try {
-        if (this.blocked.has(path)) throw new Changed();
+        if (this.changes.get(path) === "unstable") throw new Changed();
         before = pathExists(path);
         const fileData = stable(path, project);
         if (!fileData) {
-          if (attempt || before) throw new Changed();
+          if (this.changes.has(path) || before) throw new Changed();
           this.stamps.set(path, undefined);
           if (required) count(this.bad, "missing");
           return;
         }
         if (!before || stamp(before) !== fileData.stamp) throw new Changed();
+        // A stable projection may establish that the file is outside the window.
+        if (fileData.data === undefined) return;
         count(this.sources, source);
         this.entries.push([source, file, fileData.digest]);
         this.stamps.set(path, fileData.stamp);
@@ -134,7 +144,7 @@ class Inputs {
           try { drift = stamp(before) !== stamp(fs.lstatSync(path)); }
           catch { drift = true; }
         }
-        if (drift && !attempt) continue;
+        if (drift && this.retry(path)) continue;
         const kind = drift ? "unstable" : "unsafe";
         count(this.bad, kind);
         this.entries.push([source, file, sha256(kind)]);
@@ -143,14 +153,17 @@ class Inputs {
     }
   }
 
-  json<T>(source: string, file: string, required = false): T | undefined {
-    const bytes = this.projectFile(source, file, contents, required);
-    if (!bytes) return;
-    try {
-      const record = JSON.parse(bytes.toString("utf8"));
-      if (!supported(record)) { count(this.bad, "schema"); return; }
-      return record;
-    } catch { count(this.bad, "invalid_json"); }
+  json<T extends object>(source: string, file: string, required = false, exclude?: (record: T) => boolean): T | undefined {
+    const result = this.projectFile<T | "invalid_json" | "schema" | undefined>(source, file, (fd, size) => {
+      const { data, digest } = contents(fd, size);
+      let record: T;
+      try { record = JSON.parse(data.toString("utf8")); }
+      catch { return { data: "invalid_json", digest }; }
+      if (!supported(record)) return { data: "schema", digest };
+      return { data: exclude?.(record) ? undefined : record, digest };
+    }, required);
+    if (typeof result === "string") { count(this.bad, result); return; }
+    return result;
   }
 }
 
@@ -268,7 +281,7 @@ function receipts(input: Inputs, dir: string, owner: string, current: LaunchReco
   }
 }
 
-function inventory(input: Inputs, threads: Threads, asOf: string) {
+function inventory(input: Inputs, threads: Threads, { through, asOf }: Window) {
   const owners = new Map<string, Owner>();
   const models = new Map<string, LaunchModel[]>();
   const accepted = new Map<string, Receipt | null>();
@@ -290,14 +303,20 @@ function inventory(input: Inputs, threads: Threads, asOf: string) {
       if (!runIdPattern.test(id) || late.has(id)) continue;
       const dir = join(".state", folder, id), current = owners.get(id), run = folder === "runs";
       if (current && (current.launch.ui === "run") !== run) continue;
-      const config = input.json<Config>(folder, dir + "/launch.json", true);
+      const matches = (config: Config) => config.id === id && (config.executor === "run") === run
+        && (!config.project || config.project === input.project.slug)
+        && (!config.binding?.project || config.binding.project === input.project.slug);
+      const config = input.json<Config>(folder, dir + "/launch.json", true, record => {
+        const owner = record.binding?.thread;
+        return !current && matches(record) && !record.binding?.coordinator
+          && typeof owner === "string" && threadPattern.test(owner) && ordinal(owner) > ordinal(through);
+      });
       if (!config) continue;
       const binding = config.binding;
       const owner = current ? current.thread : binding?.thread;
       const thread = owner && threads.get(owner);
       const legacy = !run && current && !binding;
-      if (config.id !== id || (config.executor === "run") !== run
-        || (config.project && config.project !== input.project.slug) || (binding?.project && binding.project !== input.project.slug)
+      if (!matches(config)
         || (!legacy && !(thread ? binding?.thread === owner && !binding?.coordinator
           && (!binding?.request_id || binding.request_id === thread.request_id)
           && (!binding?.fingerprint || binding.fingerprint === thread.fingerprint)
@@ -519,14 +538,14 @@ function pullRequests(input: Inputs, thread: ThreadRecord, asOf: string, events:
   }
 }
 
-function readInputs(project: Project, window: Window, blocked = new Set<string>()) {
+function readInputs(project: Project, window: Window, changes: Changes = new Map()) {
   assertDirectory(project.dir);
   assertDirectory(project.path(".state"));
   assertDirectory(project.path("threads"));
-  const input = new Inputs(project, blocked);
+  const input = new Inputs(project, changes);
   const threads = threadsOf(input, window);
   const events: TelemetryEvent[] = [];
-  const runs = inventory(input, threads, window.asOf);
+  const runs = inventory(input, threads, window);
   const models = binder(runs.models);
   const links = new Links();
   const queue = input.projectFile("queue", "agent/records/queue.md", contents);
@@ -555,13 +574,14 @@ export function inputDigest(project: Project, window: Window) {
 export async function scanSources(project: Project, window: Window) {
   // E03 re-opens owner and launch files. Check their identities across the
   // join, retry a drift once and quarantine only the moving inputs.
-  let scan = readInputs(project, window);
-  for (let pass = 0; ; pass++) {
+  const changes: Changes = new Map();
+  let scan = readInputs(project, window, changes);
+  for (;;) {
     await launches(scan.input, scan.threads, window.asOf, scan.events, scan.runs);
     const changed = scan.input.changed();
     if (!changed.size) break;
-    if (pass >= 2) throw new Error("读取期间记录持续变化。");
-    scan = readInputs(project, window, pass ? changed : undefined);
+    for (const path of changed) scan.input.retry(path);
+    scan = readInputs(project, window, changes);
   }
   const { input, events, links, input_digest } = scan;
   return { events, input_digest, sources: input.sources,

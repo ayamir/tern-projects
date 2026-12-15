@@ -14,6 +14,7 @@ import { digestPattern, inputDigest, ordinal, type Counts, type Window } from ".
 
 const parserVersion = 1;
 const limit = 256 * 1024 ** 2;
+const lockWaitMs = 15_000;
 const perShard = 100;
 const shardName = (i: number) => String(i + 1).padStart(6, "0") + ".jsonl";
 const datasetId = (parser: number, input: string, through: string, asOf: string) =>
@@ -45,7 +46,7 @@ type Manifest = Summary & { shards: Shard[] };
 
 export class PublishConflict extends Error {
   readonly exitCode = 4;
-  constructor() { super("回填输入或已发布内容不一致，请重新预览并核对。"); }
+  constructor(message = "回填输入或已发布内容不一致，请重新预览并核对。") { super(message); }
 }
 
 function requireMatch(condition: unknown): asserts condition {
@@ -117,10 +118,17 @@ function capacity(project: Project, base: string) {
 }
 
 function verifyFiles(dir: string, manifest: Manifest, visit?: (event: TelemetryEvent) => void) {
-  const data = canonicalJson(manifest) + "\n";
+  const stored = read(join(dir, "manifest.json"));
+  requireMatch(stored && read(join(dir, "manifest.sha256"), 65)?.toString() === sha256(stored) + "\n");
+  if (stored.toString() !== canonicalJson(manifest) + "\n") {
+    const previous = JSON.parse(stored.toString());
+    if (previous?.dataset_id === manifest.dataset_id && previous.project === manifest.project
+      && typeof previous.tool_sha === "string" && digestPattern.test(previous.tool_sha) && previous.tool_sha !== manifest.tool_sha) {
+      throw new PublishConflict("工具版本已变化，请使用上次发布时的版本重试。");
+    }
+    throw new PublishConflict();
+  }
   requireMatch(fs.readdirSync(dir).length === manifest.shards.length * 2 + 2);
-  requireMatch(read(join(dir, "manifest.json"))?.toString() === data
-    && read(join(dir, "manifest.sha256"), 65)?.toString() === sha256(data) + "\n");
   let count = 0;
   for (const [i, shard] of manifest.shards.entries()) {
     const bytes = validBlock(join(dir, shardName(i)), shard);
@@ -208,7 +216,7 @@ export function publish(project: Project, summary: Summary, events: TelemetryEve
         save(join(dir, "manifest.json"), data);
       }
       try { verifyFiles(dir, manifest); }
-      catch (error) { if (complete) throw new PublishConflict(); throw error; }
+      catch (error) { if (complete && !(error instanceof PublishConflict)) throw new PublishConflict(); throw error; }
       // TP writers never share this lock. Re-enumerate as well as re-hash, so
       // even a new file arriving during block fsync invalidates the preview.
       requireMatch(inputDigest(project, { through: summary.through, asOf: summary.as_of }) === expectInput);
@@ -221,9 +229,9 @@ export function publish(project: Project, summary: Summary, events: TelemetryEve
       sync(telemetry);
       sync(project.dir);
       return events.length;
-    }, lock, { wait: 15_000 });
+    }, lock, { wait: lockWaitMs });
   } catch (error) {
-    if (error instanceof LifecycleBusy) throw new PublishConflict();
+    if (error instanceof LifecycleBusy) throw new PublishConflict(`等待发布锁已满 ${lockWaitMs / 1000} 秒，请稍后重试。`);
     throw error;
   }
 }

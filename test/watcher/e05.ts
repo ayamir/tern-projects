@@ -6,10 +6,11 @@ import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { sha256, writeJson } from "../../orchestrator/lib.ts";
+import { withLifecycleLock } from "../../orchestrator/lifecycle-lock.ts";
 import { Project } from "../../orchestrator/project.ts";
 import { Segments } from "../../orchestrator/telemetry/segments.ts";
 import { backfill, onlineWatermark, readUnion } from "../../orchestrator/watcher/backfill.ts";
-import { parseEventLine, serializeEventLine } from "../../orchestrator/telemetry/codec.ts";
+import { canonicalJson, parseEventLine, serializeEventLine } from "../../orchestrator/telemetry/codec.ts";
 import { clearance, reviewRounds } from "../../orchestrator/watcher/review.ts";
 
 const at = "2026-12-15T01:00:00.000Z", later = "2026-12-15T02:00:00.000Z";
@@ -141,6 +142,63 @@ test("读中替换重试一次，持续变化记 unstable，同轮保留其他�
     [["t-0001", "checkout"], ["t-0003", "tab"]]);
 });
 
+test("同一文件读中被替换，重试后又在归并期间变化，只重试一次", async t => {
+  const { project, thread } = fixture(t);
+  const initial = fs.statSync(thread("t-0001")).ino;
+  thread("t-0002");
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (file: string | number, ...args: []) => {
+    const bytes = read(file, ...args);
+    if (typeof file === "number" && fs.fstatSync(file).ino === initial) {
+      thread("t-0001", { kind: "checkout" });
+      queueMicrotask(() => thread("t-0001", { updated: later }));
+    }
+    return bytes;
+  });
+  const { events, summary } = await backfill(project, window);
+  assert.deepEqual(summary.bad_records, { unstable: 1 });
+  assert.deepEqual(events.map(e => e.thread_id), ["t-0002"]);
+});
+
+test("跨轮核对逐文件重试，轮流持续变化的记录保持隔离，稳定记录可用", async t => {
+  const { project, thread, path } = fixture(t);
+  for (const id of ["t-0001", "t-0002", "t-0003", "t-0004"]) thread(id);
+  const edits = ["t-0001", "t-0001", "t-0002", "t-0002", "t-0003"];
+  const list = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (...args: Parameters<typeof list>) => {
+    const names = list(...args);
+    // Replace one file after the projection, before E03's join is validated.
+    if (args[0] === path("threads")) {
+      const id = edits.shift();
+      if (id) queueMicrotask(() => thread(id, { kind: "checkout", updated: later }));
+    }
+    return names;
+  });
+  const { events, summary } = await backfill(project, window);
+  assert.equal(edits.length, 0);
+  assert.deepEqual(summary.bad_records, { unstable: 2 });
+  assert.deepEqual(events.filter(e => e.event === "thread.recorded").map(e => [e.thread_id, e.payload.kind]).sort(),
+    [["t-0003", "checkout"], ["t-0004", "tab"]]);
+});
+
+test("明确绑定到 through 范围外的运行和窗格不改变预览、发布或重复发布", async t => {
+  const { project, thread, put } = fixture(t);
+  thread(window.through);
+  const preview = await backfill(project, window);
+  const options = { ...window, publish: true, expectInput: preview.summary.input_digest };
+  thread("t-0588", { launch: { id: uuid(1), ui: "run", at } });
+  const run = ".state/runs/" + uuid(1);
+  const config = { id: uuid(1), executor: "run", binding: { project: project.slug, thread: "t-0588" } };
+  put(run + "/launch.json", config);
+  put(run + "/events.jsonl", "{");
+  put(".state/panes/" + uuid(2) + "/launch.json", { id: uuid(2), binding: { thread: "t-10000" } });
+  assert.deepEqual(await backfill(project, window), preview);
+  assert.equal((await backfill(project, options)).added, 1);
+  put(run + "/launch.json", { ...config, profile: "codex" });
+  assert.equal((await backfill(project, options)).added, 0);
+  put(run + "/launch.json", { ...config, binding: { thread: window.through } });
+  await assert.rejects(backfill(project, options), { exitCode: 4 });
+});
 
 const head = "a".repeat(40);
 function report(url: string, round: number, score: number, oid: string, label: string) {
@@ -190,6 +248,26 @@ test("T4 · 三案七快照归为五组，反序、重复、坏条目、错仓�
   assert.equal(clearance(events, { repo: "example/other", pr: 17, head_oid: head }).status, "pending");
   assert.equal(clearance(events, { repo: "example/demo", pr: 7, head_oid: "c".repeat(40) }).status, "pending");
   assert.ok(events.every(e => e.backfilled && e.observed_at === window.asOf));
+});
+
+test("单份无 H 通过报告与自身快照不冲突，裁决以 partial 留在只读并集", async t => {
+  const { project, put, thread } = fixture(t);
+  thread("t-0001", { role: "reviewer", reviews: pr });
+  const text = `Reviewed-PR: ${pr}\n\n## Report\n\nR1：通过。可靠合并程度 95%。`;
+  const id = sha256(text);
+  put("activity/t-0001/" + id + ".md", text);
+  put("activity/t-0001.json", { entries: [{ kind: "report", id, at }] });
+  const { events, summary } = await backfill(project, window);
+  const review = events.find(e => e.event === "review.submitted")!;
+  assert.equal(events.find(e => e.event === "report.captured")?.payload.report_hash, review.payload.report_hash);
+  assert.equal(review.outcome, "pass");
+  assert.equal(review.head_oid, null);
+  assert.equal(review.quality, "partial");
+  assert.equal(summary.conflicts, 0);
+  await backfill(project, { ...window, publish: true, expectInput: summary.input_digest });
+  const union = readUnion(project, summary.dataset_id, onlineWatermark(project));
+  assert.deepEqual(union.conflicts, []);
+  assert.deepEqual(union.events.filter(e => e.event === "review.submitted"), [review]);
 });
 
 test("早于首次可证启动、同毫秒无 H 撤销、时间未知的报告均不能证明跨族放行", async t => {
@@ -270,8 +348,52 @@ test("每百线程分片，中断后只复用完整块，同批并发幂等，�
   assert.deepEqual(snapshot(), saved);
   fs.appendFileSync(join(final, chunks[0]), "tamper");
   const tampered = snapshot();
-  await assert.rejects(backfill(project, options), { exitCode: 4 });
+  await assert.rejects(backfill(project, options), { exitCode: 4, message: /回填输入或已发布内容不一致/ });
   assert.deepEqual(snapshot(), tampered);
+});
+
+test("重复发布区分工具版本变化和内容损坏，旧版仍可只读且不被覆盖", async t => {
+  const { project, path, thread, snapshot } = fixture(t);
+  thread("t-0001");
+  const { summary, events } = await backfill(project, window);
+  const options = { ...window, publish: true, expectInput: summary.input_digest };
+  await backfill(project, options);
+  const dir = path("telemetry/baseline", summary.dataset_id);
+  const file = join(dir, "manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+  const bytes = canonicalJson({ ...manifest, tool_sha: "0".repeat(64) }) + "\n";
+  fs.writeFileSync(file, bytes);
+  await assert.rejects(backfill(project, options), { exitCode: 4, message: /回填输入或已发布内容不一致/ });
+  fs.writeFileSync(join(dir, "manifest.sha256"), sha256(bytes) + "\n");
+  const before = snapshot();
+  await assert.rejects(backfill(project, options), { exitCode: 4, message: /工具版本已变化/ });
+  assert.deepEqual(readUnion(project, summary.dataset_id, onlineWatermark(project)).events, events);
+  assert.deepEqual(snapshot(), before);
+});
+
+test("等待发布锁满 15 秒只提示稍后重试，释放后可继续发布", async t => {
+  const { project, path, thread } = fixture(t);
+  thread("t-0001");
+  const { summary } = await backfill(project, window);
+  const options = { ...window, publish: true, expectInput: summary.input_digest };
+  const root = path("telemetry/baseline");
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const release = Promise.withResolvers<void>();
+  const holder = withLifecycleLock({ root }, () => release.promise, ".publish.lock");
+  // Exercise actual contention, advancing the clock only during lock retries.
+  let elapsed = 0;
+  const start = Date.now();
+  t.mock.method(Date, "now", () => start + elapsed);
+  t.mock.method(Atomics, "wait", () => { elapsed += 1000; });
+  try {
+    await assert.rejects(backfill(project, options), { exitCode: 4, message: /发布锁.*15 秒.*稍后重试/ });
+    assert.equal(elapsed, 15_000);
+    assert.ok(!fs.existsSync(join(root, summary.dataset_id)));
+  } finally {
+    release.resolve();
+    await holder;
+  }
+  assert.equal((await backfill(project, options)).added, 1);
 });
 
 test("预览后输入变化拒绝发布，分片同步期间变化在改名前也能发现", async t => {
