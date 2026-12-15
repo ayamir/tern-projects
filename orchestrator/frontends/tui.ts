@@ -3,7 +3,7 @@ import { createInterface } from "node:readline";
 import type { Interaction } from "../interactions.ts";
 import { ChatDisplay } from "./tui-chat.ts";
 import type { ConnectionStatus } from "./tui-chat.ts";
-import { toolSummary } from "./tui-chat-format.ts";
+import { firstLine, toolSummary } from "./tui-chat-format.ts";
 import { ConversationEvents } from "./tui-conversation.ts";
 import type { Part } from "./tui-conversation.ts";
 import { clean, inlineText, TerminalSanitizer } from "./tui-format.ts";
@@ -70,7 +70,7 @@ function conversation(connection: TerminalConnection, display: Display, { cursor
     if (launchId !== undefined && snapshot.launchId !== launchId) {
       replaced = "Launch changed from " + launchId + " to " + (snapshot.launchId || "none") + ". This view is read-only. Open a new view for the current launch.";
       frame = { ...snapshot, launchId, interactions: [] };
-      display.render([transcript.finish(), { kind: "note", text: replaced }], status());
+      display.render([...transcript.finish(), { kind: "note", text: replaced }], status());
       return;
     }
     const parts: Part[] = [];
@@ -88,7 +88,7 @@ function conversation(connection: TerminalConnection, display: Display, { cursor
     }
     if (!frame) add(rich ? "Type a prompt · /help for commands" + (display.page ? " · /history up to browse" : "") : help);
     for (const part of replay.parts) parts.push(part);
-    if (!reset && frame?.turn && !snapshot.turn) parts.push(transcript.finish());
+    if (!reset && frame?.turn && !snapshot.turn) parts.push(...transcript.finish());
     if (!rich && frame && !reset && (force || plainStatus(frame) !== plainStatus(snapshot))) add(plainStatus(snapshot));
     const previous = frame?.interactions ?? [];
     const quick = snapshot.interactions.length === 1;
@@ -239,7 +239,7 @@ export async function runTui(connection: TerminalConnection, options: TuiOptions
     render(parts, _status, reset) {
       if (reset) sanitizer = new TerminalSanitizer();
       for (const part of parts) {
-        if (part.kind === "thought") continue;
+        if (part.kind === "thought" || part.kind === "thought_end") continue;
         if (part.kind === "finish") {
           sanitizer = new TerminalSanitizer();
           if (deferred.length) boundary();
@@ -258,8 +258,12 @@ export async function runTui(connection: TerminalConnection, options: TuiOptions
         if (part.kind === "tool" || part.kind === "plan") {
           let line: string;
           if (part.kind === "tool") {
-            const { duration, result } = toolSummary(part.call);
-            line = "Tool: " + [clean(part.call.title), part.call.status, duration, result].filter(Boolean).join(" · ");
+            if (!part.inserted && !part.finished) continue;
+            line = "Tool: " + (firstLine(part.call.title) || "Tool call");
+            if (part.finished) {
+              const { duration, result } = toolSummary(part.call);
+              line = [line, part.call.status, duration, result].filter(Boolean).join(" · ");
+            }
           } else line = "Plan: " + (part.entries.map(({ status, text }) => "[" + status + "] " + inlineText(text)).join(" · ") || "cleared");
           if (!part.inserted && midLine) deferred.push(line);
           else boundary(line);

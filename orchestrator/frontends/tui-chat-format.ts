@@ -62,6 +62,18 @@ function inline(value: string, style?: Style, bold = true, complete = true): Spa
   return result;
 }
 
+const horizontalSpace = (char: string | undefined) => char === " " || char === "\t";
+
+function withoutClosingHashes(text: string): string {
+  let end = text.length;
+  while (horizontalSpace(text[end - 1])) end--;
+  const hashEnd = end;
+  while (text[end - 1] === "#") end--;
+  if (end === hashEnd || !horizontalSpace(text[end - 1])) return text;
+  while (horizontalSpace(text[end - 1])) end--;
+  return text.slice(0, end);
+}
+
 class Markdown {
   #fence: string | undefined;
   #language = "";
@@ -85,7 +97,7 @@ class Markdown {
       return { body: [span("  ╭─", "border"), span(marker[2].trim() ? " " + inlineText(marker[2]) : "", "muted")] };
     }
     const heading = /^ {0,3}#{1,6}[ \t]+(.+)$/.exec(text);
-    if (heading) return { body: inline(heading[1].replace(/[ \t]+#+[ \t]*$/, ""), "accent", true, complete) };
+    if (heading) return { body: inline(withoutClosingHashes(heading[1]), "accent", true, complete) };
     const quote = /^ {0,3}>[ \t]?(.*)$/.exec(text);
     if (quote) return { prefix: [span("  │ ", "violet")], body: inline(quote[1], undefined, true, complete) };
     const list = /^( *)([-+*•]|\d+[.)])[ \t]+(.*)$/.exec(text);
@@ -167,7 +179,7 @@ const states: Record<Progress, { symbol: string; label: string; style: Style }> 
 const object = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
 
-function firstLine(text: string): string {
+export function firstLine(text: string): string {
   const value = clean(text).trim();
   const newline = value.indexOf("\n");
   return newline === -1 ? inlineText(value) : inlineText(value.slice(0, newline)) + "…";

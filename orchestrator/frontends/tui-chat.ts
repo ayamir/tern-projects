@@ -1,5 +1,6 @@
 import { layoutChatLine, markdownLines, MarkdownStream, planLines, toolLines } from "./tui-chat-format.ts";
 import type { ChatLine } from "./tui-chat-format.ts";
+import { conversationBlockLimit } from "./tui-conversation.ts";
 import type { Part } from "./tui-conversation.ts";
 import { clean, clipLine, inlineText, paint, span, stateStyle, truncate } from "./tui-format.ts";
 import type { StyledLine } from "./tui-format.ts";
@@ -69,6 +70,11 @@ function card(request: PendingRequest, quick: boolean): ChatLine[] {
 const speaker = (label: "You" | "Agent"): ChatLine => ({
   body: [span("─ ", "border"), span(label, label === "You" ? "you" : "agent")],
 });
+const thoughtHeading = (expanded: boolean): ChatLine => ({
+  body: [span(expanded ? "  ▾ Thoughts" : "  ▸ Thoughts", "violet")],
+});
+const thoughtLines = (text: string, expanded: boolean): ChatLine[] =>
+  [thoughtHeading(expanded), ...(expanded ? markdownLines(text) : [])];
 
 type Fold = "tools" | "thoughts";
 interface Block {
@@ -92,7 +98,8 @@ export class ChatDisplay {
   readonly #screen: ChatScreen | ClassicChatScreen;
   #blocks: Block[] = [];
   #keyed = new Map<string, Block>();
-  #changed = new Set<Block>();
+  #appended: ChatLine[] = [];
+  #classicThought: { key: string; text: string } | undefined;
   #history: HistoryLayout | undefined;
   #stream = new MarkdownStream();
   #preview: { width: number; rows: string[] } | undefined;
@@ -121,10 +128,12 @@ export class ChatDisplay {
   }
 
   update(parts: Part[], status: ConnectionStatus, reset = false): void {
+    const classic = this.#screen instanceof ClassicChatScreen;
     if (reset) {
       this.#blocks = [];
       this.#keyed.clear();
-      this.#changed.clear();
+      this.#appended = [];
+      this.#classicThought = undefined;
       this.#history = undefined;
       this.#stream = new MarkdownStream();
       this.#preview = undefined;
@@ -152,19 +161,28 @@ export class ChatDisplay {
           this.#append(this.#stream.write(part.text));
           break;
         case "tool":
-          if (part.inserted) this.#flush();
           this.#place(part.call.key, (expanded) => toolLines(part.call, expanded), "tools");
+          if (classic && (part.inserted || part.finished)) {
+            this.#appendClassic(toolLines(part.call, part.inserted && this.#expanded.tools));
+          }
           break;
-        case "plan":
-          if (part.inserted) this.#flush();
-          this.#place(part.key, planLines(part.entries));
+        case "plan": {
+          const lines = planLines(part.entries);
+          this.#place(part.key, lines);
+          this.#appendClassic(lines);
           break;
+        }
         case "thought":
-          if (part.inserted) this.#flush();
-          this.#place(part.key, (expanded) => [
-            { body: [span(expanded ? "  ▾ Thoughts" : "  ▸ Thoughts", "violet")] },
-            ...(expanded ? markdownLines(part.text) : []),
-          ], "thoughts");
+          if (classic) {
+            this.#classicThought = part;
+            if (part.inserted) {
+              this.#place(part.key, (expanded) => [thoughtHeading(expanded)], "thoughts");
+              this.#appendClassic([thoughtHeading(this.#expanded.thoughts)]);
+            }
+          } else this.#place(part.key, (expanded) => thoughtLines(part.text, expanded), "thoughts");
+          break;
+        case "thought_end":
+          this.#completeClassicThought();
           break;
         case "you":
           this.#finish();
@@ -172,7 +190,7 @@ export class ChatDisplay {
           break;
         case "pending":
           this.#flush();
-          if (this.#screen instanceof ClassicChatScreen) this.#append([{ body: [] }, ...card(part.request, part.quick)]);
+          if (classic) this.#append([{ body: [] }, ...card(part.request, part.quick)]);
           break;
         case "report":
           this.#flush();
@@ -193,13 +211,29 @@ export class ChatDisplay {
           break;
       }
     }
-    for (const removed of this.#blocks.splice(0, Math.max(0, this.#blocks.length - 1_000))) {
+    for (const removed of this.#blocks.splice(0, Math.max(0, this.#blocks.length - conversationBlockLimit))) {
       if (removed.key !== undefined) this.#keyed.delete(removed.key);
     }
   }
 
   #append(lines: ChatLine[]): void {
-    if (lines.length) this.#place(undefined, lines);
+    if (!lines.length) return;
+    this.#place(undefined, lines);
+    this.#appendClassic(lines);
+  }
+
+  #appendClassic(lines: ChatLine[]): void {
+    if (this.#screen instanceof ClassicChatScreen) {
+      for (const line of lines) this.#appended.push(line);
+    }
+  }
+
+  #completeClassicThought(): void {
+    const thought = this.#classicThought;
+    if (!thought) return;
+    this.#classicThought = undefined;
+    if (this.#keyed.has(thought.key)) this.#place(thought.key, (expanded) => thoughtLines(thought.text, expanded), "thoughts");
+    if (this.#expanded.thoughts) this.#appendClassic(markdownLines(thought.text));
   }
 
   #place(key: string | undefined, lines: Block["lines"], fold?: Fold): void {
@@ -209,11 +243,11 @@ export class ChatDisplay {
       block.lines = lines;
       block.layout = undefined;
     } else {
+      if (key !== undefined) this.#flush();
       this.#blocks.push(block);
       if (key !== undefined) this.#keyed.set(key, block);
     }
     this.#history = undefined;
-    if (this.#screen instanceof ClassicChatScreen) this.#changed.add(block);
   }
 
   #flush(): void {
@@ -290,9 +324,9 @@ export class ChatDisplay {
       const footer = [...(capacity ? preview.slice(-capacity) : []), ...status, ...inputLines];
       const room = Math.max(0, rows - footer.length);
       const body = repaint ? (room ? this.#layoutHistory(width).rows.slice(-room) : [])
-        : [...this.#changed].flatMap((block) => this.#layout(block, width));
+        : paintLines(this.#appended, width);
+      this.#appended.length = 0;
       this.#screen.draw(body, footer, { row: footer.length - inputLines.length + inputRow, column }, repaint);
-      this.#changed.clear();
       return;
     }
     const cards = this.#approvalRows(width, Math.max(0, Math.floor((rows - inputLines.length - status.length) / 2)));
@@ -325,7 +359,8 @@ export class ChatDisplay {
 
   close(): void {
     if (this.#screen instanceof ClassicChatScreen) {
-      this.#screen.close(paintLines(this.#stream.flush(), Math.max(1, this.#terminal.columns - 1)));
+      this.#completeClassicThought();
+      this.#screen.close(paintLines([...this.#appended, ...this.#stream.flush()], Math.max(1, this.#terminal.columns - 1)));
     }
   }
 }

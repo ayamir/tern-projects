@@ -1,10 +1,11 @@
 import type { TranscriptEvent } from "../acp-client.ts";
 import type { EventPage } from "../snapshot.ts";
 import type { TerminalSnapshot } from "./terminal-view.ts";
-import { TerminalSanitizer } from "./tui-format.ts";
+import { clean, TerminalSanitizer } from "./tui-format.ts";
 import type { PendingRequest } from "./tui-interaction.ts";
 
 export type Progress = "pending" | "in_progress" | "completed" | "failed";
+export const conversationBlockLimit = 1_000;
 
 export interface ToolCall {
   key: string;
@@ -24,13 +25,16 @@ export interface ToolCall {
 
 export interface PlanEntry { text: string; status: Progress }
 
+type ToolPart = { kind: "tool"; call: ToolCall; inserted: boolean; finished: boolean };
+
 export type Part =
   | { kind: "agent" | "you" | "note" | "report"; text: string }
-  | { kind: "tool"; call: ToolCall; inserted: boolean }
+  | ToolPart
   | { kind: "plan"; key: string; entries: PlanEntry[]; inserted: boolean }
   | { kind: "thought"; key: string; text: string; inserted: boolean }
   | { kind: "title"; snapshot: TerminalSnapshot; reconnected: boolean }
   | { kind: "pending"; request: PendingRequest; quick: boolean }
+  | { kind: "thought_end" }
   | { kind: "finish" };
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -47,15 +51,16 @@ export class ConversationEvents {
   #launchId: string | undefined;
   #cursor: string | undefined;
   #sequence = 0;
-  #tools = new Map<string, ToolCall>();
-  #plan: string | undefined;
+  #tools = new Map<string, { call: ToolCall; finished: boolean }>();
+  #plan: { key: string; entries: PlanEntry[] } | undefined;
   #thought: { key: string; text: string; sanitizer: TerminalSanitizer } | undefined;
 
   apply(page: EventPage): { parts: Part[]; reset?: "launch" | "stale" } {
     const launch = this.#launchId !== undefined && page.launchId !== this.#launchId;
     const reset = launch ? "launch" : page.cursor !== this.#cursor ? page.reset?.reason : undefined;
     if (reset) {
-      this.finish();
+      this.#plan = undefined;
+      this.#thought = undefined;
       this.#tools.clear();
       this.#sequence = 0;
     }
@@ -65,68 +70,95 @@ export class ConversationEvents {
     for (const event of page.events) {
       if (event.seq <= this.#sequence) continue;
       this.#sequence = event.seq;
-      const part = this.#part(event);
-      if (part) parts.push(part);
+      this.#applyEvent(event, parts);
     }
     return { parts, reset };
   }
 
-  finish(): Part {
+  finish(): Part[] {
+    const parts: Part[] = [];
     this.#plan = undefined;
-    this.#thought = undefined;
-    return { kind: "finish" };
+    this.#endThought(parts);
+    parts.push({ kind: "finish" });
+    return parts;
   }
 
-  #part({ direction, message, seq, at }: TranscriptEvent): Part | undefined {
+  #endThought(parts: Part[]): void {
+    if (!this.#thought) return;
+    this.#thought = undefined;
+    parts.push({ kind: "thought_end" });
+  }
+
+  #applyEvent({ direction, message, seq, at }: TranscriptEvent, parts: Part[]): void {
     if (direction === "out" && (message.method === "session/prompt" || message.method === "_session/steering")) {
       const prompt = array(object(message.params).prompt)
         ?.map(object).filter(({ type }) => type === "text").map((block) => text(block.text) ?? "").join("\n");
-      if (prompt) {
-        if (message.method === "session/prompt") this.finish();
-        return { kind: "you", text: prompt };
-      }
+      this.#endThought(parts);
+      if (message.method === "session/prompt") this.#plan = undefined;
+      if (prompt) parts.push({ kind: "you", text: prompt });
+      return;
     }
     if (direction !== "in") return;
-    if (text(object(message.result).stopReason) !== undefined) return this.finish();
+    if (text(object(message.result).stopReason) !== undefined) {
+      parts.push(...this.finish());
+      return;
+    }
     if (message.method !== "session/update") return;
     const update = object(object(message.params).update);
     const content = text(object(update.content).text);
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
-        this.#thought = undefined;
-        if (content !== undefined) return { kind: "agent", text: content };
+        this.#endThought(parts);
+        if (content !== undefined) parts.push({ kind: "agent", text: content });
+        break;
+      case "user_message_chunk":
+        this.#endThought(parts);
         break;
       case "agent_thought_chunk": {
         if (content === undefined) return;
         const inserted = !this.#thought;
         const thought = this.#thought ??= { key: "thought:" + seq, text: "", sanitizer: new TerminalSanitizer() };
         thought.text += thought.sanitizer.write(content);
-        return { kind: "thought", key: thought.key, text: thought.text, inserted };
+        parts.push({ kind: "thought", key: thought.key, text: thought.text, inserted });
+        break;
       }
       case "tool_call":
-      case "tool_call_update":
-        return this.#tool(update, at, seq);
-      case "plan": {
-        const entries = array(update.entries);
-        if (!entries) return;
-        const inserted = this.#plan === undefined;
-        const key = this.#plan ??= "plan:" + seq;
-        return { kind: "plan", key, inserted, entries: entries.flatMap((value) => {
-          const entry = object(value);
-          const label = text(entry.content);
-          return label === undefined ? [] : [{ text: label, status: progress(entry.status) ?? "pending" }];
-        }) };
+      case "tool_call_update": {
+        const tool = this.#tool(update, at, seq);
+        if (!tool) return;
+        if (tool.inserted) this.#endThought(parts);
+        parts.push(tool);
+        break;
       }
+      case "plan":
+        this.#updatePlan(array(update.entries), seq, parts);
+        break;
     }
   }
 
-  #tool(update: Record<string, unknown>, at: string, seq: number): Part | undefined {
+  #updatePlan(entries: unknown[] | undefined, seq: number, parts: Part[]): void {
+    if (!entries) return;
+    const next = entries.flatMap((value) => {
+      const entry = object(value);
+      const label = text(entry.content);
+      return label === undefined ? [] : [{ text: clean(label), status: progress(entry.status) ?? "pending" }];
+    });
+    const previous = this.#plan;
+    if (previous?.entries.length === next.length && next.every(({ text, status }, index) =>
+      text === previous.entries[index].text && status === previous.entries[index].status)) return;
+    const key = previous?.key ?? "plan:" + seq;
+    this.#plan = { key, entries: next };
+    parts.push({ kind: "plan", key, entries: next, inserted: previous === undefined });
+  }
+
+  #tool(update: Record<string, unknown>, at: string, seq: number): ToolPart | undefined {
     const id = text(update.toolCallId) || undefined;
     const title = text(update.title);
     // Older transcripts can contain a title-only tool call.
     if (!id && (title === undefined || update.sessionUpdate !== "tool_call")) return;
     const key = id === undefined ? "legacy-tool:" + seq : "tool:" + id;
-    const before = this.#tools.get(key);
+    const previous = this.#tools.get(key);
+    const before = previous?.call;
     const status = progress(update.status) ?? before?.status;
     const stamp = Date.parse(at);
     const time = Number.isFinite(stamp) ? stamp : undefined;
@@ -143,7 +175,10 @@ export class ConversationEvents {
       locations: array(update.locations) ?? before?.locations,
       summary: text(update.resultSummary) ?? before?.summary,
     };
-    if (id !== undefined) this.#tools.set(key, call);
-    return { kind: "tool", call, inserted: !before };
+    if (id !== undefined) {
+      this.#tools.set(key, { call, finished: done || previous?.finished === true });
+      if (this.#tools.size > conversationBlockLimit) this.#tools.delete(this.#tools.keys().next().value!);
+    }
+    return { kind: "tool", call, inserted: !before, finished: done && !previous?.finished };
   }
 }

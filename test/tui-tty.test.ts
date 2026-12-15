@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import type { AcpMessage, TranscriptEvent } from "../orchestrator/acp-client.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
 import { quickAnswer } from "../orchestrator/frontends/tui-interaction.ts";
@@ -58,8 +59,8 @@ function connection() {
     answer(id, request, flags) { calls.push(["answer", id, request, flags]); return "decided"; },
     stop(id, turn) { calls.push(["stop", id, turn]); },
   };
-  const event = (message: AcpMessage) => events.push({
-    seq: ++seq, at: new Date(seq * 250).toISOString(), direction: "in", message,
+  const event = (message: AcpMessage, direction: TranscriptEvent["direction"] = "in") => events.push({
+    seq: ++seq, at: new Date(seq * 250).toISOString(), direction, message,
   });
   const update = (update: object) => event({ method: "session/update", params: { update } });
   return {
@@ -212,6 +213,51 @@ test("partial replies are committed before an approval or reconnect title and st
   assert.match(io.writes.at(-1)!, /\x1b\[\?2004l[\s\S]*\x1b\[\?1049l\x1b\[\?25h$/);
 });
 
+test("thoughts remain in order around new tools, orphan updates and steering", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(90, 24), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  io.send("/thoughts\r");
+  await settleTTY();
+
+  const thought = (text: string) => conn.update({ sessionUpdate: "agent_thought_chunk", content: { text } });
+  thought("Before tool");
+  conn.tool("Read file", "read");
+  thought("Before steering ");
+  conn.update({ sessionUpdate: "tool_call_update", toolCallId: "read", status: "in_progress" });
+  thought("still same block");
+  conn.event({ method: "_session/steering", params: { prompt: [{ type: "text", text: "Use another file" }] } }, "out");
+  thought("Before orphan");
+  conn.update({ sessionUpdate: "tool_call_update", toolCallId: "orphan", title: "Orphan", status: "failed" });
+  thought("After orphan");
+  context.mock.timers.tick(400);
+  await settleTTY();
+
+  const screen = io.viewport().text;
+  assert.equal(screen.match(/▾ Thoughts/g)?.length, 4);
+  assert.match(screen, /Before tool\r\n.*Tool running · Read file\r\n.*▾ Thoughts\r\nBefore steering still same block\r\n\r\n─ You\r\nUse another file\r\n.*▾ Thoughts\r\nBefore orphan\r\n.*Tool failed · Orphan\r\n.*▾ Thoughts\r\nAfter orphan/);
+});
+
+test("an update to an evicted tool follows the partial reply already on screen", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  conn.tool("Old tool", "old");
+  for (let row = 0; row < 1_001; row++) conn.chunk("line " + row + "\n");
+  conn.chunk("Partial reply ");
+  context.mock.timers.tick(400);
+  await settleTTY();
+  assert.doesNotMatch(io.viewport().text, /Old tool/);
+
+  conn.update({ sessionUpdate: "tool_call_update", toolCallId: "old", status: "completed" });
+  conn.chunk("Following text");
+  context.mock.timers.tick(400);
+  await settleTTY();
+  assert.match(io.viewport().text, /Partial reply \r\n.*Tool done.*Old tool\r\nFollowing text/);
+});
+
 test("resizing keeps the wrapped draft and anchored history without clearing scrollback", async (context) => {
   context.mock.timers.enable({ apis: ["setInterval"] });
   const io = terminalIO(80, 16), conn = connection();
@@ -280,4 +326,55 @@ test("classic rendering uses main-screen scrollback and retains folded tool hist
   await done;
   assert.doesNotMatch(io.writes.join(""), /\x1b\[\?1049[hl]|\x1b\[3J/);
   assert.deepEqual(io.modes, [true, false]);
+});
+
+test("classic appends one tool start and completion, changed plans, and thought text only at its boundary", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(96, 28), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io, true);
+  context.after(async () => { io.send("\x03"); await done; });
+  const poll = async () => { context.mock.timers.tick(400); await settleTTY(); };
+  const output = (start = 0) => stripVTControlCharacters(io.writes.slice(start).join(""));
+  const thought = (text: string) => conn.update({ sessionUpdate: "agent_thought_chunk", content: { text } });
+
+  for (let index = 0; index < 6; index++) {
+    thought("folded thought " + index + " ");
+    await poll();
+  }
+  assert.equal(output().match(/▸ Thoughts/g)?.length, 1);
+  assert.doesNotMatch(output(), /folded thought/);
+
+  conn.update({ sessionUpdate: "tool_call", toolCallId: "read", title: "Read file\nSCRIPT LINE", status: "in_progress" });
+  await poll();
+  for (let index = 0; index < 4; index++) {
+    conn.update({ sessionUpdate: "tool_call_update", toolCallId: "read", rawOutput: { lines: index } });
+    await poll();
+  }
+  assert.equal(output().match(/Tool running/g)?.length, 1);
+  for (let index = 0; index < 2; index++) {
+    conn.update({ sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed", rawOutput: "Saved\nADDITIONAL OUTPUT" });
+    await poll();
+  }
+  assert.equal(output().match(/Tool done.*Read file.*Saved…/g)?.length, 1);
+  assert.doesNotMatch(output(), /SCRIPT LINE|ADDITIONAL OUTPUT/);
+
+  for (const status of ["pending", "pending", "completed"]) {
+    conn.update({ sessionUpdate: "plan", entries: [{ content: "Verify", status }] });
+    await poll();
+  }
+  assert.equal(output().match(/Plan · \d\/1 done/g)?.length, 2);
+
+  io.send("/thoughts\r");
+  await settleTTY();
+  const start = io.writes.length;
+  for (let index = 0; index < 6; index++) {
+    thought("part-" + index + " ");
+    await poll();
+  }
+  assert.equal(output(start).match(/▾ Thoughts/g)?.length, 1);
+  assert.doesNotMatch(output(start), /part-/);
+  conn.chunk("Visible response\n");
+  await poll();
+  assert.equal(output(start).match(/part-0 part-1 part-2 part-3 part-4 part-5 \r\n[\s\S]*Visible response/g)?.length, 1);
+  assert.equal(output(start).match(/part-0/g)?.length, 1);
 });

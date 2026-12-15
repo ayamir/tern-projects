@@ -42,6 +42,16 @@ test("Markdown applies only TP styles after stripping title, hyperlink, CSI and 
   assert.equal(clean("先\x1b]0;no title\ncontinued\x1b\\后\x9b2J"), "先后");
 });
 
+test("Markdown heading suffixes are trimmed without rescanning long whitespace", () => {
+  const gap = " ".repeat(100_000);
+  const input = ["## Release" + gap + "notes", "## Release" + gap + "###\t ", "## C#  ", "## A # B\t"].join("\n");
+  const start = performance.now();
+  assert.deepEqual(markdownLines(input).map(({ body }) => lineText(body)), [
+    "Release" + gap + "notes", "Release", "C#  ", "A # B\t",
+  ]);
+  assert.ok(performance.now() - start < 1_000, "long heading formatting should finish within one second");
+});
+
 test("streamed Markdown carries whitespace, words, fences and escape sequences across polls", () => {
   const stream = new MarkdownStream();
   assert.deepEqual(stream.write("开始  **粗"), []);
@@ -132,6 +142,35 @@ test("launch-scoped event pages deduplicate sequences and replace tool, plan and
   const relaunched = events.apply(page("bb", 1, [pending]));
   assert.equal(relaunched.reset, "launch");
   assert.ok(relaunched.parts[0]?.kind === "tool" && relaunched.parts[0].inserted);
+});
+
+test("tool state retains the latest thousand insertions without reordering on update", () => {
+  const transcript = new ConversationEvents();
+  let seq = 0;
+  const update = (sessionUpdate: string, fields: object): TranscriptEvent => ({
+    seq: ++seq, at: "", direction: "in", message: { method: "session/update", params: { update: { sessionUpdate, ...fields } } },
+  });
+  const apply = (...events: TranscriptEvent[]) => transcript.apply({ launchId: "aa", cursor: "aa:" + seq, events }).parts;
+  apply(...Array.from({ length: 1_000 }, (_, index) => update("tool_call", {
+    toolCallId: String(index), title: "Tool " + index, rawInput: { index },
+  })));
+  const [oldest] = apply(update("tool_call_update", { toolCallId: "0", status: "in_progress" }));
+  assert.ok(oldest?.kind === "tool" && !oldest.inserted);
+  apply(update("tool_call", { toolCallId: "new", title: "Newest" }));
+  const [retained] = apply(update("tool_call_update", { toolCallId: "1", status: "completed" }));
+  assert.ok(retained?.kind === "tool" && !retained.inserted);
+  assert.equal(retained.finished, true);
+  assert.deepEqual(retained.call.rawInput, { index: 1 });
+  const reported = apply(
+    update("tool_call_update", { toolCallId: "1", status: "in_progress" }),
+    update("tool_call_update", { toolCallId: "1", status: "failed" }),
+  );
+  assert.deepEqual(reported.map((part) => part.kind === "tool" && part.finished), [false, false]);
+  const [evicted] = apply(update("tool_call_update", { toolCallId: "0", status: "failed" }));
+  assert.ok(evicted?.kind === "tool" && evicted.inserted);
+  assert.equal(evicted.finished, true);
+  assert.equal(evicted.call.rawInput, undefined);
+  assert.equal(evicted.call.title, "0");
 });
 
 test("the shared editor moves by grapheme and locates the caret after narrow wraps", () => {
