@@ -4,7 +4,6 @@ import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { viewCommand } from "../herdr-plugin/commands.ts";
 import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { readText, writeJson } from "../orchestrator/lib.ts";
 import type { AcpMessage, SessionResult } from "../orchestrator/acp-client.ts";
@@ -77,8 +76,10 @@ test("CLI, Tern, Paseo terminal and gated ACP, and Herdr share one launch under 
   let ternView = openView(context, s.root, slug, launch);
   await ternView.load(session);
   let paseoTui = terminal(paseoRef);
-  const paneEnv = { ...s.env, ...herdr.panes.get(herdrRef.locator.pane)!.env, HERDR_SOCKET_PATH: herdr.socket };
-  const herdrTui = terminalProcess(context, process.execPath, viewCommand(paneEnv), paneEnv);
+  const paneEnv = {
+    ...s.env, ...herdr.panes.get(herdrRef.locator.pane)!.env, HERDR_SOCKET_PATH: herdr.socket, HERDR_PANE_ID: herdrRef.locator.pane,
+  };
+  const herdrTui = terminalProcess(context, process.execPath, [join(base, "herdr-plugin", "index.ts"), "view"], paneEnv);
   const dashboard = async () => parsed<{ project: DashboardProject; snapshotVersion: number }>(
     await s.background(["dashboard", slug, "--json"]));
   const boardRow = (project: DashboardProject) => project.threads.find((item) => item.id === id)!;

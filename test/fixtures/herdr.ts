@@ -21,6 +21,16 @@ interface Request {
     tokens: Record<string, string>;
     focus?: boolean;
     env: Record<string, string>;
+    target: string;
+    source: string;
+    agent: string;
+    state: string;
+    seq: number;
+    message?: string;
+    applies_to_source?: string;
+    display_agent?: string;
+    state_labels?: Record<string, string>;
+    destination?: { type: "tab"; tab_id: string };
   };
 }
 
@@ -37,6 +47,7 @@ interface Pane {
 
 interface Workspace { workspace_id: string; label: string; tokens: Record<string, string> }
 interface Tab { tab_id: string; workspace_id: string; number: number; label: string; pane_count: number }
+interface Agent { source: string; name: string; state: string }
 
 export async function mockHerdr(context: TestContext, { temp, tools }: { temp: string; tools: string }) {
   const socket = join(temp, "herdr.sock"), config = join(temp, "herdr-plugin-config"), cliLog = join(temp, "herdr-cli.log");
@@ -52,6 +63,18 @@ else process.exit(1);
 `, { mode: 0o755 });
   const calls: Request[] = [], panes = new Map<string, Pane>(), focused: string[] = [], closed: string[] = [];
   const workspaces = new Map<string, Workspace>(), tabs = new Map<string, Tab>();
+  const agents = new Map<string, Agent>(), sequences = new Map<string, number>();
+  const metadata = new Map<string, Map<string, Request["params"]>>();
+  const agentPane = (pane: Pane) => {
+    const agent = agents.get(pane.terminal_id), entries = [...metadata.get(pane.terminal_id)?.values() ?? []];
+    const visible = entries.filter((entry) => (!entry.agent || entry.agent === agent?.name)
+      && (!entry.applies_to_source || entry.applies_to_source === agent?.source));
+    return {
+      ...pane, agent: agent?.name, agent_status: agent?.state ?? "unknown", tokens: Object.assign({}, ...entries.map(({ tokens }) => tokens)),
+      display_agent: visible.findLast(({ display_agent }) => display_agent)?.display_agent,
+      state_labels: Object.assign({}, ...visible.map(({ state_labels }) => state_labels)),
+    };
+  };
   let server: ReturnType<typeof createServer> | undefined;
   let next = 0, nextWorkspace = 0;
   const placeTab = (pane: Pane) => {
@@ -71,9 +94,9 @@ else process.exit(1);
   };
   const host = {
     socket, config, cliLog, calls, panes, focused, closed, connections: 0, version: "0.9.5", protocol: 22, online: true,
-    workspaces, tabs, focusedWorkspace: undefined as string | undefined, naming: true,
+    workspaces, tabs, agents, metadata, focusedWorkspace: undefined as string | undefined, naming: true,
     inventory: true, pluginManagement: true, plugin: { root: pluginSource, enabled: true } as { root: string; enabled: boolean } | undefined,
-    beforeRequest(_request: Request) {},
+    beforeRequest(_request: Request): "drop" | "stall" | "reject" | "loseReceipt" | void {},
     async create(pane: Pane): Promise<{ drop?: boolean; skip?: boolean }> {
       panes.set(pane.pane_id, pane);
       return {};
@@ -104,6 +127,9 @@ else process.exit(1);
       panes.clear();
       workspaces.clear();
       tabs.clear();
+      agents.clear();
+      metadata.clear();
+      sequences.clear();
       host.focusedWorkspace = undefined;
       next = nextWorkspace = 0;
     },
@@ -122,10 +148,12 @@ else process.exit(1);
           const request = JSON.parse(input.slice(0, end)) as Request;
           const { id, method, params } = request;
           calls.push(request);
-          host.beforeRequest(request);
-          const send = (result: object) => peer.end(JSON.stringify({ id, result }) + "\n");
+          const fault = host.beforeRequest(request);
+          const send = (result: object) => fault === "loseReceipt" ? peer.end() : peer.end(JSON.stringify({ id, result }) + "\n");
           const refuse = (code: string) => peer.end(JSON.stringify({ id, error: { code, message: code } }) + "\n");
-          if (!host.online) return peer.end();
+          if (!host.online || fault === "drop") return peer.end();
+          if (fault === "stall") return;
+          if (fault === "reject") return refuse("fixture_error");
           const installed = host.plugin && {
             plugin_id: "tp-dashboard", plugin_root: host.plugin.root, enabled: host.plugin.enabled,
             source: { kind: "local" },
@@ -135,6 +163,53 @@ else process.exit(1);
           switch (method) {
             case "ping": return send({ type: "pong", version: host.version, protocol: host.protocol });
             case "pane.list": return host.inventory ? send({ type: "pane_list", panes: [...panes.values()] }) : refuse("unsupported");
+            case "pane.get": {
+              const pane = panes.get(params.pane_id);
+              return pane ? send({ type: "pane_info", pane: agentPane(pane) }) : refuse("pane_not_found");
+            }
+            case "pane.move": {
+              const pane = panes.get(params.pane_id);
+              if (!pane) return refuse("pane_not_found");
+              const destination = params.destination?.type === "tab" && tabs.get(params.destination.tab_id);
+              if (!destination) return refuse("tab_not_found");
+              const source = tabs.get(pane.tab_id)!;
+              const workspace_id = destination.workspace_id;
+              const pane_id = pane.workspace_id === workspace_id ? pane.pane_id : `${workspace_id}:p${++next}`;
+              const moved = { ...pane, pane_id, workspace_id, tab_id: destination.tab_id };
+              panes.delete(pane.pane_id);
+              panes.set(pane_id, moved);
+              if (--source.pane_count === 0) tabs.delete(source.tab_id);
+              destination.pane_count++;
+              return send({ type: "pane_move", move_result: { changed: true, pane: agentPane(moved) } });
+            }
+            case "agent.get": {
+              const pane = panes.get(params.target);
+              return pane && agents.has(pane.terminal_id) ? send({ type: "agent_info", agent: agentPane(pane) }) : refuse("agent_not_found");
+            }
+            case "agent.list":
+              return send({ type: "agent_list", agents: [...panes.values()].filter((pane) => agents.has(pane.terminal_id)).map(agentPane) });
+            case "pane.report_agent":
+            case "pane.report_metadata":
+            case "pane.release_agent": {
+              const pane = panes.get(params.pane_id);
+              if (!pane) return refuse("pane_not_found");
+              const { terminal_id: terminal } = pane;
+              const key = terminal + "/" + params.source;
+              const current = agents.get(terminal);
+              if (method === "pane.release_agent" && (current?.source !== params.source || current.name !== params.agent)) return send({ type: "ok" });
+              if (params.seq > (sequences.get(key) ?? 0)) {
+                sequences.set(key, params.seq);
+                if (method === "pane.report_agent") agents.set(terminal, { source: params.source, name: params.agent, state: params.state });
+                if (method === "pane.report_metadata") {
+                  const reports = metadata.get(terminal) ?? new Map<string, Request["params"]>();
+                  reports.delete(params.source);
+                  reports.set(params.source, params);
+                  metadata.set(terminal, reports);
+                }
+                if (method === "pane.release_agent") agents.delete(terminal);
+              }
+              return send({ type: "ok" });
+            }
             case "session.snapshot": return send({ type: "session_snapshot", snapshot: { focused_workspace_id: host.focusedWorkspace } });
             case "workspace.list": return send({ type: "workspace_list", workspaces: [...workspaces.values()] });
             case "workspace.get":
@@ -159,6 +234,13 @@ else process.exit(1);
               if (drop || skip) return peer.end();
               if (params.focus) host.focusedWorkspace = workspace_id;
               return send({ type: "workspace_created", workspace: entry, tab: tabs.get(shell.tab_id), root_pane: shell });
+            }
+            case "tab.create": {
+              const workspace = params.workspace_id ?? host.focusedWorkspace;
+              if (!workspace || !workspaces.has(workspace)) return refuse("workspace_not_found");
+              const shell = host.unrelated(params.cwd, `${workspace}:p${++next}`);
+              placeTab(shell);
+              return send({ type: "tab_created", tab: tabs.get(shell.tab_id), root_pane: shell });
             }
             case "tab.get":
             case "tab.rename": {
@@ -216,6 +298,8 @@ else process.exit(1);
               closed.push(params.pane_id);
               panes.delete(params.pane_id);
               tabs.delete(pane.tab_id);
+              agents.delete(pane.terminal_id);
+              metadata.delete(pane.terminal_id);
               return send({ type: "plugin_pane_closed", pane_id: params.pane_id });
             }
             default: return refuse("unknown_method");

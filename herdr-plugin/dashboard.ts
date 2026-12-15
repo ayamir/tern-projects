@@ -230,7 +230,7 @@ class Dashboard {
     }
     if (key.ctrl || key.meta || key.name === "paste") return;
 
-    this.#feedback = this.#notice = undefined;
+    this.#feedback = this.#notice = this.#workspaceNotice = undefined;
     const rows = projectRows(this.#board, this.#tab, this.#quota);
     const { page } = boardLayout(this.#terminal.rows);
     const step = movement(key, text, page);

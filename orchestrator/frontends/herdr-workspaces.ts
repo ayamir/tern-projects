@@ -77,18 +77,18 @@ function registeredProjects(scope: Scope): Project[] {
 }
 
 function claims(projects: Project[], scope: Scope, id: string) {
-  const mapped: WorkspaceMapping[] = [], invalid: string[] = [];
+  const mapped: WorkspaceMapping[] = [], invalid: Project[] = [];
   for (const project of projects) {
     try {
       const mapping = readMapping(project, scope);
       if (mapping?.workspaceId === id) mapped.push(mapping);
-    } catch { invalid.push(project.slug); }
+    } catch { invalid.push(project); }
   }
   return { mapped, invalid };
 }
 
-function invalidMappings(projects: string[]): Error {
-  return new Error(`Cannot verify workspace mapping for ${projects.join(", ")}`);
+function invalidMappings(projects: Project[], scope: Scope): string {
+  return `Cannot verify workspace mapping for ${projects.map((project) => `${project.slug} (${mappingFile(project, scope)})`).join(", ")}`;
 }
 
 function workspaceDirectory(project: Project, repos: { path: string }[]): string {
@@ -140,14 +140,15 @@ export async function projectWorkspace(project: Project, host: HerdrHost, now = 
     if (mapping?.workspaceId) {
       shown = await workspace(host, mapping.workspaceId);
     } else if (mapping) {
-      const createdAt = mapping.createdAt ?? now();
-      if (mapping.createdAt === undefined) {
-        // Older pending records start their grace period when first reconciled.
+      const checkedAt = now();
+      const createdAt = Math.min(mapping.createdAt ?? checkedAt, checkedAt);
+      if (mapping.createdAt !== createdAt) {
+        // Start the grace period again if the wall clock moved backwards.
         mapping = { ...mapping, createdAt };
         save(mapping);
       }
       shown = await recoverCreation(host, mapping, file);
-      if (!shown && now() - createdAt < creationGraceMs) {
+      if (!shown && checkedAt - createdAt < creationGraceMs) {
         throw unconfirmedCreation(mapping, file, "Retry after the 30-second grace period.");
       }
     }
@@ -178,7 +179,7 @@ export async function projectWorkspace(project: Project, host: HerdrHost, now = 
     }
     if (conflictsWithTokens(shown, mapping)) throw new Error(`Herdr workspace ${id} has conflicting TP metadata for ${project.slug}`);
     // A fresh create receipt or complete matching metadata establishes ownership on this server.
-    if (invalid.length && !created && !matchesTokens(shown, mapping)) throw invalidMappings(invalid);
+    if (invalid.length && !created && !matchesTokens(shown, mapping)) throw new Error(invalidMappings(invalid, scope));
     if (!mapping.workspaceId) {
       mapping = { ...mapping, workspaceId: id };
       save(mapping);
@@ -221,13 +222,21 @@ export async function workspaceProject(root: string, host: HerdrHost, id: string
   if (mapped.length > 1) throw new Error(`Herdr workspace ${id} is claimed by multiple projects (${mapped.map(({ slug }) => slug).join(", ")})`);
   if (claim && matchesTokens(shown, claim)) return claim.slug;
   if (conflictsWithTokens(shown, claim)) {
-    const damaged = invalid.find((slug) => shown.tokens.tp_root === scope.rootHash && shown.tokens.tp_project === slug);
-    if (damaged) throw invalidMappings([damaged]);
+    const damaged = invalid.find(({ slug }) => shown.tokens.tp_root === scope.rootHash && shown.tokens.tp_project === slug);
+    if (damaged) throw new Error(invalidMappings([damaged], scope));
     if (claim) throw new Error(`Herdr workspace ${id} has conflicting TP metadata for ${claim.slug}`);
     return;
   }
   const inventory = (await panes(host)).filter((pane) => pane.workspace === id);
-  const verified = projects.filter((project) => hasBoundView(project, host, inventory));
+  const verified: Project[] = [], errors: string[] = [];
+  if (invalid.length) errors.push(invalidMappings(invalid, scope));
+  for (const project of projects) {
+    try {
+      if (hasBoundView(project, host, inventory)) verified.push(project);
+    } catch (error) {
+      errors.push(`Cannot verify Herdr view binding for ${project.slug}: ${(error as Error).message}`);
+    }
+  }
   if (verified.length === 1 && (!claim || verified[0].slug === claim.slug)) return verified[0].slug;
-  if (invalid.length) throw invalidMappings(invalid);
+  if (errors.length) throw new Error(errors.join(" · "));
 }

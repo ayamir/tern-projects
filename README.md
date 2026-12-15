@@ -277,6 +277,8 @@ paseo agent open <viewId> --host 127.0.0.1:6767
 
 启动本机 Herdr 0.9.5（协议 22）的命名 session，登记端点并链接 TP 插件。安装复用已有链接，使用 TP 的 Node 运行时。安装完成后，从 Herdr 的 action menu 选择 **TP Projects**。看板支持切换项目、查看线程和活动、处理 Inbox、查询额度、回答审批和表单。支持 pane 管理的端点可打开相应启动的共享 TUI。TP 只聚焦或关闭自己登记并核对过的 pane。
 
+已绑定的协调员和线程以 `agent: "tp"` 显示在 Herdr 原生 **Agents** 面板。Herdr 展示工作中、待回应和未读完成，并按其设置提醒。Tern、Paseo 和 Herdr 可以同时附着到同一个 TP 启动。
+
 在看板中按 `Tab` 或 `1`–`5` 切换标签，按方向键或 `j` / `k` 选择，按 `PgUp` / `PgDn` 翻页，按 `p` 切换项目。在 Threads 中按 `Enter` 打开对话，按 `a` 回答待决请求，按 `s` 停止当前轮次。在 Threads 或 Activity 中按 `n` 发送消息或记笔记，在 Inbox 中按 `d` 标记已读。按 `?` 查看快捷键，按 `Esc` 先关闭浮层，或按 `q` 退出看板。
 
 ```sh

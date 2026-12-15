@@ -4,6 +4,7 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { reportHerdrView } from "../orchestrator/frontends/herdr-agent-reporter.ts";
 import {
   canonicalSocket, contextWorkspace, focusedWorkspace, herdrEndpointKey, herdrPluginId, herdrPluginSource, hostAt, isWorkspaceId, record,
 } from "../orchestrator/frontends/herdr-host.ts";
@@ -11,7 +12,7 @@ import { workspaceProject } from "../orchestrator/frontends/herdr-workspaces.ts"
 import { readJson } from "../orchestrator/lib.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
-import { commands, dashboardProject, dataRoot, projectName, quotaSnapshot, viewCommand } from "./commands.ts";
+import { commands, dashboardProject, dataRoot, projectName, quotaSnapshot, viewInvocation } from "./commands.ts";
 import { runDashboard, workspaceLookup } from "./dashboard.ts";
 
 function plain(value: string): string {
@@ -184,9 +185,9 @@ async function dashboard(socket: string): Promise<void> {
 }
 
 async function main() {
-  const socket = canonicalSocket(process.env.HERDR_SOCKET_PATH);
   switch (process.argv[2]) {
     case "open": {
+      const socket = canonicalSocket(process.env.HERDR_SOCKET_PATH);
       const workspace = contextWorkspace(process.env.HERDR_PLUGIN_CONTEXT_JSON);
       const result = await hostAt(socket).request("plugin.pane.open", {
         plugin_id: herdrPluginId, entrypoint: "dashboard", cwd: herdrPluginSource, focus: true,
@@ -196,13 +197,29 @@ async function main() {
       break;
     }
     case "view": {
-      const child = spawn(process.execPath, viewCommand(process.env), { stdio: "inherit" });
-      const [status] = await once(child, "exit");
-      process.exitCode = typeof status === "number" ? status : 1;
+      const { target, bindingId, args } = viewInvocation(process.env);
+      const child = spawn(process.execPath, args, { stdio: "inherit" });
+      const stopped = new AbortController();
+      const signals = ["SIGHUP", "SIGTERM", "SIGINT"] as const;
+      const stop = (signal: NodeJS.Signals) => {
+        stopped.abort();
+        child.kill(signal);
+      };
+      for (const signal of signals) process.on(signal, stop);
+      const reporter = reportHerdrView(target, bindingId, process.env.HERDR_SOCKET_PATH ?? "", process.env.HERDR_PANE_ID ?? "", stopped.signal)
+        .catch(() => {});
+      try {
+        const [status] = await once(child, "exit");
+        process.exitCode = typeof status === "number" ? status : 1;
+      } finally {
+        stopped.abort();
+        await reporter;
+        for (const signal of signals) process.off(signal, stop);
+      }
       break;
     }
     case "dashboard":
-      await dashboard(socket);
+      await dashboard(canonicalSocket(process.env.HERDR_SOCKET_PATH));
       break;
     default: throw new Error("Unknown TP Projects entrypoint");
   }

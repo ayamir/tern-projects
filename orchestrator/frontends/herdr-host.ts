@@ -87,7 +87,7 @@ export type HerdrRequest = (method: string, params?: Record<string, unknown>) =>
 
 // Each Herdr connection handles one request. A guarded operation opens its mutation
 // connection before the inventory check, so replacing the socket cannot redirect the write.
-async function connected<T>(path: string, instance: string, action: (request: HerdrRequest) => Promise<T>): Promise<T> {
+async function connected<T>(path: string, instance: string, timeoutMs: number, action: (request: HerdrRequest) => Promise<T>): Promise<T> {
   const check = () => {
     if (socketInstance(path) !== instance) throw new HerdrUnavailable("Herdr server changed during an RPC");
   };
@@ -96,7 +96,7 @@ async function connected<T>(path: string, instance: string, action: (request: He
   socket.setEncoding("utf8");
   socket.on("error", () => {});
   const unavailable = () => new HerdrUnavailable(`Herdr connection lost at ${path}`);
-  socket.setTimeout(timeout, () => socket.destroy(unavailable()));
+  const deadline = setTimeout(() => socket.destroy(unavailable()), timeoutMs);
   try {
     try { await once(socket, "connect"); }
     catch { throw unavailable(); }
@@ -124,12 +124,15 @@ async function connected<T>(path: string, instance: string, action: (request: He
       }
       throw unavailable();
     });
-  } finally { socket.destroy(); }
+  } finally {
+    clearTimeout(deadline);
+    socket.destroy();
+  }
 }
 
-export function hostAt(path: string) {
+export function hostAt(path: string, timeoutMs = timeout) {
   const instance = socketInstance(path);
-  const guarded = <T>(action: (request: HerdrRequest) => Promise<T>) => connected(path, instance, action);
+  const guarded = <T>(action: (request: HerdrRequest) => Promise<T>) => connected(path, instance, timeoutMs, action);
   return {
     path, instance, guarded,
     request: (...args: Parameters<HerdrRequest>) => guarded((request) => request(...args)),
@@ -169,6 +172,78 @@ export async function panes(host: HerdrHost): Promise<HerdrPane[]> {
     const { terminal_title: title, label } = record(value);
     return { ...paneAddress(value), ...(typeof title === "string" && { title }), ...(typeof label === "string" && { label }) };
   });
+}
+
+interface PaneAgent extends PaneAddress {
+  agent?: string;
+  sessionSource?: string;
+  displayAgent?: string;
+  stateLabels: Record<string, unknown>;
+}
+
+function paneAgent(value: unknown): PaneAgent {
+  const fields = record(value);
+  const { agent, agent_session: session, display_agent: displayAgent, state_labels: labels } = fields;
+  const { source } = record(session);
+  if ((agent != null && typeof agent !== "string") || (session != null && typeof source !== "string") ||
+      (displayAgent != null && typeof displayAgent !== "string")) throw new Error("Herdr returned an invalid agent identity");
+  return {
+    ...paneAddress(fields), agent: agent ?? undefined, sessionSource: typeof source === "string" ? source : undefined,
+    displayAgent: displayAgent ?? undefined, stateLabels: record(labels),
+  };
+}
+
+export async function getPane(host: HerdrHost, id: string): Promise<(HerdrPane & PaneAgent) | undefined> {
+  try {
+    const result = await host.request("pane.get", { pane_id: id });
+    if (result.type !== "pane_info") throw new Error("Herdr did not return the requested pane");
+    // Herdr can resolve an old pane ID to the current address after a move.
+    const found = paneAgent(result.pane);
+    const { terminal_title: title } = record(result.pane);
+    return { ...found, title: typeof title === "string" ? title : undefined };
+  } catch (error) {
+    if (error instanceof HerdrRpcError && error.code === "pane_not_found") return;
+    throw error;
+  }
+}
+
+export async function getAgent(host: HerdrHost, pane: string): Promise<PaneAgent | undefined> {
+  try {
+    const result = await host.request("agent.get", { target: pane });
+    const found = paneAgent(result.agent);
+    if (result.type !== "agent_info" || found.pane !== pane) throw new Error("Herdr did not confirm the requested agent");
+    return found;
+  } catch (error) {
+    if (error instanceof HerdrRpcError && error.code === "agent_not_found") return;
+    throw error;
+  }
+}
+
+export async function agents(host: HerdrHost): Promise<PaneAgent[]> {
+  const result = await host.request("agent.list");
+  if (result.type !== "agent_list" || !Array.isArray(result.agents)) throw new Error("Herdr did not return an agent inventory");
+  return result.agents.map(paneAgent);
+}
+
+interface AgentSource { pane_id: string; source: string; agent: string; seq: number }
+export type PaneAgentState = "idle" | "working" | "blocked" | "unknown";
+
+export async function reportAgent(request: HerdrRequest, params: AgentSource & { state: PaneAgentState; message?: string }): Promise<void> {
+  const result = await request("pane.report_agent", { ...params });
+  if (result.type !== "ok") throw new Error("Herdr did not acknowledge the agent report");
+}
+
+export async function reportPaneMetadata(request: HerdrRequest, params: {
+  pane_id: string; source: string; applies_to_source?: string; agent?: string; title?: string; display_agent?: string;
+  state_labels?: Partial<Record<PaneAgentState | "done", string>>; tokens?: Record<string, string | null>; seq?: number;
+}): Promise<void> {
+  const result = await request("pane.report_metadata", { ...params });
+  if (result.type !== "ok") throw new Error("Herdr did not acknowledge the pane metadata");
+}
+
+export async function releaseAgent(request: HerdrRequest, params: AgentSource): Promise<void> {
+  const result = await request("pane.release_agent", { ...params });
+  if (result.type !== "ok") throw new Error("Herdr did not acknowledge the agent release");
 }
 
 interface WorkspaceInfo { id: string; label: string; tokens: Record<string, unknown> }
