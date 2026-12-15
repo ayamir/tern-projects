@@ -16,6 +16,7 @@ import {
 import { cancelTurn } from "./interactions.ts";
 import { dirIdentity } from "./working-copy.ts";
 import { isOpen, load } from "./thread-records.ts";
+import { hintConfirmation, hintLaunch } from "./watcher/launch.ts";
 import type { Project } from "./project.ts";
 import type { TranscriptEvent } from "./acp-client.ts";
 import type { CoordinatorRecord, LaunchConfig, LaunchRecord, LiveState, RuntimeRecord, ThreadRecord } from "./types.ts";
@@ -98,12 +99,15 @@ export function settle<R extends Owner>(project: Project, launch: LaunchRecord |
   project.lock(() => {
     const record = read();
     if (record?.launch?.id !== launch.id || record.launch.confirmed) return;
+    const thread_id = label === "coordinator" ? undefined : label;
     if (!status.pid || status.state === "uncertain") {
       const reason = status.reason ?? `the runner did not start (${status.state}); see ${runPath(project, launch.id, "runner.log")}`;
       write(record, { error: reason });
+      hintLaunch?.({ event: "launch.observed", project: project.slug, thread_id, launch_id: launch.id, stage: "unconfirmed", at_ms: Date.now() });
       throw new Error(`${label}: launch ${launch.id} is unconfirmed: ${reason}. Check it, then run tp recover ${project.slug}.`);
     }
     write(record, { launch: { ...record.launch!, confirmed: true, pid: status.pid }, error: "" });
+    hintConfirmation(project.slug, launch, thread_id);
   });
   fault("after-ack");
 }
