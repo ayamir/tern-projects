@@ -1,10 +1,11 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { lstatSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { validateSlug } from "../lib.ts";
 import { Project, rootOf } from "../project.ts";
 import { assertDirectory } from "../thread-records.ts";
-import { isEventName, isUtc, MAX_LINE_BYTES, parseEventLine, threadPattern, type TelemetryEvent } from "../telemetry/codec.ts";
+import { isEventName, isUtc, threadPattern, type TelemetryEvent } from "../telemetry/codec.ts";
+import { readOnline, readRegular } from "../telemetry/segments.ts";
 
 const text = { type: "string" } as const, json = { type: "boolean" } as const;
 type Filters = { event?: string; thread?: string; limit: number };
@@ -39,22 +40,8 @@ function openProject(root: string, slug: string): Project {
   return Project.open(root, slug);
 }
 
-// Only read regular files under canonical directories. Never create a directory, file or lock.
-function readFile<T>(path: string, read: (fd: number, size: number) => T): T | null {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return null;
-  assertDirectory(dirname(path));
-  if (!stat.isFile() || stat.nlink !== 1) throw new Error();
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const opened = fstatSync(fd);
-    if (opened.dev !== stat.dev || opened.ino !== stat.ino || !opened.isFile() || opened.nlink !== 1) throw new Error();
-    return read(fd, opened.size);
-  } finally { closeSync(fd); }
-}
-
 function health(path: string) {
-  return readFile(path, (fd, size) => {
+  return readRegular(path, (fd, { size }) => {
     if (size > 32 * 1024 * 1024) throw new Error();
     const data = JSON.parse(readFileSync(fd, "utf8"));
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
@@ -89,51 +76,24 @@ function status(root: string, project?: Project) {
   return { result, text: summary.filter(Boolean).join(" · "), code: 0 };
 }
 
-// Snapshot the initial file size. Keep at most one line across reads, even when a bad line
-// spans many blocks. A tail without LF is uncommitted and must never become a query result.
-function* lines(fd: number, size: number): Generator<string | null> {
-  const buffer = Buffer.allocUnsafe(64 * 1024), line = Buffer.allocUnsafe(MAX_LINE_BYTES);
-  let length = 0;
-  while (size > 0) {
-    const n = readSync(fd, buffer, 0, Math.min(buffer.length, size), null);
-    if (!n) throw new Error();
-    size -= n;
-    const block = buffer.subarray(0, n);
-    let start = 0;
-    while (start < n) {
-      const lf = block.indexOf(10, start);
-      const end = lf < 0 ? n : lf + 1;
-      if (length + end - start <= line.length) block.copy(line, length, start, end);
-      length += end - start;
-      start = end;
-      if (lf >= 0) {
-        yield length > 1 && length <= line.length ? line.toString("utf8", 0, length) : null;
-        length = 0;
-      }
-    }
-  }
-  if (length) yield null;
+function events(project: Project, filters: Filters) {
+  // A rotation or eviction may have replaced the manifest while we opened its files.
+  try { return snapshot(project, filters); }
+  catch { return snapshot(project, filters); }
 }
 
-function events(project: Project, { event, thread, limit }: Filters) {
+function snapshot(project: Project, { event, thread, limit }: Filters) {
   const seen = new Set<string>(), recent: TelemetryEvent[] = [];
-  let bad = 0, duplicates = 0, matched = 0;
-  const present = readFile(project.path("telemetry", "events.jsonl"), (fd, size) => {
-    for (const line of lines(fd, size)) {
-      if (line === null) { bad++; continue; }
-      let entry: TelemetryEvent;
-      try { entry = parseEventLine(line); }
-      catch { bad++; continue; }
-      if (entry.project !== project.slug) { bad++; continue; }
-      if (seen.has(entry.event_id)) { duplicates++; continue; }
-      seen.add(entry.event_id);
-      if (event && entry.event !== event || thread && entry.thread_id !== thread) continue;
-      // Keep the last N matches in a ring without allocating space for a caller-supplied limit.
-      recent[matched++ % limit] = entry;
-    }
-    return true;
+  let duplicates = 0, matched = 0;
+  const skipped = readOnline(project, entry => {
+    if (seen.has(entry.event_id)) { duplicates++; return; }
+    seen.add(entry.event_id);
+    if (event && entry.event !== event || thread && entry.thread_id !== thread) return;
+    // Keep the last N matches in a ring without allocating space for a caller-supplied limit.
+    recent[matched++ % limit] = entry;
   });
-  const status = !present ? "missing" : !seen.size && bad ? "invalid" : matched ? "ok" : "empty";
+  const bad = skipped ?? 0;
+  const status = skipped === null ? "missing" : !seen.size && bad ? "invalid" : matched ? "ok" : "empty";
   const first = matched % limit;
   const result = {
     project: project.slug, status, partial: bad > 0, bad_lines: bad, duplicates, matched,
