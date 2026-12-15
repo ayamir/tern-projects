@@ -1,0 +1,587 @@
+// E04: read-only PR observation, committed report snapshots and review verdict merging.
+// Every case uses a disposable --root. The three review cases are redacted copies of real
+// archived reports: repositories, SHAs and prose are synthetic, while the layout that drives
+// parsing (verdict lines, score labels, frozen tables, graded sections, retold rounds) is kept.
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setImmediate as tick0 } from "node:timers/promises";
+import { sha256, writeJson } from "../../orchestrator/lib.ts";
+import { create, type Project } from "../../orchestrator/project.ts";
+import { parseEventLine, serializeEventLine, type TelemetryEvent } from "../../orchestrator/telemetry/codec.ts";
+import { setTickerHintSender, tick, type TickerHint } from "../../orchestrator/ticker.ts";
+import type { ThreadRecord } from "../../orchestrator/types.ts";
+import { authorView, changeOf, prEvents, reviewerView, type PrView } from "../../orchestrator/watcher/pr.ts";
+import { clearance, parseReport, reportVersions, reviewEvents, reviewRounds, scanReviews } from "../../orchestrator/watcher/review.ts";
+
+const observedAt = "2026-12-16T00:00:00.000Z";
+const sha = (label: string) => sha256(label).slice(0, 40);
+const [HA1, HA2, HA3, TA1, TA2, BA] = ["ha1", "ha2", "ha3", "ta1", "ta2", "ba"].map(sha);
+const [HB1, HB2, TB1, TB2, BB] = ["hb1", "hb2", "tb1", "tb2", "bb"].map(sha);
+const [HC, HC2, TC, BC, DC, PIN] = ["hc", "hc2", "tc", "bc", "dc", "pin"].map(sha);
+const GATEWAY = "https://github.com/example/gateway/pull/347";
+const TUI = "https://github.com/example/tui/pull/137";
+const IDE = "https://github.com/example/ide/pull/169";
+
+// Case A: R1 rejected twice with only an evidence row changed, then R2 passes and retells R1.
+const caseA1 = (evidence: string) => `Reviewed-PR: ${GATEWAY}
+
+## Report
+
+### 独立复审 R1：暂不放行（1 项必须改）
+
+**可靠合并程度：45%。** 首次热更新、显式关闭和登录页切换均通过。问题出在升级之后的再次热更新。
+
+| 锚点 | SHA |
+| --- | --- |
+| B / D | \`${BA}\` |
+| H | \`${HA1}\` |
+| T | \`${TA1}\` |
+
+规则取自 B：\`REVIEW.md\` 的 SHA-256 为 \`3e315055…5078\`。
+
+### 必须改
+
+**P1 · 再次热更新时受管配置返回 503**
+
+- 触发：旧代次仍有未结束的请求。
+
+| 对照 | 结果 |
+| --- | --- |
+| **H → H** | **503** |
+
+修复方向：新代次拿不到写锁时仍能读出配置。
+
+### 建议改
+
+**P2 · 管理员会话有效期变短**
+
+请由产品侧确认。
+
+**P3 · 装配注释可写得更准确**
+
+### 既有问题（不计作者责任）
+
+**P2 · 状态库打不开时下载门禁失效**
+
+### 核查结果
+
+| 项目 | 结果 |
+| --- | --- |
+| 匿名与免登录 | ${evidence} |
+
+#### 证据
+
+- [P1 复现](library/evidence/drain.log)
+
+## Next
+
+- 派回作者修复 P1。
+`;
+
+const caseA3 = `Reviewed-PR: ${GATEWAY}
+
+## Report
+
+### 独立复审 R2：放行
+
+**可靠合并程度：93%。** R1 的必须改项均已修复，独立复测通过。没有 P0 或 P1。下面 2 条 P2、1 条 P3 不阻塞合并。
+
+| 锚点 | SHA |
+| --- | --- |
+| B / D | \`${BA}\` |
+| H | \`${HA2}\` |
+| T | \`${TA2}\` |
+
+#### R1 问题的处理结果
+
+| R1 问题 | 结论 |
+| --- | --- |
+| P1 · 排空期返回 503 | 已修复 |
+
+#### 建议改（不阻塞）
+
+**P2 · 排空期间无法重新登录**
+
+**P2 · 团队库损坏时无法启动**
+
+**P3 · 拒绝记录会丢失**
+
+### R1 复审记录（已由 R2 取代）：当时暂不放行
+
+**可靠合并程度：45%。** 问题出在升级之后的再次热更新。
+
+| 锚点 | SHA |
+| --- | --- |
+| H | \`${HA1}\` |
+
+### 必须改
+
+**P1 · 再次热更新时受管配置返回 503**
+
+## Next
+
+- 可以合并。
+`;
+
+// Case B: Request Changes with a numbered graded list, then Approve with retold resolved items.
+const caseB1 = `Reviewed-PR: ${TUI}
+
+## Report
+
+R1 跨家族独立复审结论为**打回修改（Request Changes，当前放行置信度 35%）**：色盘推导与首帧时序全部达标，但输入守卫存在 1 项 P0、2 项 P1、1 项 P2。
+
+### 冻结目标与基线校验
+
+| 核验项 | 实测值 | 结果 |
+| --- | --- | --- |
+| Base \`origin/dev\` | \`${BB}\` | 通过 |
+| Frozen Head | \`${HB1}\` | 通过 |
+| Frozen Tree (\`HEAD^{tree}\`) | \`${TB1}\` | 通过 |
+
+### 分级问题清单（输入守卫安全红线）
+
+对抗脚本归档于 [guard.mjs](library/guard.mjs)。
+
+1. **【P0-1】截断协议头与真实按键交错时误发裸 Esc**
+   - **责任层与根因**：\`guard.ts:240\`。
+2. **【P1-1】截断色值体吞噬用户按键**
+3. **【P1-2】孤儿超时后续帧漏入输入框**
+4. **【P2-1】跨包 ST 窗口偏长**
+
+### 其余红线独立验证结果
+
+- 全部通过。
+
+## Next
+
+- 派回作者修复。
+`;
+
+const caseB2 = `Reviewed-PR: ${TUI}
+
+## Report
+
+R2 跨家族增量复审结论为**放行合并（Approve，放行置信度 97%）**：R1 提出的全部 4 项问题（P0-1、P1-1、P1-2、P2-1）均已在 \`${HB2}\` 彻底核销，当前残余 P0 / P1 / P2 为 0 项。
+
+### R2 冻结核验与基线校验
+
+| 核验项 | 实测值 | 结果 |
+| --- | --- | --- |
+| Base \`origin/dev\` | \`${BB}\` | 通过 |
+| R1 受审提交 | \`${HB1}\` | 已基线核对 |
+| R2 新冻结 Head | \`${HB2}\` | 通过 |
+| R2 新冻结 Tree (\`HEAD^{tree}\`) | \`${TB2}\` | 通过 |
+
+### R1 四项问题核销与对抗实测
+
+1. **【P0-1 已核销】截断协议头不再误发裸 Esc**
+2. **【P1-1 已核销】未闭合色值体主动回收**
+
+### R2 独立构建与自动化门禁实测
+
+- 定向单测全部通过。
+
+## Next
+
+- 可以合并。
+`;
+
+// Case C: the verdict precedes Reviewed-PR, the round is only named in the lead paragraph,
+// and two finding sections hold ungraded prose, so P0, P2 and P3 stay unknown.
+const caseC = (wording: string, head = HC, verdict = "退回", score = 78) => `${verdict}
+Reviewed-PR: ${IDE}
+
+## Report
+
+**可靠合并程度 ${score}%**。切换来源可以覆盖另一窗口确认保存的模型，扣 20 分。只有跨进程丢失更新阻塞合并。
+
+[已提交第一轮分级复审](${IDE}#pullrequestreview-1)，评论型评审已回读确认。
+
+### 必须改
+
+**P1 · 两个工作区共用数据目录时，切换来源会还原另一窗口刚保存的模型。**
+
+- 请共用跨进程互斥。
+
+### 建议改
+
+提交与 PR 未完全满足纯中文要求，建议返修时中文化。
+
+### 既有问题
+
+A3 定位准确，${wording}。
+
+### 冻结对象与边界
+
+| 项目 | 核验结果 |
+| --- | --- |
+| 目标 dev 实际 B | \`${BC}\` |
+| 作者基线 B0 与共同祖先 D | \`${DC}\` |
+| 受审 H | \`${head}\` |
+| 树 T | \`${TC}\` |
+| 实测 Harness pin | \`${PIN}\` |
+
+### 验证命令与范围
+
+\`\`\`sh
+H=${HB1}
+git merge-base $B $H
+\`\`\`
+
+## Next
+
+- 派回作者修复。
+`;
+
+const snapshots: Record<string, { text: string; at: string }[]> = {
+  "t-0529": [
+    { text: caseA1("写操作未实测"), at: "2026-12-15T03:31:30.802Z" },
+    { text: caseA1("写操作已实测"), at: "2026-12-15T03:40:56.469Z" },
+    { text: caseA3, at: "2026-12-15T04:26:58.604Z" },
+  ],
+  "t-0532": [{ text: caseB1, at: "2026-12-15T05:52:44.131Z" }, { text: caseB2, at: "2026-12-15T06:40:05.717Z" }],
+  "t-0585": [
+    { text: caseC("未重测身份切换"), at: "2026-12-15T14:58:02.205Z" },
+    { text: caseC("本轮未重测身份切换"), at: "2026-12-15T14:58:26.530Z" },
+  ],
+};
+
+function record(id: string, fields: Partial<ThreadRecord>): ThreadRecord {
+  return {
+    id, title: id, repo: "", origin: "", branch: "", base: "", status: "open", kind: "worktree", cwd: "", thread_dir: "",
+    directory: "", working_copy: null, launch: null, created: "2026-12-15T00:00:00.000Z", ...fields,
+  } as ThreadRecord;
+}
+
+const agent = (agentName: string, model: string) => ({ agent: agentName, model }) as ThreadRecord["agent_settings"];
+const threadsOf = (): ThreadRecord[] => [
+  record("t-0527", { role: "worker", profile: "worker-l0-gpt", agent_settings: agent("codex", "gpt-6.1-terra"), pr: GATEWAY }),
+  record("t-0529", { role: "reviewer", profile: "reviewer-claude", agent_settings: agent("claude", "claude-fable-5-2[1m]"), reviewed_pr: { url: GATEWAY, state: "OPEN", merged_at: "" } }),
+  record("t-0530", { role: "worker", profile: "worker-opus", agent_settings: agent("claude", "claude-opus-5-5[1m]"), pr: TUI }),
+  record("t-0532", { role: "reviewer", profile: "reviewer-antigravity", agent_settings: agent("antigravity", "gemini-4-carbon"), reviews: TUI }),
+  record("t-0578", { role: "worker", profile: "worker-l2-antigravity-opus", agent_settings: agent("antigravity", "claude-opus-5-5"), pr: IDE }),
+  record("t-0585", { role: "reviewer", profile: "reviewer-claude", agent_settings: agent("claude", "claude-fable-5-2[1m]"), reviews: IDE }),
+];
+
+function fixture(context: TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-e04-")));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, project: create(root, "example") };
+}
+
+function saveThreads(project: Project, threads: ThreadRecord[]): void {
+  for (const thread of threads) writeJson(project.path("threads", `${thread.id}.json`), thread);
+}
+
+function archive(project: Project, thread: string, reports: { text: string; at: string }[], extra: object[] = []): string[] {
+  mkdirSync(project.path("activity", thread), { recursive: true });
+  const entries = reports.map(({ text, at }) => {
+    const id = sha256(text);
+    writeFileSync(project.path("activity", thread, `${id}.md`), text);
+    return { id, kind: "report", text: "摘要", at };
+  });
+  writeJson(project.path("activity", `${thread}.json`), {
+    entries: [...entries, ...extra].sort((first, second) => String((second as { at: string }).at).localeCompare(String((first as { at: string }).at))),
+    pinned: true, focus: "R2 97% 放行",
+  });
+  return entries.map(({ id }) => id);
+}
+
+function cases(context: TestContext) {
+  const { root, project } = fixture(context);
+  saveThreads(project, threadsOf());
+  const hashes: Record<string, string[]> = {};
+  for (const [thread, reports] of Object.entries(snapshots)) hashes[thread] = archive(project, thread, reports);
+  return { root, project, hashes };
+}
+
+const files = (root: string) => readdirSync(root, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+  .map((entry) => [join(entry.parentPath, entry.name), sha256(readFileSync(join(entry.parentPath, entry.name)))].join(" ")).sort();
+const reviews = (events: TelemetryEvent[]) => events.filter((event) => event.event === "review.submitted") as TelemetryEvent<"review.submitted">[];
+
+test("three redacted cases: 7 committed snapshots merge into 5 verdict groups, read-only and order-independent", (context) => {
+  const { root, project, hashes } = cases(context);
+  // A conclusion, a note and the pinned focus all claim a pass; none of them is a report version.
+  const notes = [
+    { id: "1ddb4fa8-f519-4410-b760-1950fb7bce9e", kind: "conclusion", text: "R2 97% 放行，可以合并", at: "2026-12-15T06:42:42.482Z" },
+    { id: "note-1", kind: "note", text: "已放行", at: "2026-12-15T06:43:00.000Z" },
+  ];
+  archive(project, "t-0532", snapshots["t-0532"], notes);
+  const before = files(root);
+  const { events, gaps } = scanReviews(project, observedAt);
+  assert.deepEqual(files(root), before, "scanning must not write");
+  assert.equal(gaps, 0);
+  for (const event of events) assert.deepEqual(parseEventLine(serializeEventLine(event)), event);
+
+  const captured = events.filter((event) => event.event === "report.captured");
+  assert.equal(captured.length, 7);
+  assert.ok(captured.every((event) => (event.payload as { parse?: string }).parse === "parsed" && event.source === "activity" && event.time_quality === "source"));
+  const submitted = reviews(events);
+  assert.equal(submitted.length, 7);
+
+  const byHash = new Map(submitted.map((event) => [event.payload.report_hash, event]));
+  const facts = (hash: string) => {
+    const { head_oid, round, quality, payload: { verdict, score_pct, p0, p1, p2, p3, attributed_p1, blocking_p01, author_thread, cross_family } } = byHash.get(hash)!;
+    return { head_oid, round, quality, verdict, score_pct, p: [p0, p1, p2, p3], attributed_p1, blocking_p01, author_thread, cross_family };
+  };
+  const rejectA = { head_oid: HA1, round: 1, quality: "exact", verdict: "reject", score_pct: 45, p: [0, 1, 2, 1], attributed_p1: 1, blocking_p01: 1, author_thread: "t-0527", cross_family: true };
+  assert.deepEqual(facts(hashes["t-0529"][0]), rejectA);
+  assert.deepEqual(facts(hashes["t-0529"][1]), rejectA);
+  // The retold R1 block (45%, old H, its P1) is not part of the R2 verdict.
+  assert.deepEqual(facts(hashes["t-0529"][2]), { ...rejectA, head_oid: HA2, round: 2, verdict: "pass", score_pct: 93, p: [0, 0, 2, 1], attributed_p1: 0, blocking_p01: 0 });
+  assert.deepEqual(facts(hashes["t-0532"][0]), { head_oid: HB1, round: 1, quality: "exact", verdict: "reject", score_pct: 35, p: [1, 2, 1, 0], attributed_p1: 2, blocking_p01: 3, author_thread: "t-0530", cross_family: true });
+  // "P0 / P1 / P2 为 0 项" says nothing about P3; resolved items and the R1 row are ignored.
+  assert.deepEqual(facts(hashes["t-0532"][1]), { head_oid: HB2, round: 2, quality: "partial", verdict: "pass", score_pct: 97, p: [0, 0, 0, null], attributed_p1: 0, blocking_p01: 0, author_thread: "t-0530", cross_family: true });
+  // The round comes from "第一轮" in the lead; the fenced H= line is not a frozen field.
+  const rejectC = { head_oid: HC, round: 1, quality: "partial", verdict: "reject", score_pct: 78, p: [null, 1, null, null], attributed_p1: 1, blocking_p01: 1, author_thread: "t-0578", cross_family: false };
+  assert.deepEqual(facts(hashes["t-0585"][0]), rejectC);
+  assert.deepEqual(facts(hashes["t-0585"][1]), rejectC);
+
+  const groups = reviewRounds(events);
+  assert.deepEqual(groups.map(({ repo, pr, head_oid, reviewer, round, verdict, score_pct, reports }) => [repo, pr, head_oid, reviewer, round, verdict, score_pct, reports]), [
+    ["example/gateway", 347, HA1, "t-0529", 1, "reject", 45, hashes["t-0529"].slice(0, 2)],
+    ["example/gateway", 347, HA2, "t-0529", 2, "pass", 93, [hashes["t-0529"][2]]],
+    ["example/ide", 169, HC, "t-0585", 1, "reject", 78, hashes["t-0585"]],
+    ["example/tui", 137, HB1, "t-0532", 1, "reject", 35, [hashes["t-0532"][0]]],
+    ["example/tui", 137, HB2, "t-0532", 2, "pass", 97, [hashes["t-0532"][1]]],
+  ]);
+
+  // Reversed input, a second pass and a duplicated feed all give the same events and groups.
+  const threads = threadsOf();
+  const reversed = threads.toReversed().flatMap((thread) => reportVersions(project, thread.id).versions.toReversed()
+    .flatMap((version) => reviewEvents(thread, version, { project: "example", threads, observedAt })));
+  assert.deepEqual(reviewRounds([...reversed, ...reversed]), groups);
+  assert.deepEqual(scanReviews(project, observedAt).events, events);
+  assert.deepEqual(new Set(reversed.map((event) => event.event_id)), new Set(events.map((event) => event.event_id)));
+});
+
+test("an old head's pass never covers a new head; wrong H, unbound and unsigned reviews do not clear", (context) => {
+  const { project } = cases(context);
+  const { events } = scanReviews(project, observedAt);
+  const gateway = { repo: "example/gateway", pr: 347 };
+  assert.deepEqual([clearance(events, { ...gateway, head_oid: HA2 }).status, clearance(events, { ...gateway, head_oid: HA2 }).cross_family_pass], ["pass", true]);
+  assert.equal(clearance(events, { ...gateway, head_oid: HA1 }).status, "reject");
+  // The author pushed HA3 after the R2 pass: nothing reviewed HA3 yet.
+  assert.deepEqual(clearance(events, { ...gateway, head_oid: HA3 }), { status: "pending", cross_family_pass: false, rounds: [] });
+  assert.equal(clearance(events, { ...gateway, head_oid: null }).status, "pending");
+  assert.equal(clearance(events, { repo: "example/tui", pr: 347, head_oid: HA2 }).status, "pending", "same number in another repository");
+
+  // A later R3 that rejects HA3 decides HA3 only; the earlier pass still belongs to HA2.
+  const r3 = caseA3.replace("R2：放行", "R3：暂不放行").replace("93%", "60%").replace(`| H | \`${HA2}\` |`, `| H | \`${HA3}\` |`);
+  archive(project, "t-0529", [...snapshots["t-0529"], { text: r3, at: "2026-12-15T05:00:00.000Z" }]);
+  const later = scanReviews(project, observedAt).events;
+  assert.equal(clearance(later, { ...gateway, head_oid: HA3 }).status, "reject");
+  assert.equal(clearance(later, { ...gateway, head_oid: HA2 }).status, "pass");
+
+  // An unsigned self-reported receipt is only a lead.
+  const unsigned = reviews(events).map((event) => ({ ...event, payload: { ...event.payload, evidence: "structured" as const } }));
+  assert.equal(clearance(unsigned, { ...gateway, head_oid: HA2 }).status, "pending");
+
+  // Two threads claim the same PR: the review cannot be bound to one author.
+  saveThreads(project, [record("t-0528", { role: "worker", agent_settings: agent("claude", "claude-opus-5-5[1m]"), pr: GATEWAY })]);
+  const unbound = scanReviews(project, observedAt).events;
+  assert.ok(reviews(unbound).filter((event) => event.repo === "example/gateway").every((event) => event.payload.author_thread === null && event.payload.cross_family === null));
+  assert.equal(clearance(unbound, { ...gateway, head_oid: HA2 }).status, "pending");
+
+  // A verdict that changes inside one round is a conflict, never "the latest pass".
+  const flipped = caseA1("写操作未实测").replace("暂不放行（1 项必须改）", "放行");
+  archive(project, "t-0529", [...snapshots["t-0529"].slice(0, 1), { text: flipped, at: "2026-12-15T03:50:00.000Z" }]);
+  rmSync(project.path("threads", "t-0528.json"));
+  const conflicting = scanReviews(project, observedAt).events;
+  assert.equal(reviewRounds(conflicting).find((round) => round.head_oid === HA1)!.verdict, "conflict");
+  assert.equal(clearance(conflicting, { ...gateway, head_oid: HA1 }).status, "conflict");
+});
+
+test("a same-family or unknown-family pass is not a cross-family pass", (context) => {
+  const { project } = cases(context);
+  const pass = caseC("复核通过", HC2, "通过", 92);
+  archive(project, "t-0585", [...snapshots["t-0585"], { text: pass, at: "2026-12-15T16:00:00.000Z" }]);
+  const { events } = scanReviews(project, observedAt);
+  const target = { repo: "example/ide", pr: 169, head_oid: HC2 };
+  const result = clearance(events, target);
+  assert.equal(result.status, "pass");
+  assert.equal(result.cross_family_pass, false);
+  assert.ok(result.rounds.every((round) => round.cross_family === false));
+
+  // An alias without a verified route has no family, so the comparison stays unknown.
+  saveThreads(project, [record("t-0578", { role: "worker", agent_settings: agent("antigravity", "group/opus"), pr: IDE })]);
+  const unknown = scanReviews(project, observedAt).events;
+  assert.ok(reviews(unknown).filter((event) => event.repo === "example/ide").every((event) => event.payload.author_family === null && event.payload.cross_family === null));
+  assert.equal(clearance(unknown, target).cross_family_pass, false);
+});
+
+const author = (fields: Partial<ThreadRecord> = {}) => record("t-0527", {
+  role: "worker", profile: "worker-l0-gpt", agent_settings: agent("codex", "gpt-6.1-terra"), pr: GATEWAY, pr_sequence: 1, pr_state: "OPEN",
+  pr_summary: { state: "OPEN", review_decision: "", failing_checks: [], comment_count: 0, commenters: [], activity: {}, head_oid: HA1 },
+  ...fields,
+});
+const names = (events: TelemetryEvent[]) => events.map((event) => event.event);
+
+test("PR observation: metadata is not a revision, a first MERGED invents no opening, reviewers never supply H", () => {
+  const opened = authorView(author())!;
+  const first = prEvents("example", null, opened, observedAt);
+  assert.deepEqual(names(first), ["pr.observed", "pr.opened"]);
+  assert.ok(first.every((event) => event.head_oid === HA1 && event.time_quality === "observed" && event.ts === observedAt));
+  assert.deepEqual(prEvents("example", opened, opened, observedAt), [], "an unchanged record yields nothing");
+
+  const commented = authorView(author({ pr_sequence: 2, pr_summary: { ...author().pr_summary!, comment_count: 3, commenters: ["someone"], activity: { someone: 3 } } }))!;
+  assert.deepEqual(changeOf(opened, commented), { change: "metadata", head: false });
+  const metadata = prEvents("example", opened, commented, observedAt);
+  assert.deepEqual(names(metadata), ["pr.observed", "pr.updated"]);
+  assert.ok(metadata.every((event) => event.payload.change === "metadata" && event.round === null));
+
+  const pushed = authorView(author({ pr_sequence: 3, pr_summary: { ...author().pr_summary!, head_oid: HA2 } }))!;
+  assert.deepEqual(changeOf(commented, pushed), { change: "multiple", head: true });
+  assert.deepEqual(changeOf(opened, pushed), { change: "head", head: true });
+
+  const merged = authorView(author({ pr_sequence: 4, pr_state: "MERGED", merged_at: observedAt, pr_summary: { ...author().pr_summary!, state: "MERGED", head_oid: HA2 } }))!;
+  const landing = prEvents("example", pushed, merged, observedAt);
+  assert.deepEqual(names(landing), ["pr.observed", "pr.updated", "pr.merged"]);
+  assert.equal(landing[1].payload.change, "state");
+  assert.deepEqual(prEvents("example", merged, { ...merged, sequence: 5, metadata: "other" }, observedAt).map((event) => event.event), ["pr.observed", "pr.updated"], "merged once");
+
+  // Seen for the first time already merged: one merge, no invented opening, local time only.
+  const late = prEvents("example", null, merged, observedAt);
+  assert.deepEqual(names(late), ["pr.observed", "pr.merged"]);
+  const lateMerge = late[1] as TelemetryEvent<"pr.merged">;
+  assert.deepEqual([lateMerge.time_quality, lateMerge.ts, lateMerge.payload.change, lateMerge.head_oid], ["observed", observedAt, "first", HA2]);
+
+  // The reviewer confirms the same merge (same event ID) but never fills H, opened or updated.
+  const reviewer = reviewerView(record("t-0529", { role: "reviewer", reviewed_pr: { url: GATEWAY, state: "MERGED", merged_at: observedAt } }))!;
+  const confirmed = prEvents("example", null, reviewer, observedAt);
+  assert.deepEqual(names(confirmed), ["pr.observed", "pr.merged"]);
+  assert.ok(confirmed.every((event) => event.head_oid === null && event.payload.evidence === "reviewer" && !event.missing.includes("head_oid")));
+  assert.equal(confirmed[1].event_id, lateMerge.event_id);
+  const reviewerOpen = { ...reviewer, state: "OPEN" } as PrView;
+  assert.deepEqual(names(prEvents("example", null, reviewerOpen, observedAt)), ["pr.observed"]);
+  assert.deepEqual(names(prEvents("example", reviewerOpen, reviewer, observedAt)), ["pr.observed", "pr.merged"]);
+
+  // A missing or malformed H is reported as missing, never guessed.
+  const noHead = authorView(author({ pr_summary: { ...author().pr_summary!, head_oid: "abc" } }))!;
+  const partial = prEvents("example", null, noHead, observedAt);
+  assert.ok(partial.every((event) => event.head_oid === null && event.quality === "partial" && event.missing.includes("head_oid")));
+});
+
+test("wrong repositories, failed queries and incomplete archives never imply a merge or a verdict", (context) => {
+  // A failed query, an invalid URL, or a state that belongs to another URL yields no view.
+  assert.equal(authorView(author({ pr_unknown: true })), null);
+  assert.equal(authorView(author({ pr: "https://github.com/example/gateway/pull/abc" })), null);
+  assert.equal(authorView(author({ pr: "https://github.com/.x/gateway/pull/3" })), null);
+  assert.equal(reviewerView(record("t-0529", { reviews: TUI, reviewed_pr: { url: GATEWAY, state: "MERGED", merged_at: observedAt } })), null);
+  assert.equal(reviewerView(record("t-0529", { reviewed_pr: { url: GATEWAY, state: "MERGED", merged_at: "" }, pr_unknown: true })), null);
+  assert.deepEqual(prEvents("example", null, null, observedAt), []);
+
+  // Resolved as merged in the ledger while the mirrored PR is still OPEN: no merge is derived.
+  const ledger = authorView(author({ status: "resolved", resolved_reason: "merged", archived_at: observedAt, merged_at: "" }))!;
+  assert.deepEqual(names(prEvents("example", null, ledger, observedAt)), ["pr.observed", "pr.opened"]);
+
+  // The same PR number merged in another repository is another PR.
+  const other = reviewerView(record("t-0600", { role: "reviewer", reviews: "https://github.com/example/other/pull/347", reviewed_pr: { url: "https://github.com/example/other/pull/347", state: "MERGED", merged_at: "" } }))!;
+  const merged = prEvents("example", null, other, observedAt);
+  assert.ok(merged.every((event) => event.repo === "example/other"));
+  assert.notEqual(merged[1].event_id, prEvents("example", null, authorView(author({ pr_summary: { ...author().pr_summary!, state: "MERGED" } })), observedAt)[1].event_id);
+
+  const { root, project } = cases(context);
+  // A review of the same number in another repository is not bound to the gateway author.
+  const otherRepo = caseA3.replace(GATEWAY, "https://github.com/example/other/pull/347");
+  saveThreads(project, [record("t-0600", { role: "reviewer", agent_settings: agent("claude", "claude-fable-5-2[1m]"), reviews: "https://github.com/example/other/pull/347" })]);
+  archive(project, "t-0600", [{ text: otherRepo, at: "2026-12-15T07:00:00.000Z" }]);
+  // The report names a different PR than the thread is bound to: conflict, no verdict.
+  saveThreads(project, [record("t-0601", { role: "reviewer", agent_settings: agent("codex", "gpt-6.3-astra"), reviews: TUI })]);
+  archive(project, "t-0601", [{ text: caseA3, at: "2026-12-15T07:00:00.000Z" }]);
+  // Incomplete archive: a missing snapshot, a tampered snapshot, a symlink and a hash-less entry.
+  const missing = "e".repeat(64), tampered = sha256("original");
+  mkdirSync(project.path("activity", "t-0602"), { recursive: true });
+  writeFileSync(project.path("activity", "t-0602", `${tampered}.md`), caseB2);
+  const linked = sha256(caseB1);
+  writeFileSync(join(root, "outside.md"), caseB1);
+  symlinkSync(join(root, "outside.md"), project.path("activity", "t-0602", `${linked}.md`));
+  writeJson(project.path("activity", "t-0602.json"), { entries: [
+    { id: missing, kind: "report", text: "97% 放行", at: "2026-12-15T07:00:00.000Z" },
+    { id: tampered, kind: "report", text: "97% 放行", at: "2026-12-15T07:00:00.000Z" },
+    { id: linked, kind: "report", text: "放行", at: "2026-12-15T07:00:00.000Z" },
+    { id: "../escape", kind: "report", text: "放行", at: "2026-12-15T07:00:00.000Z" },
+  ], pinned: true, focus: "放行" });
+  // A snapshot file without an index entry is not committed either.
+  writeFileSync(project.path("activity", "t-0532", `${sha256(caseB2 + "x")}.md`), caseB2 + "x");
+  saveThreads(project, [record("t-0602", { role: "reviewer", agent_settings: agent("codex", "gpt-6.3-astra"), reviews: TUI })]);
+
+  const { events, gaps } = scanReviews(project, observedAt);
+  assert.equal(gaps, 4);
+  const of = (thread: string) => events.filter((event) => event.thread_id === thread);
+  assert.deepEqual(of("t-0602"), []);
+  const wrong = reviews(of("t-0600"));
+  assert.equal(wrong.length, 1);
+  assert.deepEqual([wrong[0].repo, wrong[0].payload.author_thread], ["example/other", null]);
+  assert.deepEqual(of("t-0601").map((event) => [event.event, (event.payload as { parse?: string }).parse]), [["report.captured", "conflict"]]);
+  assert.equal(reviews(events).length, 8);
+  assert.equal(clearance(events, { repo: "example/gateway", pr: 347, head_oid: HA2 }).rounds.length, 1, "the other repository's pass is not counted");
+});
+
+test("report classification: worker reports, unclear verdicts and contradictions", (context) => {
+  const { project } = fixture(context);
+  const worker = record("t-0700", { role: "worker", agent_settings: agent("codex", "gpt-6.1-terra") });
+  const reviewer = record("t-0701", { role: "reviewer", agent_settings: agent("claude", "claude-opus-5-5"), reviews: GATEWAY });
+  saveThreads(project, [worker, reviewer]);
+  const parse = (thread: ThreadRecord, text: string) => reviewEvents(thread, { thread: thread.id, hash: sha256(text), at: observedAt, text },
+    { project: "example", threads: [worker, reviewer], observedAt }).map((event) => event.event === "report.captured" ? event.payload.parse : event.event);
+  assert.deepEqual(parse(worker, "PR: https://github.com/example/gateway/pull/347\n\n## Report\n\n已完成。\n"), ["not_review"]);
+  assert.deepEqual(parse(worker, `Reviewed-PR: ${GATEWAY}\n\n## Report\n\n放行。\n`), ["insufficient"], "a worker cannot submit a verdict");
+  assert.deepEqual(parse(reviewer, `Reviewed-PR: ${GATEWAY}\n\n## Report\n\n**可靠合并程度：80%。** 各项测试均通过。\n`), ["insufficient"], "a score alone is no verdict");
+  assert.deepEqual(parse(reviewer, `Reviewed-PR: ${GATEWAY}\n\n## Report\n\n### R1：放行\n\n本轮退回。\n`), ["conflict"]);
+  assert.deepEqual(parse(reviewer, "Reviewed-PR: http://example.com/x\n\n## Report\n\n放行\n"), ["invalid"]);
+  assert.deepEqual(parse(reviewer, `Reviewed-PR: ${GATEWAY}\n\n## Report\n\n### R1：放行\n\n**可靠合并程度：90%。** 摘要。\n\n| H | \`${HA1}\` |\n| 受审 H | \`${HA2}\` |\n`), ["conflict", "review.submitted"], "two current heads keep the verdict but drop H");
+
+  const parsed = parseReport(`Reviewed-PR: ${GATEWAY}\n\n## Report\n\n**可靠合并程度：90%。** 结论为放行合并，规则 CONC-01、SEC-2 已核对。\n\n> 引用：可靠合并程度：10%，退回\n\n| H | \`${HA1}\` |\n`);
+  assert.deepEqual([parsed.verdict, parsed.score_pct, parsed.head_oid, parsed.round, parsed.p1], ["pass", 90, HA1, null, null]);
+  assert.deepEqual(parsed.rule_ids, ["CONC-01", "SEC-2"]);
+  assert.deepEqual(parseReport(`## Report\n\n### R2：放行\n\n规则取自 B：\`REVIEW.md\` 的 SHA-256 为 \`3e31\`。\n`).rule_ids, [], "hash names are not rule IDs");
+});
+
+test("ticker hints stay off without TP_WATCHER_SOCKET and carry only committed scalars when enabled", async (context) => {
+  const { root, project } = fixture(context);
+  const tools = join(root, "tools");
+  mkdirSync(tools);
+  writeFileSync(join(tools, "gh"), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "api") { console.log("someone"); process.exit(0); }
+console.log(JSON.stringify({ state: "OPEN", reviewDecision: "", statusCheckRollup: [], comments: [], reviews: [],
+  headRefName: "tp-e04", headRefOid: ${JSON.stringify(HA1)}, headRepository: { name: "gateway" }, headRepositoryOwner: { login: "example" } }));
+`);
+  chmodSync(join(tools, "gh"), 0o755);
+  const saved = { path: process.env.PATH, socket: process.env.TP_WATCHER_SOCKET };
+  context.after(() => {
+    process.env.PATH = saved.path;
+    if (saved.socket === undefined) delete process.env.TP_WATCHER_SOCKET; else process.env.TP_WATCHER_SOCKET = saved.socket;
+    setTickerHintSender();
+  });
+  process.env.PATH = `${tools}:${saved.path}`;
+  const hints: TickerHint[] = [];
+  setTickerHintSender((hint) => { hints.push(hint); throw new Error("a failing sender is ignored"); });
+
+  delete process.env.TP_WATCHER_SOCKET;
+  saveThreads(project, [record("t-0800", { role: "worker", origin: "https://github.com/example/gateway.git", branch: "tp-e04", pr: GATEWAY })]);
+  tick(project, { forcePr: true, at: Date.parse(observedAt) });
+  await tick0();
+  assert.deepEqual(hints, [], "no socket configured: no hint is copied or queued");
+  const first = JSON.parse(readFileSync(project.path("threads", "t-0800.json"), "utf8")) as ThreadRecord;
+  assert.equal(first.pr_sequence, 1);
+  const state = JSON.parse(readFileSync(project.path(".state", "ticker.json"), "utf8"));
+  assert.deepEqual(Object.keys(state).sort(), ["last_pr_poll", "routines"]);
+
+  process.env.TP_WATCHER_SOCKET = join(root, "w.sock");
+  saveThreads(project, [{ ...first, pr_summary: { ...first.pr_summary!, comment_count: 1 } }]);
+  tick(project, { forcePr: true, at: Date.parse(observedAt) + 1000 });
+  assert.deepEqual(hints, [], "hints are sent only after the lock stack has returned");
+  await tick0();
+  assert.deepEqual(hints, [
+    { kind: "pr", project: "example", thread: "t-0800", sequence: 2, state: "OPEN", head_oid: HA1 },
+    { kind: "tick", project: "example", at: "2026-12-16T00:00:01.000Z" },
+  ]);
+  const after = JSON.parse(readFileSync(project.path("threads", "t-0800.json"), "utf8")) as ThreadRecord;
+  assert.equal(after.pr_sequence, 2);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(project.path(".state", "ticker.json"), "utf8"))).sort(), ["last_pr_poll", "routines"]);
+});
