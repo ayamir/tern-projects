@@ -7,7 +7,7 @@ import { writeJson } from "../lib.ts";
 import { Project } from "../project.ts";
 import { runIdPattern } from "../runs.ts";
 import { load as loadThread } from "../thread-records.ts";
-import type { LaunchConfig } from "../types.ts";
+import type { LaunchConfig, ThreadRecord } from "../types.ts";
 import { dirIdentity } from "../working-copy.ts";
 import { isBindingId, location, matching, savedBinding, title, type Binding } from "./herdr-bindings.ts";
 import {
@@ -16,7 +16,7 @@ import {
   pluginPane, renamePane, renameTab, samePane, socketInstance, tabInfo,
 } from "./herdr-host.ts";
 import { herdrDescriptor, type HerdrSettings } from "./herdr-settings.ts";
-import { projectWorkspace } from "./herdr-workspaces.ts";
+import { closeInitialShell, ensureWorkspace, pruneThreadWorkspace, sortWorkspaces, withWorkspaceLock } from "./herdr-workspaces.ts";
 import { inlineText, truncate } from "./tui-format.ts";
 import { current, endpointPattern, owner, prepare, projectFor, serialized, viewFile } from "./view-bindings.ts";
 import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, LaunchTarget, Operation, ViewObservation, ViewQuery, ViewRef } from "./contract.ts";
@@ -139,6 +139,11 @@ function launchDirectory({ cwd, identity }: LaunchConfig): string {
   }
 }
 
+function threadLabel({ id, title }: ThreadRecord): string {
+  const text = inlineText(title).toWellFormed();
+  return text ? truncate(`${id} · ${text}`, 64) : id;
+}
+
 async function nameView(host: HerdrHost, binding: Binding, label: string): Promise<Binding> {
   if (binding.tabLabel === label && binding.paneLabel === label) return binding;
   const [tab, pane] = await Promise.allSettled([
@@ -175,14 +180,12 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
     return cwd;
   });
   prepare(project, target, dir);
-  return serialized(dir, async () => {
-    project.lock(() => launchDirectory(current(project, target)));
-    const host = hostAt(socket);
+  const host = hostAt(socket);
+  const attach = async () => {
+    const launchCwd = project.lock(() => launchDirectory(current(project, target)));
     const labelView = async (binding: Binding) => {
       try {
-        const { owner } = target;
-        const text = owner.kind === "thread" && inlineText(loadThread(project, owner.id).title).toWellFormed();
-        const label = text ? truncate(`${binding.owner} · ${text}`, 64) : binding.owner;
+        const label = target.owner.kind === "thread" ? threadLabel(loadThread(project, target.owner.id)) : binding.owner;
         const named = await nameView(host, binding, label);
         if (named.tabLabel !== binding.tabLabel || named.paneLabel !== binding.paneLabel) saveCurrent(named);
       } catch { /* The verified view remains attached if naming fails. */ }
@@ -205,10 +208,15 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
     if (!pluginEntrypoint(await installedPlugin(host), "view")) {
       throw new Error(`Install the TP plugin first with tp dashboard install --frontend ${ctx.frontendId}`);
     }
-    const workspace = ctx.settings.workspace_mode === "project" ? await projectWorkspace(project, host) : ctx.settings.workspace;
+    let managed: Awaited<ReturnType<typeof ensureWorkspace>> | undefined;
+    if (ctx.settings.workspace_mode === "project") {
+      const thread = target.owner.kind === "thread" && loadThread(project, target.owner.id);
+      managed = await ensureWorkspace(project, host, thread && (thread.kind === "worktree" || thread.kind === "checkout")
+        ? { id: thread.id, cwd: launchCwd, label: threadLabel(thread) } : undefined);
+    }
     const attempt: Binding = {
       launchId: target.launchId, owner: owner(target), frontendId: ctx.frontendId, socket, server: host.instance,
-      bindingId: randomUUID(), session: ctx.settings.session, workspace, agentSequence: "binding", state: "creating",
+      bindingId: randomUUID(), session: ctx.settings.session, workspace: managed?.id ?? ctx.settings.workspace, agentSequence: "binding", state: "creating",
     };
     const cwd = saveCurrent(attempt);
     let failure: unknown;
@@ -251,6 +259,7 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
       const binding = found ? { ...attempt, state: "attached" } as const : attempt;
       saveCurrent(binding);
       if (found) {
+        if (managed?.initialPane) await closeInitialShell(host, managed.initialPane, found);
         await labelView(binding);
         return { view: viewRef(target, binding, found), reused: false };
       }
@@ -266,7 +275,13 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
     }
     const detail = failure instanceof Error ? " " + failure.message : "";
     throw new Error(`Herdr view creation is unconfirmed.${detail} ${reconcile}`);
-  });
+  };
+  return serialized(dir, () => withWorkspaceLock(project, host, async () => {
+    try { return await attach(); }
+    finally {
+      if (ctx.settings.workspace_mode === "project") await sortWorkspaces(project.root, host);
+    }
+  }));
 }
 
 async function focusView(ctx: HostContext<HerdrSettings>, target: LaunchTarget): Promise<ViewRef> {
@@ -294,17 +309,20 @@ async function closeView(view: ViewRef, { skipOffline, withAttachments }: CloseV
     const binding = savedBinding(target, key, dir);
     if (!binding || binding.bindingId !== view.viewId) return;
     let closed: PaneAddress | undefined;
-    let replaced = false;
+    let host: HerdrHost;
     try {
-      const host = hostAt(binding.socket);
-      replaced = host.instance !== binding.server;
+      host = hostAt(binding.socket);
       closed = await operate(host, binding, "close");
     } catch (error) {
       if (skipOffline && error instanceof HerdrUnavailable) return;
       throw error;
     }
-    if (skipOffline && binding.state === "creating" && !replaced && !closed) return;
+    const sameServer = host.instance === binding.server;
+    if (skipOffline && binding.state === "creating" && sameServer && !closed) return;
     project.lock(() => rmSync(viewFile(dir), { force: true }));
+    if (sameServer && target.owner.kind === "thread" && binding.workspace) {
+      await pruneThreadWorkspace(project, host, target.owner.id, binding.workspace, bestEffort ? 0 : undefined);
+    }
   }, ".view.lock", bestEffort ? 0 : undefined).catch((error: unknown) => {
     if (!(bestEffort && error instanceof LifecycleBusy)) throw error;
   });

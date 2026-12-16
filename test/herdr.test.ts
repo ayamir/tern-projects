@@ -11,7 +11,7 @@ import { herdrAdapter } from "../orchestrator/frontends/herdr.ts";
 import { agentMetadata, reportHerdrView } from "../orchestrator/frontends/herdr-agent-reporter.ts";
 import { agents, getAgent, herdrEndpointKey, hostAt, paneAddress, record } from "../orchestrator/frontends/herdr-host.ts";
 import { herdrDescriptor, type HerdrSettings } from "../orchestrator/frontends/herdr-settings.ts";
-import { projectWorkspace, workspaceProject } from "../orchestrator/frontends/herdr-workspaces.ts";
+import { HOME_MARK, projectWorkspace, workspaceProject } from "../orchestrator/frontends/herdr-workspaces.ts";
 import { displayWidth } from "../orchestrator/frontends/tui-format.ts";
 import { decide, open as openInteraction } from "../orchestrator/interactions.ts";
 import { readJson, readText, sha256, writeJson } from "../orchestrator/lib.ts";
@@ -43,7 +43,8 @@ const snapshot = (s: Fixture, id: string): TerminalSnapshot => s.json(["view", "
 const recordPath = (s: Pick<Fixture, "root">, launchId: string, key: string) => join(s.root, slug, ".state", "views", "herdr", launchId, key, "view.json");
 const viewFile = (view: ViewRef) => recordPath({ root: view.target.root }, view.target.launchId, view.endpointKey);
 const sequenceFile = (view: ViewRef) => join(dirname(viewFile(view)), `agent-seq-${view.viewId}.json`);
-const workspaceFile = (s: Fixture, socket: string, project = slug) => join(s.root, project, ".state", "herdr-workspaces", herdrEndpointKey(socket) + ".json");
+const workspaceFile = (s: Fixture, socket: string, project = slug, owner = "coordinator") =>
+  join(s.root, project, ".state", "herdr-workspaces", herdrEndpointKey(socket) + (owner === "coordinator" ? "" : "." + owner) + ".json");
 const closedView = (s: Fixture, id: string) =>
   s.background(["view", "close", slug, id, "--frontend", frontend, "--json"]).then(parse<ViewRef[]>);
 
@@ -528,57 +529,181 @@ test("four aliased attaches create one Herdr pane and two threads sharing cwd re
   assert.equal(await workspaceProject(s.root, connection, "w2"), undefined);
 });
 
-test("project workspaces separate same-name projects sharing a repo and choose the initial shell cwd by repository count", async (context) => {
+test("project mode puts the coordinator and scratch tabs at home and gives Git threads their own working directories", async (context) => {
   const { s, host, start } = await setup(context, { workspace_mode: "project" });
-  const first = start("worktree");
-  s.tp(["set", slug, "name", "Shared\x1b[31m name\x1b[0m"]);
-  const alias = join(s.temp, "source-link");
-  symlinkSync(first.repo, alias);
-  s.tp(["new", "same-name", "--name", "Shared name", "--repo", alias]);
-  const second = s.json<ThreadRecord>([...startArgs("same-name", first.repo, "checkout"), "--kind", "checkout"], { input: "Test" });
-  const multi = s.repo("multi");
-  s.tp(["new", "multi", "--repo", first.repo, "--repo", multi]);
-  s.tp(["new", "no-repo"]);
-  const firstTwo = await Promise.all([attach(s, first.id), attach(s, second.id, frontend, "same-name")]);
-  const owners = [["multi", first.repo], ["no-repo", undefined], ["missing-repo", undefined]] as const;
-  const gone = s.repo("gone");
-  s.tp(["new", "missing-repo", "--repo", gone]);
-  renameSync(gone, gone + "-moved");
-  const rest = await Promise.all(owners.map(async ([project, repo]) => {
-    const thread = s.json<ThreadRecord>(["thread", "start", project, "--kind", "tab", "--title", "Scratch", "--task-file", "-",
-      ...(repo ? ["--repo", repo] : [])], { input: "Test" });
-    return { ...(await attach(s, thread.id, frontend, project)), thread };
-  }));
-  for (const [index, { view }] of [...firstTwo, ...rest].entries()) {
-    const project = view.target.project;
-    const expectedDir = index < 2 ? realpathSync(first.repo) : join(s.root, project);
-    const viewPane = host.panes.get(view.locator.pane)!;
-    const initial = [...host.panes.values()].find((pane) => pane.workspace_id === view.locator.workspace && pane.env === undefined);
-    assert.equal(initial?.cwd, expectedDir);
-    assert.equal(viewPane.cwd, [first, second, ...rest.map(({ thread }) => thread)][index].cwd);
-    const mapping = readJson<Record<string, unknown>>(workspaceFile(s, host.socket, project))!;
-    assert.equal(mapping.version, 1);
-    assert.equal(mapping.state, "attached");
-    assert.equal(mapping.socketPath, host.socket);
-    assert.equal(mapping.server, hostAt(host.socket).instance);
-    assert.equal(mapping.expectedDir, expectedDir);
-    assert.equal(mapping.workspaceId, view.locator.workspace);
-    assert.deepEqual(host.workspaces.get(view.locator.workspace)?.tokens, {
-      tp_project: project, tp_root: sha256(realpathSync(s.root)), tp_ref: mapping.nonce,
+  s.tp(["set", slug, "name", "Project\x1b[31m name\x1b[0m"]);
+  const worktree = start("worktree"), checkout = start("checkout", ["--kind", "checkout"]);
+  const tab = s.json<ThreadRecord>(["thread", "start", slug, "--kind", "tab", "--title", "Scratch", "--task-file", "-", "--frontend", "cli"], { input: "Test" });
+  const { view: coordinator } = parse<Attached>(await s.background(["open", slug, "--frontend", frontend, "--coordinator-only", "--no-ticker", "--json"]));
+  const [{ view: treeView }, { view: checkoutView }, { view: tabView }] = await Promise.all([worktree, checkout, tab].map(({ id }) => attach(s, id)));
+  const home = coordinator.locator.workspace;
+  assert.equal(tabView.locator.workspace, home);
+  assert.notEqual(tabView.locator.tab, coordinator.locator.tab);
+  assert.equal(new Set([home, treeView.locator.workspace, checkoutView.locator.workspace]).size, 3);
+
+  const connection = hostAt(host.socket), projectDir = realpathSync(join(s.root, slug));
+  const placements = [
+    { owner: "coordinator", cwd: projectDir, label: `Project name [${slug}]\u2800`, view: coordinator },
+    { owner: worktree.id, cwd: realpathSync(worktree.cwd), label: `${worktree.id} · ${worktree.title}`, view: treeView },
+    { owner: checkout.id, cwd: realpathSync(checkout.cwd), label: `${checkout.id} · ${checkout.title}`, view: checkoutView },
+  ];
+  for (const { owner, cwd, label, view } of placements) {
+    const id = view.locator.workspace;
+    const mapping = readJson<Record<string, unknown>>(workspaceFile(s, host.socket, slug, owner))!;
+    assert.deepEqual([mapping.version, mapping.state, mapping.owner, mapping.socketPath, mapping.server, mapping.expectedDir, mapping.workspaceId],
+      [1, "attached", owner, host.socket, connection.instance, cwd, id]);
+    assert.equal(host.workspaces.get(id)?.label, label);
+    assert.equal(host.panes.get(view.locator.pane)?.cwd, cwd);
+    assert.deepEqual(host.workspaces.get(id)?.tokens, {
+      tp_project: slug, tp_root: sha256(realpathSync(s.root)), tp_ref: mapping.nonce,
+      ...(owner !== "coordinator" && { tp_owner: owner }),
     });
-    assert.equal(readJson<{ workspace?: string }>(join(s.root, project, ".state", "views", "herdr", view.target.launchId, view.endpointKey, "view.json"))?.workspace,
-      view.locator.workspace);
+    const initial = [...host.panes.values()].filter((pane) => pane.workspace_id === id && pane.env === undefined);
+    assert.deepEqual(initial.map(({ cwd }) => cwd), owner === "coordinator" ? [projectDir] : []);
+    assert.equal(await workspaceProject(s.root, connection, id), slug);
+    assert.equal(await focusedProject(s.root, host.socket, { TP_HERDR_TRIGGER_WORKSPACE: id }), slug);
   }
-  const ids = [...firstTwo, ...rest].map(({ view }) => view.locator.workspace);
-  assert.equal(new Set(ids).size, 5);
-  assert.deepEqual(ids.slice(0, 2).map((id) => host.workspaces.get(id)?.label), [`Shared name [${slug}]`, "Shared name [same-name]"]);
-  assert.ok(host.calls.filter(({ method }) => method === "workspace.create").every(({ params }) => params.focus === false));
-  assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 5);
+  assert.equal(host.panes.get(tabView.locator.pane)?.cwd, realpathSync(tab.cwd));
+  assert.deepEqual([...host.workspaces.keys()], placements.map(({ view }) => view.locator.workspace));
+  const creates = host.calls.filter(({ method }) => method === "workspace.create");
+  assert.equal(creates.length, 3);
+  assert.ok(creates.every(({ params }) => params.focus === false));
+  assert.equal(host.calls.filter(({ method }) => method === "pane.close").length, 2);
+  assert.equal((await closedView(s, worktree.id))[0].viewId, treeView.viewId);
+  assert.equal(host.workspaces.has(treeView.locator.workspace), false);
+  assert.equal(existsSync(workspaceFile(s, host.socket, slug, worktree.id)), false);
+  assert.ok(host.workspaces.has(home));
+});
+
+test("project blocks use the minimum number of workspace moves and recover after a rejected or stale move", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const beta = "zeta", source = s.repo("other");
+  s.tp(["new", beta, "--repo", source]);
+  const connection = hostAt(host.socket);
+  const zetaHome = await projectWorkspace(Project.open(s.root, beta), connection);
+  const zetaThread = s.json<ThreadRecord>([...startArgs(beta, source, "zeta"), "--kind", "checkout"], { input: "Fixture task." });
+  const userA = host.userWorkspace(s.temp, "User A").workspace_id;
+  const { view: zetaView } = await attach(s, zetaThread.id, frontend, beta);
+  const userB = host.userWorkspace(s.temp, "User B").workspace_id;
+  const a = start("first"), b = start("second", ["--kind", "checkout"]);
+  const { view: later } = await attach(s, b.id);
+  const ownHome = await projectWorkspace(Project.open(s.root, slug), connection);
+  const { view: earlier } = await attach(s, a.id);
+  const managed = [ownHome, earlier.locator.workspace, later.locator.workspace, zetaHome, zetaView.locator.workspace];
+  const wanted = [...managed, userA, userB];
+  assert.deepEqual([...host.workspaces.keys()], wanted);
+
+  const order = (ids: string[]) => {
+    const entries = ids.map((id) => host.workspaces.get(id)!);
+    host.workspaces.clear();
+    for (const entry of entries) host.workspaces.set(entry.workspace_id, entry);
+  };
+  const moves = () => host.calls.filter(({ method }) => method === "workspace.move").map(({ params }) => [params.workspace_id, params.insert_index]);
+  const disordered = [userA, ...managed, userB];
+  order(disordered);
+  host.calls.length = 0;
+  host.beforeRequest = ({ method }) => method === "workspace.move" ? "reject" : undefined;
+  assert.equal((await attach(s, a.id)).view.reused, true);
+  assert.deepEqual([...host.workspaces.keys()], disordered);
+  assert.deepEqual(moves(), [[userA, 6]]);
+
+  let added: string | undefined;
+  host.beforeRequest = ({ method }) => {
+    if (method === "workspace.move" && !added) added = host.userWorkspace(s.temp, "Concurrent Space").workspace_id;
+  };
+  order([userA, managed[2], managed[0], managed[1], ...managed.slice(3), userB]);
+  host.calls.length = 0;
+  assert.equal((await attach(s, b.id)).view.reused, true);
+  assert.equal(moves().length, 1, "a changed inventory ends the current sort");
+  host.beforeRequest = () => {};
+  order([...disordered, added!]);
+  host.calls.length = 0;
+  assert.equal((await attach(s, a.id)).view.viewId, earlier.viewId);
+  assert.deepEqual([...host.workspaces.keys()], [...wanted, added]);
+  assert.deepEqual(moves(), [[userA, 6]]);
+  host.calls.length = 0;
+  await attach(s, a.id);
+  assert.deepEqual(moves(), [], "an ordered sidebar requires no moves");
+  assert.equal(await workspaceProject(s.root, connection, zetaView.locator.workspace), beta);
+});
+
+test("the initial shell stays open for foreground and background jobs, and can be reclaimed once idle", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const create = host.createWorkspace;
+  for (const job of ["foreground", "background"] as const) {
+    let initial = "";
+    host.createWorkspace = (entry, shell) => {
+      initial = shell.pane_id;
+      host.jobs.set(initial, job);
+      return create(entry, shell);
+    };
+    const thread = start(job);
+    const { view } = await attach(s, thread.id);
+    const id = view.locator.workspace, file = workspaceFile(s, host.socket, slug, thread.id);
+    assert.ok(host.panes.has(initial));
+    assert.ok(!host.closed.includes(initial));
+    assert.equal((await closedView(s, thread.id))[0].viewId, view.viewId);
+    assert.ok(host.panes.has(initial));
+    assert.ok(host.workspaces.has(id) && existsSync(file));
+    host.jobs.delete(initial);
+    assert.equal((await attach(s, thread.id)).view.locator.workspace, id);
+    assert.ok(host.panes.has(initial), "reuse leaves an existing initial shell alone");
+    host.beforeRequest = ({ method }) => method === "workspace.close" && job === "background" ? "loseReceipt" : undefined;
+    await s.background(["thread", "resolve", slug, thread.id, "--json"]).then(parse);
+    assert.ok(host.calls.some(({ method, params }) => method === "workspace.close" && params.workspace_id === id));
+    assert.equal(host.workspaces.has(id), false);
+    assert.equal(existsSync(file), false);
+  }
+});
+
+test("closing views keeps a Workspace when an extra pane appears or its TP owner token changes", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  host.beforeRequest = ({ method }) => method === "pane.close" ? "reject" : undefined;
+  const a = start("extra-pane"), b = start("changed-owner");
+  const { view: first } = await attach(s, a.id);
+  const { view: second } = await attach(s, b.id);
+  const firstId = first.locator.workspace, secondId = second.locator.workspace;
+  let added: string | undefined;
+  host.beforeRequest = ({ method }) => {
+    if (method === "pane.process_info" && !added) added = host.unrelated(a.cwd, `${firstId}:pabc`).pane_id;
+  };
+  await closedView(s, a.id);
+  assert.ok(added && host.panes.has(added));
+  assert.ok(host.workspaces.has(firstId));
+  assert.ok(existsSync(workspaceFile(s, host.socket, slug, a.id)));
+
+  host.workspaces.get(secondId)!.tokens.tp_owner = a.id;
+  await closedView(s, b.id);
+  assert.ok(host.workspaces.has(secondId));
+  assert.ok(existsSync(workspaceFile(s, host.socket, slug, b.id)));
+  assert.ok(!host.calls.some(({ method }) => method === "workspace.close"));
+});
+
+test("reuses a version 1 Home from the single-repo layout and upgrades its default label", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const project = Project.open(s.root, slug), connection = hostAt(host.socket);
+  const thread = start("home-tab", ["--kind", "tab"]);
+  const file = workspaceFile(s, host.socket);
+  const oldLabel = `Legacy name [${slug}]`;
+  const old = host.userWorkspace(thread.repo, oldLabel);
+  const rootHash = sha256(realpathSync(s.root)), nonce = "c".repeat(24);
+  old.tokens = { tp_project: slug, tp_root: rootHash, tp_ref: nonce };
+  mkdirSync(dirname(file), { recursive: true });
+  writeJson(file, {
+    version: 1, rootHash, slug, socketPath: host.socket, server: connection.instance,
+    workspaceId: old.workspace_id, expectedDir: thread.repo, nonce, state: "attached", defaultLabel: oldLabel,
+  });
+  assert.equal(await workspaceProject(s.root, connection, old.workspace_id), slug);
+  assert.equal((await attach(s, thread.id)).view.locator.workspace, old.workspace_id);
+  assert.equal(readJson<{ owner: string; expectedDir: string }>(file)?.owner, "coordinator");
+  assert.equal(readJson<{ expectedDir: string }>(file)?.expectedDir, thread.repo);
+  assert.equal(old.label, `${project.displayName()} [${slug}]${HOME_MARK}`);
+  assert.ok(!host.calls.some(({ method }) => method === "workspace.create" || method === "pane.close"));
 });
 
 test("project-mode simultaneous first attaches share one workspace and preserve its initial shell and user names", async (context) => {
   const { s, host, start } = await setup(context, { workspace_mode: "project" });
-  const a = start("a"), b = start("b");
+  const a = start("a", ["--kind", "tab"]), b = start("b", ["--kind", "tab"]);
   const threadPath = join(s.root, slug, "threads", a.id + ".json");
   const longTitle = "修复\x1b[31m彩色\x1b[0m\u202e " + "👩‍💻中文é".repeat(25);
   writeJson(threadPath, { ...a, title: longTitle });
@@ -628,7 +753,7 @@ test("project-mode simultaneous first attaches share one workspace and preserve 
   await Promise.all([closedView(s, a.id), closedView(s, b.id)]);
   await s.background(["view", "close", slug, "coordinator", "--frontend", frontend, "--json"]).then(parse<ViewRef[]>);
   assert.equal(host.workspaces.get(coordinator.locator.workspace)?.label, "My workspace");
-  assert.deepEqual([...host.panes.values()].map(({ terminal_title, cwd }) => [terminal_title, cwd]), [["Initial user shell", a.repo]]);
+  assert.deepEqual([...host.panes.values()].map(({ terminal_title, cwd }) => [terminal_title, cwd]), [["Initial user shell", join(s.root, slug)]]);
   assert.ok(!host.calls.some(({ method }) => method === "workspace.close" || method === "tab.close"));
 });
 
@@ -644,17 +769,20 @@ test("project workspace mappings are endpoint-specific and restarted servers can
   assert.equal(second.locator.workspace, "w1");
   assert.notEqual(first.endpointKey, second.endpointKey);
   const label = host.workspaces.get("w1")!.label;
-  const file = workspaceFile(s, host.socket);
+  const file = workspaceFile(s, host.socket, slug, thread.id);
   const previous = readJson<{ server: string; nonce: string }>(file)!;
-  assert.notEqual(previous.nonce, readJson<{ nonce: string }>(workspaceFile(s, alternate.socket))?.nonce);
+  const tokens = { ...host.workspaces.get("w1")!.tokens };
+  assert.notEqual(previous.nonce, readJson<{ nonce: string }>(workspaceFile(s, alternate.socket, slug, thread.id))?.nonce);
   await host.stop();
   await host.start();
   const shell = host.userWorkspace(thread.repo, label);
+  Object.assign(shell.tokens, tokens);
+  assert.equal(await workspaceProject(s.root, hostAt(host.socket), shell.workspace_id), undefined);
   host.calls.length = 0;
   const after = (await attach(s, thread.id)).view;
   assert.equal(shell.workspace_id, "w1");
   assert.equal(after.locator.workspace, "w2");
-  assert.deepEqual(shell.tokens, {});
+  assert.deepEqual(shell.tokens, tokens);
   assert.equal(shell.label, label);
   assert.ok(!host.calls.some(({ method, params }) => params.workspace_id === "w1" && ["workspace.rename", "workspace.report_metadata", "workspace.focus"].includes(method)));
   assert.notEqual(readJson<{ server: string }>(file)?.server, previous.server);
@@ -664,7 +792,7 @@ test("project workspace mappings are endpoint-specific and restarted servers can
 test("workspace receipts recover by nonce and ambiguous creation is never retried", async (context) => {
   const { s, host, start } = await setup(context, { workspace_mode: "project" });
   const thread = start("lost-workspace");
-  const file = workspaceFile(s, host.socket);
+  const file = workspaceFile(s, host.socket, slug, thread.id);
   const create = host.createWorkspace;
   host.createWorkspace = async (entry, shell) => {
     const intent = readJson<{ nonce: string; state: string; workspaceId?: string }>(file)!;
@@ -675,6 +803,8 @@ test("workspace receipts recover by nonce and ambiguous creation is never retrie
     return { drop: true };
   };
   const { view } = await attach(s, thread.id);
+  assert.ok([...host.panes.values()].some((pane) => pane.workspace_id === view.locator.workspace && pane.env === undefined),
+    "an unacknowledged create does not authorize closing the initial shell");
   assert.equal(view.locator.workspace, readJson<{ workspaceId: string }>(file)?.workspaceId);
   assert.equal((await attach(s, thread.id)).view.viewId, view.viewId);
   assert.equal(host.calls.filter(({ method }) => method === "workspace.create").length, 1);
@@ -771,7 +901,7 @@ test("an older pending mapping starts its grace period when first reconciled", a
   const create = host.createWorkspace;
   host.createWorkspace = async () => ({ skip: true });
   await assert.rejects(open, /workspace creation.*unconfirmed/);
-  const { createdAt: _createdAt, ...legacy } = readJson<Record<string, unknown>>(file)!;
+  const { createdAt: _createdAt, owner: _owner, ...legacy } = readJson<Record<string, unknown>>(file)!;
   writeJson(file, legacy);
   host.createWorkspace = create;
   time += 60_000;
@@ -848,7 +978,7 @@ test("shared workspace lookup isolates invalid view bindings and identifies the 
 test("a verified workspace still opens views and locates its project beside an invalid mapping", async (context) => {
   const { s, host, start } = await setup(context, { workspace_mode: "project" });
   const connection = hostAt(host.socket);
-  const { view } = await attach(s, start("owner").id);
+  const { view } = await attach(s, start("owner", ["--kind", "tab"]).id);
   const id = view.locator.workspace;
   s.tp(["new", "beta"]);
   const betaId = await projectWorkspace(Project.open(s.root, "beta"), connection);
@@ -858,7 +988,7 @@ test("a verified workspace still opens views and locates its project beside an i
   const tokens = { ...entry.tokens };
   for (const [name, invalid] of [["future", JSON.stringify({ ...good, version: 2 })], ["truncated", '{"version":']] as const) {
     writeFileSync(file, invalid);
-    const { view: next } = await attach(s, start(name).id);
+    const { view: next } = await attach(s, start(name, ["--kind", "tab"]).id);
     assert.equal(next.locator.workspace, id);
     assert.equal(await focusedProject(s.root, host.socket, { TP_HERDR_TRIGGER_WORKSPACE: id }), slug);
     await assert.rejects(() => focusedProject(s.root, host.socket, { TP_HERDR_TRIGGER_WORKSPACE: betaId }), /mapping.*beta/i);
@@ -906,18 +1036,18 @@ test("a successful rename whose mapping write was lost can follow the next proje
   const prior = readFileSync(file, "utf8");
   s.tp(["set", slug, "name", "Second"]);
   assert.equal(await projectWorkspace(project, connection), id);
-  assert.equal(host.workspaces.get(id)?.label, `Second [${slug}]`);
+  assert.equal(host.workspaces.get(id)?.label, `Second [${slug}]${HOME_MARK}`);
   writeFileSync(file, prior);
   await projectWorkspace(project, connection);
   s.tp(["set", slug, "name", "Third"]);
   await projectWorkspace(project, connection);
-  assert.equal(host.workspaces.get(id)?.label, `Third [${slug}]`);
-  assert.equal(readJson<{ defaultLabel: string }>(file)?.defaultLabel, `Third [${slug}]`);
+  assert.equal(host.workspaces.get(id)?.label, `Third [${slug}]${HOME_MARK}`);
+  assert.equal(readJson<{ defaultLabel: string }>(file)?.defaultLabel, `Third [${slug}]${HOME_MARK}`);
 });
 
 test("another live project claim prevents reusing a workspace, even with matching metadata", async (context) => {
   const { s, host, start } = await setup(context, { workspace_mode: "project" });
-  const a = start("owner"), b = start("claim-check");
+  const a = start("owner", ["--kind", "tab"]), b = start("claim-check", ["--kind", "tab"]);
   const { view } = await attach(s, a.id);
   const claimed = readJson<Record<string, unknown>>(workspaceFile(s, host.socket))!;
   s.tp(["new", "other-claim"]);

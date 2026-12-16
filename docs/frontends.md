@@ -6,6 +6,8 @@ TP 用数据根、项目、owner 和 `launchId` 标识一个启动。owner 是�
 
 新根默认使用 `cli`。有旧 Tern 项目的根会延续 Tern 偏好，也可在根 `config.json` 中设置 `defaults.frontend`。`tp open`、`tp thread restart` 和附着命令可在隐式偏好不可用时回退到 CLI。`tp thread start` 要求首选或显式选择的前端可用。显式指定的前端不可用时，启动命令会在派工前失败。已启动后开视图失败时，命令会打印重试入口，执行继续。
 
+`tp open <slug> --frontend ID` 先附着协调员，再依次附着由独立 runner 管辖且仍在运行的 open 线程。用 `--coordinator-only` 跳过线程。有 `focus` 能力的前端会在批量附着后返回协调员视图。`--json` 的 `threads` 数组包含每次尝试的 `id`、`launchId`、`state`，以及 `view` 或 `viewError`。单个线程的附着错误会随结果返回，其他线程继续附着。
+
 | 前端 | 版本和端点 | 安装及实际操作 |
 | --- | --- | --- |
 | CLI | TP 自带，适用于无宿主环境 | `tp open billing --frontend cli`。CLI 可管理启动和审批。`tp view tui billing t-0001` 在当前终端打开共享交互视图。 |
@@ -38,9 +40,11 @@ TTY 默认使用支持同步输出的备用屏。通过环境变量 `TP_TUI_REND
 
 Herdr 前端接受命名 `session` 或绝对本机 `socket`。`workspace_mode` 可设为 `"project"` 或 `"shared"`。`"shared"` 与省略该字段的行为一致。设置 `workspace` 时固定新标签页的 Workspace ID，否则使用 Herdr 当前 Workspace。`"project"` 与显式 `workspace` 互斥。
 
-项目模式在每个端点按项目建立 Workspace。初始用户 shell 位于唯一有效的本地仓库根目录（规范路径），零仓库、多仓库或仓库已失效时位于项目目录。视图标签页和窗格使用对应启动的 `cwd`，目录失效时拒绝附着。协调员标为 `coordinator`，线程标为 `t-xxxx · 标题`。TP 核对默认名称后才更新标签，手动名称由用户保留。关闭视图保留 Workspace 和用户 shell。
+项目模式为协调员使用以项目目录为根的 Home Space，`tab` 线程在这里各自使用标签页。`worktree` 和 `checkout` 线程各有一个 Space，Herdr 从启动的工作目录显示分支和 Git 状态。Spaces 按项目 slug 排列，每块先显示 Home，再按线程 ID 显示活跃线程，其他 Space 按原顺序跟在后面。Home 默认名称带标记 `U+2800`，供 Herdr 卡片规则识别。线程 Space 使用截短的 `t-xxxx · 标题`。TP 保留用户设置的名称和已有视图，关闭原视图后重新附着时按当前项目模式选取 Space。
 
-项目映射记录在项目的 `.state/herdr-workspaces/<endpointKey>.json`。复用前会核对服务实例、Workspace 元数据和归属。Herdr 重启后会丢失内存中的归属 token。TP 需要归属证据才会复用 Workspace，因此再次附着时会创建新 Workspace，恢复出来的同名空间及其 shell 会保留，并随重启累积。用户可按需手动关闭旧 Workspace。
+TP 确认视图挂载且本次创建的初始窗格是空闲 shell 时，才关闭线程 Space 的初始 shell。关闭 TP 视图后，TP 在归属校验通过且 Space 为空或只剩可验证的初始空闲 shell 时回收线程 Space。有额外窗格、前台或后台任务、Agent，或无法核实现场时保留 Space。Home Space 保留。
+
+Home 映射记录在 `.state/herdr-workspaces/<endpointKey>.json`，线程映射记录在同目录的 `<endpointKey>.<threadId>.json`。旧 Home 的映射和初始 shell 目录可继续使用。复用前会核对服务实例、Workspace 元数据和归属。Herdr 重启后，TP 会为再次附着创建新 Space，恢复出来的旧 Space 由用户按需关闭。
 
 Workspace 创建回执丢失时，TP 用持久化 nonce 核对临时标签。宽限期内保留创建意图。30 秒后重新 attach，只有成功取得清单且找不到候选时才会换 nonce 重建。多个候选或清单查询失败时继续保留原意图，错误提示会列出临时标签和映射文件路径。
 
