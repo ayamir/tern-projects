@@ -37,7 +37,25 @@ function usage(dir: string): number {
   return bytes;
 }
 
-class Capacity {
+function checkRootBudget(root: string, additional: number) {
+  let bytes = usage(join(root, ".watcher"));
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isDirectory() && /^[a-z0-9][a-z0-9-]{0,39}$/.test(entry.name)) bytes += usage(join(root, entry.name, "telemetry"));
+  }
+  if (bytes + additional > 4 * GiB) throw Object.assign(new Error("监护容量不足"), { code: "root_budget" });
+}
+
+// 同一根的事件写者、健康文件和通知队列共用上限。原子替换期间新旧文件都会占空间。
+export function checkStateBudget(root: string, slug: string, additional: number, rootBytes = additional) {
+  checkRootBudget(root, rootBytes);
+  const dir = join(root, slug, "telemetry");
+  const index = pathExists(dir)?.isDirectory() ? pathExists(join(dir, "segments.json"))?.size ?? 0 : 0;
+  if (usage(join(root, ".watcher", slug)) + index + additional > 32 * 1024 ** 2) {
+    throw Object.assign(new Error("项目监护容量不足"), { code: "state_budget" });
+  }
+}
+
+export class Capacity {
   private low = false;
 
   check(project: Project, additional: number, manifestSize?: number) {
@@ -45,15 +63,7 @@ class Capacity {
     const free = fs.statfsSync(root);
     this.low = free.bavail * free.bsize < (this.low ? 2 : 1) * GiB;
     if (this.low) throw Object.assign(new Error(), { code: "low_space" });
-    const watcher = join(root, ".watcher");
-    let bytes = usage(watcher);
-    for (const entry of readdirSync(root, { withFileTypes: true })) {
-      if (entry.isDirectory() && /^[a-z0-9][a-z0-9-]{0,39}$/.test(entry.name)) bytes += usage(join(root, entry.name, "telemetry"));
-    }
-    if (bytes + additional > 4 * GiB) throw Object.assign(new Error(), { code: "root_budget" });
-    if (manifestSize !== undefined && usage(join(watcher, slug)) + manifestSize > 32 * 1024 ** 2) {
-      throw Object.assign(new Error(), { code: "state_budget" });
-    }
+    checkStateBudget(root, slug, manifestSize ?? 0, additional);
   }
 }
 
@@ -164,14 +174,14 @@ class Writer {
 export type TelemetryWriter = Pick<Writer, "enqueue" | "flush" | "health">;
 
 // One service per canonical root. Do not propagate the daemon descriptor through sh().
-export async function withTelemetryStore<T>(root: string, run: (store: (slug: string) => TelemetryWriter) => T | Promise<T>): Promise<T> {
+export async function withTelemetryStore<T>(root: string, run: (store: (slug: string) => TelemetryWriter) => T | Promise<T>, capacity = new Capacity()): Promise<T> {
   root = rootOf(root);
   assertDirectory(root);
   const dir = join(root, ".watcher"), id = privateDirectory(dir, true);
   const outside = AsyncLocalStorage.snapshot();
   return withLifecycleLock({ root: dir }, () => outside(async () => {
     const lock = join(dir, "daemon.lock"), lockId = regular(lstatSync(lock));
-    const writers = new Map<string, Writer>(), capacity = new Capacity();
+    const writers = new Map<string, Writer>();
     let closed = false;
     try {
       return await run(slug => {

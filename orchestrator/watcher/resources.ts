@@ -88,6 +88,7 @@ export const timings: Record<Rule, RuleTiming> = {
 };
 
 export interface AlertState {
+  since?: number;
   phase: "normal" | "candidate" | "open" | "escalated";
   episode: number;
   severity: Severity | null;
@@ -154,6 +155,7 @@ export function stepAlert(previous: AlertState | undefined, sample: AlertSample 
     }
     return { next: state };
   }
+  if (!active && !state.counts.info) state.since = at;
   state.clear = 0;
   for (const severity of severities) {
     const count = state.counts[severity];
@@ -217,7 +219,8 @@ export function alertStepper(codec: Codec, base: Fields, alerts: Record<string, 
       const cooling = Object.values(next.sent).some(sent => Date.parse(base.observed_at) - sent < timing.cooldownMs);
       if (next.phase === "normal" && !next.episode && !cooling) delete alerts[key];
       else alerts[key] = next;
-      if (transition) add(alertFact(codec, base, rule, subject, scope, transition, channels));
+      if (transition) add({ ...alertFact(codec, base, rule, subject, scope, transition, channels),
+        duration_ms: next.since === undefined ? null : Math.max(0, Date.parse(base.observed_at) - next.since) });
       return next;
     },
     get: (rule, subject, scope) => alerts[keyOf(rule, subject, scope)],
@@ -907,7 +910,7 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
   };
   const left = (window: QuotaWindow) => window.unlimited ? Infinity : window.remaining;
   const resetOf = (window: QuotaWindow) => Number.isNaN(Date.parse(window.resetsAt ?? "")) ? null : Date.parse(window.resetsAt!);
-  const groupOf = (window: QuotaWindow) => JSON.stringify([window.group ?? null]);
+  const groupOf = (window: QuotaWindow) => sha256(JSON.stringify([window.group ?? null]));
   const count = (entries: { windows: QuotaWindow[] }[], group: string) => entries.flatMap(({ windows }) => windows).filter(window => groupOf(window) === group).length;
   // Every window of every account, merged once. Opening, own recovery and renewal all read this.
   const counted = accounts.filter(({ provider }) => clients.has(provider) && !replayed.has(provider));
@@ -972,7 +975,7 @@ export async function observeQuota(slug: string, options: QuotaOptions): Promise
       // Without a reset time the window is named by its first observation, so the next one differs.
       const meter: Meter = {
         subject: anchor?.subject ?? sha256(JSON.stringify([kind, owner, position, reset ?? observedAt])),
-        kind, owner, position, peers: anchor?.peers ?? peers.length, scope: windows[0].name, reset, rows, awaits,
+        kind, owner, position, peers: anchor?.peers ?? peers.length, scope: sha256(windows[0].name), reset, rows, awaits,
         limits: anchor?.limits ?? [], ...(anchor?.merged && { merged: anchor.merged }),
       };
       return { meter, account, windows, groups, peers: peers.length, remaining };

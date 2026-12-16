@@ -1,9 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { sha256, validateSlug, writeAtomic } from "../lib.ts";
 import { assertDirectory, pathExists } from "../thread-records.ts";
 import { computeEventId, factKey, validateEvent, type CommonFields, type TelemetryEvent, type TelemetryFact } from "../telemetry/codec.ts";
 import { privateDirectory, readRegular, regular } from "../telemetry/segments.ts";
+import { checkStateBudget } from "../telemetry/store.ts";
 
 const limit = 32 * 1024 * 1024;
 export interface Health {
@@ -67,6 +69,7 @@ export class HealthFiles {
 
   private write(file: string, value: unknown, slug?: string) {
     const data = JSON.stringify(value) + "\n";
+    if (slug) checkStateBudget(dirname(this.dir), slug, Buffer.byteLength(data));
     if (Buffer.byteLength(data) > limit) throw new Error("监护状态超出容量");
     const path = join(this.directory(slug), file);
     const existing = pathExists(path);
@@ -84,12 +87,28 @@ export class HealthFiles {
     }, true);
   }
 
+  privateKey(slug: string, required = false): string {
+    const saved = this.read("key.json", slug);
+    if (saved !== null) {
+      if (typeof saved !== "string" || !/^[a-f0-9]{64}$/.test(saved)) throw new Error("无法核对项目编号密钥");
+      return saved;
+    }
+    if (required) throw new Error("缺少原项目编号密钥");
+    const key = randomBytes(32).toString("hex");
+    this.write("key.json", key, slug);
+    return key;
+  }
+
   stopRequested(instance: string) {
     const request = this.read("stop.json");
     return request?.instance === instance;
   }
 
-  heartbeat(value: Health & { instance: string; pid: number; started_at: string }) {
+  requestStop(instance: string) {
+    this.write("stop.json", { instance });
+  }
+
+  heartbeat(value: Health & { instance: string; pid: number; started_at: string; running?: boolean; faults?: Record<string, string> }) {
     this.write("daemon.json", { version: 1, ...value });
   }
 

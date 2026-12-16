@@ -4,6 +4,7 @@ import { sha256, validateSlug, writeAtomic } from "../../lib.ts";
 import { withLifecycleLock } from "../../lifecycle-lock.ts";
 import { Project, rootOf } from "../../project.ts";
 import { identity, privateDirectory, readRegular, regular } from "../../telemetry/segments.ts";
+import { checkStateBudget } from "../../telemetry/store.ts";
 import { assertDirectory, pathExists } from "../../thread-records.ts";
 import { empty, type Queue } from "./queue.ts";
 
@@ -11,7 +12,7 @@ const limit = 32 * 1024 * 1024;
 const lock = "notify.lock";
 
 // E06 owns alerts.json. A damaged delivery checkpoint must never look like a new queue.
-function checkpoint<T>(dir: string, name: string, initial: T) {
+function checkpoint<T>(dir: string, name: string, initial: T, project?: Project) {
   const path = join(dir, name + ".json"), directory = privateDirectory(dir);
   let previous: string | undefined;
   const value = readRegular(path, (fd, st) => {
@@ -30,6 +31,7 @@ function checkpoint<T>(dir: string, name: string, initial: T) {
     if (Buffer.byteLength(text) > limit || privateDirectory(dir) !== directory) throw new Error("无法保存通知记录");
     const existing = pathExists(path);
     if ((existing && regular(existing)) !== previous) throw new Error("通知记录已变更");
+    if (project) checkStateBudget(project.root, project.slug, Buffer.byteLength(text));
     writeAtomic(path, text, true);
     if (privateDirectory(dir) !== directory) throw new Error("通知目录已变更");
     previous = regular(lstatSync(path));
@@ -68,7 +70,7 @@ export function transaction<T>(project: Project, update: (queue: Queue, save: ()
     };
     check();
     privateDirectory(dir, true);
-    const file = checkpoint(dir, "notifications", empty());
+    const file = checkpoint(dir, "notifications", empty(), project);
     return update(file.value, () => { check(); file.save(); check(); });
   }, lock);
 }

@@ -115,8 +115,12 @@ tp routine list <slug>
 tp routine approve <slug> <name>
 tp ticker start|status|stop|run
 tp ticker tick <slug>
+tp watcher start [--json]
+tp watcher run [--once] [--interval-ms N] [--json]
+tp watcher stop [--json]
 tp watcher status [--project SLUG] [--json]
 tp watcher events <slug> [--event NAME] [--thread ID] [--limit N] [--json]
+tp watcher backfill <slug> [--through THREAD] [--as-of ISO] [--dry-run | --publish --expect-input DIGEST] [--json]
 tp frontend list [--json]
 tp frontend add <id> --adapter ${adapters.map(({ id }) => id).join("|")} [--settings JSON] [--update]
 tp frontend enable|disable <id>
@@ -554,8 +558,19 @@ async function main() {
   const commandIndex = argv[0] === "--root" ? 2 : argv[0]?.startsWith("--root=") ? 1 : 0;
   if (argv[commandIndex] === "watcher") {
     const { watcher } = await import("../orchestrator/watcher/cli.ts");
-    process.exitCode = watcher(argv.slice(0, commandIndex), argv.slice(commandIndex + 1));
+    process.exitCode = await watcher(argv.slice(0, commandIndex), argv.slice(commandIndex + 1));
     return;
+  }
+  if (process.env.TP_WATCHER_SOCKET && ["ticker", "gc"].includes(argv[commandIndex])) {
+    try {
+      const { emitHint } = await import("../orchestrator/telemetry/emit.ts");
+      ticker.setTickerHintSender(h => emitHint(h.kind === "tick"
+        ? { event: "ticker.tick", project: h.project, at_ms: Date.parse(h.at) }
+        : { event: "pr.observed", project: h.project, thread_id: h.thread, sequence: h.sequence }));
+      gc.observeGc(report => {
+        if (!report.dryRun) emitHint({ event: "cleanup.completed", project: report.project, at_ms: Date.now() });
+      });
+    } catch { /* 提示不可用时仍执行原命令。 */ }
   }
   const { positionals, values: args } = parseArgs({ options, allowPositionals: true, strict: true });
   const [command, ...rest] = positionals;

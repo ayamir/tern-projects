@@ -365,7 +365,7 @@ test("watcher refuses unknown actions, duplicate or unrelated flags, paths and u
   writeFileSync(join(root, "foreign", "PROJECT.md"), "RAW_MARKER");
   symlinkSync(project.dir, join(root, "alias"));
   for (const args of [
-    [], ["run"], ["status", "example"], ["status", "--event", "thread.recorded"], ["status", "--project", "../example"],
+    [], ["unknown"], ["status", "example"], ["status", "--event", "thread.recorded"], ["status", "--project", "../example"],
     ["status", "--project", "example", "--project", "example"], ["events"], ["events", "example", "--project", "example"],
     ["events", "../example"], ["events", project.dir], ["events", "foreign"], ["events", "alias"], ["events", "example", "--json", "--json"],
     ["events", "example", "--thread", "../t-0001"], ["events", "example", "--event", "unknown"],
