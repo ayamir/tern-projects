@@ -144,6 +144,10 @@ function current(root: string) {
   if (!pathExists(dir)) return null;
   privateDirectory(dir);
   if (released(dir, "daemon.lock")) return null;
+  return registration(dir);
+}
+
+function registration(dir: string) {
   return readRegular(join(dir, "daemon.json"), (fd, stat) => {
     if (stat.size > 1024 * 1024) throw new Error();
     const { version, pid, instance, running } = JSON.parse(readFileSync(fd, "utf8"));
@@ -187,17 +191,21 @@ async function control(root: string, request: Request) {
   let failed = false;
   child.once("error", () => { failed = true; });
   child.unref();
-  try {
-    for (let i = 0; i < 200; i++) {
-      if (failed || child.signalCode !== null) return 5;
-      if (child.exitCode !== null) return child.exitCode || 5;
-      const record = current(root);
-      if (record && record.pid === child.pid) return reply("started", "监护已启动", record);
-      await sleep(50);
-    }
-  } catch { /* 登记不可信时只回收本次启动的子进程。 */ }
-  if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-  return 5;
+  const dir = join(root, ".watcher");
+  const alive = () => !failed && child.exitCode === null && child.signalCode === null;
+  for (let i = 0; i < 200 && alive(); i++) {
+    try {
+      privateDirectory(dir);
+      const record = registration(dir);
+      // released 会短暂尝试独占锁，等本次子进程发布登记后再核对。
+      if (record && record.pid === child.pid && !released(dir, "daemon.lock")) {
+        return reply("started", "监护已启动", record);
+      }
+    } catch { /* 子进程持锁后才覆盖旧登记，本轮仍可能读到损坏的文件。 */ }
+    await sleep(50);
+  }
+  if (alive()) child.kill("SIGTERM");
+  return failed ? 5 : child.exitCode || 5;
 }
 
 export async function watcher(prefix: string[], args: string[]): Promise<number> {

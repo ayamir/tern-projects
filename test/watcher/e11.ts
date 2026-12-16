@@ -109,6 +109,26 @@ test("E11 · 后台服务按数据根独占，旧停止请求和另一数据根�
   } finally { a.watch(0, "stop"); b.watch(0, "stop"); }
 });
 
+test("E11 · 每轮都残留损坏的登记和空闲的锁文件，后台连续十二次启停均命中本次实例", t => {
+  const { dir, watch } = fixture(t);
+  mkdirSync(dir, { mode: 0o700 });
+  writeFileSync(join(dir, "daemon.lock"), "", { mode: 0o600 });
+  const file = join(dir, "daemon.json");
+  for (let i = 0; i < 12; i++) {
+    writeFileSync(file, secret, { mode: 0o600 });
+    const started = watch(0, "start");
+    try {
+      const record = readJson<{ version: number; running: boolean; pid: number; instance: string }>(file)!;
+      assert.equal(started.status, "started");
+      assert.deepEqual([record.version, record.running, record.pid, record.instance], [1, true, started.pid, started.instance]);
+    } finally {
+      const stopped = watch(0, "stop");
+      assert.equal(stopped.status, "stopped");
+      assert.equal(stopped.instance, started.instance);
+    }
+  }
+});
+
 test("E11 · 签名调研授权只覆盖同仓同线程，伪签、错仓、撤销和历史结案均可区分", async t => {
   const { root, project, configure, record, ledger, alerts, sample } = fixture(t);
   const policy = { rules: [{ name: "rule", bytes: secret }], routes: {}, aliases: {}, family_map: {}, rule_ids: [],
