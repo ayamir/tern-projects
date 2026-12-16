@@ -16,7 +16,10 @@ const commands = "Type a prompt or use /stop, /answer ID VALUE, /decline ID, /cu
 const ttyHelp = commands + "\n/prompt TEXT sends text literally. /tools and /thoughts toggle details. "
   + "With one pending request, use /1, /2, /y or /n when offered.";
 const pageHelp = "\nPgUp/PgDn or Alt+↑/↓ scroll the conversation. Add Shift to scroll approvals. "
-  + "Use /history up|down or /approvals up|down when the host captures these keys.";
+  + "Use /history up|down or /approvals up|down when the host captures these keys. "
+  + "Mouse wheel scrolls 3 lines; over a card or with Shift it scrolls approvals. "
+  + "Click a tool or Thoughts block to expand/collapse it.";
+const foldHelp = "\nCtrl+O toggles all tool details; Ctrl+T toggles all thoughts.";
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 function pending({ id, kind, title, message, options, schema, mode }: Pick<Interaction, "id" | "kind" | "title" | "message" | "options" | "schema" | "mode">): string {
@@ -46,7 +49,7 @@ function conversation(connection: TerminalConnection, display: Display, { cursor
   let cursor = resume, frame: TerminalSnapshot | undefined, lastError: string | undefined, replaced: string | undefined;
   const transcript = new ConversationEvents();
   const rich = Boolean(display.toggle);
-  const help = rich ? ttyHelp + (display.page ? pageHelp : "") : commands;
+  const help = rich ? ttyHelp + foldHelp + (display.page ? pageHelp : "") : commands;
   const status = (): ConnectionStatus => ({ snapshot: frame, error: lastError, readOnly: Boolean(replaced) });
   const show = (text: string) => display.render([{ kind: "note", text }], status());
 
@@ -186,12 +189,15 @@ export async function runTtyConversation(connection: TerminalConnection, options
   try {
     terminal.start({
       resize() { resized = true; redraw(); },
+      mouse(event) { if (!classic && chat.mouse(event)) redraw(); },
       beforeClose: () => chat.close(),
       key(text, key) {
         if (key.name === "return" || key.name === "enter") {
           const value = editor.value;
           editor.clear(true);
           submit(value);
+        } else if (key.ctrl && !key.meta && (key.name === "o" || key.name === "t")) {
+          chat.toggle(key.name === "o" ? "tools" : "thoughts");
         } else if (key.ctrl && key.name === "d" && !editor.value) terminal.close();
         else if (!classic && (key.name === "pageup" || key.name === "pagedown" ||
           (key.meta && (key.name === "up" || key.name === "down")))) {

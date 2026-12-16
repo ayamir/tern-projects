@@ -72,11 +72,90 @@ test("tool titles fold to one width-limited line until expanded", () => {
   const folded = toolLines(call, false).flatMap((line) => layoutChatLine(line, 33)).map(lineText);
   assert.equal(folded.length, 1);
   assert.ok(displayWidth(folded[0]) <= 33);
-  assert.match(folded[0], /^  ◐ Tool running · 运行 命令 😀.*…$/);
+  assert.match(folded[0], /^  ▸ ◐ Tool running · 运行 命令 .*…$/);
   assert.doesNotMatch(folded[0], /SECOND_LINE|TP view|\x1b/);
   const expanded = toolLines(call, true).flatMap((line) => layoutChatLine(line, 96)).map(lineText).join("\n");
+  assert.match(expanded, /^  ▾ ◐ Tool running/);
   assert.match(expanded, /\n    │  echo SECOND_LINE\n    │   end$/);
   assert.doesNotMatch(expanded, /TP view|\x1b/);
+});
+
+test("Bash and shell details render command and output streams as readable lines", () => {
+  const text = (rawInput: unknown, rawOutput: unknown, content?: unknown[]) => toolLines({
+    key: "bash", title: "Bash", status: "completed", rawInput, rawOutput, content,
+  }, true).flatMap((line) => layoutChatLine(line, 100)).map(lineText).join("\n");
+  for (const input of [{ command: "echo one\necho two", cwd: "/tmp" }, { cmd: "echo one\necho two" }, "echo one\necho two"]) {
+    const rendered = text(input, { stdout: "one\ntwo", stderr: "warning\nnotice", exitCode: 0 });
+    assert.match(rendered, /Input[\s\S]*│ echo one\n    │ echo two/);
+    assert.match(rendered, /Output · stdout\n    │ one\n    │ two/);
+    assert.match(rendered, /Output · stderr\n    │ warning\n    │ notice/);
+    assert.match(rendered, /"exitCode": 0/);
+    assert.doesNotMatch(rendered, /one\\ntwo|warning\\nnotice/);
+  }
+  assert.match(text({ path: "file.txt" }, { output: "line one\nline two" }), /Output · output\n    │ line one\n    │ line two/);
+  assert.match(text({}, "raw one\nraw two"), /Output\n    │ raw one\n    │ raw two/);
+  assert.match(text({}, undefined, [{ type: "content", content: { type: "text", text: "content one\ncontent two" } }]),
+    /Content\n    │ content one\n    │ content two/);
+});
+
+test("oversized tool streams, raw JSON and diffs have bounded detail rendering", () => {
+  const huge = "line of output\n".repeat(50_000);
+  for (const fields of [
+    { rawOutput: { stdout: huge, stderr: huge } },
+    { rawOutput: huge },
+    { rawInput: { values: Array.from({ length: 10_000 }, () => huge) } },
+    { content: [{ type: "content", content: { type: "text", text: huge } }] },
+    { content: [{ type: "diff", path: "big.txt", oldText: huge, newText: "changed\n" + huge }] },
+  ]) {
+    const lines = toolLines({ key: "huge", title: "Bash", status: "completed", ...fields }, true);
+    const text = lines.map(({ body }) => lineText(body)).join("\n");
+    assert.ok(lines.length <= 202);
+    assert.ok(text.length < 21_000);
+    assert.match(text, /truncated/);
+  }
+});
+
+test("review Major-3: large-file diffs compare complete files before trimming context", () => {
+  const original = Array.from({ length: 400 }, (_, index) => "line " + (index + 1));
+  const text = (newLines: string[]) => toolLines({ key: "edit", title: "Edit", status: "completed",
+    content: [{ type: "diff", path: "large.txt", oldText: original.join("\n"), newText: newLines.join("\n") }],
+  }, true).map(({ body }) => lineText(body));
+  const changed = [...original]; changed[300] = "changed line 301";
+  const replacement = text(changed);
+  assert.deepEqual(replacement.filter((line) => line.startsWith("- ")), ["- line 301"]);
+  assert.deepEqual(replacement.filter((line) => line.startsWith("+ ")), ["+ changed line 301"]);
+  assert.match(replacement.join("\n"), /truncated|omitted/);
+  const insertion = text(["inserted at start", ...original]);
+  assert.deepEqual(insertion.filter((line) => line.startsWith("- ")), []);
+  assert.deepEqual(insertion.filter((line) => line.startsWith("+ ")), ["+ inserted at start"]);
+  assert.match(insertion.join("\n"), /truncated|omitted/);
+  assert.ok(replacement.length <= 202 && insertion.length <= 202);
+  for (const lines of [replacement, insertion]) {
+    const hunk = /^@@ -\d+,(\d+) \+\d+,(\d+) @@$/.exec(lines.find((line) => line.startsWith("@@"))!);
+    assert.ok(hunk);
+    const context = lines.filter((line) => line.startsWith("  line ")).length;
+    assert.equal(Number(hunk[1]), context + lines.filter((line) => line.startsWith("- ")).length);
+    assert.equal(Number(hunk[2]), context + lines.filter((line) => line.startsWith("+ ")).length);
+  }
+});
+
+test("review Minor-3: command display preserves the other command alias in the remaining input", () => {
+  const lines = toolLines({ key: "bash", title: "Bash", rawInput: { command: "primary command", cmd: "secondary command", cwd: "/tmp" } }, true);
+  const text = lines.map(({ body }) => lineText(body)).join("\n");
+  assert.match(text, /Input · Command\nprimary command/);
+  assert.match(text, /"cmd": "secondary command"/);
+  assert.match(text, /"cwd": "\/tmp"/);
+  assert.doesNotMatch(text, /"command":/);
+});
+
+test("review Minor-4: argv command aliases have a command label and literal multiline arguments", () => {
+  for (const key of ["command", "cmd"]) {
+    const lines = toolLines({ key: "bash", title: "Bash", rawInput: { [key]: ["bash", "-lc", "ls\npwd"], cwd: "/tmp" } }, true);
+    const text = lines.map(({ body }) => lineText(body)).join("\n");
+    assert.match(text, /Input · Command\nbash -lc 'ls\npwd'/);
+    assert.match(text, /"cwd": "\/tmp"/);
+    assert.doesNotMatch(text, /ls\\npwd/);
+  }
 });
 
 test("list wraps use hanging indentation, and tables and fenced diffs keep styled cells at 40, 80 and 120 columns", () => {

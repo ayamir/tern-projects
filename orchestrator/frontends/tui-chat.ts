@@ -2,13 +2,13 @@ import { layoutChatLine, markdownLines, MarkdownStream, planLines, toolLines } f
 import type { ChatLine } from "./tui-chat-format.ts";
 import { conversationBlockLimit } from "./tui-conversation.ts";
 import type { Part } from "./tui-conversation.ts";
-import { clean, clipLine, inlineText, paint, span, stateStyle, truncate } from "./tui-format.ts";
+import { clean, clipLine, inlineText, lineWidth, paint, span, stateStyle, truncate } from "./tui-format.ts";
 import type { StyledLine } from "./tui-format.ts";
 import { allowChoice, answerChoices, formHint, isForm, rejectChoice, requestLabel, requestTitle } from "./tui-interaction.ts";
 import type { PendingRequest } from "./tui-interaction.ts";
 import { ChatScreen, ClassicChatScreen } from "./tui-screen.ts";
 import { layoutInput } from "./tui-terminal.ts";
-import type { LineEditor, TerminalSession } from "./tui-terminal.ts";
+import type { LineEditor, MouseEvent, TerminalSession } from "./tui-terminal.ts";
 import type { TerminalSnapshot } from "./terminal-view.ts";
 
 export interface ConnectionStatus {
@@ -81,6 +81,7 @@ interface Block {
   lines: ChatLine[] | ((expanded: boolean) => ChatLine[]);
   key?: string;
   fold?: Fold;
+  expanded?: boolean;
   layout?: { width: number; expanded: boolean; rows: string[] };
 }
 interface HistoryLayout {
@@ -100,6 +101,7 @@ export class ChatDisplay {
   #keyed = new Map<string, Block>();
   #appended: ChatLine[] = [];
   #classicThought: { key: string; text: string } | undefined;
+  #classicThoughtHeading: string | undefined;
   #history: HistoryLayout | undefined;
   #stream = new MarkdownStream();
   #preview: { width: number; rows: string[] } | undefined;
@@ -107,8 +109,9 @@ export class ChatDisplay {
   #expanded = { tools: false, thoughts: false };
   #status: ConnectionStatus = {};
   #repaint = true;
-  #anchor: { block: Block; row: number } | undefined;
-  #pageSteps = 0;
+  #anchor: { block: Block; row: number; trailing: boolean } | undefined;
+  #moves: { delta: number; page: boolean }[] = [];
+  #viewport: { history: HistoryLayout; top: number; height: number; cards: number } | undefined;
   #cards: ChatLine[] = [];
   #cardLayout: { width: number; rows: string[] } | undefined;
   #cardOffset = 0;
@@ -122,6 +125,7 @@ export class ChatDisplay {
   }
 
   toggle(fold: Fold): boolean {
+    for (const block of this.#blocks) if (block.fold === fold) block.expanded = undefined;
     this.#history = undefined;
     this.#repaint ||= this.#screen instanceof ClassicChatScreen;
     return this.#expanded[fold] = !this.#expanded[fold];
@@ -134,12 +138,14 @@ export class ChatDisplay {
       this.#keyed.clear();
       this.#appended = [];
       this.#classicThought = undefined;
+      this.#classicThoughtHeading = undefined;
       this.#history = undefined;
       this.#stream = new MarkdownStream();
       this.#preview = undefined;
       this.#agent = false;
       this.#anchor = undefined;
-      this.#pageSteps = 0;
+      this.#moves = [];
+      this.#viewport = undefined;
       this.#repaint = true;
     }
     const before = this.#status.snapshot?.interactions ?? [];
@@ -163,7 +169,7 @@ export class ChatDisplay {
         case "tool":
           this.#place(part.call.key, (expanded) => toolLines(part.call, expanded), "tools");
           if (classic && (part.inserted || part.finished)) {
-            this.#appendClassic(toolLines(part.call, part.inserted && this.#expanded.tools));
+            this.#appendClassic(toolLines(part.call, this.#expanded.tools));
           }
           break;
         case "plan": {
@@ -178,6 +184,7 @@ export class ChatDisplay {
             if (part.inserted) {
               this.#place(part.key, (expanded) => [thoughtHeading(expanded)], "thoughts");
               this.#appendClassic([thoughtHeading(this.#expanded.thoughts)]);
+              this.#classicThoughtHeading = part.key;
             }
           } else this.#place(part.key, (expanded) => thoughtLines(part.text, expanded), "thoughts");
           break;
@@ -223,7 +230,8 @@ export class ChatDisplay {
   }
 
   #appendClassic(lines: ChatLine[]): void {
-    if (this.#screen instanceof ClassicChatScreen) {
+    if (lines.length && this.#screen instanceof ClassicChatScreen) {
+      this.#classicThoughtHeading = undefined;
       for (const line of lines) this.#appended.push(line);
     }
   }
@@ -233,7 +241,10 @@ export class ChatDisplay {
     if (!thought) return;
     this.#classicThought = undefined;
     if (this.#keyed.has(thought.key)) this.#place(thought.key, (expanded) => thoughtLines(thought.text, expanded), "thoughts");
-    if (this.#expanded.thoughts) this.#appendClassic(markdownLines(thought.text));
+    if (this.#expanded.thoughts) {
+      if (this.#classicThoughtHeading !== thought.key) this.#appendClassic([thoughtHeading(true)]);
+      this.#appendClassic(markdownLines(thought.text));
+    }
   }
 
   #place(key: string | undefined, lines: Block["lines"], fold?: Fold): void {
@@ -262,7 +273,7 @@ export class ChatDisplay {
   }
 
   #layout(block: Block, width: number): string[] {
-    const expanded = block.fold !== undefined && this.#expanded[block.fold];
+    const expanded = block.expanded ?? (block.fold !== undefined && this.#expanded[block.fold]);
     if (block.layout?.width === width && block.layout.expanded === expanded) return block.layout.rows;
     const rows = paintLines(typeof block.lines === "function" ? block.lines(expanded) : block.lines, width);
     block.layout = { width, expanded, rows };
@@ -282,25 +293,60 @@ export class ChatDisplay {
 
   page(direction: -1 | 1, approvals: boolean): void {
     if (approvals) {
-      this.#cardOffset += direction * Math.max(1, this.#cardPage - 1);
-    } else this.#pageSteps += direction;
+      this.scroll(direction * Math.max(1, this.#cardPage - 1), true);
+    } else this.#moves.push({ delta: direction, page: true });
+  }
+
+  scroll(deltaRows: number, approvals = false): void {
+    if (approvals) {
+      const end = Math.max(0, (this.#cardLayout?.rows.length ?? 0) - this.#cardPage);
+      this.#cardOffset = Math.max(0, Math.min(end, this.#cardOffset + deltaRows));
+    } else this.#moves.push({ delta: deltaRows, page: false });
+  }
+
+  mouse(event: MouseEvent): boolean {
+    const view = this.#viewport;
+    if (!view || event.col >= this.#terminal.columns || event.row >= this.#terminal.rows) return false;
+    if (event.action === "wheel_up" || event.action === "wheel_down") {
+      const approvals = view.cards > 0 && (event.shift || (event.row >= view.height && event.row < view.height + view.cards));
+      this.scroll(event.action === "wheel_up" ? -3 : 3, approvals);
+      return true;
+    }
+    if (event.action !== "press" || event.button !== "left" || event.shift || event.meta || event.ctrl || event.row >= view.height) return false;
+    const row = view.top + event.row;
+    for (const [block, { start, length }] of view.history.positions) {
+      if (row < start || row >= start + length || !block.fold || !this.#blocks.includes(block)) continue;
+      this.#anchorAt(view.history, view.top);
+      block.expanded = !(block.expanded ?? this.#expanded[block.fold]);
+      this.#history = undefined;
+      return true;
+    }
+    return false;
+  }
+
+  #anchorAt(history: HistoryLayout, row: number): void {
+    this.#anchor = undefined;
+    for (const [block, { start, length }] of history.positions) {
+      if (!length || row < start) continue;
+      // Preview rows stay relative to the last committed block as streaming text is appended.
+      this.#anchor = { block, row: row - start, trailing: row >= start + length };
+      if (row < start + length) break;
+    }
   }
 
   #historyTop(history: HistoryLayout, height: number, end: number): number {
     const anchor = this.#anchor && history.positions.get(this.#anchor.block);
-    const start = this.#anchor ? Math.min(end, anchor ? anchor.start + Math.min(this.#anchor.row, anchor.length - 1) : 0) : end;
-    if (!this.#pageSteps) return start;
-    const next = Math.min(end, Math.max(0, start + this.#pageSteps * Math.max(1, height - 1)));
-    this.#pageSteps = 0;
-    this.#anchor = undefined;
-    if (next < end) {
-      for (const [block, { start, length }] of history.positions) {
-        if (next < start + length) {
-          this.#anchor = { block, row: next - start };
-          break;
-        }
-      }
+    const start = this.#anchor ? Math.min(end, anchor ? anchor.start
+      + (this.#anchor.trailing ? this.#anchor.row : Math.min(this.#anchor.row, anchor.length - 1)) : 0) : end;
+    if (!this.#moves.length) {
+      if (start >= end) this.#anchor = undefined;
+      return start;
     }
+    let next = start;
+    for (const { delta, page } of this.#moves) next = Math.min(end, Math.max(0, next + delta * (page ? Math.max(1, height - 1) : 1)));
+    this.#moves = [];
+    this.#anchor = undefined;
+    if (next < end) this.#anchorAt(history, next);
     return next;
   }
 
@@ -313,7 +359,9 @@ export class ChatDisplay {
     const start = Math.max(0, input.row - draftHeight + 1);
     const inputLines = input.lines.slice(start, start + draftHeight).map((line) => paint(clipLine(line, width)));
     const inputRow = input.row - start;
-    const status = rows > 1 ? [paint(statusLine(this.#status, width))] : [];
+    const statusText = statusLine(this.#status, width);
+    const hint = span(" · Ctrl+O tools · Ctrl+T thoughts", "muted");
+    const status = rows > 1 ? [paint(!classic && lineWidth([...statusText, hint]) <= width ? [...statusText, hint] : statusText)] : [];
     if (this.#preview?.width !== width) this.#preview = { width, rows: paintLines(this.#stream.preview(), width) };
     const preview = this.#preview.rows;
     const column = Math.min(input.column, columns - 1);
@@ -334,6 +382,7 @@ export class ChatDisplay {
     const history = this.#layoutHistory(width);
     const end = Math.max(0, history.rows.length + preview.length - height);
     const top = this.#historyTop(history, height, end);
+    this.#viewport = { history, top, height, cards: cards.length };
     const body = history.rows.slice(top, top + height);
     if (body.length < height) {
       const offset = Math.max(0, top - history.rows.length);

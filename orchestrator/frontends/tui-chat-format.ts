@@ -203,31 +203,87 @@ const toolDetail = (text: string, style: Style = "code"): ChatLine => ({
   prefix: [span("    │ ", "border")], body: [span(text, style)],
 });
 const detailLabel = (text: string): ChatLine => ({ body: [span("    " + text, "muted")] });
-const jsonText = (value: unknown) => clean(JSON.stringify(value, (_key, item: unknown) =>
-  typeof item === "string" ? clean(item) : item, 2) ?? "");
+const toolDetailCharacters = 20_000;
+const toolDetailRows = 200;
+const jsonText = (value: unknown) => {
+  let remaining = toolDetailCharacters, objects = 0;
+  return clean(JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === "string") {
+      const clipped = item.length > remaining;
+      const text = clean(item.slice(0, remaining));
+      remaining = Math.max(0, remaining - text.length);
+      return clipped ? text + "… [truncated]" : text;
+    }
+    if (item && typeof item === "object") {
+      if (++objects > toolDetailRows) return "… [truncated]";
+      if (Array.isArray(item)) return item.length > toolDetailRows ? [...item.slice(0, toolDetailRows), "… [truncated]"] : item;
+      const entries = Object.entries(item);
+      if (entries.length > toolDetailRows) return { ...Object.fromEntries(entries.slice(0, toolDetailRows)), "…": "truncated" };
+    }
+    return item;
+  }, 2) ?? "");
+};
 const diffStyle = (line: string): Style => line.startsWith("+") ? "good" : line.startsWith("-") ? "bad"
   : line.startsWith("@@") ? "violet" : "code";
 
-function diffLines(path: string, before: string | undefined, after: string): ChatLine[] {
+function* diffLines(path: string, before: string | undefined, after: string, availableRows: number, availableChars: number): Generator<ChatLine> {
   const oldLines = before === undefined ? [] : clean(before).split("\n");
   const newLines = clean(after).split("\n");
   let start = 0, oldEnd = oldLines.length, newEnd = newLines.length;
   while (start < oldEnd && start < newEnd && oldLines[start] === newLines[start]) start++;
   while (oldEnd > start && newEnd > start && oldLines[oldEnd - 1] === newLines[newEnd - 1]) { oldEnd--; newEnd--; }
-  const rows = [
-    ...oldLines.slice(0, start).map((line) => "  " + line),
-    ...oldLines.slice(start, oldEnd).map((line) => "- " + line),
-    ...newLines.slice(start, newEnd).map((line) => "+ " + line),
-    ...newLines.slice(newEnd).map((line) => "  " + line),
-  ];
-  return [detailLabel("Diff · " + inlineText(path)), ...rows.map((line) => toolDetail(line, diffStyle(line)))];
+  const oldCount = oldEnd - start, newCount = newEnd - start;
+  const heading = "Diff · " + inlineText(path);
+  const changedCharacters = (lines: string[], end: number) => {
+    let length = 0;
+    for (let row = start; row < end && length <= availableChars; row++) length += lines[row].length + 2;
+    return length;
+  };
+  let spareRows = Math.max(0, availableRows - oldCount - newCount - 3);
+  let spareChars = Math.max(0, availableChars - changedCharacters(oldLines, oldEnd) - changedCharacters(newLines, newEnd)
+    - heading.length - 120);
+  const preceding: string[] = [], following: string[] = [];
+  // Reserve the detail budget for changed lines before selecting nearby context.
+  for (let row = start - 1; row >= Math.max(0, start - 3) && spareRows; row--) {
+    const line = oldLines[row];
+    if (line.length + 2 > spareChars) break;
+    preceding.unshift(line); spareRows--; spareChars -= line.length + 2;
+  }
+  for (let row = newEnd; row < Math.min(newLines.length, newEnd + 3) && spareRows; row++) {
+    const line = newLines[row];
+    if (line.length + 2 > spareChars) break;
+    following.push(line); spareRows--; spareChars -= line.length + 2;
+  }
+  const context = preceding.length + following.length;
+  const oldShown = oldCount + context, newShown = newCount + context;
+  const hunk = `@@ -${oldShown ? start - preceding.length + 1 : start},${oldShown} +${newShown ? start - preceding.length + 1 : start},${newShown} @@`;
+  yield detailLabel(heading);
+  yield toolDetail(hunk, "violet");
+  for (const line of preceding) yield toolDetail("  " + line);
+  for (let row = start; row < oldEnd; row++) yield toolDetail("- " + oldLines[row], "bad");
+  for (let row = start; row < newEnd; row++) yield toolDetail("+ " + newLines[row], "good");
+  for (const line of following) yield toolDetail("  " + line);
+  const omitted = start + newLines.length - newEnd - preceding.length - following.length;
+  if (omitted) yield detailLabel(`… Context truncated: ${omitted} unchanged lines omitted`);
+}
+
+function commandText(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value) || !value.every((argument: unknown): argument is string => typeof argument === "string")) return undefined;
+  const arguments_ = value.slice(0, toolDetailRows);
+  const text = arguments_.map((argument) => {
+    const clipped = argument.slice(0, toolDetailCharacters);
+    return /^[\w./:@%+=,-]+$/.test(clipped) ? clipped : "'" + clipped.replaceAll("'", "'\\''") + "'";
+  }).join(" ");
+  return value.length > arguments_.length || arguments_.some((argument) => argument.length > toolDetailCharacters)
+    ? text + "\n… Command truncated" : text;
 }
 
 export function toolLines(call: ToolCall, expanded: boolean): ChatLine[] {
   const { symbol, label, style } = states[call.status ?? "pending"];
   const { duration, result } = toolSummary(call);
   const heading: ChatLine = {
-    body: [span("  " + symbol + " Tool " + label, style),
+    body: [span(expanded ? "  ▾ " : "  ▸ ", "muted"), span(symbol + " Tool " + label, style),
       span(duration ? " · " + duration : "", "muted"),
       span(" · " + (firstLine(call.title) || "Tool call"), "bold"),
       span(result ? " · " + result : "", "muted")],
@@ -235,27 +291,60 @@ export function toolLines(call: ToolCall, expanded: boolean): ChatLine[] {
   };
   if (!expanded) return [heading];
   const lines = [heading];
+  let remainingChars = toolDetailCharacters, remainingRows = toolDetailRows, truncated = false;
+  const append = (line: ChatLine) => {
+    if (remainingRows <= 0 || remainingChars <= 0) { truncated = true; return; }
+    const length = line.body.reduce((sum, { text }) => sum + text.length, 0);
+    if (length > remainingChars) {
+      line = { ...line, body: [span(line.body.map(({ text }) => text).join("").slice(0, remainingChars), line.body[0]?.style)] };
+      truncated = true;
+    }
+    lines.push(line);
+    remainingChars = Math.max(0, remainingChars - length);
+    remainingRows--;
+  };
   const show = (label: string, value: unknown) => {
     if (value === undefined) return;
-    lines.push(detailLabel(label));
-    for (const line of (typeof value === "string" ? clean(value) : jsonText(value)).split("\n")) lines.push(toolDetail(line));
+    if (remainingRows <= 0 || remainingChars <= 0) { truncated = true; return; }
+    append(detailLabel(label));
+    const raw = typeof value === "string" ? value : jsonText(value);
+    if (raw.length > remainingChars) truncated = true;
+    for (const line of clean(raw.slice(0, remainingChars + 1)).split("\n", remainingRows + 1)) append(toolDetail(line));
   };
   show("Title", call.title);
   if (call.name) show("Name", call.name);
   if (call.category) show("Kind", call.category);
-  show("Input", call.rawInput);
-  show("Output", call.rawOutput);
+  const input = object(call.rawInput);
+  const command = ["command", "cmd"].map((key) => ({ key, text: commandText(input[key]) })).find(({ text }) => text !== undefined);
+  if (command) {
+    show("Input · Command", command.text);
+    const rest = Object.fromEntries(Object.entries(input).filter(([key]) => key !== command.key));
+    if (Object.keys(rest).length) show("Input", rest);
+  } else show("Input", call.rawInput);
+  const output = object(call.rawOutput);
+  const streams = ["stdout", "stderr", "output"].filter((key) => typeof output[key] === "string");
+  if (streams.length) {
+    for (const key of streams) show("Output · " + key, output[key]);
+    const rest = Object.fromEntries(Object.entries(output).filter(([key]) => !streams.includes(key)));
+    if (Object.keys(rest).length) show("Output", rest);
+  } else show("Output", call.rawOutput);
   show("Locations", call.locations?.length ? call.locations : undefined);
   for (const value of call.content ?? []) {
+    if (remainingRows <= 0 || remainingChars <= 0) { truncated = true; break; }
     const entry = object(value), content = object(entry.content);
     if (entry.type === "diff" && typeof entry.path === "string" && typeof entry.newText === "string") {
-      for (const line of diffLines(entry.path, typeof entry.oldText === "string" ? entry.oldText : undefined, entry.newText)) lines.push(line);
+      if (entry.newText.length > toolDetailCharacters || (typeof entry.oldText === "string" && entry.oldText.length > toolDetailCharacters)) truncated = true;
+      for (const line of diffLines(entry.path, typeof entry.oldText === "string" ? entry.oldText : undefined, entry.newText, remainingRows, remainingChars)) {
+        if (remainingRows <= 0 || remainingChars <= 0) { truncated = true; break; }
+        append(line);
+      }
     } else if (entry.type === "content" && typeof content.text === "string") {
       show("Content", content.text);
     } else {
       show("Content", value);
     }
   }
+  if (truncated) lines.push(detailLabel("… Tool details truncated"));
   return lines;
 }
 
