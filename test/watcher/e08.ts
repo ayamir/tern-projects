@@ -2528,8 +2528,16 @@ test("T3 / E08 端到端：一次性 --root 下串联 E03/E04/E06 扫描与 E02 
   };
   writeJson(project.path("threads", "t-0301.json"), researcher);
 
-  const seenItem = inbox.write(project, "thread-completion", "t-0301", "completed", SECRET, SECRET, `completed:${researcher.report_hash}`);
-  const doneItem = inbox.write(project, "thread-state", "t-0301", "resolved", SECRET, SECRET, "resolved:t-0301");
+  // Align inbox creation times with the simulated scan clock.
+  let seenItem: string;
+  let doneItem: string;
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  try {
+    seenItem = inbox.write(project, "thread-completion", "t-0301", "completed", SECRET, SECRET, `completed:${researcher.report_hash}`);
+    doneItem = inbox.write(project, "thread-state", "t-0301", "resolved", SECRET, SECRET, "resolved:t-0301");
+  } finally {
+    t.mock.timers.reset();
+  }
   inbox.markSeen(project, [seenItem]);
   inbox.done(project, [doneItem]);
 
