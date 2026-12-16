@@ -4,7 +4,9 @@ TP 用数据根、项目、owner 和 `launchId` 标识一个启动。owner 是�
 
 ## 选择端点
 
-新根默认使用 `cli`。有旧 Tern 项目的根会延续 Tern 偏好，也可在根 `config.json` 中设置 `defaults.frontend`。`tp open`、`tp thread restart` 和附着命令可在隐式偏好不可用时回退到 CLI。`tp thread start` 要求首选或显式选择的前端可用。显式指定的前端不可用时，启动命令会在派工前失败。已启动后开视图失败时，命令会打印重试入口，执行继续。
+`tp open`、线程启动和重启、协调员重启以及附着命令依次使用 `--frontend ID`、项目 `PROJECT.md` 的 `frontend`、根 `config.json` 的 `defaults.frontend`。用 `tp set billing frontend herdr-local` 选择已登记且启用的前端，用 `tp set billing frontend default` 或传入空字符串恢复继承。新根默认使用 `cli`，有旧 Tern 项目的根延续 Tern 偏好。
+
+`tp open`、重启和附着命令在隐式偏好不可用时可回退到 CLI。`tp thread start` 要求首选前端可用。显式前端不可用时，命令会在派工前失败。启动后开视图失败时，命令会打印重试入口，执行继续。
 
 `tp open <slug> --frontend ID` 先附着协调员，再依次附着由独立 runner 管辖且仍在运行的 open 线程。用 `--coordinator-only` 跳过线程。有 `focus` 能力的前端会在批量附着后返回协调员视图。`--json` 的 `threads` 数组包含每次尝试的 `id`、`launchId`、`state`，以及 `view` 或 `viewError`。单个线程的附着错误会随结果返回，其他线程继续附着。
 
@@ -30,6 +32,8 @@ tp view list billing t-0001 --json
 
 协调员使用 `tp coordinator attach billing --frontend ID`。要核对启动，请从 `tp thread show billing t-0001 --frontend cli --json` 取 `launch.id`。关闭其中一个端点的视图可以用 `tp view close billing t-0001 --frontend ID --launch-id ID`。离线的 Herdr 命名 session 仍能返回按 frontend ID 与已记 session 匹配的登记绑定。`view close` 需要宿主在线确认关闭。全部宿主离线时，用 CLI 观察、追问或处理审批，ticker 继续同步报告、Inbox、PR 跟进和例行工作。旧版 Tern 窗格内仍在执行的启动需先完成[旧启动交接](../README.md#活跃旧启动交接)。
 
+`tp coordinator restart billing [--profile NAME] [--fresh] [--frontend ID] [--json]` 由旧 runner 最后确认空闲并退出，再用独立 runner 恢复原 ACP 会话及配置，随后附着所选前端。轮次执行中或等待回应时，命令会拒绝重启。传入 `--fresh` 或改用另一个允许的 profile 会新开会话。
+
 ### 共享对话 TUI
 
 `tp view tui billing t-0001` 可在当前终端打开与 Herdr、Paseo 终端共用的界面。`/tools` 展开或折叠当前视图中的工具详情，`/thoughts` 切换思考内容。计划随会话更新。输入区和待决审批独立于对话。按 `Alt+↑` / `Alt+↓` 或 `PgUp` / `PgDn` 翻看历史，加按 `Shift` 翻看长审批。若翻页键被宿主占用，可分别通过 `/history up|down` 和 `/approvals up|down` 翻页。`/cursor` 显示续读游标，超出保留范围时会提示并重放保留的事件。
@@ -42,7 +46,7 @@ Herdr 前端接受命名 `session` 或绝对本机 `socket`。`workspace_mode` �
 
 项目模式为协调员使用以项目目录为根的 Home Space，`tab` 线程在这里各自使用标签页。`worktree` 和 `checkout` 线程各有一个 Space，Herdr 从启动的工作目录显示分支和 Git 状态。Spaces 按项目 slug 排列，每块先显示 Home，再按线程 ID 显示活跃线程，其他 Space 按原顺序跟在后面。Home 默认名称带标记 `U+2800`，供 Herdr 卡片规则识别。线程 Space 使用截短的 `t-xxxx · 标题`。TP 保留用户设置的名称和已有视图，关闭原视图后重新附着时按当前项目模式选取 Space。
 
-TP 确认视图挂载且本次创建的初始窗格是空闲 shell 时，才关闭线程 Space 的初始 shell。关闭 TP 视图后，TP 在归属校验通过且 Space 为空或只剩可验证的初始空闲 shell 时回收线程 Space。有额外窗格、前台或后台任务、Agent，或无法核实现场时保留 Space。Home Space 保留。
+TP 确认视图挂载后，最多等待约 1.5 秒，让本次新建且未经操作的初始 shell 完成启动。核实空闲后关闭该初始窗格。关闭 TP 视图后，TP 在归属校验通过且 Space 为空或只剩可验证的初始空闲 shell 时回收线程 Space。有额外窗格、前台或后台任务、Agent，或无法核实现场时保留 Space。线程结案和 `tp gc` 会检查已分离视图留下的映射。GC 的 `herdr_workspaces` 项列出预览、回收或保留结果。
 
 Home 映射记录在 `.state/herdr-workspaces/<endpointKey>.json`，线程映射记录在同目录的 `<endpointKey>.<threadId>.json`。旧 Home 的映射和初始 shell 目录可继续使用。复用前会核对服务实例、Workspace 元数据和归属。Herdr 重启后，TP 会为再次附着创建新 Space，恢复出来的旧 Space 由用户按需关闭。
 
@@ -50,7 +54,9 @@ Workspace 创建回执丢失时，TP 用持久化 nonce 核对临时标签。宽
 
 **TP Projects** 在最近一次安装指定的数据根内匹配项目。打开时优先采用触发动作的 Workspace，再检查弹窗上下文，最后查看当前 Herdr 服务的焦点。无匹配或查询失败时显示默认项目，并分别提示原因。安装时指定的项目及弹窗内按 `p` 选定的项目优先。审批、输入和其他浮层或命令执行期间，弹窗保持原项目，提交沿用打开操作时的启动和请求标识。
 
-协调员和线程窗格绑定后会以 `agent: "tp"` 出现在 Herdr 原生 **Agents** 面板，例如 `TP · coordinator` 和 `TP · t-0001`。状态来自 TP 的执行记录，待回应只显示请求类型和数量。Herdr 的 `done` 表示窗格在轮次结束后进入未读空闲，聚焦后显示 `idle`。手动中断或出错的轮次如果回到空闲，也会显示为 `done`。任务结果以 TP 的执行记录为准。待回应和完成提醒沿用 Herdr 的 `ui.toast` 和 `ui.sound` 设置。关闭窗格会移除面板条目，TP 执行进程与 Tern、Paseo 的视图可以继续运行。
+Herdr 原生 **Agents** 面板按项目排列，项目显示名位于每组首行，后面是按紧急度排列的 `t-xxxx · 标题`。状态来自 TP 的执行记录。Herdr 的 `done` 表示窗格在轮次结束后进入未读空闲，聚焦后显示 `idle`。手动中断或出错的轮次如果回到空闲，也会显示为 `done`。待回应和完成提醒沿用 Herdr 的 `ui.toast` 和 `ui.sound` 设置。关闭窗格会移除面板条目，TP 执行进程与其他前端视图可以继续运行。
+
+运行 `tp dashboard install --frontend herdr-local --configure-sidebar` 可为 **Spaces** 与 **Agents** 的项目头启用粗体，并为 Agents 显示 `review · PR #42` 等状态副行。TP 验证配置，备份原文件到 `.tp-backup` 后原子更新，再请选中的 Herdr 服务重载。普通安装保留原有配置。Herdr 0.9.5 的命名 session 共用所在配置目录的 `config.toml`。若服务由 `HERDR_CONFIG_PATH` 启动，或通过自定义 socket 运行在另一配置目录，请在安装命令环境中指定服务实际使用的绝对配置路径。
 
 `--launch-id` 把 `prompt`、`stop` 和 `interaction answer` 限定在已观察到的启动。特定轮次的中断另带 `--turn TURN`。`tp view close` 分离视图，`tp thread stop` 中断轮次，`tp thread resolve` 结束整个线程并归档。项目级 `tp gc billing --dry-run --json` 预览历史 run 和视图目录的回收。GC 根据归档归属、14 天保留期、退出证据、锁、挂载与引用检查历史 run。早期 GC 留下的视图目录在确认没有 run 或当前启动引用并通过路径与锁检查后也可回收。Tern 端点键更新时移除旧 `view.json`，供原窗格使用的 `.view.lock` 和 `tern/settings.json` 随 run 到期后回收。宿主窗格由 `view close` 或宿主操作处理。
 

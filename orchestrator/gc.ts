@@ -60,6 +60,20 @@ function scan(root: string, valid: RegExp, add: (result: DirectoryCleanup) => vo
 
 const summaryOf = (): Summary => ({ items: [], counts: { removed: 0, "would-remove": 0, blocked: 0, error: 0 }, bytes: 0 });
 
+function addItem(summary: Summary, { path, bytes, blocked, error }: DirectoryCleanup, preview: boolean, thread?: string): void {
+  const reason = blocked ?? error;
+  const status = blocked ? "blocked" : error ? "error" : preview ? "would-remove" : "removed";
+  summary.items.push({ path, status, ...(thread && { thread }), ...(bytes !== undefined && { bytes }), ...(reason && { reason }) });
+  summary.counts[status]++;
+  if (!reason) summary.bytes += bytes ?? 0;
+}
+
+export function summarize(items: (DirectoryCleanup & { thread?: string })[], preview: boolean): Summary {
+  const summary = summaryOf();
+  for (const item of items) addItem(summary, item, preview, item.thread);
+  return summary;
+}
+
 function reclaimView(parent: string, launchId: string, preview: boolean, authorize: (path: string) => void): DirectoryCleanup {
   const path = join(parent, launchId);
   try {
@@ -79,14 +93,7 @@ function reclaimView(parent: string, launchId: string, preview: boolean, authori
 export function collect(project: Project, { preview = false, ignoreKeep = false } = {}): GcReport {
   const report: GcReport = project.lock(() => {
     const summaries = Object.fromEntries(categories.map((category) => [category, summaryOf()])) as Record<Category, Summary>;
-    const add = (category: Category, { path, bytes, blocked, error }: DirectoryCleanup, thread?: string) => {
-      const reason = blocked ?? error;
-      const status = blocked ? "blocked" : error ? "error" : preview ? "would-remove" : "removed";
-      const summary = summaries[category];
-      summary.items.push({ path, status, ...(thread && { thread }), ...(bytes !== undefined && { bytes }), ...(reason && { reason }) });
-      summary.counts[status]++;
-      if (!reason) summary.bytes += bytes ?? 0;
-    };
+    const add = (category: Category, item: DirectoryCleanup, thread?: string) => addItem(summaries[category], item, preview, thread);
     const safety = reclamation(project);
     const threads = new Map(list(project).map((thread) => [thread.id, thread]));
     const releaseBlocked = new Set<string>();
@@ -169,10 +176,9 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
   return report;
 }
 
-export function render(result: ReturnType<typeof collect>): string {
+export function render(result: Pick<GcReport, "project" | "dryRun"> & { categories: Record<string, Summary> }): string {
   const lines = [`${result.project} · ${result.dryRun ? "GC preview" : "GC"}`];
-  for (const category of categories) {
-    const { items, counts, bytes } = result.categories[category];
+  for (const [category, { items, counts, bytes }] of Object.entries(result.categories)) {
     lines.push(`${category} · ${items.length} · ${Object.entries(counts).map(([status, count]) => `${count} ${status}`).join(", ")} · ~${bytes} B`);
     for (const { path, status, reason, bytes } of items) {
       lines.push(`  ${[status, bytes !== undefined && `~${bytes} B`, path, reason].filter(Boolean).join(" · ")}`);

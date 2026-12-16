@@ -109,12 +109,14 @@ test("help documents the public frontend commands and README always gives board 
   const s = fixture(context);
   const help = s.tp(["help"]);
   for (const command of [
-    "tp skill", "tp list [--all] [--json]", "tp dashboard install [<slug>] [--frontend ID]",
+    "tp skill", "tp list [--all] [--json]", "tp dashboard install [<slug>] [--frontend ID] [--configure-sidebar]",
     "tp view list <slug> [<id>|coordinator] [--frontend ID] [--launch-id ID] [--json]",
     "tp view close <slug> <id|coordinator> [--frontend ID] [--launch-id ID] [--json]",
     "tp view tui <slug> <id|coordinator> [--cursor CURSOR] [--launch-id ID]",
     "tp view native <slug> <id|coordinator> --frontend ID [--launch-id ID] [--json]",
     "tp coordinator attach <slug> [--frontend ID] [--launch-id ID] [--json]",
+    "tp coordinator restart <slug> [--profile NAME] [--fresh] [--frontend ID] [--json]",
+    "tp set <slug> frontend ID|default",
     "tp gc <slug> [--dry-run] [--ignore-keep] [--json]",
     "tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--revoke] [--frontend ID] [--json]",
     "tp thread prompt <slug> <id> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]",

@@ -1,41 +1,69 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { list as interactions } from "../interactions.ts";
 import { writeJson } from "../lib.ts";
 import { live, owns, runPath } from "../runs.ts";
-import { isOpen, load } from "../thread-records.ts";
+import { boardGroup, isOpen, load, readProgress, type BoardGroup, type Progress } from "../thread-records.ts";
 import { boundTerminal, isBindingId, location, matching, savedBinding } from "./herdr-bindings.ts";
 import {
   canonicalSocket, getAgent, getPane, herdrEndpointKey, hostAt, panes, record, releaseAgent, reportAgent, reportPaneMetadata,
   socketInstance, type HerdrHost, type PaneAgentState,
 } from "./herdr-host.ts";
 import { inlineText } from "./tui-format.ts";
-import { owner, projectFor, serialized } from "./view-bindings.ts";
+import { projectFor, serialized } from "./view-bindings.ts";
 import type { LaunchTarget } from "./contract.ts";
 import type { Project } from "../project.ts";
+import type { LaunchRecord, LiveState, ThreadRecord } from "../types.ts";
 
 const activeMs = 300, idleMs = 900, rpcTimeoutMs = 1_000;
+const tokenTtlMs = 300_000, tokenRenewMs = tokenTtlMs / 3;
 const agentName = "tp", blockedLabel = "待回应";
+export const HEAD_MARK = "\u200B";
+const ranks: Record<BoardGroup, string> = {
+  "waiting-on-you": "1", "ready-for-review": "2", landing: "3", working: "4", idle: "5", deferred: "6", resolved: "7",
+};
+const clearTokens = { tp_project: null, tp_owner: null, tp_group: null, tp_rank: null, tp_sub: null };
 
-export function agentMetadata(project: string, ownerName: string) {
-  const clean = (value: string) => inlineText(value).replace(/[\p{Cc}\p{Cf}]/gu, "").toWellFormed();
-  const token = (value: string) => clean(value).replace(/[^a-z0-9_-]/gi, "").slice(0, 80);
+type ThreadCard = Pick<ThreadRecord, "id" | "title" | "pr" | "status" | "sync_error"> & { group: BoardGroup; progress?: Progress | null };
+const clean = (value: string) => inlineText(value.replace(/\r/g, " ")).replace(/[\p{Cc}\p{Cf}]/gu, "").toWellFormed().trim();
+const shorten = (value: string, limit = 80) => [...value].slice(0, limit).join("").trimEnd();
+
+function subLine(thread: ThreadCard, state: LiveState["state"]): string | null {
+  const { group, progress } = thread;
+  const percent = progress?.percent;
+  const amount = typeof percent === "number" && percent >= 0 && percent < 100 ? `~${Math.round(percent)}%` : "";
+  const activity = typeof progress?.activity === "string" ? clean(progress.activity) : "";
+  const pr = /\/pull\/(\d+)\/?$/.exec(thread.pr ?? "")?.[1];
+  let fact = "";
+  if (group === "waiting-on-you") {
+    const reason = state === "blocked" ? "blocked" : thread.status === "failed" || thread.sync_error ? "failed" : amount;
+    fact = ["needs you", reason].filter(Boolean).join(" · ");
+  } else if (group === "ready-for-review" || group === "landing") {
+    fact = `${group === "landing" ? "landing" : "review"} · ${pr ? `PR #${pr}` : "report"}`;
+  } else if (group === "working") fact = amount;
+  return shorten([fact, activity === "Waiting for you" && group === "waiting-on-you" ? "" : activity].filter(Boolean).join(" · ")) || null;
+}
+
+export function agentMetadata(slug: string, paneId: string, card: string | ThreadCard, state: LiveState["state"]) {
+  const thread = typeof card === "string" ? undefined : card;
+  const rank = thread ? ranks[thread.group] : "0";
+  const name = typeof card === "string" ? shorten(clean(card) || slug, 79) + HEAD_MARK
+    : shorten([card.id, clean(card.title)].filter(Boolean).join(" · "));
   return {
-    display_agent: [...clean(`TP · ${ownerName}`)].slice(0, 64).join("").trimEnd(),
-    state_labels: { blocked: blockedLabel },
-    tokens: { tp_project: token(project), tp_owner: token(ownerName) },
+    display_agent: name,
+    tokens: {
+      tp_project: slug, tp_owner: thread?.id ?? "coordinator", tp_rank: rank,
+      tp_group: thread ? `${slug}!1!${rank}!${thread.id}` : `${slug}!0!${paneId}`,
+      tp_sub: thread ? subLine(thread, state) : state === "blocked" ? "needs you · blocked" : null,
+    },
   };
 }
 
 interface Report { state: PaneAgentState; message?: string }
 
-function observation(project: Project, target: LaunchTarget, confirmIdle = false): Report | undefined {
-  const thread = target.owner.kind === "thread" ? load(project, target.owner.id) : undefined;
-  if (thread && !isOpen(thread)) return;
-  const launch = thread ? thread.launch : project.coordinator()?.launch;
-  if (!owns(launch) || launch.id !== target.launchId) return;
-  const run = live(project, launch);
+function agentState(project: Project, launch: LaunchRecord, run: LiveState, confirmIdle: boolean): Report | undefined {
   if (run.state === "blocked" || (confirmIdle && run.state === "idle")) {
     const pending = interactions(runPath(project, launch.id)).filter(({ state }) => state === "pending");
     if (pending.length) {
@@ -52,6 +80,20 @@ function observation(project: Project, target: LaunchTarget, confirmIdle = false
     case "idle": return { state: run.error || run.stopping ? "unknown" : "idle" };
     default: return { state: "unknown" };
   }
+}
+
+function observation(project: Project, target: LaunchTarget, pane: string, confirmIdle = false) {
+  const thread = target.owner.kind === "thread" ? load(project, target.owner.id) : undefined;
+  if (thread && !isOpen(thread)) return;
+  const launch = thread ? thread.launch : project.coordinator()?.launch;
+  if (!owns(launch) || launch.id !== target.launchId) return;
+  const run = live(project, launch);
+  const report = agentState(project, launch, run, confirmIdle);
+  if (!report) return;
+  const state = report.state === "blocked" ? { ...run, state: "blocked" as const } : run;
+  const progress = thread && readProgress(thread);
+  const card = thread ? { ...thread, progress, group: boardGroup(thread, state, progress) } : project.displayName();
+  return { report, ...agentMetadata(project.slug, pane, card, state.state) };
 }
 
 const unchanged = (a: Report, b?: Report) => b !== undefined && a.state === b.state && a.message === b.message;
@@ -72,7 +114,8 @@ function readSequence(file: string, bindingId: string, perBinding: boolean): num
   }
 }
 
-export async function reportHerdrView(target: LaunchTarget, bindingId: string, socket: string, paneId: string, signal: AbortSignal): Promise<void> {
+export async function reportHerdrView(target: LaunchTarget, bindingId: string, socket: string, paneId: string, signal: AbortSignal,
+    now = () => performance.now()): Promise<void> {
   if (!isBindingId(bindingId) || !paneId) return;
   socket = canonicalSocket(socket);
   const project = projectFor(target);
@@ -92,7 +135,9 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
 
   const source = `tp:${bindingId}`;
   const authority = (pane: string) => ({ pane_id: pane, source, agent: agentName });
-  const metadata = agentMetadata(project.slug, owner(target));
+  const presentation = (pane: string, display_agent: string) => ({
+    ...authority(pane), source: "tp:ui", applies_to_source: source, display_agent, state_labels: { blocked: blockedLabel },
+  });
   const stillBound = () => {
     const saved = registered();
     return saved?.state === "attached" && saved.server === binding.server && saved.pane?.terminal === address.terminal;
@@ -156,40 +201,62 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
     };
     let host: HerdrHost | undefined;
     let staged = false, claimed = false, verify = true;
-    let sent: Report | undefined;
+    let sent: Report | undefined, display: string | undefined;
+    let sentTokens: ReturnType<typeof agentMetadata>["tokens"] | undefined;
+    let bindingPaneId = address.pane;
+    let renewAt = 0;
+    const tokensDue = (tokens: NonNullable<typeof sentTokens>) => now() >= renewAt || !isDeepStrictEqual(sentTokens, tokens);
     let retryMs = activeMs;
     while (!signal.aborted) {
       let delay: number;
       try {
         if (!stillBound() || socketInstance(socket) !== binding.server) return;
-        const report = observation(project, target);
-        if (!report) break;
-        delay = report.state === "idle" ? idleMs : activeMs;
-        if (verify || !unchanged(report, sent)) {
+        const observed = observation(project, target, knownPaneId);
+        if (!observed) break;
+        delay = observed.report.state === "idle" ? idleMs : activeMs;
+        const savedPaneId = registered()?.pane?.pane;
+        if (verify || savedPaneId !== bindingPaneId || !unchanged(observed.report, sent) ||
+            observed.display_agent !== display || tokensDue(observed.tokens)) {
           const connected = host ??= hostAt(socket, rpcTimeoutMs);
           if (connected.instance !== binding.server) return;
           const status = await connected.guarded(async (request) => {
             const pane = await inspect(connected, verify);
             if (pane === "covered") return "covered";
             if (!pane || (!pane.agent && (claimed || sent))) return "lost";
-            const latest = observation(project, target, true);
+            const latest = observation(project, target, pane.pane, true);
             if (signal.aborted || !latest) return "finished";
             if (pane.agent) staged = claimed = true;
             if (!staged) {
               // Herdr holds this presentation out of sight until this source owns the pane.
               // Staging it first also lets us identify a claim whose RPC receipt was lost.
-              await reportPaneMetadata(request, { ...authority(pane.pane), source: "tp:ui", applies_to_source: source, ...metadata, seq: nextSeq() });
+              await reportPaneMetadata(request, { ...presentation(pane.pane, latest.display_agent), seq: nextSeq() });
+              display = latest.display_agent;
               staged = true;
               return "verify";
             }
-            if (pane.agent && unchanged(latest, sent)) return "ready";
-            sent = undefined;
-            await reportAgent(request, { ...authority(pane.pane), ...latest, seq: nextSeq() });
-            sent = latest;
-            return claimed ? "ready" : "verify";
+            if (!pane.agent || !unchanged(latest.report, sent)) {
+              sent = undefined;
+              await reportAgent(request, { ...authority(pane.pane), ...latest.report, seq: nextSeq() });
+              sent = latest.report;
+              return "verify";
+            }
+            if (latest.display_agent !== display) {
+              if (pane.displayAgent === undefined || pane.displayAgent === display) {
+                await reportPaneMetadata(request, { ...presentation(pane.pane, latest.display_agent), seq: nextSeq() });
+                display = latest.display_agent;
+                return "verify";
+              }
+              display = latest.display_agent;
+            }
+            if (tokensDue(latest.tokens)) {
+              await reportPaneMetadata(request, { pane_id: pane.pane, source: "tp:ui", tokens: latest.tokens, ttl_ms: tokenTtlMs, seq: nextSeq() });
+              sentTokens = latest.tokens;
+              renewAt = now() + tokenRenewMs;
+            }
+            return "ready";
           });
-          if (status === "lost") return;
-          if (status === "finished") break;
+          if (status === "lost" || status === "finished") break;
+          bindingPaneId = savedPaneId ?? bindingPaneId;
           if (status === "covered") {
             verify = true;
             await pause(retryMs, signal);
@@ -209,10 +276,22 @@ export async function reportHerdrView(target: LaunchTarget, bindingId: string, s
     }
     if (!host || !staged) return;
     const connected = host;
+    let cleared = false;
     retryMs = activeMs;
     do {
       try {
         if (!stillBound() || socketInstance(socket) !== binding.server) return;
+        if (!cleared) {
+          try {
+            await connected.guarded(async (request) => {
+              const pane = await inspect(connected, false);
+              if (pane && pane !== "covered") {
+                await reportPaneMetadata(request, { pane_id: pane.pane, source: "tp:ui", tokens: clearTokens, seq: nextSeq() });
+                cleared = true;
+              }
+            });
+          } catch { /* Unreachable metadata expires without holding up agent release. */ }
+        }
         const covered = await connected.guarded(async (request) => {
           const pane = await inspect(connected, false);
           if (pane === "covered") return true;

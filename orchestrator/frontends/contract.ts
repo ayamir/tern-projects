@@ -79,6 +79,10 @@ export interface PluginInstallation {
   message: string;
 }
 
+export interface InstallPluginOptions {
+  configureSidebar?: boolean;
+}
+
 export interface NativeChatBridge {
   argv: readonly [program: string, ...args: string[]];
 }
@@ -94,7 +98,7 @@ export interface FrontendAdapter<S> extends FrontendDescriptor<S> {
   closeView?(view: ViewRef, options: CloseViewOptions): HostResult<void>;
   // Synchronous view cleanup that must succeed before a lifecycle write commits.
   closeLaunchBeforeCommit?(target: LaunchTarget, options: CloseViewOptions): undefined;
-  installPlugin?(ctx: HostContext<S>): HostResult<PluginInstallation>;
+  installPlugin?(ctx: HostContext<S>, options?: InstallPluginOptions): HostResult<PluginInstallation>;
   diagnose?(ctx: HostContext<S>): readonly string[];
   nativeChat?: {
     bridge(ctx: HostContext<S>, target: LaunchTarget): NativeChatBridge;

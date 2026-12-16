@@ -11,6 +11,7 @@ import * as coordinator from "../orchestrator/coordinator.ts";
 import * as threads from "../orchestrator/threads.ts";
 import { cliAdapter } from "../orchestrator/frontends/cli.ts";
 import { herdrAdapter, herdrTuiBinding } from "../orchestrator/frontends/herdr.ts";
+import { sweepResolvedThreadWorkspaces } from "../orchestrator/frontends/herdr-workspaces.ts";
 import { paseoAdapter } from "../orchestrator/frontends/paseo.ts";
 import { rememberConnection, ternAdapter } from "../orchestrator/frontends/tern.ts";
 import { connection, endpointKey } from "../orchestrator/frontends/tern-host.ts";
@@ -47,6 +48,7 @@ const options = {
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
   frontend: text, settings: text, cursor: text, option: text, turn: text, "launch-id": text, "herdr-binding": text, "coordinator-only": flag,
+  "configure-sidebar": flag,
 } satisfies ParseArgsOptionsConfig;
 type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];
 // A thread as the CLI shows it: its record, maybe its board row and the view it opened.
@@ -65,7 +67,7 @@ tp list [--all] [--json]
 tp context [<slug>] [--frontend ID] [--json]
 tp board <slug> [--frontend ID] [--json]
 tp dashboard [<slug>] [--frontend TERN_ID] --json
-tp dashboard install [<slug>] [--frontend ID]
+tp dashboard install [<slug>] [--frontend ID] [--configure-sidebar]
 tp view list <slug> [<id>|coordinator] [--frontend ID] [--launch-id ID] [--json]
 tp view close <slug> <id|coordinator> [--frontend ID] [--launch-id ID] [--json]
 tp view native <slug> <id|coordinator> --frontend ID [--launch-id ID] [--json]
@@ -74,9 +76,11 @@ tp view tui <slug> <id|coordinator> [--cursor CURSOR] [--launch-id ID]
 tp quota --json
 tp profile choose <slug> <name> [name ...]
 tp coordinator attach <slug> [--frontend ID] [--launch-id ID] [--json]
+tp coordinator restart <slug> [--profile NAME] [--fresh] [--frontend ID] [--json]
 tp coordinator prompt <slug> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]
 tp coordinator stop <slug> [--launch-id ID] [--turn TURN] [--json]
 tp set <slug> KEY VALUE [--json]
+tp set <slug> frontend ID|default
 tp set <slug> release_packaging true|false
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
@@ -146,13 +150,18 @@ client resumes its session with the new model, thinking setting and mode (those
 the profile leaves out return to what the client reports a new session starts
 with; when it cannot tell, use --fresh); another
 client (or routing) needs --fresh. A running turn needs --revoke to end it now.
+coordinator restart gracefully closes an idle runner and reopens its session.
+While a turn is active, finish it before retrying.
+--fresh or a different --profile starts a new session.
 thread cleanup and gc preview without writing files when given --dry-run.
 --ignore-keep overrides cleanup.json retention; all other safety checks apply.
 Each Worker and coordinator has a local execution process. Multiple frontends
 can attach to the same launch. Closing a view leaves its runner and pending
 input in place. New roots prefer cli. Use --frontend ID to select a registered
-Tern, Paseo or Herdr endpoint. An explicit unavailable endpoint fails before
-dispatch. open can fall back to cli when the root preference is unavailable.
+Tern, Paseo or Herdr endpoint. Otherwise TP uses the project preference, then
+the root default. Set the project preference to default to inherit again.
+An explicit unavailable endpoint fails before dispatch. open can fall back to
+cli when the preferred endpoint is unavailable.
 thread start requires its selected or preferred frontend. frontend list shows
 the operations the probed endpoint supports.
 
@@ -232,7 +241,7 @@ const detach: AfterRunClose = (project, launch, { withAttachments = false }) => 
 
 async function closeDetachedViews(): Promise<void> {
   // Asynchronous host calls follow the project commit.
-  for (const { target, withAttachments } of pendingViewCloses) {
+  for (const { target, withAttachments } of pendingViewCloses.splice(0)) {
     for (const adapter of adapters) {
       if (adapter.closeLaunchBeforeCommit || !adapter.listViews || !adapter.closeView) continue;
       const failed = (error: unknown) => {
@@ -448,7 +457,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       else console.log(`${id} interrupt requested`);
       break;
     case "restart": {
-      // The new launch is shown in the requested frontend, else where the root prefers; an
+      // The new launch is shown in the requested frontend, else where the project or root prefers; an
       // unavailable preference needs no view. An unavailable --frontend fails before any launch.
       const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
       const restarted = threads.restart(project, id, args.fresh, args, detach);
@@ -473,6 +482,8 @@ async function threadCommand(project: Project, action: string, id: string, args:
     case "resolve": {
       if (args["dry-run"]) throw new Error("use thread cleanup --dry-run to preview thread resource removal");
       const result = threads.resolveThread(project, id, "manual", detach);
+      await closeDetachedViews();
+      await sweepResolvedThreadWorkspaces(project, { only: id });
       showThread(result, args.json);
       if (!args.json && result.cleanup) nice(result.cleanup);
       break;
@@ -588,6 +599,9 @@ async function main() {
   }
   const { positionals, values: args } = parseArgs({ options, allowPositionals: true, strict: true });
   const [command, ...rest] = positionals;
+  if (args["configure-sidebar"] && !(command === "dashboard" && rest[0] === "install")) {
+    throw new Error("--configure-sidebar is available with tp dashboard install --frontend HERDR_ID");
+  }
   const root = rootOf(args.root);
   const openProject = (slug: string | undefined) => Project.open(root, requireOne(slug, "project slug"));
   if (!command || command === "help") { console.log(help); return; }
@@ -674,9 +688,12 @@ async function main() {
     else if (rest[0] === "install" && rest.length <= 2) {
       const selected = args.frontend === undefined ? frontends.requireActive(root, ternAdapter.id, rest[1])
         : frontends.configured(root, args.frontend, rest[1]);
+      if (args["configure-sidebar"] && selected.adapter.id !== herdrAdapter.id) {
+        throw new Error("--configure-sidebar requires a Herdr frontend");
+      }
       requireOperation(selected, "install-plugin");
-      console.log((await selected.adapter.installPlugin!(selected.context)).message);
-    } else throw new Error("use tp dashboard [<slug>] [--frontend TERN_ID] --json or tp dashboard install [<slug>] [--frontend ID]");
+      console.log((await selected.adapter.installPlugin!(selected.context, { configureSidebar: args["configure-sidebar"] })).message);
+    } else throw new Error("use tp dashboard [<slug>] [--frontend TERN_ID] --json or tp dashboard install [<slug>] [--frontend ID] [--configure-sidebar]");
     return;
   }
   if (command === "view") {
@@ -796,7 +813,10 @@ async function main() {
   if (command === "thread") return threadCommand(openProject(rest[1]), rest[0], rest[2], args);
   if (command === "gc") {
     if (rest.length !== 1) throw new Error("use tp gc <slug> [--dry-run] [--ignore-keep] [--json]");
-    const result = gc.collect(openProject(rest[0]), { preview: args["dry-run"], ignoreKeep: args["ignore-keep"] });
+    const project = openProject(rest[0]);
+    const report = gc.collect(project, { preview: args["dry-run"], ignoreKeep: args["ignore-keep"] });
+    const workspaces = await sweepResolvedThreadWorkspaces(project, { preview: report.dryRun });
+    const result = { ...report, categories: { ...report.categories, herdr_workspaces: gc.summarize(workspaces, report.dryRun) } };
     if (args.json) nice(result);
     else console.log(gc.render(result));
     if (Object.values(result.categories).some(({ counts }) => counts.error)) process.exitCode = 1;
@@ -828,7 +848,21 @@ async function main() {
         console.log([data.title, data.state, data.launchId, data.notice].filter(Boolean).join(" · "));
         if (shown.viewError) console.error(shown.viewError);
       }
-    } else throw new Error("use tp coordinator attach|prompt|stop <slug>");
+    } else if (rest[0] === "restart") {
+      const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
+      const { record, live } = coordinator.restart(project, args.fresh, args.profile, detach);
+      const launch = record.launch!;
+      const shown = await attachView(selected, project, { kind: "coordinator" }, launch, `coordinator attach ${project.slug}`);
+      if (args.json) nice({
+        project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }),
+        coordinator: { launchId: launch.id, profile: record.profile, state: live.state, confirmed: launch.confirmed }, ...shown,
+      });
+      else {
+        if (selected.fallback) console.error(`frontend ${selected.fallback.from} is unavailable (${selected.fallback.reason}); using ${selected.id}`);
+        if (shown.viewError) console.error(shown.viewError);
+        console.log(`${project.slug} coordinator · ${selected.id} · launch ${launch.id} · ${live.state}`);
+      }
+    } else throw new Error("use tp coordinator attach|restart|prompt|stop <slug>");
     return;
   }
   if (command === "inbox") {
@@ -857,7 +891,7 @@ async function main() {
   switch (command) {
     case "open": {
       // An explicit frontend that cannot be used fails here, before any launch exists.
-      const selected = await frontends.select(root, args.frontend, { project: project.slug });
+      const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
       const opened = coordinator.open(project, args.fresh, args.profile, detach);
       // open() returns once the coordinator record holds its launch.
       const { launch, profile } = opened.record as CoordinatorRecord & { launch: LaunchRecord };
@@ -911,7 +945,13 @@ async function main() {
     case "set": {
       const key = requireOne(rest[1], "setting");
       const values = rest.slice(2);
-      const settings = set(project, key, key === "repos.replace" ? values : values.join(" "));
+      let value = values.join(" ");
+      if (key === "frontend") {
+        if (values.length !== 1) throw new Error('use tp set <slug> frontend <id|default|"">');
+        if (value === "default") value = "";
+        if (value) frontends.configured(project.root, value, project.slug);
+      }
+      const settings = set(project, key, key === "repos.replace" ? values : value);
       if (args.json) nice(settings);
       break;
     }

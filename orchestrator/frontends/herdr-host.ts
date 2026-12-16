@@ -45,10 +45,10 @@ function physicalPath(path: string, depth = 0): string {
 export const canonicalSocket = (path: unknown): string => herdrSocket(physicalPath(herdrSocket(path)));
 export const herdrEndpointKey = (socket: string): string => sha256(socket).slice(0, 16);
 
-async function cli(args: string[], socket?: string): Promise<string> {
+async function cli(args: string[], socket?: string, configPath = process.env.HERDR_CONFIG_PATH): Promise<string> {
   try {
     const { stdout } = await execute("herdr", args, {
-      env: { ...process.env, HERDR_SOCKET_PATH: socket },
+      env: { ...process.env, HERDR_SOCKET_PATH: socket, HERDR_CONFIG_PATH: configPath },
       timeout, maxBuffer: maxReply,
     });
     return stdout.trim();
@@ -57,14 +57,34 @@ async function cli(args: string[], socket?: string): Promise<string> {
   }
 }
 
+async function localSessions() {
+  const { sessions } = record(JSON.parse(await cli(["session", "list", "--json"])));
+  if (!Array.isArray(sessions)) throw new Error("Herdr did not return its local sessions");
+  return sessions.map(record);
+}
+
 export async function endpoint(settings: HerdrSettings): Promise<string> {
   const explicit = settings.socket ?? (settings.session === undefined ? process.env.HERDR_SOCKET_PATH : undefined);
   if (explicit !== undefined) return canonicalSocket(explicit);
   const session = settings.session ?? "default";
-  const { sessions } = record(JSON.parse(await cli(["session", "list", "--json"])));
-  const match = Array.isArray(sessions) && sessions.map(record).find(({ name }) => name === session);
+  const match = (await localSessions()).find(({ name }) => name === session);
   if (!match) throw new HerdrUnavailable(`No Herdr session named ${session}; start it or set its socket explicitly`);
   return canonicalSocket(match.socket_path);
+}
+
+export async function sidebarConfigPath(socket: string): Promise<string> {
+  if (process.env.HERDR_CONFIG_PATH !== undefined) return process.env.HERDR_CONFIG_PATH;
+  const sessions = await localSessions();
+  const defaultSocket = sessions.find(({ name }) => name === "default")?.socket_path;
+  if (defaultSocket === undefined || !sessions.some(({ socket_path }) => canonicalSocket(socket_path) === socket)) {
+    throw new Error("Set HERDR_CONFIG_PATH to the config.toml used by the selected Herdr server before configuring its sidebar");
+  }
+  // Named sessions share the default session's config directory in Herdr 0.9.5.
+  return join(dirname(herdrSocket(defaultSocket)), "config.toml");
+}
+
+export async function checkConfig(path: string): Promise<void> {
+  await cli(["config", "check"], undefined, path);
 }
 
 export async function pluginConfigDir(socket: string): Promise<string> {
@@ -193,14 +213,16 @@ function paneAgent(value: unknown): PaneAgent {
   };
 }
 
-export async function getPane(host: HerdrHost, id: string): Promise<(HerdrPane & PaneAgent) | undefined> {
+export async function getPane(host: HerdrHost, id: string) {
   try {
     const result = await host.request("pane.get", { pane_id: id });
     if (result.type !== "pane_info") throw new Error("Herdr did not return the requested pane");
     // Herdr can resolve an old pane ID to the current address after a move.
     const found = paneAgent(result.pane);
-    const { terminal_title: title } = record(result.pane);
-    return { ...found, title: typeof title === "string" ? title : undefined };
+    const { terminal_title: title, revision, focused, label } = record(result.pane);
+    return { ...found, title: typeof title === "string" ? title : undefined,
+      revision: typeof revision === "number" ? revision : undefined, focused: typeof focused === "boolean" ? focused : undefined,
+      label: typeof label === "string" ? label : undefined };
   } catch (error) {
     if (error instanceof HerdrRpcError && error.code === "pane_not_found") return;
     throw error;
@@ -271,7 +293,7 @@ export async function reportAgent(request: HerdrRequest, params: AgentSource & {
 
 export async function reportPaneMetadata(request: HerdrRequest, params: {
   pane_id: string; source: string; applies_to_source?: string; agent?: string; title?: string; display_agent?: string;
-  state_labels?: Partial<Record<PaneAgentState | "done", string>>; tokens?: Record<string, string | null>; seq?: number;
+  state_labels?: Partial<Record<PaneAgentState | "done", string>>; tokens?: Record<string, string | null>; ttl_ms?: number; seq?: number;
 }): Promise<void> {
   const result = await request("pane.report_metadata", { ...params });
   if (result.type !== "ok") throw new Error("Herdr did not acknowledge the pane metadata");
@@ -280,6 +302,24 @@ export async function reportPaneMetadata(request: HerdrRequest, params: {
 export async function releaseAgent(request: HerdrRequest, params: AgentSource): Promise<void> {
   const result = await request("pane.release_agent", { ...params });
   if (result.type !== "ok") throw new Error("Herdr did not acknowledge the agent release");
+}
+
+export async function setProjectAgentView(host: HerdrHost): Promise<void> {
+  const source = "tp", label = "projects";
+  const result = await host.request("agent.view.set", {
+    source, label, sort: ["tp_group", "tp_rank"].map((token) => ({ field: { token }, order: "asc" })),
+  });
+  if (result.type !== "agent_view" || result.active !== true || result.source !== source || result.label !== label) {
+    throw new Error("Herdr did not confirm the TP Projects agent view");
+  }
+}
+
+export async function reloadConfig(host: HerdrHost): Promise<void> {
+  const { type, status, diagnostics } = await host.request("server.reload_config");
+  if (type !== "config_reload" || status !== "applied") {
+    const detail = Array.isArray(diagnostics) ? diagnostics.filter((item) => typeof item === "string").join(" · ") : "";
+    throw new Error(detail || "Herdr did not apply the new configuration");
+  }
 }
 
 function workspaceInfo(value: unknown) {

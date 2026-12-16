@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { commands, dataRoot, viewInvocation } from "../herdr-plugin/commands.ts";
 import { focusedProject } from "../herdr-plugin/index.ts";
 import { herdrAdapter } from "../orchestrator/frontends/herdr.ts";
-import { agentMetadata, reportHerdrView } from "../orchestrator/frontends/herdr-agent-reporter.ts";
+import { agentMetadata, HEAD_MARK, reportHerdrView } from "../orchestrator/frontends/herdr-agent-reporter.ts";
 import { agents, getAgent, herdrEndpointKey, hostAt, paneAddress, record } from "../orchestrator/frontends/herdr-host.ts";
 import { herdrDescriptor, type HerdrSettings } from "../orchestrator/frontends/herdr-settings.ts";
 import { HOME_MARK, projectWorkspace, workspaceProject } from "../orchestrator/frontends/herdr-workspaces.ts";
@@ -21,7 +21,9 @@ import { acceptDelivery, beginDelivery, promptFiles, queuePrompt } from "../orch
 import type { ViewRef } from "../orchestrator/frontends/contract.ts";
 import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
+import type { GcReport } from "../orchestrator/gc.ts";
+import type { BoardGroup } from "../orchestrator/thread-records.ts";
+import type { LiveState, ThreadRecord } from "../orchestrator/types.ts";
 import type { GrantStatus } from "../orchestrator/threads.ts";
 import { mockHerdr } from "./fixtures/herdr.ts";
 import { terminalProcess } from "./fixtures/paseo.ts";
@@ -31,6 +33,7 @@ const slug = "herdr-case", frontend = "herdr-test";
 type Fixture = ReturnType<typeof fixture>;
 type Receipt = ViewRef & { reused: boolean };
 type Attached = { view: Receipt; viewError?: string };
+type HerdrGcReport = GcReport & { categories: { herdr_workspaces: GcReport["categories"]["views"] } };
 const parse = <T>(result: BackgroundResult): T => {
   assert.equal(result.status, 0, result.stdout + result.stderr);
   return JSON.parse(result.stdout) as T;
@@ -59,6 +62,55 @@ async function setup(context: TestContext, settings: HerdrSettings = {}) {
   return { s, host, start };
 }
 
+test("a project frontend applies to open, start, restart and attach with the existing offline policies", async (context) => {
+  const { s, host } = await setup(context);
+  s.tp(["frontend", "add", "root-cli", "--adapter", "cli"]);
+  const config = join(s.root, "config.json");
+  writeJson(config, { ...readJson<object>(config), defaults: { frontend: "root-cli" } });
+  const open = (...args: string[]) => s.background(["open", slug, "--no-ticker", "--coordinator-only", "--json", ...args]);
+  const lookedUp = (action: "attach" | "restart", ...args: string[]) => s.background(["coordinator", action, slug, "--json", ...args]);
+  type Selected = { frontend: string; fallback?: { from: string }; view?: Receipt };
+  assert.equal(parse<Selected>(await open()).frontend, "root-cli");
+  assert.match(s.fail(["set", slug, "frontend", "missing"]).stderr, /not registered/);
+  s.tp(["frontend", "disable", frontend]);
+  assert.match(s.fail(["set", slug, "frontend", frontend]).stderr, /disabled/);
+  s.tp(["frontend", "enable", frontend]);
+  assert.equal(s.json<{ frontend: string }>(["set", slug, "frontend", frontend]).frontend, frontend);
+  assert.equal(parse<Selected>(await open()).view?.frontendId, frontend);
+  assert.equal(parse<Selected>(await open("--frontend", "cli")).frontend, "cli");
+  assert.equal(parse<Selected>(await lookedUp("attach")).view?.frontendId, frontend);
+  await eventually(() => snapshot(s, "coordinator").state === "idle");
+  assert.equal(parse<Selected>(await lookedUp("restart")).view?.frontendId, frontend);
+
+  const start = ["thread", "start", slug, "--kind", "tab", "--title", "Preference", "--task-file", "-", "--json"];
+  const started = parse<ThreadRecord & Selected>(await s.background(start, { input: "Fixture task" }));
+  assert.equal(started.view?.frontendId, frontend);
+  await eventually(() => snapshot(s, started.id).state === "idle");
+  const restarted = parse<ThreadRecord & Selected>(await s.background(["thread", "restart", slug, started.id, "--fresh", "--json"]));
+  assert.equal(restarted.view?.frontendId, frontend);
+  const attachThread = (...args: string[]) => s.background(["thread", "attach", slug, started.id, "--json", ...args]);
+  assert.equal(parse<Selected>(await attachThread()).view?.frontendId, frontend);
+  assert.equal(parse<Selected>(await attachThread("--frontend", "cli")).frontend, "cli");
+
+  await host.stop();
+  const previous = s.runDirs(slug);
+  const failedStart = await s.background(start, { input: "Fixture task" });
+  assert.equal(failedStart.status, 1);
+  assert.match(failedStart.stderr, new RegExp(`frontend ${frontend} is unavailable`));
+  assert.equal((await lookedUp("restart", "--frontend", frontend)).status, 1);
+  assert.deepEqual(s.runDirs(slug), previous);
+  for (const result of [await open(), await lookedUp("attach"), await attachThread(), await lookedUp("restart")]) {
+    const selected = parse<Selected>(result);
+    assert.equal(selected.frontend, "cli");
+    assert.equal(selected.fallback?.from, frontend);
+  }
+  assert.equal(s.json<{ frontend: string }>(["set", slug, "frontend", "default"]).frontend, "");
+  assert.equal(parse<Selected>(await open()).frontend, "root-cli");
+  assert.equal(s.json<{ frontend: string }>(["set", slug, "frontend", frontend]).frontend, frontend, "setting a configured endpoint does not probe it");
+  assert.equal(s.json<{ frontend: string }>(["set", slug, "frontend", ""]).frontend, "");
+  assert.equal(parse<Selected>(await lookedUp("attach")).frontend, "root-cli");
+});
+
 async function reporterFixture(context: TestContext) {
   const s = fixture(context), host = await mockHerdr(context, s);
   s.tp(["new", slug]);
@@ -74,7 +126,7 @@ async function reporterFixture(context: TestContext) {
   const lock = withLifecycleLock({ root: run }, () => held.promise, ".agent.lock");
   context.after(() => { held.resolve(); return lock; });
   const attach = () => s.background(["coordinator", "attach", slug, "--frontend", frontend, "--json"]).then(parse<Attached>);
-  const mutations = () => host.calls.filter(({ method }) => /^pane\.(?:report_|release_)/.test(method));
+  const mutations = () => host.calls.filter(({ method, params }) => /^pane\.(?:report_|release_)/.test(method) && !params.tokens);
   const startView = (pane: { pane_id: string; env?: Record<string, string> }) => terminalProcess(
     context, process.execPath, [join(base, "herdr-plugin", "index.ts"), "view"],
     { ...s.env, ...pane.env, HERDR_SOCKET_PATH: host.socket, HERDR_PANE_ID: pane.pane_id },
@@ -83,17 +135,78 @@ async function reporterFixture(context: TestContext) {
 }
 
 test("Herdr agent metadata bounds Unicode presentation and token keys and values", () => {
-  const metadata = agentMetadata("\x1b[31mvalid\u202e-slug\x00" + "x".repeat(100), "t-0001\n\x1b[1m\u2066" + "🙂".repeat(100));
-  assert.equal([...metadata.display_agent].length, 64);
-  assert.match(metadata.display_agent, /^TP · t-0001 /);
+  const metadata = agentMetadata("slug", "w1:p1", {
+    id: "t-0001", status: "open", group: "working", title: "Patch\r\n\x1b[1m\u2066" + "🙂".repeat(100),
+    progress: { percent: 40, activity: "\u202eWriting\n" + "🙂".repeat(100), at: "" },
+  }, "working");
+  assert.equal([...metadata.display_agent].length, 80);
+  assert.match(metadata.display_agent, /^t-0001 · Patch 🙂/);
   assert.doesNotMatch(metadata.display_agent, /[\p{Cc}\p{Cf}\p{Cs}]/u);
-  assert.deepEqual(metadata.state_labels, { blocked: "待回应" });
-  assert.equal(metadata.tokens.tp_project, "valid-slug" + "x".repeat(70));
-  assert.equal(metadata.tokens.tp_owner, "t-0001");
-  for (const [key, value] of Object.entries(metadata.tokens)) {
-    assert.match(key, /^[a-zA-Z0-9_-]{1,32}$/);
-    assert.match(value, /^[a-zA-Z0-9_-]{1,80}$/);
-  }
+  assert.equal(metadata.tokens.tp_group, "slug!1!4!t-0001");
+  assert.match(metadata.tokens.tp_sub!, /^~40% · Writing 🙂/);
+  assert.equal([...metadata.tokens.tp_sub!].length, 80);
+  const head = agentMetadata("slug", "w1:p9", "My\u200b\x1b[1m " + "🙂".repeat(100), "idle");
+  assert.equal([...head.display_agent].length, 80);
+  assert.equal(head.display_agent, "My " + "🙂".repeat(76) + HEAD_MARK);
+  assert.deepEqual(head.tokens, { tp_project: "slug", tp_owner: "coordinator", tp_rank: "0", tp_group: "slug!0!w1:p9", tp_sub: null });
+});
+
+test("Herdr sidebar cards sort by project and urgency, with concise review and progress lines", () => {
+  const thread = (id: string, group: BoardGroup, state: LiveState["state"], pr?: string) =>
+    agentMetadata("alpha", "w1:p3", { id, status: "open", title: id, group, pr }, state);
+  const blocked = thread("t-0007", "waiting-on-you", "blocked");
+  const review = thread("t-0004", "ready-for-review", "idle", "https://github.com/org/repo/pull/19");
+  const landing = thread("t-0002", "landing", "idle", "https://github.com/org/repo/pull/20");
+  const working = thread("t-0003", "working", "working");
+  const idle = thread("t-0001", "idle", "idle");
+  const head = agentMetadata("alpha", "w1:p9", "Alpha", "idle"), next = agentMetadata("alpha-beta", "w2:p1", "Other project", "working");
+  const order = [head, blocked, review, landing, working, idle, next].map(({ tokens }) => tokens.tp_group);
+  assert.deepEqual([...order].sort(), order);
+  assert.deepEqual([blocked, review, landing, working, idle].map(({ tokens }) => tokens.tp_sub), [
+    "needs you · blocked", "review · PR #19", "landing · PR #20", null, null,
+  ]);
+  assert.equal(thread("t-0008", "ready-for-review", "idle").tokens.tp_sub, "review · report");
+});
+
+test("Herdr publishes the project sort and renews and clears thread tokens while the binding is live", async (context) => {
+  const { s, host, start } = await setup(context);
+  const thread = start("sidebar", ["--title", "Sidebar\nthread"]);
+  const progressFile = join(thread.thread_dir, "progress.json");
+  await eventually(() => existsSync(progressFile) && snapshot(s, thread.id).state === "idle");
+  rmSync(progressFile);
+  const { view } = await attach(s, thread.id);
+  assert.deepEqual(host.calls.find(({ method }) => method === "agent.view.set")?.params, {
+    source: "tp", label: "projects", sort: [{ field: { token: "tp_group" }, order: "asc" }, { field: { token: "tp_rank" }, order: "asc" }],
+  });
+  const ctrl = new AbortController();
+  let at = 0;
+  const done = reportHerdrView(view.target, view.viewId, host.socket, view.locator.pane, ctrl.signal, () => at);
+  context.after(() => { ctrl.abort(); return done; });
+  const tokens = () => host.paneTokens.get(view.locator.terminal);
+  const writes = () => host.calls.filter(({ method, params }) => method === "pane.report_metadata" && params.tokens);
+  await eventually(() => tokens()?.tp_rank === "5");
+  assert.deepEqual(tokens(), { tp_project: slug, tp_owner: thread.id, tp_group: `${slug}!1!5!${thread.id}`, tp_rank: "5" });
+  assert.equal((await getAgent(hostAt(host.socket), view.locator.pane))?.displayAgent, `${thread.id} · Sidebar thread`);
+  assert.equal(writes()[0].params.ttl_ms, 300_000);
+  assert.equal(writes()[0].params.tokens.tp_sub, null);
+  at += 100_001;
+  await eventually(() => writes().length === 2);
+  assert.deepEqual(writes()[1].params.tokens, writes()[0].params.tokens);
+
+  const record = join(s.root, slug, "threads", `${thread.id}.json`);
+  writeJson(record, { ...thread, title: "Renamed", report_hash: "pending", pr: "https://github.com/org/repo/pull/42", pr_state: "OPEN" });
+  await eventually(() => tokens()?.tp_sub === "review · PR #42");
+  assert.equal(tokens()?.tp_group, `${slug}!1!2!${thread.id}`);
+  assert.equal((await getAgent(hostAt(host.socket), view.locator.pane))?.displayAgent, `${thread.id} · Renamed`);
+  writeJson(record, thread);
+  await eventually(() => tokens()?.tp_rank === "5");
+  assert.equal(tokens()?.tp_sub, undefined);
+  ctrl.abort();
+  await done;
+  assert.deepEqual(tokens(), {});
+
+  host.beforeRequest = ({ method }) => method === "agent.view.set" ? "reject" : undefined;
+  assert.equal((await attach(s, thread.id)).view.reused, true);
 });
 
 test("Herdr reports a committed binding from starting through blocked and idle, then releases it", async (context) => {
@@ -119,8 +232,8 @@ test("Herdr reports a committed binding from starting through blocked and idle, 
   const source = "tp:" + view.viewId;
   assert.equal(metadata.method, "pane.report_metadata");
   assert.deepEqual(params, {
-    pane_id: pane.pane_id, source: "tp:ui", applies_to_source: source, agent: "tp", display_agent: "TP · coordinator",
-    state_labels: { blocked: "待回应" }, tokens: { tp_project: slug, tp_owner: "coordinator" },
+    pane_id: pane.pane_id, source: "tp:ui", applies_to_source: source, agent: "tp", display_agent: "Herdr Case" + HEAD_MARK,
+    state_labels: { blocked: "待回应" },
   });
   assert.ok(host.calls.some(({ method }) => method === "agent.get"));
 
@@ -149,27 +262,33 @@ test("Herdr reports a committed binding from starting through blocked and idle, 
   await current("idle");
   await sleep(950);
   assert.equal(mutations().filter(({ method }) => method === "pane.report_metadata").length, 1);
+  assert.deepEqual(host.paneTokens.get(pane.terminal_id), {
+    tp_project: slug, tp_owner: "coordinator", tp_group: `${slug}!0!${pane.pane_id}`, tp_rank: "0",
+  });
   tui.send("/quit");
   assert.deepEqual(await tui.closed, [0, null]);
   assert.deepEqual(await agents(hostAt(host.socket)), []);
+  assert.deepEqual(host.paneTokens.get(pane.terminal_id), {});
   const statusReports = mutations().slice(1);
   assert.deepEqual(statusReports.map(({ params }) => params.state), ["unknown", "working", "blocked", "blocked", "blocked", "working", "idle", undefined]);
   assert.equal(statusReports.at(-1)?.method, "pane.release_agent");
   assert.ok(statusReports.every(({ params }) => params.source === source && params.agent === "tp"));
   assert.doesNotMatch(JSON.stringify(mutations()), /Private|notification\.show/);
-  const sequences = mutations().map(({ params }) => params.seq);
+  const sequences = host.calls.filter(({ method }) => /^pane\.(?:report_|release_)/.test(method)).map(({ params }) => params.seq);
   assert.ok(sequences.every((seq, i) => Number.isSafeInteger(seq) && seq > (sequences[i - 1] ?? 0)));
   assert.ok(!host.calls.some(({ method }) => method === "notification.show"));
 
   const future = Date.now() + 60_000;
+  const checkpoint = mutations().length;
   writeJson(sequenceFile(view), { bindingId: view.viewId, seq: future });
   const restarted = startView(pane);
   await current("idle");
   restarted.send("/quit");
   assert.deepEqual(await restarted.closed, [0, null]);
-  const replay = mutations().slice(sequences.length);
+  const replay = mutations().slice(checkpoint);
   assert.deepEqual(replay.map(({ method }) => method), ["pane.report_metadata", "pane.report_agent", "pane.release_agent"]);
-  assert.deepEqual(replay.map(({ params }) => params.seq), [future + 1, future + 2, future + 3]);
+  assert.deepEqual(replay.slice(0, 2).map(({ params }) => params.seq), [future + 1, future + 2]);
+  assert.ok(replay[2].params.seq >= future + 4, "the resumed reporter sequences its token clear before release");
 });
 
 test("Herdr follows a moved terminal and continues reporting when another source changes its display name", async (context) => {
@@ -654,6 +773,129 @@ test("the initial shell stays open for foreground and background jobs, and can b
     assert.equal(host.workspaces.has(id), false);
     assert.equal(existsSync(file), false);
   }
+});
+
+test("a fresh initial shell gets startup grace and stays open if its pane changes during the wait", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const create = host.createWorkspace;
+  let initial = "";
+  host.createWorkspace = (entry, shell) => {
+    initial = shell.pane_id;
+    host.jobs.set(initial, "foreground");
+    return create(entry, shell);
+  };
+  for (const changed of [false, true]) {
+    const thread = start(`shell-startup-${changed}`);
+    let reads = 0;
+    host.beforeRequest = ({ method, params }) => {
+      if (method === "pane.process_info" && params.pane_id === initial && ++reads === 3) {
+        host.jobs.delete(initial);
+        if (changed) host.panes.get(initial)!.revision = 1;
+      }
+    };
+    await attach(s, thread.id);
+    assert.ok(reads >= 3, "a busy initialization is checked again");
+    assert.equal(host.panes.has(initial), changed);
+    assert.equal(host.closed.includes(initial), !changed);
+  }
+});
+
+test("resolve and GC revisit detached thread Spaces and keep extra panes intact", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const resolve = (id: string) => s.background(["thread", "resolve", slug, id, "--json"]).then(parse<ThreadRecord>);
+  const gc = (preview: boolean) => s.background(["gc", slug, "--json", ...(preview ? ["--dry-run"] : [])])
+    .then(parse<HerdrGcReport>);
+  const connect = hostAt(host.socket);
+  host.beforeRequest = ({ method }) => method === "pane.close" ? "reject" : undefined;
+  const first = start("resolve-detached"), second = start("gc-detached");
+  const firstView = (await attach(s, first.id)).view, secondView = (await attach(s, second.id)).view;
+  const firstFile = workspaceFile(s, host.socket, slug, first.id), secondFile = workspaceFile(s, host.socket, slug, second.id);
+  const firstSpace = firstView.locator.workspace, secondSpace = secondView.locator.workspace;
+  const firstShell = readJson<{ rootPane: { pane: string } }>(firstFile)!.rootPane.pane;
+  host.jobs.set(firstShell, "background");
+  const extra = host.unrelated(second.cwd, `${secondSpace}:pabc`);
+  await closedView(s, first.id);
+  await closedView(s, second.id);
+  assert.ok(!existsSync(viewFile(firstView)) && !existsSync(viewFile(secondView)));
+  assert.ok(existsSync(firstFile) && existsSync(secondFile));
+
+  host.jobs.delete(firstShell);
+  assert.equal((await resolve(first.id)).status, "resolved");
+  assert.ok(!host.workspaces.has(firstSpace) && !existsSync(firstFile));
+  await resolve(second.id);
+  const blocked = await gc(false);
+  assert.equal(blocked.categories.herdr_workspaces.counts.blocked, 1);
+  assert.ok(host.panes.has(extra.pane_id) && existsSync(secondFile));
+
+  host.beforeRequest = () => {};
+  await connect.request("pane.close", { pane_id: extra.pane_id });
+  const before = host.calls.length;
+  const preview = await gc(true);
+  assert.deepEqual(preview.categories.herdr_workspaces.items, [{ path: secondFile, thread: second.id, status: "would-remove" }]);
+  assert.ok(host.workspaces.has(secondSpace) && existsSync(secondFile));
+  assert.ok(!host.calls.slice(before).some(({ method }) => method === "workspace.close"));
+  assert.equal((await gc(false)).categories.herdr_workspaces.counts.removed, 1);
+  assert.ok(!host.workspaces.has(secondSpace) && !existsSync(secondFile));
+});
+
+test("GC drops missing and replaced-server thread mappings without closing a reused Workspace ID", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const stale = async (name: string) => {
+    host.beforeRequest = ({ method }) => method === "pane.close" ? "reject" : undefined;
+    const thread = start(name);
+    const { view } = await attach(s, thread.id);
+    const id = view.locator.workspace, file = workspaceFile(s, host.socket, slug, thread.id);
+    host.unrelated(thread.cwd, `${id}:pabc`);
+    await closedView(s, thread.id);
+    await s.background(["thread", "resolve", slug, thread.id]).then((result) => assert.equal(result.status, 0, result.stderr));
+    assert.ok(existsSync(file));
+    return { id, file };
+  };
+  const gc = () => s.background(["gc", slug, "--json"]).then(parse<HerdrGcReport>);
+  const missing = await stale("missing-space");
+  await hostAt(host.socket).request("workspace.close", { workspace_id: missing.id });
+  assert.equal((await gc()).categories.herdr_workspaces.counts.removed, 1);
+  assert.ok(!existsSync(missing.file));
+
+  const replaced = await stale("replaced-server");
+  await host.stop();
+  await host.start();
+  let user = host.userWorkspace(s.temp, "User space");
+  while (user.workspace_id !== replaced.id) user = host.userWorkspace(s.temp, "User space");
+  const before = host.calls.length;
+  assert.equal((await gc()).categories.herdr_workspaces.counts.removed, 1);
+  assert.ok(!existsSync(replaced.file));
+  assert.equal(host.workspaces.get(user.workspace_id), user);
+  assert.ok(!host.calls.slice(before).some(({ method }) => method === "workspace.close"));
+});
+
+test("an online reuse updates managed Home and thread names while preserving user labels", async (context) => {
+  const { s, host, start } = await setup(context, { workspace_mode: "project" });
+  const tab = start("home", ["--kind", "tab"]), thread = start("thread", ["--kind", "checkout"]);
+  const { view: home } = await attach(s, tab.id), { view } = await attach(s, thread.id);
+  const homeSpace = home.locator.workspace, threadSpace = view.locator.workspace;
+  const record = join(s.root, slug, "threads", `${thread.id}.json`);
+  const title = (value: string) => writeJson(record, { ...readJson<ThreadRecord>(record), title: value });
+  const changes = host.calls.length;
+
+  s.tp(["set", slug, "name", "New Home"]);
+  title("New Title");
+  assert.equal((await attach(s, tab.id)).view.reused, true);
+  assert.equal((await attach(s, thread.id)).view.reused, true);
+  assert.equal(host.workspaces.get(homeSpace)?.label, `New Home [${slug}]${HOME_MARK}`);
+  assert.equal(host.workspaces.get(threadSpace)?.label, `${thread.id} · New Title`);
+  assert.equal(readJson<{ defaultLabel: string }>(workspaceFile(s, host.socket, slug, thread.id))?.defaultLabel, `${thread.id} · New Title`);
+
+  const connect = hostAt(host.socket);
+  await connect.request("workspace.rename", { workspace_id: homeSpace, label: "Personal Home" });
+  await connect.request("workspace.rename", { workspace_id: threadSpace, label: "Personal thread" });
+  s.tp(["set", slug, "name", "Renamed Home"]);
+  title("Renamed thread");
+  await attach(s, tab.id);
+  await attach(s, thread.id);
+  assert.equal(host.workspaces.get(homeSpace)?.label, "Personal Home");
+  assert.equal(host.workspaces.get(threadSpace)?.label, "Personal thread");
+  assert.ok(!host.calls.slice(changes).some(({ method }) => method === "workspace.create" || method === "plugin.pane.open"));
 });
 
 test("closing views keeps a Workspace when an extra pane appears or its TP owner token changes", async (context) => {
@@ -1350,4 +1592,53 @@ test("Herdr dashboard install links once, enables its own existing plugin and op
   await closedView(s, thread.id);
   assert.ok(Project.open(s.root, slug).writable);
   assert.ok(readFileSync(join(thread.thread_dir, "report.md"), "utf8"));
+});
+
+test("Herdr sidebar install is opt-in, backs up the selected session config and is idempotent", async (context) => {
+  const { s, host } = await setup(context, { session: "fixture" });
+  register(s, "named", { session: "fixture" });
+  const path = join(s.temp, "config.toml"), backup = path + ".tp-backup";
+  const original = '[ui.sidebar.agents]\nrow_gap = 1\nrows = [["agent", "state_text"]]\n\n[keys]\nprefix = "ctrl+a"\n';
+  writeFileSync(path, original, { mode: 0o640 });
+  const install = (configured: boolean, extra: Record<string, string | undefined> = {}) => s.background([
+    "dashboard", "install", slug, "--frontend", "named", ...(configured ? ["--configure-sidebar"] : []),
+  ], { env: { HERDR_CONFIG_PATH: undefined, ...extra } });
+  const plain = await install(false);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /--configure-sidebar to enable bold project headings/);
+  assert.equal(readText(path), original);
+  assert.equal(existsSync(backup), false);
+  assert.equal(host.calls.some(({ method }) => method === "server.reload_config"), false);
+
+  const rejected = await install(true, { TP_TEST_HERDR_CONFIG_REJECT: "1" });
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /config check/);
+  assert.equal(readText(path), original);
+  assert.equal(existsSync(backup), false);
+
+  const configured = await install(true);
+  assert.equal(configured.status, 0, configured.stderr);
+  assert.match(configured.stdout, /Herdr reloaded its config/);
+  assert.equal(readText(backup), original);
+  const edited = readText(path);
+  assert.ok(edited.includes('[keys]\nprefix = "ctrl+a"\n'));
+  assert.ok(edited.includes(HEAD_MARK) && edited.includes(HOME_MARK));
+  assert.match(edited, /token = "\$tp_sub", dim = true/);
+  assert.equal(host.calls.filter(({ method }) => method === "server.reload_config").length, 1);
+
+  host.reload = { status: "failed", diagnostics: ["reload fixture failure"] };
+  const repeated = await install(true);
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.match(repeated.stdout, /already configured.*reload failed.*reload fixture failure/);
+  assert.equal(readText(path), edited);
+  assert.equal(readText(backup), original);
+
+  const linked = join(s.temp, "linked.toml");
+  symlinkSync(path, linked);
+  const unsafe = await install(true, { HERDR_CONFIG_PATH: linked });
+  assert.equal(unsafe.status, 1);
+  assert.match(unsafe.stderr, /regular file without links/);
+  assert.equal(readText(path), edited);
+  assert.equal(existsSync(linked + ".tp-backup"), false);
+  assert.match(s.fail(["dashboard", "install", "--frontend", "cli", "--configure-sidebar"]).stderr, /requires a Herdr frontend/);
 });

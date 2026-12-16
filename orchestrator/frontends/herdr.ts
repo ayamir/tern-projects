@@ -10,16 +10,17 @@ import { load as loadThread } from "../thread-records.ts";
 import type { LaunchConfig, ThreadRecord } from "../types.ts";
 import { dirIdentity } from "../working-copy.ts";
 import { isBindingId, location, matching, savedBinding, title, type Binding } from "./herdr-bindings.ts";
+import { configureSidebar } from "./herdr-config.ts";
 import {
   canonicalSocket, endpoint, herdrEndpointKey, herdrPluginId, herdrPluginSource, herdrProtocol, herdrVersion,
   HerdrRpcError, HerdrUnavailable, hostAt, installedPlugin, ownPlugin, panes, pluginConfigDir, pluginEntrypoint,
-  pluginPane, renamePane, renameTab, samePane, socketInstance, tabInfo,
+  pluginPane, renamePane, renameTab, samePane, setProjectAgentView, socketInstance, tabInfo,
 } from "./herdr-host.ts";
 import { herdrDescriptor, type HerdrSettings } from "./herdr-settings.ts";
-import { closeInitialShell, ensureWorkspace, pruneThreadWorkspace, sortWorkspaces, withWorkspaceLock } from "./herdr-workspaces.ts";
+import { closeInitialShell, ensureWorkspace, pruneThreadWorkspace, sortWorkspaces, syncWorkspaceLabel, withWorkspaceLock } from "./herdr-workspaces.ts";
 import { inlineText, truncate } from "./tui-format.ts";
 import { current, endpointPattern, owner, prepare, projectFor, serialized, viewFile } from "./view-bindings.ts";
-import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, LaunchTarget, Operation, ViewObservation, ViewQuery, ViewRef } from "./contract.ts";
+import type { AttachedView, CloseViewOptions, FrontendAdapter, HostContext, InstallPluginOptions, LaunchTarget, Operation, ViewObservation, ViewQuery, ViewRef } from "./contract.ts";
 import type { HerdrHost, HerdrPane, PaneAddress } from "./herdr-host.ts";
 
 const id = herdrDescriptor.id;
@@ -183,6 +184,13 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
   const host = hostAt(socket);
   const attach = async () => {
     const launchCwd = project.lock(() => launchDirectory(current(project, target)));
+    const threadWorkspace = () => {
+      if (target.owner.kind !== "thread") return;
+      const thread = loadThread(project, target.owner.id);
+      if (thread.kind === "worktree" || thread.kind === "checkout") {
+        return { id: thread.id, cwd: launchCwd, label: threadLabel(thread) };
+      }
+    };
     const labelView = async (binding: Binding) => {
       try {
         const label = target.owner.kind === "thread" ? threadLabel(loadThread(project, target.owner.id)) : binding.owner;
@@ -199,6 +207,10 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
         saveCurrent(binding);
         if (!await operate(host, binding, "focus")) throw new Error("The Herdr view closed during attach. Retry to open a new view.");
         await labelView(binding);
+        if (ctx.settings.workspace_mode === "project") {
+          try { await syncWorkspaceLabel(project, host, existing.workspace, threadWorkspace()); }
+          catch { /* The verified view remains attached if naming fails. */ }
+        }
         return { view: viewRef(target, binding, existing), reused: true };
       }
       if (previous.state === "creating" && (!previous.pane || matching(previous, shown, false))) {
@@ -208,12 +220,7 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
     if (!pluginEntrypoint(await installedPlugin(host), "view")) {
       throw new Error(`Install the TP plugin first with tp dashboard install --frontend ${ctx.frontendId}`);
     }
-    let managed: Awaited<ReturnType<typeof ensureWorkspace>> | undefined;
-    if (ctx.settings.workspace_mode === "project") {
-      const thread = target.owner.kind === "thread" && loadThread(project, target.owner.id);
-      managed = await ensureWorkspace(project, host, thread && (thread.kind === "worktree" || thread.kind === "checkout")
-        ? { id: thread.id, cwd: launchCwd, label: threadLabel(thread) } : undefined);
-    }
+    const managed = ctx.settings.workspace_mode === "project" ? await ensureWorkspace(project, host, threadWorkspace()) : undefined;
     const attempt: Binding = {
       launchId: target.launchId, owner: owner(target), frontendId: ctx.frontendId, socket, server: host.instance,
       bindingId: randomUUID(), session: ctx.settings.session, workspace: managed?.id ?? ctx.settings.workspace, agentSequence: "binding", state: "creating",
@@ -277,7 +284,11 @@ async function attachView(ctx: HostContext<HerdrSettings>, target: LaunchTarget)
     throw new Error(`Herdr view creation is unconfirmed.${detail} ${reconcile}`);
   };
   return serialized(dir, () => withWorkspaceLock(project, host, async () => {
-    try { return await attach(); }
+    try {
+      const result = await attach();
+      try { await setProjectAgentView(host); } catch { /* The view is attached even if sidebar sorting fails. */ }
+      return result;
+    }
     finally {
       if (ctx.settings.workspace_mode === "project") await sortWorkspaces(project.root, host);
     }
@@ -336,7 +347,7 @@ async function supportedVersion(host: HerdrHost): Promise<string> {
   return version;
 }
 
-async function installPlugin(ctx: HostContext<HerdrSettings>) {
+async function installPlugin(ctx: HostContext<HerdrSettings>, options: InstallPluginOptions = {}) {
   if (ctx.project !== undefined) Project.open(ctx.root, ctx.project);
   const socket = await endpoint(ctx.settings), dir = await pluginConfigDir(socket);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -352,7 +363,10 @@ async function installPlugin(ctx: HostContext<HerdrSettings>) {
       throw new Error("Herdr did not enable the linked TP dashboard and view entrypoints");
     }
     writeJson(join(dir, `tp-${herdrEndpointKey(socket)}.json`), { root: ctx.root, frontend: ctx.frontendId, project: ctx.project }, true);
-    return { message: "TP Projects is linked and enabled. Open TP Projects from Herdr’s action menu. If disabled later, run herdr plugin enable tp-dashboard in that session." };
+    const installedMessage = "TP Projects is linked and enabled. Open TP Projects from Herdr’s action menu. If disabled later, run herdr plugin enable tp-dashboard in that session.";
+    const sidebar = options.configureSidebar ? await configureSidebar(host)
+      : "Add --configure-sidebar to enable bold project headings and status lines in the Herdr sidebar.";
+    return { message: `${installedMessage}\n${sidebar}` };
   }, ".install.lock");
 }
 

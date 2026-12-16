@@ -18,7 +18,7 @@ interface Request {
     entrypoint: string;
     cwd: string;
     label: string;
-    tokens: Record<string, string>;
+    tokens: Record<string, string | null>;
     focus?: boolean;
     env: Record<string, string>;
     target: string;
@@ -27,6 +27,7 @@ interface Request {
     agent: string;
     state: string;
     seq: number;
+    ttl_ms?: number;
     message?: string;
     applies_to_source?: string;
     display_agent?: string;
@@ -45,6 +46,8 @@ interface Pane {
   label?: string;
   env?: Record<string, string>;
   shellPid?: number;
+  revision?: number;
+  focused?: boolean;
 }
 
 interface Workspace { workspace_id: string; label: string; tokens: Record<string, string> }
@@ -60,8 +63,13 @@ const fs = require("node:fs");
 const args = process.argv.slice(2).join(" ");
 fs.appendFileSync(${JSON.stringify(cliLog)}, args + "\\n");
 const socket = ${JSON.stringify(socket)};
-if (args === "session list --json") console.log(JSON.stringify({ sessions: fs.existsSync(socket) ? [{ name: "fixture", socket_path: socket }] : [] }));
+if (args === "session list --json") console.log(JSON.stringify({ sessions: fs.existsSync(socket) ? [
+  { name: "default", socket_path: ${JSON.stringify(join(temp, "default.sock"))} }, { name: "fixture", socket_path: socket }
+] : [] }));
 else if (args === "plugin config-dir tp-dashboard") console.log(${JSON.stringify(config)});
+else if (args === "config check" && process.env.HERDR_CONFIG_PATH && fs.statSync(process.env.HERDR_CONFIG_PATH).isFile()) {
+  process.exit(process.env.TP_TEST_HERDR_CONFIG_REJECT === "1" ? 1 : 0);
+}
 else process.exit(1);
 `, { mode: 0o755 });
   writeFileSync(join(tools, "ps"), `#!${process.execPath}
@@ -80,12 +88,13 @@ else {
   const agents = new Map<string, Agent>(), sequences = new Map<string, number>();
   const jobs = new Map<string, "foreground" | "background">();
   const metadata = new Map<string, Map<string, Request["params"]>>();
+  const paneTokens = new Map<string, Record<string, string>>();
   const agentPane = (pane: Pane) => {
     const agent = agents.get(pane.terminal_id), entries = [...metadata.get(pane.terminal_id)?.values() ?? []];
     const visible = entries.filter((entry) => (!entry.agent || entry.agent === agent?.name)
       && (!entry.applies_to_source || entry.applies_to_source === agent?.source));
     return {
-      ...pane, agent: agent?.name, agent_status: agent?.state ?? "unknown", tokens: Object.assign({}, ...entries.map(({ tokens }) => tokens)),
+      revision: 0, focused: false, ...pane, agent: agent?.name, agent_status: agent?.state ?? "unknown", tokens: paneTokens.get(pane.terminal_id) ?? {},
       display_agent: visible.findLast(({ display_agent }) => display_agent)?.display_agent,
       state_labels: Object.assign({}, ...visible.map(({ state_labels }) => state_labels)),
     };
@@ -119,12 +128,14 @@ else {
     if (tab && --tab.pane_count === 0) tabs.delete(pane.tab_id);
     agents.delete(pane.terminal_id);
     metadata.delete(pane.terminal_id);
+    paneTokens.delete(pane.terminal_id);
     jobs.delete(pane.pane_id);
     if (![...panes.values()].some(({ workspace_id }) => workspace_id === pane.workspace_id)) workspaces.delete(pane.workspace_id);
   };
   const host = {
     socket, config, cliLog, calls, panes, focused, closed, connections: 0, version: "0.9.5", protocol: 22, online: true,
-    workspaces, tabs, agents, metadata, jobs, focusedWorkspace: undefined as string | undefined, naming: true,
+    workspaces, tabs, agents, metadata, paneTokens, jobs, focusedWorkspace: undefined as string | undefined, naming: true,
+    reload: { status: "applied", diagnostics: [] as string[] },
     inventory: true, pluginManagement: true, plugin: { root: pluginSource, enabled: true } as { root: string; enabled: boolean } | undefined,
     beforeRequest(_request: Request): "drop" | "stall" | "reject" | "loseReceipt" | void {},
     async create(pane: Pane): Promise<{ drop?: boolean; skip?: boolean }> {
@@ -159,6 +170,7 @@ else {
       tabs.clear();
       agents.clear();
       metadata.clear();
+      paneTokens.clear();
       sequences.clear();
       jobs.clear();
       host.focusedWorkspace = undefined;
@@ -241,6 +253,8 @@ else {
             }
             case "agent.list":
               return send({ type: "agent_list", agents: [...panes.values()].filter((pane) => agents.has(pane.terminal_id)).map(agentPane) });
+            case "agent.view.set": return send({ type: "agent_view", active: true, label: params.label, source: params.source });
+            case "server.reload_config": return send({ type: "config_reload", ...host.reload });
             case "pane.report_agent":
             case "pane.report_metadata":
             case "pane.release_agent": {
@@ -254,10 +268,20 @@ else {
                 sequences.set(key, params.seq);
                 if (method === "pane.report_agent") agents.set(terminal, { source: params.source, name: params.agent, state: params.state });
                 if (method === "pane.report_metadata") {
-                  const reports = metadata.get(terminal) ?? new Map<string, Request["params"]>();
-                  reports.delete(params.source);
-                  reports.set(params.source, params);
-                  metadata.set(terminal, reports);
+                  if (params.tokens) {
+                    const tokens = paneTokens.get(terminal) ?? {};
+                    for (const [key, value] of Object.entries(params.tokens)) {
+                      if (value === null) delete tokens[key];
+                      else tokens[key] = value;
+                    }
+                    paneTokens.set(terminal, tokens);
+                  }
+                  if (params.display_agent !== undefined || params.state_labels !== undefined) {
+                    const reports = metadata.get(terminal) ?? new Map<string, Request["params"]>();
+                    reports.delete(params.source);
+                    reports.set(params.source, params);
+                    metadata.set(terminal, reports);
+                  }
                 }
                 if (method === "pane.release_agent") agents.delete(terminal);
               }

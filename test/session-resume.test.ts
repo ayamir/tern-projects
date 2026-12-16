@@ -157,6 +157,66 @@ for (const { client, profile, expect } of clients) {
   });
 }
 
+test("coordinator restart refuses active rounds and preserves an idle session unless fresh or switching profile", async (context) => {
+  const run = fixture(context), slug = "alpha";
+  const { tp, json, fail, root, runDirs } = run;
+  tp(["new", slug]);
+  configure(root);
+  const project = Project.open(root, slug);
+  const launch = () => project.coordinator()!.launch!;
+  const location = (id = launch().id) => runs.runPath(project, id);
+  const runtime = (id = launch().id) => readJson<RuntimeRecord>(join(location(id), "runtime.json"))!;
+  const waitFor = (state: string) => eventually(() => runs.live(project, launch()).state === state);
+  const restart = ["coordinator", "restart", slug];
+  type Restarted = { coordinator: { launchId: string; profile: string }; frontend: string };
+  tp(["open", slug, "--no-ticker", "--profile", "fx-codex"]);
+  await waitFor("idle");
+  const first = launch().id, original = runtime();
+  const before = runDirs(slug);
+  tp(["coordinator", "prompt", slug, "--text", "hold for steering"]);
+  await waitFor("working");
+  assert.match(fail(restart).stderr, /coordinator is working.*wait for its current turn/);
+  assert.match(fail([...restart, "--fresh"]).stderr, /coordinator is working/);
+  assert.deepEqual(runDirs(slug), before);
+  tp(["coordinator", "stop", slug]);
+  await waitFor("idle");
+  tp(["coordinator", "prompt", slug, "--text", "ask structured"]);
+  await waitFor("blocked");
+  assert.match(fail([...restart, "--profile", "fx-claude"]).stderr, /coordinator is blocked/);
+  assert.equal(launch().id, first);
+  assert.notEqual(runtime().ended, true);
+  assert.deepEqual(runDirs(slug), before);
+  tp(["coordinator", "stop", slug]);
+  await waitFor("idle");
+
+  const resume = json<Restarted>([...restart, "--profile", "fx-codex"]);
+  assert.notEqual(resume.coordinator.launchId, first);
+  assert.equal(resume.frontend, "cli");
+  assert.ok(released(location(first)) && runtime(first).ended);
+  assert.equal(runtime(first).session, original.session);
+  assert.deepEqual(runtime(first).session_config, original.session_config);
+  assert.equal(runtime().session, original.session);
+  assert.deepEqual(runtime().session_config, original.session_config);
+  const sessionRequests = () => runs.events(project, launch()).events.filter(({ direction, message }) =>
+    direction === "out" && ["session/new", "session/load"].includes(message.method ?? "")).map(({ message }) => message);
+  assert.deepEqual(sessionRequests().map(({ method, params }) => [method, (params as { sessionId?: string }).sessionId]), [["session/load", original.session]]);
+
+  await waitFor("idle");
+  const fresh = json<Restarted>([...restart, "--fresh"]);
+  assert.equal(fresh.coordinator.profile, "fx-codex");
+  assert.notEqual(runtime().session, original.session);
+  assert.deepEqual(sessionRequests().map(({ method }) => method), ["session/new"]);
+  assert.deepEqual(launch().fresh_from, { launch: resume.coordinator.launchId, session: original.session });
+
+  await waitFor("idle");
+  const freshSession = runtime().session;
+  const switched = json<Restarted>([...restart, "--profile", "fx-claude"]);
+  assert.equal(switched.coordinator.profile, "fx-claude");
+  assert.notEqual(runtime().session, freshSession);
+  assert.deepEqual(sessionRequests().map(({ method }) => method), ["session/new"]);
+  assert.deepEqual(launch().fresh_from, { launch: fresh.coordinator.launchId, session: freshSession });
+});
+
 test("#8: Codex and Claude without declared steering refuse a follow-up during a turn visibly; the stopped turn leaves the session usable", async (context) => {
   const run = fixture(context);
   const { tp, json, fail, repo } = run;
