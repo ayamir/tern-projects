@@ -31,13 +31,25 @@ const active: string[] = ["starting", "working", "blocked", "idle"];
 // Opens or reuses the project's coordinator as an independent launch, started outside the root
 // lock. A frontend attaches its own view afterwards.
 export function open(project: Project, fresh = false, requested?: string, afterRunClose?: AfterRunClose): ExecutionObservation & { record: CoordinatorRecord } {
-  const launch = project.lock(() => openIntent(project, fresh, requested, afterRunClose));
+  return start(project, "open", fresh, requested, afterRunClose);
+}
+
+export function restart(project: Project, fresh = false, requested?: string, afterRunClose?: AfterRunClose): ExecutionObservation & { record: CoordinatorRecord } {
+  return start(project, "restart", fresh, requested, afterRunClose);
+}
+
+type Command = "open" | "restart";
+const commandFor = (project: Project, action: Command) => `${prefix(project.root)} ${action === "open" ? "open" : "coordinator restart"} ${project.slug}`;
+
+function start(project: Project, action: Command, fresh: boolean, requested?: string, afterRunClose?: AfterRunClose): ExecutionObservation & { record: CoordinatorRecord } {
+  const launch = project.lock(() => openIntent(project, fresh, requested, afterRunClose, action));
   settle(project, launch);
-  const record = project.coordinator()!;
+  const record = project.coordinator();
+  if (record?.launch?.id !== launch.id) throw new Error("coordinator launch changed before it was ready");
   // An independent launch is observed until its session opened, as recover() does.
   if (!runs.owns(record.launch)) return { record, ...launches.observer(project).observe(record.launch) };
   const live = runs.ready(project, record.launch, {
-    fresh: `${prefix(project.root)} open ${project.slug} --fresh`, check: `${prefix(project.root)} board ${project.slug}`,
+    fresh: `${commandFor(project, action)} --fresh`, check: `${prefix(project.root)} board ${project.slug}`,
   });
   return { record, live };
 }
@@ -47,30 +59,35 @@ function settle(project: Project, launch: LaunchRecord | null | undefined): void
 }
 
 // The locked part of open(). An independent launch it records still needs settle().
-function openIntent(project: Project, fresh: boolean, requested?: string, afterRunClose?: AfterRunClose): LaunchRecord {
+function openIntent(project: Project, fresh: boolean, requested?: string, afterRunClose?: AfterRunClose, action: Command = "open"): LaunchRecord {
   if (project.status === "archived") throw new Error("project is archived");
   const record = project.coordinator();
   const previousProfile = record?.profile ?? "codex";
   const { settings, profiles } = project.read();
   const allowed = settings.coordinator_profiles;
   const reuse = !fresh && record && (!allowed.length || allowed.includes(previousProfile));
-  const profile = requireAllowedProfile(settings, "coordinator", requested ?? (reuse ? previousProfile : settings.coordinator_profile));
+  const keepProfile = action === "restart" ? record : reuse;
+  const profile = requireAllowedProfile(settings, "coordinator", requested ?? (keepProfile ? previousProfile : settings.coordinator_profile));
   const resume = !fresh && profile === previousProfile;
   const observer = launches.observer(project);
   const status = observer.live(record?.launch);
   // An idle legacy launch hands over to an independent run once its runner confirms it exited.
   const migrate = !runs.owns(record?.launch) && status.state === "idle";
-  if (record?.launch && active.includes(status.state) && !migrate && resume) return record.launch;
+  if (action === "open" && record?.launch && active.includes(status.state) && !migrate && resume) return record.launch;
   if (status.state === "uncertain") throw new Error(`coordinator launch is unconfirmed${status.reason ? ` (${status.reason})` : ""}; check it before retrying`);
   const observationError = observer.legacyProbe?.error;
   if (status.state === "unknown") throw new Error(`coordinator launch cannot be observed${observationError ? ` (${observationError})` : ""}; check it before retrying`);
-  // Whatever profile open would pick now, only --fresh may replace a launch that left no session.
-  if (!fresh && record?.launch && status.ended && !status.session) {
-    throw new Error(`launch ${record.launch.id} has no saved session to resume; run ${prefix(project.root)} open ${project.slug} --fresh to open a new one`);
-  }
   // A running turn is never cut short: --fresh or another profile waits for it to finish.
   if (active.includes(status.state) && status.state !== "idle") {
-    throw new Error(`wait for the ${previousProfile} coordinator to finish its current turn before opening ${profile}`);
+    throw new Error(`the ${previousProfile} coordinator is ${status.state}; wait for its current turn to finish before retrying`);
+  }
+  if (action === "restart" && record?.launch && status.state !== "idle" && !status.ended) {
+    throw new Error(`Could not confirm coordinator launch ${record.launch.id} stopped (${status.state}). Check it before retrying.`);
+  }
+  const retry = commandFor(project, action);
+  if (record?.launch && !status.session && (status.ended || (action === "restart" && status.state === "idle")) &&
+      (resume || (action === "open" && !fresh))) {
+    throw new Error(`launch ${record.launch.id} has no saved session to resume; run ${retry} --fresh to open a new one`);
   }
   const agentSettings = profileSettings(profiles, profile, resume ? record?.agent_settings : undefined);
   const { agent, ...options } = agentSettings;
@@ -82,18 +99,19 @@ function openIntent(project: Project, fresh: boolean, requested?: string, afterR
   if (record) {
     try { launches.close(project, record.launch, { ifIdle: status.state === "idle" }, afterRunClose); }
     catch (error) {
-      if ((error as LaunchError).older) throw new Error(`${(error as LaunchError).message}, then run ${prefix(project.root)} open ${project.slug} once it has exited`);
+      if ((error as LaunchError).older) throw new Error(`${(error as LaunchError).message}, then run ${retry} once it has exited`);
       throw (error as LaunchError).busy ? new Error(`${(error as LaunchError).message}. Wait for its turn to finish, then retry`) : error;
     }
   }
+  const saved = action === "restart" && status.state === "idle" && runs.owns(record?.launch) ? runs.live(project, record.launch) : status;
   const command = prefix(project.root);
   const save = (next: LaunchRecord) => project.setCoordinator({ launch: next, profile, agent_settings: agentSettings });
   const launchOptions = {
     ...options,
     title: `${project.displayName(settings)} · coordinator`, cwd, profile: agent, program,
-    resume: resume ? status.session : undefined,
-    original: resume ? status.session_config : undefined,
-    fresh_from: !resume && record?.launch ? { launch: record.launch.id, session: status.session } : undefined,
+    resume: resume ? saved.session : undefined,
+    original: resume ? saved.session_config : undefined,
+    fresh_from: !resume && record?.launch ? { launch: record.launch.id, session: saved.session } : undefined,
     previous: resume ? record?.launch : undefined,
     previousLocation: resume && record?.launch ? launches.location(project, record.launch) : undefined,
     prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} and follow those instructions.`,

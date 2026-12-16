@@ -18,6 +18,7 @@ export interface RepoEntry {
 export interface KnownSettings {
   name: string;
   goal: string;
+  frontend: string;
   coordinator_profile: string;
   thread_profile: string;
   coordinator_profiles: string[];
@@ -55,7 +56,7 @@ export interface ProjectState {
 export type RegistrationStatus = "registered" | "foreign" | "unreadable";
 
 const DEFAULTS: KnownSettings = {
-  name: "", goal: "", coordinator_profile: "codex", thread_profile: "codex",
+  name: "", goal: "", frontend: "", coordinator_profile: "codex", thread_profile: "codex",
   coordinator_profiles: [], thread_profiles: [], start_threads: "propose",
   max_parallel_threads: 10, auto_resolve_days: 7, nudge: true, mute: false, pr_checks: true,
   internal_server_ssh: false, lark: false, browser: false, local_test_runtime: false, ide_test_runtime: false,
@@ -354,7 +355,7 @@ export function set(project: Project, key: string, value: string | string[]): Pr
     // `value` is a pair of paths only for repos.replace; every other key takes one string.
     const text = value as string, fields = settings as Record<string, unknown>;
     const before = { ...settings, repos: [...settings.repos], paths: settings.repos.map((repo) => repo.path), ids: settings.repos.map((repo) => repo.id) };
-    if (["name", "goal"].includes(key)) fields[key] = value;
+    if (["name", "goal", "frontend"].includes(key)) fields[key] = value;
     else if (["coordinator_profile", "thread_profile"].includes(key)) fields[key] = namedProfile(profiles, text).name;
     else if ((profileLists as readonly string[]).includes(key)) {
       fields[key] = [...new Set(text.split(/[\s,]+/).filter(Boolean))].map((name) => namedProfile(profiles, name).name);

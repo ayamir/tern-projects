@@ -1,15 +1,21 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { sha256, writeJson } from "../lib.ts";
 import { listSlugs, Project } from "../project.ts";
+import { canonicalDirectory, names, problem } from "../reclamation/directory.ts";
 import { live, owns } from "../runs.ts";
 import { idPattern, load } from "../thread-records.ts";
+import type { DirectoryCleanup } from "../types.ts";
 import { hasBoundView } from "./herdr-bindings.ts";
 import {
-  agents, closePane, closeWorkspace, createWorkspace, herdrEndpointKey, HerdrRpcError, idleShell, isWorkspaceId, moveWorkspace,
-  paneAddress, panes, renameWorkspace, reportWorkspaceMetadata, samePane, tabInfo, workspace, workspaces, type HerdrHost, type PaneAddress,
+  agents, canonicalSocket, closePane, closeWorkspace, createWorkspace, getPane, herdrEndpointKey, HerdrRpcError, hostAt,
+  idleShell, isWorkspaceId, moveWorkspace, paneAddress, panes, renameWorkspace, reportWorkspaceMetadata, samePane, tabInfo,
+  workspace, workspaces, type HerdrHost, type PaneAddress,
 } from "./herdr-host.ts";
+import { herdrSocket } from "./herdr-settings.ts";
 import { inlineText } from "./tui-format.ts";
 import { serialized } from "./view-bindings.ts";
 
@@ -41,8 +47,8 @@ export const HOME_MARK = "\u2800";
 const homeOwner = "coordinator";
 const workspaceOwner = (mapping: WorkspaceMapping) => mapping.owner ?? homeOwner;
 const mappingDir = (project: Project) => project.path(".state", "herdr-workspaces");
-const mappingFile = (project: Project, scope: Scope, owner: string) =>
-  project.path(".state", "herdr-workspaces", scope.key + (owner === homeOwner ? "" : "." + owner) + ".json");
+const mappingFile = (project: Project, key: string, owner: string) =>
+  project.path(".state", "herdr-workspaces", key + (owner === homeOwner ? "" : "." + owner) + ".json");
 const temporaryLabel = (mapping: WorkspaceMapping) =>
   `TP ${mapping.slug}${workspaceOwner(mapping) === homeOwner ? "" : "/" + mapping.owner} [${mapping.nonce}]`;
 function tokens(mapping: WorkspaceMapping) {
@@ -65,20 +71,23 @@ function conflictsWithTokens(shown: Workspace, mapping?: WorkspaceMapping): bool
   return projectTokenKeys.some((key) => shown.tokens[key] !== undefined && shown.tokens[key] !== expected?.[key]);
 }
 
-function readMapping(project: Project, scope: Scope, owner: string): WorkspaceMapping | undefined {
-  const file = mappingFile(project, scope, owner);
+function readClaim(project: Project, key: string, owner: string): WorkspaceMapping | undefined {
+  const file = mappingFile(project, key, owner);
   const message = `Invalid Herdr workspace mapping for ${project.slug} in ${file}`;
   let mapping: WorkspaceMapping;
-  try { mapping = JSON.parse(readFileSync(file, "utf8")); }
+  try {
+    if (!lstatSync(file).isFile()) throw new Error("mapping is not a regular file");
+    mapping = JSON.parse(readFileSync(file, "utf8"));
+    if (herdrEndpointKey(herdrSocket(mapping?.socketPath)) !== key) throw new Error("socket does not match the mapping key");
+  }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw new Error(message, { cause: error });
   }
-  if (!mapping) throw new Error(message);
   const { workspaceId, state, rootPane } = mapping;
   if (mapping.version !== 1 || typeof mapping.rootHash !== "string" || !/^[a-f0-9]{64}$/.test(mapping.rootHash) || mapping.slug !== project.slug ||
       (mapping.owner === undefined ? owner !== homeOwner : mapping.owner !== owner) ||
-      mapping.socketPath !== scope.host.path || typeof mapping.server !== "string" || !/^\d+:\d+:\d+:\d+$/.test(mapping.server) ||
+      typeof mapping.server !== "string" || !/^\d+:\d+:\d+:\d+$/.test(mapping.server) ||
       typeof mapping.expectedDir !== "string" || !isAbsolute(mapping.expectedDir) ||
       (mapping.createdAt !== undefined && (!Number.isSafeInteger(mapping.createdAt) || mapping.createdAt < 0)) ||
       typeof mapping.nonce !== "string" || !/^[a-f0-9]{24}$/.test(mapping.nonce) || typeof mapping.defaultLabel !== "string" ||
@@ -91,7 +100,12 @@ function readMapping(project: Project, scope: Scope, owner: string): WorkspaceMa
       if (owner === homeOwner || address.workspace !== workspaceId) throw new Error("invalid initial pane");
     } catch (error) { throw new Error(message, { cause: error }); }
   }
-  if (mapping.rootHash === scope.rootHash && mapping.server === scope.host.instance) return mapping;
+  return mapping;
+}
+
+function readMapping(project: Project, scope: Scope, owner: string): WorkspaceMapping | undefined {
+  const mapping = readClaim(project, scope.key, owner);
+  if (mapping?.socketPath === scope.host.path && mapping.rootHash === scope.rootHash && mapping.server === scope.host.instance) return mapping;
 }
 
 function registeredProjects(scope: Scope): Project[] {
@@ -120,7 +134,7 @@ function inventory(scope: Scope) {
       try {
         const mapping = readMapping(project, scope, owner);
         if (mapping?.workspaceId) mapped.push(mapping);
-      } catch { invalid.push({ slug: project.slug, file: mappingFile(project, scope, owner) }); }
+      } catch { invalid.push({ slug: project.slug, file: mappingFile(project, scope.key, owner) }); }
     }
   }
   return { mapped, invalid };
@@ -161,18 +175,36 @@ export function withWorkspaceLock<T>(project: Project, host: HerdrHost, action: 
 
 interface ThreadWorkspace { id: string; cwd: string; label: string }
 
+const defaultLabelFor = (project: Project, thread?: ThreadWorkspace) =>
+  thread?.label ?? `${inlineText(project.displayName()).toWellFormed() || project.slug} [${project.slug}]${HOME_MARK}`;
+
+// Called under the endpoint lock for a verified, reused view.
+export async function syncWorkspaceLabel(project: Project, host: HerdrHost, id: string, thread?: ThreadWorkspace): Promise<void> {
+  const scope = scopeFor(project.root, host), owner = thread?.id ?? homeOwner;
+  const mapping = readMapping(project, scope, owner);
+  if (mapping?.state !== "attached" || mapping.workspaceId !== id) return;
+  const label = defaultLabelFor(project, thread);
+  if (label === mapping.defaultLabel) return;
+  await host.guarded(async (request) => {
+    const shown = await workspace(host, id);
+    if (!shown || shown.label !== mapping.defaultLabel || !matchesTokens(shown, mapping)) return;
+    await renameWorkspace(request, id, label);
+    project.lock(() => writeJson(mappingFile(project, scope.key, owner), { ...mapping, defaultLabel: label }, true));
+  });
+}
+
 // Called with the endpoint lock held. Project locks cover only durable writes.
 export async function ensureWorkspace(project: Project, host: HerdrHost, thread?: ThreadWorkspace, now = Date.now) {
   const scope = scopeFor(project.root, host);
   const owner = thread?.id ?? homeOwner;
   if (thread && !idPattern.test(owner)) throw new Error("invalid Herdr thread workspace owner");
-  const file = mappingFile(project, scope, owner);
+  const file = mappingFile(project, scope.key, owner);
   const save = (mapping: WorkspaceMapping) => project.lock(() => {
     mkdirSync(mappingDir(project), { recursive: true, mode: 0o700 });
     writeJson(file, mapping, true);
   });
   const clear = () => project.lock(() => rmSync(file, { force: true }));
-  const label = thread?.label ?? `${inlineText(project.displayName()).toWellFormed() || project.slug} [${project.slug}]${HOME_MARK}`;
+  const label = defaultLabelFor(project, thread);
   let mapping = readMapping(project, scope, owner);
   if (thread && mapping?.expectedDir !== thread.cwd) mapping = undefined;
   let shown: Workspace | undefined;
@@ -335,13 +367,53 @@ export async function sortWorkspaces(root: string, host: HerdrHost): Promise<voi
 
 export async function closeInitialShell(host: HerdrHost, initial: PaneAddress, view: PaneAddress): Promise<void> {
   if (initial.workspace !== view.workspace || initial.pane === view.pane || initial.terminal === view.terminal || initial.tab === view.tab) return;
+  const untouched = async () => {
+    const pane = await getPane(host, initial.pane);
+    return pane && samePane(initial, pane) && pane.revision === 0 && pane.focused === false && !pane.label &&
+      (await tabInfo(host, initial)).paneCount === 1;
+  };
+  const deadline = performance.now() + 1_500;
   try {
-    await host.guarded(async (request) => {
-      if (!(await panes(host)).some((pane) => samePane(pane, view))) return;
-      if ((await tabInfo(host, initial)).paneCount !== 1 || !await idleShell(host, initial)) return;
-      await closePane(request, initial);
-    });
+    for (;;) {
+      const initializing = await host.guarded(async (request) => {
+        if (!await untouched() || !(await panes(host)).some((pane) => samePane(pane, view))) return false;
+        if (!await idleShell(host, initial)) return true;
+        if (await untouched()) await closePane(request, initial);
+        return false;
+      });
+      const remaining = deadline - performance.now();
+      if (!initializing || remaining <= 0) return;
+      await sleep(Math.min(remaining, 150));
+    }
   } catch { /* Keep the initial shell if it cannot be verified or closed. */ }
+}
+
+async function pruneMappedWorkspace(scope: Scope, mapping: WorkspaceMapping, id: string, preview: boolean): Promise<boolean> {
+  const { host } = scope;
+  return host.guarded(async (request) => {
+    const shown = await workspace(host, id);
+    // Herdr can remove the Workspace when its last pane closes.
+    if (!shown) return true;
+    if (mapping.state !== "attached") return false;
+    const { mapped } = inventory(scope);
+    if (!matchesTokens(shown, mapping) || mapped.filter(({ workspaceId }) => workspaceId === id).length !== 1) return false;
+    const remaining = (await panes(host)).filter((pane) => pane.workspace === id);
+    if (shown.paneCount !== remaining.length || shown.tabCount !== remaining.length || remaining.length > 1) return false;
+    const [shell] = remaining;
+    // Never close a user's added pane, even when it is an idle shell.
+    if (shell && (!mapping.rootPane || !samePane(shell, mapping.rootPane))) return false;
+    if ((await agents(host)).some((agent) => agent.workspace === id)) return false;
+    if (shell && !await idleShell(host, shell)) return false;
+    const [checked, latestPanes] = await Promise.all([workspace(host, id), panes(host)]);
+    if (!checked) return true;
+    if (!matchesTokens(checked, mapping) || checked.paneCount !== shown.paneCount || checked.tabCount !== shown.tabCount) return false;
+    const latest = latestPanes.filter((pane) => pane.workspace === id);
+    if (latest.length !== remaining.length || (shell && !samePane(shell, latest[0]))) return false;
+    if (preview) return true;
+    try { await closeWorkspace(request, id); }
+    catch { /* Reconcile a lost close receipt against the same server. */ }
+    return !await workspace(host, id);
+  });
 }
 
 export async function pruneThreadWorkspace(project: Project, host: HerdrHost, owner: string, id: string, wait?: number): Promise<void> {
@@ -351,32 +423,51 @@ export async function pruneThreadWorkspace(project: Project, host: HerdrHost, ow
       const scope = scopeFor(project.root, host);
       const mapping = readMapping(project, scope, owner);
       if (mapping?.workspaceId !== id || mapping.state !== "attached") return;
-      const gone = await host.guarded(async (request) => {
-        const shown = await workspace(host, id);
-        // Herdr can remove the Workspace when its last pane closes.
-        if (!shown) return true;
-        const { mapped } = inventory(scope);
-        if (!matchesTokens(shown, mapping) || mapped.filter(({ workspaceId }) => workspaceId === id).length !== 1) return false;
-        const remaining = (await panes(host)).filter((pane) => pane.workspace === id);
-        if (shown.paneCount !== remaining.length || shown.tabCount !== remaining.length || remaining.length > 1) return false;
-        const [shell] = remaining;
-        // Never close a user's added pane, even when it is an idle shell.
-        if (shell && (!mapping.rootPane || !samePane(shell, mapping.rootPane))) return false;
-        if ((await agents(host)).some((agent) => agent.workspace === id)) return false;
-        if (shell && !await idleShell(host, shell)) return false;
-        const [checked, latestPanes] = await Promise.all([workspace(host, id), panes(host)]);
-        if (!checked) return true;
-        if (!matchesTokens(checked, mapping) || checked.paneCount !== shown.paneCount || checked.tabCount !== shown.tabCount) return false;
-        const latest = latestPanes.filter((pane) => pane.workspace === id);
-        if (latest.length !== remaining.length || (shell && !samePane(shell, latest[0]))) return false;
-        try { await closeWorkspace(request, id); }
-        catch { /* Reconcile a lost close receipt against the same server. */ }
-        return !await workspace(host, id);
-      });
-      if (gone) project.lock(() => rmSync(mappingFile(project, scope, owner), { force: true }));
+      if (await pruneMappedWorkspace(scope, mapping, id, false)) {
+        project.lock(() => rmSync(mappingFile(project, scope.key, owner), { force: true }));
+      }
       await sortWorkspaces(project.root, host);
     }, wait);
   } catch { /* The TP view detached. Keep any Workspace with uncertain ownership or contents. */ }
+}
+
+export async function sweepResolvedThreadWorkspaces(project: Project, { preview = false, only }: { preview?: boolean; only?: string } = {}) {
+  const results: (DirectoryCleanup & { thread?: string })[] = [];
+  let files: string[];
+  try { files = names(mappingDir(project)); }
+  catch (error) { return [{ path: mappingDir(project), blocked: problem(error) }]; }
+  for (const file of files) {
+    const match = /^([a-f0-9]{16})\.(t-\d{4,})\.json$/.exec(file);
+    if (!match) continue;
+    const [, key, thread] = match;
+    if (only && thread !== only) continue;
+    const path = mappingFile(project, key, thread);
+    try {
+      if (load(project, thread).status !== "resolved") continue;
+      const claim = readClaim(project, key, thread);
+      if (!claim) continue;
+      if (canonicalSocket(claim.socketPath) !== claim.socketPath) throw new Error("Herdr socket path changed");
+      const host = hostAt(claim.socketPath), scope = scopeFor(project.root, host);
+      const sweep = async () => {
+        const current = readClaim(project, key, thread);
+        if (!current || load(project, thread).status !== "resolved") return;
+        if (current.socketPath !== host.path || current.rootHash !== scope.rootHash) throw new Error("Herdr workspace mapping has a different owner");
+        const gone = current.server !== host.instance ||
+          (current.workspaceId && await pruneMappedWorkspace(scope, current, current.workspaceId, preview));
+        if (!gone) throw new Error("Herdr Workspace still has panes, processes or unconfirmed ownership");
+        if (!preview) project.lock(() => {
+          if (!canonicalDirectory(mappingDir(project)) || !isDeepStrictEqual(readClaim(project, key, thread), current)) {
+            throw new Error("Herdr workspace mapping changed during cleanup");
+          }
+          rmSync(path);
+        });
+        results.push({ path, thread });
+      };
+      if (preview) await sweep();
+      else await withWorkspaceLock(project, host, sweep);
+    } catch (error) { results.push({ path, thread, blocked: problem(error) }); }
+  }
+  return results;
 }
 
 export async function workspaceProject(root: string, host: HerdrHost, id: string): Promise<string | undefined> {

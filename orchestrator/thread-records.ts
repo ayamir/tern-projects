@@ -71,21 +71,28 @@ export const GROUPS: Record<BoardGroup, string> = {
 // Execution state without an observer is unknown, as when the frontend cannot be reached.
 export const unobserved = (launch: LaunchRecord | null | undefined): LiveState => (launch ? { state: "unknown" } : { state: "unstarted" });
 
+export function readProgress(thread: ThreadRecord): Progress | null | undefined {
+  try { if (thread.directory && isOpen(thread)) return readJson<Progress>(join(metadata(thread), "progress.json")); } catch {}
+}
+
+export function boardGroup(thread: ThreadRecord, live: LiveState, progress?: Progress | null): BoardGroup {
+  if (isDeferred(thread)) return "deferred";
+  if (!isOpen(thread)) return "resolved";
+  const current = live.state;
+  if (thread.status === "failed" || thread.sync_error || ["unknown", "uncertain", "error", "blocked"].includes(current)
+      || (!["starting", "working", "idle"].includes(current) && !thread.report_hash && thread.status !== "starting")
+      || (progress?.activity === "Waiting for you" && current !== "working")) return "waiting-on-you";
+  if (thread.pr_state === "OPEN" && thread.pr_review === "APPROVED") return "landing";
+  if (["working", "starting"].includes(current) || thread.status === "starting") return "working";
+  if (thread.report_hash && (thread.report_hash !== thread.acked_report_hash || thread.pr_state === "OPEN")) return "ready-for-review";
+  return "idle";
+}
+
 export function row(project: Project, thread: ThreadRecord, observe: Observe = unobserved): ThreadRow {
   if (isDeferred(thread)) return { ...thread, live: { state: "deferred" }, group: "deferred", next: [] };
   const live: LiveState = thread.status === "resolved" ? { state: "resolved" } : observe(thread.launch, { kind: "thread", id: thread.id });
-  let progress: Progress | null | undefined;
-  try { if (thread.directory && isOpen(thread)) progress = readJson<Progress>(join(metadata(thread), "progress.json")); } catch {}
-  const current = live.state;
-  let group: BoardGroup = "idle";
-  if (!isOpen(thread)) group = "resolved";
-  else if (thread.status === "failed" || thread.sync_error || ["unknown", "uncertain", "error", "blocked"].includes(current)
-      || (!["starting", "working", "idle"].includes(current) && !thread.report_hash && thread.status !== "starting")
-      || (progress?.activity === "Waiting for you" && current !== "working")) group = "waiting-on-you";
-  else if (thread.pr_state === "OPEN" && thread.pr_review === "APPROVED") group = "landing";
-  else if (["working", "starting"].includes(current) || thread.status === "starting") group = "working";
-  else if (thread.report_hash && (thread.report_hash !== thread.acked_report_hash || thread.pr_state === "OPEN")) group = "ready-for-review";
-  return { ...thread, live, progress, group, next: nextLines(project, thread.id) };
+  const progress = readProgress(thread);
+  return { ...thread, live, progress, group: boardGroup(thread, live, progress), next: nextLines(project, thread.id) };
 }
 
 export function nextLines(project: Project, id: string): string[] {

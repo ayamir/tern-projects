@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readJson, writeJson } from "./lib.ts";
 import { withLifecycleLock } from "./lifecycle-lock.ts";
-import { listSlugs, type ProjectState } from "./project.ts";
+import { listSlugs, Project, type ProjectState } from "./project.ts";
 import type { FrontendAdapter, FrontendDescriptor, FrontendSettings, HostContext, NativeChatCapability, Operation, Probe } from "./frontends/contract.ts";
 
 interface FrontendConfigEntry {
@@ -240,7 +240,8 @@ export function createRegistry(adapters: readonly Adapter[]) {
       const config = configAt(root);
       const all = registered(config);
       const active = requested === undefined && defaultAdapter ? preferredFor(root, config, defaultAdapter, project) : undefined;
-      const preferred = requested ?? active?.id ?? defaultFrontend(root, config);
+      const preferred = requested ?? active?.id ??
+        ((project && Project.open(root, project).read().settings.frontend) || defaultFrontend(root, config));
       let selected: FrontendSelection;
       try { selected = await usable(active ?? configured(root, preferred, all[preferred], project)); }
       catch (error) {

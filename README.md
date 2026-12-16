@@ -288,6 +288,7 @@ paseo agent open <viewId> --host 127.0.0.1:6767
 ```sh
 tp frontend add herdr-local --adapter herdr --settings '{"session":"default","workspace_mode":"project"}'
 tp dashboard install --frontend herdr-local
+tp set <slug> frontend herdr-local
 tp thread attach <slug> <id> --frontend herdr-local
 tp coordinator attach <slug> --frontend herdr-local
 tp thread focus <slug> <id> --frontend herdr-local
@@ -295,15 +296,21 @@ tp thread focus <slug> <id> --frontend herdr-local
 
 用 `herdr session list --json` 查看 session 和 Unix socket。显式 `socket` 优先于 `session`。两者都省略时，TP 使用当前 Herdr 窗格的 socket 或默认 session。指向同一 socket 的前端 ID 共用视图。
 
-`workspace_mode: "project"` 为每个 TP 项目在该端点创建独立 Workspace，显示为 `项目名 [slug]`。初始 shell 使用项目唯一有效的本地仓库目录，零仓库、多仓库或仓库已失效时使用项目目录。共享模式（`"shared"` 或省略该设置）可用 `workspace` 固定新标签页的目标 ID，省略 `workspace` 时由 Herdr 选择当前 Workspace。项目模式与固定 ID 互斥。配置变动会在新开视图时生效。用 `herdr workspace list` 查看 Workspace ID。
+`workspace_mode: "project"` 为每个 TP 项目使用独立的 Home Space，显示为 `项目名 [slug]`，初始 shell 位于项目目录。`tab` 线程共享 Home，`worktree` 和 `checkout` 线程各有一个以启动目录为根的 Space。共享模式（`"shared"` 或省略该设置）可用 `workspace` 固定新标签页的目标 ID，省略 `workspace` 时由 Herdr 选择当前 Workspace。项目模式与固定 ID 互斥。配置变动会在新开视图时生效。用 `herdr workspace list` 查看 Workspace ID。
 
 协调员和线程视图使用各自启动的工作目录，标签分别为 `coordinator` 和 `t-xxxx · 标题`。TP 保留手动修改的名称。每个端点的看板使用最近一次安装所指定的数据根。打开时根据触发 **TP Projects** 的 Workspace 选择项目，未关联时显示提示，可按 `p` 切换。`tp dashboard install <slug> --frontend herdr-local` 为每次打开指定项目。弹窗内的手动选择在当次打开期间有效。
+
+Herdr 的 **Agents** 面板按项目和紧急度排序。安装时加 `--configure-sidebar` 可启用 **Agents** 和 **Spaces** 的项目粗体头，以及 Agents 的状态副行。原配置会备份到 `config.toml.tp-backup`，更新后尝试重载。使用自定义配置路径的 Herdr 服务需在安装命令中设置对应的 `HERDR_CONFIG_PATH`。详见[前端接入说明](docs/frontends.md#herdr-workspace-和看板)。
 
 每个启动在该端点上有独立的绑定 ID。手动关窗或 `tp view close <slug> <id|coordinator> --frontend herdr-local` 只分离视图。Workspace 的初始 shell 仍可使用，再次 attach 可接着处理同一启动。窗格创建回执丢失时，TP 用绑定标记恢复已出现的窗格。仍待确认时，可用同一条 `view close` 命令显式清理。清理旧启动时加 `--launch-id OLD_ID`。Herdr 重启后，TP 核对 socket 实例、终端实例和绑定标记，旧窗格 ID 即使被复用也可安全重新附着。用 `tp view list <slug> [<id>|coordinator] --frontend herdr-local --json` 查看视图，离线时仍可读取登记的绑定。
 
 ### 无 Tern 时用 CLI 派工
 
-`tp open <slug> --frontend cli` 与 `tp thread start … --frontend cli` 不经 Tern：每个协调员或线程的启动由独立的本地执行进程持有，运行记录位于 `projects/<slug>/.state/runs/<launchId>/`（启动意图、`runtime.json`、消息队列、`events.jsonl` 会话记录和 `runner.log`）。发起命令的 CLI 退出后执行进程继续运行；macOS Worker 仍经 Safehouse 启动。省略 `--frontend` 时取数据根 `config.json` 的 `defaults.frontend`（新数据根为 `cli`，含旧 Tern 项目的根为 `tern`）；`tp open` 在偏好不可用时回退到 CLI 并报告原因，显式指定不可用的前端会在启动前报错。`thread start` 要求首选前端可用，需要脱离宿主派工时显式用 `--frontend cli`。
+`tp open <slug> --frontend cli` 与 `tp thread start … --frontend cli` 使用独立的本地执行进程。运行记录位于 `projects/<slug>/.state/runs/<launchId>/`，包括启动意图、`runtime.json`、消息队列、`events.jsonl` 会话记录和 `runner.log`。发起命令的 CLI 退出后执行进程继续运行，macOS Worker 仍经 Safehouse 启动。
+
+省略 `--frontend` 时先取项目 `frontend`，再取数据根 `config.json` 的 `defaults.frontend`。新数据根默认为 `cli`，含旧 Tern 项目的根默认为 `tern`。`tp set <slug> frontend default` 恢复继承。`tp open` 在偏好不可用时回退到 CLI 并报告原因。显式指定不可用的前端会在启动前报错。`thread start` 要求首选前端可用，需要脱离宿主派工时显式用 `--frontend cli`。
+
+空闲时运行 `tp coordinator restart <slug> [--profile NAME] [--fresh] [--frontend ID] [--json]` 可以更换 runner 并恢复原会话。协调员正在执行或等待回应时，请在该轮结束后重试。`--fresh` 或更换 profile 会新开会话。
 
 同一 `--request-id` 的重复或并发派工返回同一线程和启动；内容不同则报错。`tp thread show <slug> <id> --json` 与 `tp thread attach <slug> <id> --json` 提供真实运行状态与完整报告，`tp board <slug> --json` 提供状态和活动摘要，`tp recover <slug> --json` 对每个目标给出 `launchId`、状态与处理结果：`running`、`started`/`confirmed`（补起或确认未确认的启动）、`restarted`，或证据不足时的 `needs_reconcile`（保留并发名额，不会再派第二个 Worker）。
 
