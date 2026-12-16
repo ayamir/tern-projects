@@ -50,7 +50,7 @@ export class TerminalSession {
   #pending = "";
   #mouseFrame: string | undefined;
   #escapeTimer: NodeJS.Timeout | undefined;
-  #escapeExpired = false;
+  #mouseEnabled = false;
   #lastSize = "";
   #closed = false;
 
@@ -72,6 +72,7 @@ export class TerminalSession {
   start(handlers: Handlers): void {
     const { input, output } = this.#io;
     this.#handlers = handlers;
+    this.#mouseEnabled = this.#alternate && Boolean(handlers.mouse);
     this.#lastSize = this.columns + "x" + this.rows;
     process.on("exit", this.#restoreOnExit);
     process.on("SIGINT", this.#end);
@@ -88,7 +89,7 @@ export class TerminalSession {
     input.on("data", this.#data);
     input.setRawMode(true);
     output.write((this.#alternate ? "\x1b[?1049h" : "") + hideCursor + "\x1b[?2004h"
-      + (this.#alternate ? "\x1b[?1000h\x1b[?1006h" : ""));
+      + (this.#mouseEnabled ? "\x1b[?1000h\x1b[?1006h" : ""));
     input.resume();
   }
 
@@ -112,38 +113,36 @@ export class TerminalSession {
         this.#paste = undefined;
         this.#key(text, { name: "paste" });
       } else if (this.#mouseFrame !== undefined) {
-        const end = this.#pending.search(/[\x40-\x7e]/);
-        const length = end < 0 ? this.#pending.length : end + 1;
+        const end = this.#pending.search(/[\x00-\x1f\x40-\x7f]/);
+        const interrupted = end >= 0 && (this.#pending.charCodeAt(end) < 32 || this.#pending.charCodeAt(end) === 127);
+        const length = end < 0 ? this.#pending.length : end + Number(!interrupted);
         // Consume the entire frame even if its parameters exceed the bounded buffer.
-        this.#mouseFrame = (this.#mouseFrame + this.#pending.slice(0, length)).slice(0, 128);
+        this.#mouseFrame += this.#pending.slice(0, Math.min(length, 128 - this.#mouseFrame.length));
         this.#pending = this.#pending.slice(length);
         if (end < 0) return;
         const frame = this.#mouseFrame;
         this.#mouseFrame = undefined;
-        this.#mouse(frame);
+        if (!interrupted) this.#mouse(frame);
       } else if (this.#pending.startsWith(pasteStart)) {
         this.#pending = this.#pending.slice(pasteStart.length);
-        this.#escapeExpired = false;
         this.#paste = [];
-      } else if (this.#pending.startsWith(mouseStart)) {
+      } else if (this.#mouseEnabled && this.#pending.startsWith(mouseStart)) {
         this.#pending = this.#pending.slice(mouseStart.length);
-        this.#escapeExpired = false;
         this.#mouseFrame = "";
-      } else if (pasteStart.startsWith(this.#pending) || mouseStart.startsWith(this.#pending)) {
-        if (this.#pending === "\x1b" && !this.#escapeExpired) {
-          this.#escapeTimer = setTimeout(() => {
-            this.#escapeExpired = true;
-            this.#key("", { name: "escape", sequence: "\x1b" });
-          }, 500);
-        }
-        // Retain ambiguous prefixes so delayed mouse/paste fragments cannot become editor text.
+      } else if (/^\x1b+$/.test(this.#pending)) {
+        this.#escapeTimer = setTimeout(() => {
+          const sequence = this.#pending;
+          this.#pending = "";
+          this.#key("", { name: "escape", sequence, meta: sequence.length > 1 });
+        }, 500);
+        return;
+      } else if (pasteStart.startsWith(this.#pending) || (this.#mouseEnabled && mouseStart.startsWith(this.#pending))) {
         return;
       } else {
         const next = this.#pending.indexOf("\x1b", 1);
         const text = next < 0 ? this.#pending : this.#pending.slice(0, next);
         this.#pending = this.#pending.slice(text.length);
-        this.#keys.write(this.#escapeExpired ? text.slice(1) : text);
-        this.#escapeExpired = false;
+        this.#keys.write(text);
       }
     }
   };
@@ -184,7 +183,7 @@ export class TerminalSession {
   #fail = (error: Error) => this.close(error);
 
   #restoreSequence(): string {
-    return "\x1b[?2026l\x1b[?2004l" + (this.#alternate ? "\x1b[?1006l\x1b[?1000l" : "")
+    return "\x1b[?2026l\x1b[?2004l" + (this.#mouseEnabled ? "\x1b[?1006l\x1b[?1000l" : "")
       + "\x1b[0m" + (this.#alternate ? "\x1b[?1049l" : "") + showCursor;
   }
 

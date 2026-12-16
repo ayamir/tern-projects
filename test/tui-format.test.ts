@@ -115,6 +115,49 @@ test("oversized tool streams, raw JSON and diffs have bounded detail rendering",
   }
 });
 
+test("review Major-3: large-file diffs compare complete files before trimming context", () => {
+  const original = Array.from({ length: 400 }, (_, index) => "line " + (index + 1));
+  const text = (newLines: string[]) => toolLines({ key: "edit", title: "Edit", status: "completed",
+    content: [{ type: "diff", path: "large.txt", oldText: original.join("\n"), newText: newLines.join("\n") }],
+  }, true).map(({ body }) => lineText(body));
+  const changed = [...original]; changed[300] = "changed line 301";
+  const replacement = text(changed);
+  assert.deepEqual(replacement.filter((line) => line.startsWith("- ")), ["- line 301"]);
+  assert.deepEqual(replacement.filter((line) => line.startsWith("+ ")), ["+ changed line 301"]);
+  assert.match(replacement.join("\n"), /truncated|omitted/);
+  const insertion = text(["inserted at start", ...original]);
+  assert.deepEqual(insertion.filter((line) => line.startsWith("- ")), []);
+  assert.deepEqual(insertion.filter((line) => line.startsWith("+ ")), ["+ inserted at start"]);
+  assert.match(insertion.join("\n"), /truncated|omitted/);
+  assert.ok(replacement.length <= 202 && insertion.length <= 202);
+  for (const lines of [replacement, insertion]) {
+    const hunk = /^@@ -\d+,(\d+) \+\d+,(\d+) @@$/.exec(lines.find((line) => line.startsWith("@@"))!);
+    assert.ok(hunk);
+    const context = lines.filter((line) => line.startsWith("  line ")).length;
+    assert.equal(Number(hunk[1]), context + lines.filter((line) => line.startsWith("- ")).length);
+    assert.equal(Number(hunk[2]), context + lines.filter((line) => line.startsWith("+ ")).length);
+  }
+});
+
+test("review Minor-3: command display preserves the other command alias in the remaining input", () => {
+  const lines = toolLines({ key: "bash", title: "Bash", rawInput: { command: "primary command", cmd: "secondary command", cwd: "/tmp" } }, true);
+  const text = lines.map(({ body }) => lineText(body)).join("\n");
+  assert.match(text, /Input · Command\nprimary command/);
+  assert.match(text, /"cmd": "secondary command"/);
+  assert.match(text, /"cwd": "\/tmp"/);
+  assert.doesNotMatch(text, /"command":/);
+});
+
+test("review Minor-4: argv command aliases have a command label and literal multiline arguments", () => {
+  for (const key of ["command", "cmd"]) {
+    const lines = toolLines({ key: "bash", title: "Bash", rawInput: { [key]: ["bash", "-lc", "ls\npwd"], cwd: "/tmp" } }, true);
+    const text = lines.map(({ body }) => lineText(body)).join("\n");
+    assert.match(text, /Input · Command\nbash -lc 'ls\npwd'/);
+    assert.match(text, /"cwd": "\/tmp"/);
+    assert.doesNotMatch(text, /ls\\npwd/);
+  }
+});
+
 test("list wraps use hanging indentation, and tables and fenced diffs keep styled cells at 40, 80 and 120 columns", () => {
   const input = [
     "- " + "对话".repeat(65), "12. " + "工具👩‍💻".repeat(24),

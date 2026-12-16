@@ -338,7 +338,10 @@ export class ChatDisplay {
     const anchor = this.#anchor && history.positions.get(this.#anchor.block);
     const start = this.#anchor ? Math.min(end, anchor ? anchor.start
       + (this.#anchor.trailing ? this.#anchor.row : Math.min(this.#anchor.row, anchor.length - 1)) : 0) : end;
-    if (!this.#moves.length) return start;
+    if (!this.#moves.length) {
+      if (start >= end) this.#anchor = undefined;
+      return start;
+    }
     let next = start;
     for (const { delta, page } of this.#moves) next = Math.min(end, Math.max(0, next + delta * (page ? Math.max(1, height - 1) : 1)));
     this.#moves = [];

@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import type { AcpMessage, TranscriptEvent } from "../orchestrator/acp-client.ts";
 import type { Interaction } from "../orchestrator/interactions.ts";
 import { quickAnswer } from "../orchestrator/frontends/tui-interaction.ts";
 import { displayWidth } from "../orchestrator/frontends/tui-format.ts";
 import { runTtyConversation } from "../orchestrator/frontends/tui.ts";
+import { runDashboard } from "../herdr-plugin/dashboard.ts";
 import { LineEditor, TerminalSession } from "../orchestrator/frontends/tui-terminal.ts";
 import type { MouseEvent } from "../orchestrator/frontends/tui-terminal.ts";
 import type { TerminalConnection, TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
@@ -32,7 +34,7 @@ test("SGR mouse frames never enter the line editor", async (context) => {
   const io = terminalIO(), editor = new LineEditor();
   const terminal = new TerminalSession(io, true);
   context.after(() => terminal.close());
-  terminal.start({ key(text, key) { editor.edit(text, key); }, resize() {} });
+  terminal.start({ key(text, key) { editor.edit(text, key); }, mouse() {}, resize() {} });
   io.send("\x1b[<64;10;5M");
   await settleTTY();
   assert.equal(editor.value, "");
@@ -97,26 +99,123 @@ test("fragmented bracketed paste preserves literal mouse and control bytes and s
   assert.equal(editor.value, text + "粘贴 尾");
 });
 
-test("delayed SGR prefixes stay out of the editor even across the Escape timeout", async (context) => {
+test("delayed CSI and recognized SGR frames stay out of the editor across the Escape timeout", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const io = terminalIO(), editor = new LineEditor(), mouse: MouseEvent[] = [];
   const terminal = new TerminalSession(io, true);
   context.after(() => terminal.close());
   terminal.start({ key(text, key) { editor.edit(text, key); }, mouse: (event) => mouse.push(event), resize() {} });
   const frame = "\x1b[<64;10;5M";
-  for (const split of [1, 2, 3, 7]) {
+  for (const split of [2, 3, 7]) {
     io.send(frame.slice(0, split));
     context.mock.timers.tick(1_001);
     io.send(frame.slice(split));
     await settleTTY();
   }
-  assert.equal(mouse.length, 4);
+  assert.equal(mouse.length, 3);
   assert.equal(editor.value, "");
   io.send("\x1b");
   context.mock.timers.tick(1_001);
   io.send("中文");
   await settleTTY();
   assert.equal(editor.value, "中文");
+});
+
+test("review Major-1: interrupted mouse frames reroute controls, arrows, paste and subsequent frames", async (context) => {
+  const cases = [
+    { tail: "\x03", value: "", closed: true, mouse: 0, key: undefined },
+    { tail: "\r中文\x03", value: "中文", closed: true, mouse: 0, key: "return" },
+    { tail: "\x1b[<65;10;5M", value: "", closed: false, mouse: 1, key: undefined },
+    { tail: "\x1b[A", value: "remembered", closed: false, mouse: 0, key: "up" },
+    { tail: "\x1b[200~hello 中文\x1b[201~", value: "hello 中文", closed: false, mouse: 0, key: "paste" },
+    { tail: "\x7f\x1b[<65;10;5M", value: "", closed: false, mouse: 1, key: "backspace" },
+  ];
+  for (const [index, sample] of cases.entries()) for (const split of [false, true]) {
+    const io = terminalIO(), editor = new LineEditor(), mouse: MouseEvent[] = [], keys: (string | undefined)[] = [];
+    const terminal = new TerminalSession(io, true);
+    context.after(() => terminal.close());
+    editor.set("remembered"); editor.clear(true);
+    terminal.start({ key(text, key) {
+      keys.push(key.name);
+      if (key.name === "up") editor.history(-1);
+      else editor.edit(text, key);
+    }, mouse: (event) => mouse.push(event), resize() {} });
+    if (split) {
+      io.send("\x1b[<64;10");
+      await settleTTY();
+      io.send(sample.tail);
+    } else io.send("\x1b[<64;10" + sample.tail);
+    await settleTTY();
+    const label = `case ${index}, split ${split}`;
+    assert.equal(terminal.closed, sample.closed, label);
+    assert.equal(editor.value, sample.value, label);
+    assert.equal(mouse.length, sample.mouse, label);
+    if (sample.mouse) assert.equal(mouse[0].action, "wheel_down", label);
+    if (sample.key) assert.ok(keys.includes(sample.key), label);
+    terminal.close();
+    await terminal.done;
+  }
+});
+
+test("review Major-4: alternate-screen sessions without a mouse callback leave mouse modes alone", async () => {
+  const io = terminalIO(), terminal = new TerminalSession(io, true);
+  terminal.start({ key() {}, resize() {} });
+  terminal.close();
+  await terminal.done;
+  assert.match(io.writes[0], /\x1b\[\?1049h/);
+  assert.doesNotMatch(io.writes.join(""), /\x1b\[\?100[06][hl]/);
+});
+
+test("review Minor-1: rapid double Escape only closes a dashboard help dialog", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const tp: Parameters<typeof runDashboard>[0] = {
+    async projects() { return []; },
+    async board() { throw new Error("No projects"); },
+    async quota() { return { sources: [] }; },
+    async snapshot() { throw new Error("No launch"); },
+    async activity() { throw new Error("No thread"); },
+    async open() { throw new Error("No thread"); },
+    async prompt() { throw new Error("No launch"); },
+    async stop() { throw new Error("No launch"); },
+    async done() { return { count: 0 }; },
+    async note() { throw new Error("No thread"); },
+    async answer() { throw new Error("No request"); },
+  };
+  for (const split of [false, true]) {
+    const io = terminalIO(), done = runDashboard(tp, undefined, io);
+    context.after(async () => { io.send("\x03"); await done; });
+    await settleTTY();
+    io.send("?");
+    await settleTTY();
+    assert.match(io.screen(), /Keyboard shortcuts/);
+    if (split) { io.send("\x1b"); await sleep(100); io.send("\x1b"); }
+    else io.send("\x1b\x1b");
+    await sleep(650);
+    await settleTTY();
+    assert.doesNotMatch(io.screen(), /Keyboard shortcuts/);
+    assert.deepEqual(io.modes, [true]);
+    assert.doesNotMatch(io.writes.join(""), /\x1b\[\?100[06][hl]/);
+    io.send("q");
+    await done;
+  }
+});
+
+test("review Minor-2: an expired Escape leaves subsequent brackets and Chinese as ordinary text", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const io = terminalIO(), editor = new LineEditor(), mouse: MouseEvent[] = [], keys: (string | undefined)[] = [];
+  const terminal = new TerminalSession(io, true);
+  context.after(() => terminal.close());
+  terminal.start({ key(text, key) { keys.push(key.name); editor.edit(text, key); }, mouse: (event) => mouse.push(event), resize() {} });
+  io.send("\x1b");
+  context.mock.timers.tick(501);
+  assert.equal(keys.filter((key) => key === "escape").length, 1);
+  io.send("[");
+  await settleTTY();
+  assert.equal(editor.value, "[");
+  io.send("<中文");
+  await settleTTY();
+  assert.equal(editor.value, "[<中文");
+  assert.deepEqual(mouse, []);
 });
 
 test("mouse handler failures and input shutdown restore terminal state, while classic leaves mouse modes alone", async () => {
@@ -143,7 +242,7 @@ test("process signals and exit synchronously restore SGR and alternate-screen mo
     import { TerminalSession } from ${JSON.stringify(module)};
     const input = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw) { process.stdout.write('RAW=' + raw + '\\n'); } });
     const terminal = new TerminalSession({ input, output: process.stdout }, true);
-    terminal.start({ key() {}, resize() {} });
+    terminal.start({ key() {}, mouse() {}, resize() {} });
     const timer = setInterval(() => {}, 1000);
     terminal.done.then(() => clearInterval(timer));
     process.stdout.write('READY\\n');
@@ -210,6 +309,31 @@ function connection() {
     tool(title: string, toolCallId = title) { update({ sessionUpdate: "tool_call", toolCallId, title }); },
   };
 }
+
+test("review Major-2: clicking a short tool or thought block keeps following subsequent replies", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  for (const fold of ["tool", "thought"] as const) for (const clicks of [1, 2]) {
+    const io = terminalIO(100, 16), conn = connection();
+    if (fold === "tool") conn.update({ sessionUpdate: "tool_call", toolCallId: "short", title: "Short Bash",
+      rawInput: { command: "pwd" }, status: "completed" });
+    else conn.update({ sessionUpdate: "agent_thought_chunk", content: { text: "Brief reasoning" } });
+    const done = runTtyConversation(conn.transport, {}, io);
+    context.after(async () => { io.send("\x03"); await done; });
+    await settleTTY();
+    for (let click = 0; click < clicks; click++) {
+      const row = io.viewport().lines.findIndex((line) => line.includes(fold === "tool" ? "Tool done" : "Thoughts"));
+      assert.ok(row >= 0);
+      io.send(`\x1b[<0;4;${row + 1}M`);
+      await settleTTY();
+    }
+    conn.chunk(Array.from({ length: 40 }, (_, row) => "new reply " + row).join("\n") + "\n");
+    context.mock.timers.tick(400);
+    await settleTTY();
+    assert.match(io.viewport().text, /new reply 39/, `${fold}, ${clicks} clicks`);
+    io.send("\x03");
+    await done;
+  }
+});
 
 test("wheel scrolls three rows, anchors during streaming and resumes following at the bottom without recalling prompts", async (context) => {
   context.mock.timers.enable({ apis: ["setInterval"] });
