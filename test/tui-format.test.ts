@@ -72,11 +72,47 @@ test("tool titles fold to one width-limited line until expanded", () => {
   const folded = toolLines(call, false).flatMap((line) => layoutChatLine(line, 33)).map(lineText);
   assert.equal(folded.length, 1);
   assert.ok(displayWidth(folded[0]) <= 33);
-  assert.match(folded[0], /^  ◐ Tool running · 运行 命令 😀.*…$/);
+  assert.match(folded[0], /^  ▸ ◐ Tool running · 运行 命令 .*…$/);
   assert.doesNotMatch(folded[0], /SECOND_LINE|TP view|\x1b/);
   const expanded = toolLines(call, true).flatMap((line) => layoutChatLine(line, 96)).map(lineText).join("\n");
+  assert.match(expanded, /^  ▾ ◐ Tool running/);
   assert.match(expanded, /\n    │  echo SECOND_LINE\n    │   end$/);
   assert.doesNotMatch(expanded, /TP view|\x1b/);
+});
+
+test("Bash and shell details render command and output streams as readable lines", () => {
+  const text = (rawInput: unknown, rawOutput: unknown, content?: unknown[]) => toolLines({
+    key: "bash", title: "Bash", status: "completed", rawInput, rawOutput, content,
+  }, true).flatMap((line) => layoutChatLine(line, 100)).map(lineText).join("\n");
+  for (const input of [{ command: "echo one\necho two", cwd: "/tmp" }, { cmd: "echo one\necho two" }, "echo one\necho two"]) {
+    const rendered = text(input, { stdout: "one\ntwo", stderr: "warning\nnotice", exitCode: 0 });
+    assert.match(rendered, /Input[\s\S]*│ echo one\n    │ echo two/);
+    assert.match(rendered, /Output · stdout\n    │ one\n    │ two/);
+    assert.match(rendered, /Output · stderr\n    │ warning\n    │ notice/);
+    assert.match(rendered, /"exitCode": 0/);
+    assert.doesNotMatch(rendered, /one\\ntwo|warning\\nnotice/);
+  }
+  assert.match(text({ path: "file.txt" }, { output: "line one\nline two" }), /Output · output\n    │ line one\n    │ line two/);
+  assert.match(text({}, "raw one\nraw two"), /Output\n    │ raw one\n    │ raw two/);
+  assert.match(text({}, undefined, [{ type: "content", content: { type: "text", text: "content one\ncontent two" } }]),
+    /Content\n    │ content one\n    │ content two/);
+});
+
+test("oversized tool streams, raw JSON and diffs have bounded detail rendering", () => {
+  const huge = "line of output\n".repeat(50_000);
+  for (const fields of [
+    { rawOutput: { stdout: huge, stderr: huge } },
+    { rawOutput: huge },
+    { rawInput: { values: Array.from({ length: 10_000 }, () => huge) } },
+    { content: [{ type: "content", content: { type: "text", text: huge } }] },
+    { content: [{ type: "diff", path: "big.txt", oldText: huge, newText: "changed\n" + huge }] },
+  ]) {
+    const lines = toolLines({ key: "huge", title: "Bash", status: "completed", ...fields }, true);
+    const text = lines.map(({ body }) => lineText(body)).join("\n");
+    assert.ok(lines.length <= 202);
+    assert.ok(text.length < 21_000);
+    assert.match(text, /truncated/);
+  }
 });
 
 test("list wraps use hanging indentation, and tables and fenced diffs keep styled cells at 40, 80 and 120 columns", () => {

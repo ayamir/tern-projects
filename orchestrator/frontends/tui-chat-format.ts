@@ -203,14 +203,32 @@ const toolDetail = (text: string, style: Style = "code"): ChatLine => ({
   prefix: [span("    │ ", "border")], body: [span(text, style)],
 });
 const detailLabel = (text: string): ChatLine => ({ body: [span("    " + text, "muted")] });
-const jsonText = (value: unknown) => clean(JSON.stringify(value, (_key, item: unknown) =>
-  typeof item === "string" ? clean(item) : item, 2) ?? "");
+const toolDetailCharacters = 20_000;
+const toolDetailRows = 200;
+const jsonText = (value: unknown) => {
+  let remaining = toolDetailCharacters, objects = 0;
+  return clean(JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === "string") {
+      const clipped = item.length > remaining;
+      const text = clean(item.slice(0, remaining));
+      remaining = Math.max(0, remaining - text.length);
+      return clipped ? text + "… [truncated]" : text;
+    }
+    if (item && typeof item === "object") {
+      if (++objects > toolDetailRows) return "… [truncated]";
+      if (Array.isArray(item)) return item.length > toolDetailRows ? [...item.slice(0, toolDetailRows), "… [truncated]"] : item;
+      const entries = Object.entries(item);
+      if (entries.length > toolDetailRows) return { ...Object.fromEntries(entries.slice(0, toolDetailRows)), "…": "truncated" };
+    }
+    return item;
+  }, 2) ?? "");
+};
 const diffStyle = (line: string): Style => line.startsWith("+") ? "good" : line.startsWith("-") ? "bad"
   : line.startsWith("@@") ? "violet" : "code";
 
 function diffLines(path: string, before: string | undefined, after: string): ChatLine[] {
-  const oldLines = before === undefined ? [] : clean(before).split("\n");
-  const newLines = clean(after).split("\n");
+  const oldLines = before === undefined ? [] : clean(before.slice(0, toolDetailCharacters)).split("\n", toolDetailRows + 1);
+  const newLines = clean(after.slice(0, toolDetailCharacters)).split("\n", toolDetailRows + 1);
   let start = 0, oldEnd = oldLines.length, newEnd = newLines.length;
   while (start < oldEnd && start < newEnd && oldLines[start] === newLines[start]) start++;
   while (oldEnd > start && newEnd > start && oldLines[oldEnd - 1] === newLines[newEnd - 1]) { oldEnd--; newEnd--; }
@@ -227,7 +245,7 @@ export function toolLines(call: ToolCall, expanded: boolean): ChatLine[] {
   const { symbol, label, style } = states[call.status ?? "pending"];
   const { duration, result } = toolSummary(call);
   const heading: ChatLine = {
-    body: [span("  " + symbol + " Tool " + label, style),
+    body: [span(expanded ? "  ▾ " : "  ▸ ", "muted"), span(symbol + " Tool " + label, style),
       span(duration ? " · " + duration : "", "muted"),
       span(" · " + (firstLine(call.title) || "Tool call"), "bold"),
       span(result ? " · " + result : "", "muted")],
@@ -235,27 +253,56 @@ export function toolLines(call: ToolCall, expanded: boolean): ChatLine[] {
   };
   if (!expanded) return [heading];
   const lines = [heading];
+  let remainingChars = toolDetailCharacters, remainingRows = toolDetailRows, truncated = false;
+  const append = (line: ChatLine) => {
+    if (remainingRows <= 0 || remainingChars <= 0) { truncated = true; return; }
+    const length = line.body.reduce((sum, { text }) => sum + text.length, 0);
+    if (length > remainingChars) {
+      line = { ...line, body: [span(line.body.map(({ text }) => text).join("").slice(0, remainingChars), line.body[0]?.style)] };
+      truncated = true;
+    }
+    lines.push(line);
+    remainingChars = Math.max(0, remainingChars - length);
+    remainingRows--;
+  };
   const show = (label: string, value: unknown) => {
     if (value === undefined) return;
-    lines.push(detailLabel(label));
-    for (const line of (typeof value === "string" ? clean(value) : jsonText(value)).split("\n")) lines.push(toolDetail(line));
+    if (remainingRows <= 0 || remainingChars <= 0) { truncated = true; return; }
+    append(detailLabel(label));
+    const raw = typeof value === "string" ? value : jsonText(value);
+    if (raw.length > remainingChars) truncated = true;
+    for (const line of clean(raw.slice(0, remainingChars + 1)).split("\n", remainingRows + 1)) append(toolDetail(line));
   };
   show("Title", call.title);
   if (call.name) show("Name", call.name);
   if (call.category) show("Kind", call.category);
-  show("Input", call.rawInput);
-  show("Output", call.rawOutput);
+  const input = object(call.rawInput), command = input.command ?? input.cmd;
+  if (typeof command === "string") {
+    show("Input · Command", command);
+    const rest = Object.fromEntries(Object.entries(input).filter(([key]) => key !== "command" && key !== "cmd"));
+    if (Object.keys(rest).length) show("Input", rest);
+  } else show("Input", call.rawInput);
+  const output = object(call.rawOutput);
+  const streams = ["stdout", "stderr", "output"].filter((key) => typeof output[key] === "string");
+  if (streams.length) {
+    for (const key of streams) show("Output · " + key, output[key]);
+    const rest = Object.fromEntries(Object.entries(output).filter(([key]) => !streams.includes(key)));
+    if (Object.keys(rest).length) show("Output", rest);
+  } else show("Output", call.rawOutput);
   show("Locations", call.locations?.length ? call.locations : undefined);
   for (const value of call.content ?? []) {
+    if (remainingRows <= 0 || remainingChars <= 0) { truncated = true; break; }
     const entry = object(value), content = object(entry.content);
     if (entry.type === "diff" && typeof entry.path === "string" && typeof entry.newText === "string") {
-      for (const line of diffLines(entry.path, typeof entry.oldText === "string" ? entry.oldText : undefined, entry.newText)) lines.push(line);
+      if (entry.newText.length > toolDetailCharacters || (typeof entry.oldText === "string" && entry.oldText.length > toolDetailCharacters)) truncated = true;
+      for (const line of diffLines(entry.path, typeof entry.oldText === "string" ? entry.oldText : undefined, entry.newText)) append(line);
     } else if (entry.type === "content" && typeof content.text === "string") {
       show("Content", content.text);
     } else {
       show("Content", value);
     }
   }
+  if (truncated) lines.push(detailLabel("… Tool details truncated"));
   return lines;
 }
 

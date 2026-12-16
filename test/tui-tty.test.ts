@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import type { AcpMessage, TranscriptEvent } from "../orchestrator/acp-client.ts";
@@ -6,6 +8,8 @@ import type { Interaction } from "../orchestrator/interactions.ts";
 import { quickAnswer } from "../orchestrator/frontends/tui-interaction.ts";
 import { displayWidth } from "../orchestrator/frontends/tui-format.ts";
 import { runTtyConversation } from "../orchestrator/frontends/tui.ts";
+import { LineEditor, TerminalSession } from "../orchestrator/frontends/tui-terminal.ts";
+import type { MouseEvent } from "../orchestrator/frontends/tui-terminal.ts";
 import type { TerminalConnection, TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 import { settleTTY, terminalIO } from "./fixtures/tui.ts";
 
@@ -23,6 +27,142 @@ const form: Interaction = {
   message: "Which format?", mode: "form",
   schema: { properties: { format: { type: "string", oneOf: [{ const: "json", title: "JSON" }, { const: "yaml", title: "YAML" }] } } },
 };
+
+test("SGR mouse frames never enter the line editor", async (context) => {
+  const io = terminalIO(), editor = new LineEditor();
+  const terminal = new TerminalSession(io, true);
+  context.after(() => terminal.close());
+  terminal.start({ key(text, key) { editor.edit(text, key); }, resize() {} });
+  io.send("\x1b[<64;10;5M");
+  await settleTTY();
+  assert.equal(editor.value, "");
+});
+
+test("SGR parser handles bursts, every split boundary, modifiers and release without leaking keys", async (context) => {
+  const io = terminalIO(), editor = new LineEditor(), mouse: MouseEvent[] = [];
+  const terminal = new TerminalSession(io, true);
+  context.after(() => terminal.close());
+  terminal.start({ key(text, key) { editor.edit(text, key); }, mouse: (event) => mouse.push(event), resize() {} });
+  assert.match(io.writes[0], /\x1b\[\?1000h\x1b\[\?1006h/);
+  assert.doesNotMatch(io.writes.join(""), /\x1b\[\?100[23]h/);
+  io.send("前\x1b[<64;10;5M\x1b[<65;11;6M\x1b[<28;3;4M\x1b[<28;3;4m后");
+  await settleTTY();
+  assert.deepEqual(mouse, [
+    { action: "wheel_up", button: "none", col: 9, row: 4, shift: false, meta: false, ctrl: false },
+    { action: "wheel_down", button: "none", col: 10, row: 5, shift: false, meta: false, ctrl: false },
+    { action: "press", button: "left", col: 2, row: 3, shift: true, meta: true, ctrl: true },
+    { action: "release", button: "left", col: 2, row: 3, shift: true, meta: true, ctrl: true },
+  ]);
+  assert.equal(editor.value, "前后");
+  const frame = "\x1b[<92;120;35M";
+  for (let split = 1; split < frame.length; split++) {
+    io.send(frame.slice(0, split));
+    await settleTTY();
+    io.send(frame.slice(split));
+    await settleTTY();
+    assert.deepEqual(mouse.at(-1), { action: "wheel_up", button: "none", col: 119, row: 34, shift: true, meta: true, ctrl: true });
+  }
+  assert.equal(mouse.length, 4 + frame.length - 1);
+  const count = mouse.length;
+  for (const char of "\x1b[<1;2;3M\x1b[<2;2;3m") { io.send(char); await settleTTY(); }
+  assert.deepEqual(mouse.slice(count).map(({ action, button }) => [action, button]), [["press", "middle"], ["release", "right"]]);
+  io.send("\x1b[<32;1;1M\x1b[<64;0;1M\x1b[<" + "9".repeat(200) + ";1;1M");
+  await settleTTY();
+  assert.equal(mouse.length, count + 2);
+  assert.equal(editor.value, "前后");
+  terminal.close();
+  await terminal.done;
+  assert.match(io.writes.at(-1)!, /\x1b\[\?1006l\x1b\[\?1000l[\s\S]*\x1b\[\?1049l/);
+  assert.equal(io.input.listenerCount("data"), 0);
+});
+
+test("fragmented bracketed paste preserves literal mouse and control bytes and split UTF-8 stays intact", async (context) => {
+  const io = terminalIO(), editor = new LineEditor(), mouse: MouseEvent[] = [], pastes: string[] = [];
+  const terminal = new TerminalSession(io, true);
+  context.after(() => terminal.close());
+  terminal.start({ key(text, key) { if (key.name === "paste") pastes.push(text); editor.edit(text, key); },
+    mouse: (event) => mouse.push(event), resize() {} });
+  const text = "中文👩‍💻é";
+  for (const byte of Buffer.from(text)) { io.input.write(Buffer.from([byte])); await settleTTY(); }
+  assert.equal(editor.value, text);
+  const pasted = "粘贴\x1b[<64;10;5M\x0f\x14\x03\n尾";
+  for (const char of "\x1b[200~" + pasted + "\x1b[201~") { io.send(char); await settleTTY(); }
+  assert.deepEqual(pastes, [pasted]);
+  assert.deepEqual(mouse, []);
+  assert.equal(terminal.closed, false);
+  assert.equal(editor.value, text + "粘贴 尾");
+  io.send("\x1b[<64;1;1M");
+  await settleTTY();
+  assert.equal(mouse.length, 1);
+  assert.equal(editor.value, text + "粘贴 尾");
+});
+
+test("delayed SGR prefixes stay out of the editor even across the Escape timeout", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const io = terminalIO(), editor = new LineEditor(), mouse: MouseEvent[] = [];
+  const terminal = new TerminalSession(io, true);
+  context.after(() => terminal.close());
+  terminal.start({ key(text, key) { editor.edit(text, key); }, mouse: (event) => mouse.push(event), resize() {} });
+  const frame = "\x1b[<64;10;5M";
+  for (const split of [1, 2, 3, 7]) {
+    io.send(frame.slice(0, split));
+    context.mock.timers.tick(1_001);
+    io.send(frame.slice(split));
+    await settleTTY();
+  }
+  assert.equal(mouse.length, 4);
+  assert.equal(editor.value, "");
+  io.send("\x1b");
+  context.mock.timers.tick(1_001);
+  io.send("中文");
+  await settleTTY();
+  assert.equal(editor.value, "中文");
+});
+
+test("mouse handler failures and input shutdown restore terminal state, while classic leaves mouse modes alone", async () => {
+  for (const cause of ["mouse", "error", "end", "close", "classic"]) {
+    const io = terminalIO(), terminal = new TerminalSession(io, cause !== "classic");
+    terminal.start({ key() {}, resize() {}, mouse() { throw new Error("mouse failed"); } });
+    const finished = cause === "mouse" || cause === "error" ? assert.rejects(terminal.done, /failed/) : terminal.done;
+    if (cause === "mouse") io.send("\x1b[<0;1;1M");
+    else if (cause === "error") io.input.emit("error", new Error("input failed"));
+    else if (cause === "end") io.input.end();
+    else if (cause === "close") io.input.destroy();
+    else terminal.close();
+    await finished;
+    assert.deepEqual(io.modes, [true, false]);
+    if (cause === "classic") assert.doesNotMatch(io.writes.join(""), /\x1b\[\?100[06][hl]/);
+    else assert.match(io.writes.at(-1)!, /\x1b\[\?1006l\x1b\[\?1000l/);
+  }
+});
+
+test("process signals and exit synchronously restore SGR and alternate-screen modes", async (context) => {
+  const module = new URL("../orchestrator/frontends/tui-terminal.ts", import.meta.url).href;
+  const source = `
+    import { PassThrough } from 'node:stream';
+    import { TerminalSession } from ${JSON.stringify(module)};
+    const input = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw) { process.stdout.write('RAW=' + raw + '\\n'); } });
+    const terminal = new TerminalSession({ input, output: process.stdout }, true);
+    terminal.start({ key() {}, resize() {} });
+    const timer = setInterval(() => {}, 1000);
+    terminal.done.then(() => clearInterval(timer));
+    process.stdout.write('READY\\n');
+    if (process.argv[1] === 'exit') process.exit(0);
+  `;
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "exit"] as const) {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", source, signal]);
+    const closed = once(child, "close"), ready = Promise.withResolvers<void>();
+    let output = "", errors = "";
+    child.stdout.on("data", (data: Buffer) => { output += data; if (output.includes("READY")) ready.resolve(); });
+    child.stderr.on("data", (data: Buffer) => { errors += data; });
+    context.after(async () => { if (child.exitCode === null) child.kill(); await closed; });
+    await Promise.race([ready.promise, closed.then(() => assert.fail("terminal exited before ready: " + errors))]);
+    if (signal !== "exit") child.kill(signal);
+    assert.deepEqual(await closed, [0, null], errors);
+    assert.match(output, /\x1b\[\?1000h\x1b\[\?1006h/);
+    assert.match(output, /RAW=false\n\x1b\[\?2026l\x1b\[\?2004l\x1b\[\?1006l\x1b\[\?1000l[\s\S]*\x1b\[\?1049l\x1b\[\?25h$/);
+  }
+});
 
 test("numbered and semantic shortcuts resolve only a single pending request to offered answers", () => {
   assert.deepEqual(quickAnswer("/1", [approval]), { id: approval.id, flags: { option: "allow" } });
@@ -70,6 +210,242 @@ function connection() {
     tool(title: string, toolCallId = title) { update({ sessionUpdate: "tool_call", toolCallId, title }); },
   };
 }
+
+test("wheel scrolls three rows, anchors during streaming and resumes following at the bottom without recalling prompts", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(80, 14), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  const poll = async () => { context.mock.timers.tick(400); await settleTTY(); };
+  const top = () => Number(/history (\d+)/.exec(io.viewport().lines[0])?.[1]);
+  io.send("remembered prompt\r草稿");
+  await settleTTY();
+  conn.chunk(Array.from({ length: 40 }, (_, row) => "history " + row).join("\n") + "\n");
+  await poll();
+  const bottom = top();
+  assert.ok(Number.isFinite(bottom));
+  io.send("\x1b[<65;5;2M\x1b[<64;5;2M");
+  await settleTTY();
+  assert.equal(top(), bottom - 3);
+  io.send("\x1b[<65;5;2M");
+  await settleTTY();
+  assert.equal(top(), bottom);
+  io.send("\x1b[<64;5;2M");
+  await settleTTY();
+  assert.equal(top(), bottom - 3);
+  io.send("\x1b[<64;5;2M\x1b[<64;5;2M");
+  await settleTTY();
+  assert.equal(top(), bottom - 9);
+  assert.match(io.viewport().text, /TP> 草稿/);
+  conn.chunk("history 40\n");
+  await poll();
+  assert.equal(top(), bottom - 9);
+  assert.doesNotMatch(io.viewport().text, /history 40/);
+  io.send("\x1b[<65;5;2M".repeat(4));
+  await settleTTY();
+  assert.match(io.viewport().text, /history 40/);
+  const following = top();
+  conn.chunk("history 41\n");
+  await poll();
+  assert.equal(top(), following + 1);
+  assert.match(io.viewport().text, /history 41/);
+  io.send("\x1b[A");
+  await settleTTY();
+  assert.match(io.viewport().text, /TP> remembered prompt/);
+  io.send("\x1b[B");
+  await settleTTY();
+  assert.match(io.viewport().text, /TP> 草稿/);
+  const beforeShift = top();
+  io.send("\x1b[<68;5;2M");
+  await settleTTY();
+  assert.equal(top(), beforeShift - 3);
+  io.send("\x1b[6~");
+  await settleTTY();
+  assert.match(io.viewport().text, /history 41/);
+  io.send("\x1b[5~");
+  await settleTTY();
+  assert.doesNotMatch(io.viewport().text, /history 41/);
+  assert.deepEqual(conn.calls, [["prompt", launchId, "remembered prompt"]]);
+});
+
+test("wheel over approval cards or with Shift scrolls only the cards", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(100, 20), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  conn.chunk(Array.from({ length: 40 }, (_, row) => "history " + row).join("\n") + "\n");
+  conn.snapshot.interactions = [{ ...approval, title: Array.from({ length: 24 }, (_, row) => "card " + String(row).padStart(2, "0")).join("\n") }];
+  context.mock.timers.tick(400);
+  await settleTTY();
+  const cardRow = io.viewport().lines.findIndex((line) => line.includes("Approval approval-1"));
+  assert.ok(cardRow > 0);
+  const historyTop = io.viewport().lines[0];
+  io.send(`\x1b[<64;5;${cardRow + 1}M\x1b[<65;5;${cardRow + 1}M`);
+  await settleTTY();
+  assert.match(io.viewport().lines[cardRow], /card 02/);
+  io.send(`\x1b[<64;5;${cardRow + 1}M`);
+  await settleTTY();
+  io.send(`\x1b[<65;5;${cardRow + 1}M`);
+  await settleTTY();
+  assert.match(io.viewport().lines[cardRow], /card 02/);
+  assert.equal(io.viewport().lines[0], historyTop);
+  io.send(`\x1b[<64;5;${cardRow + 1}M`);
+  await settleTTY();
+  assert.match(io.viewport().lines[cardRow], /Approval approval-1/);
+  io.send("\x1b[<69;5;1M");
+  await settleTTY();
+  assert.match(io.viewport().lines[cardRow], /card 02/);
+  assert.equal(io.viewport().lines[0], historyTop);
+  io.send("\x1b[<68;5;1M");
+  await settleTTY();
+  assert.match(io.viewport().lines[cardRow], /Approval approval-1/);
+  io.send("\x1b[<64;5;1M");
+  await settleTTY();
+  assert.notEqual(io.viewport().lines[0], historyTop);
+  assert.match(io.viewport().lines[cardRow], /Approval approval-1/);
+});
+
+test("scrolling a long unfinished reply stays anchored when its preview grows and commits", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(40, 12), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  const poll = async () => { context.mock.timers.tick(400); await settleTTY(); };
+  conn.chunk(Array.from({ length: 120 }, (_, index) => "word" + String(index).padStart(3, "0") + " ").join(""));
+  await poll();
+  const bottom = io.viewport().lines[0];
+  io.send("\x1b[<64;2;2M");
+  await settleTTY();
+  const top = io.viewport().lines[0];
+  assert.notEqual(top, bottom);
+  conn.chunk("extra words ".repeat(20));
+  await poll();
+  assert.equal(io.viewport().lines[0], top);
+  conn.chunk("\nfollowing line\n");
+  await poll();
+  assert.equal(io.viewport().lines[0], top);
+  io.send("\x1b[<65;2;2M".repeat(30));
+  await settleTTY();
+  assert.match(io.viewport().text, /following line/);
+});
+
+test("click toggles individual Bash and Thoughts blocks, global shortcuts clear overrides and leave the draft intact", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(130, 44), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  const screen = () => io.viewport().text;
+  const click = async (label: string, button = 0) => {
+    const row = io.viewport().lines.findIndex((line) => line.includes(label));
+    assert.ok(row >= 0, label + " should be visible");
+    io.send(`\x1b[<${button};4;${row + 1}M\x1b[<${button};4;${row + 1}m`);
+    await settleTTY();
+  };
+  conn.update({ sessionUpdate: "agent_thought_chunk", content: { text: "First reasoning" } });
+  conn.update({ sessionUpdate: "tool_call", toolCallId: "bash-one", title: "Bash one", status: "completed",
+    rawInput: { command: "printf first" }, rawOutput: { stdout: "first\nsecond", stderr: "shell warning" } });
+  conn.update({ sessionUpdate: "agent_thought_chunk", content: { text: "Second reasoning" } });
+  conn.update({ sessionUpdate: "tool_call", toolCallId: "bash-two", title: "Bash two", status: "completed",
+    rawInput: { cmd: "echo other" }, rawOutput: { output: "other output" } });
+  context.mock.timers.tick(400);
+  io.send("中文 draft");
+  await settleTTY();
+  assert.equal(screen().match(/▸ Thoughts/g)?.length, 2);
+  const first = io.viewport().lines[0];
+  await click("Tool done · Bash one");
+  assert.equal(io.viewport().lines[0], first);
+  assert.match(screen(), /▾ ✓ Tool done · Bash one[\s\S]*Input · Command[\s\S]*printf first[\s\S]*Output · stdout\r\n.*│ first\r\n.*│ second[\s\S]*Output · stderr\r\n.*shell warning/);
+  assert.match(screen(), /▸ ✓ Tool done · Bash two/);
+  assert.doesNotMatch(screen(), /echo other|First reasoning|Second reasoning/);
+  for (const modifier of [4, 8, 16, 1, 2]) await click("Tool done · Bash one", modifier);
+  assert.match(screen(), /printf first/);
+  io.send("\x0f");
+  await settleTTY();
+  assert.match(screen(), /▾ ✓ Tool done · Bash two[\s\S]*echo other/);
+  await click("Tool done · Bash one");
+  assert.match(screen(), /▸ ✓ Tool done · Bash one/);
+  assert.doesNotMatch(screen(), /printf first/);
+  io.send("\x0f\x0f");
+  await settleTTY();
+  assert.match(screen(), /▾ ✓ Tool done · Bash one[\s\S]*printf first/);
+  assert.match(screen(), /▾ ✓ Tool done · Bash two[\s\S]*echo other/);
+  await click("▸ Thoughts");
+  assert.match(screen(), /First reasoning/);
+  assert.doesNotMatch(screen(), /Second reasoning/);
+  io.send("\x14");
+  await settleTTY();
+  assert.equal(screen().match(/▾ Thoughts/g)?.length, 2);
+  assert.match(screen(), /Second reasoning/);
+  await click("▾ Thoughts");
+  assert.doesNotMatch(screen(), /First reasoning/);
+  io.send("\x14");
+  await settleTTY();
+  assert.doesNotMatch(screen(), /First reasoning|Second reasoning/);
+  io.send("\x14");
+  await settleTTY();
+  assert.match(screen(), /First reasoning/);
+  assert.match(screen(), /Second reasoning/);
+  assert.match(screen(), /TP> 中文 draft/);
+  io.send("\x15/tools\r/thoughts\r");
+  await settleTTY();
+  assert.doesNotMatch(screen(), /printf first|echo other|First reasoning|Second reasoning/);
+  assert.deepEqual(conn.calls, []);
+});
+
+test("click maps scrolled and wrapped tool rows to the same block and holds the viewport during updates", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(54, 14), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  const poll = async () => { context.mock.timers.tick(400); await settleTTY(); };
+  conn.chunk(Array.from({ length: 12 }, (_, row) => "before " + row).join("\n") + "\n");
+  conn.update({ sessionUpdate: "tool_call", toolCallId: "wrapped", title: "Bash wrapped", status: "completed",
+    rawInput: { command: "a-long-command " + "argument ".repeat(20) }, rawOutput: "finished" });
+  conn.chunk(Array.from({ length: 35 }, (_, row) => "after " + row).join("\n") + "\n");
+  await poll();
+  for (let count = 0; count < 20 && !io.viewport().text.includes("Bash wrapped"); count++) {
+    io.send("\x1b[<64;3;2M");
+    await settleTTY();
+  }
+  io.send("\x1b[<64;3;2M");
+  await settleTTY();
+  const row = io.viewport().lines.findIndex((line) => line.includes("Bash wrapped"));
+  assert.ok(row >= 0);
+  const top = io.viewport().lines[0];
+  io.send(`\x1b[<0;4;${row + 1}M`);
+  await settleTTY();
+  assert.equal(io.viewport().lines[0], top);
+  assert.match(io.viewport().text, /▾ ✓ Tool done · Bash wrapped/);
+  conn.chunk("background output\n");
+  await poll();
+  assert.equal(io.viewport().lines[0], top);
+  const continuation = io.viewport().lines.findIndex((line) => line.includes("│ argument"));
+  assert.ok(continuation >= 0, "a wrapped command continuation should be visible");
+  io.send(`\x1b[<0;8;${continuation + 1}M`);
+  await settleTTY();
+  assert.equal(io.viewport().lines[0], top);
+  assert.match(io.viewport().text, /▸ ✓ Tool done · Bash wrapped/);
+  assert.doesNotMatch(io.viewport().text, /a-long-command|background output/);
+});
+
+test("wide status shows folding shortcuts, narrow status keeps room for input, and help explains mouse controls", async (context) => {
+  const io = terminalIO(140, 24), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io);
+  context.after(async () => { io.send("\x03"); await done; });
+  await settleTTY();
+  assert.match(io.viewport().lines.at(-2)!, /Ctrl\+O tools · Ctrl\+T thoughts/);
+  io.send("/help\r");
+  await settleTTY();
+  assert.match(io.viewport().text, /Mouse wheel scrolls 3 lines/);
+  assert.match(io.viewport().text, /Click a tool or Thoughts block/);
+  assert.match(io.viewport().text, /Ctrl\+O toggles all tool details; Ctrl\+T toggles all thoughts/);
+  io.send("草稿");
+  io.resize(30, 24);
+  await settleTTY();
+  assert.doesNotMatch(io.viewport().lines.at(-2)!, /Ctrl\+/);
+  assert.match(io.viewport().lines.at(-2)!, /idle/);
+  assert.equal(io.viewport().lines.at(-1), "TP> 草稿");
+});
 
 test("TTY chat redraws a CJK draft over streaming, resize and history without printing status transitions into the transcript", async (context) => {
   context.mock.timers.enable({ apis: ["setInterval"] });
@@ -324,8 +700,59 @@ test("classic rendering uses main-screen scrollback and retains folded tool hist
   assert.match(io.screen(), /expanded body/);
   io.send("/quit\r");
   await done;
-  assert.doesNotMatch(io.writes.join(""), /\x1b\[\?1049[hl]|\x1b\[3J/);
+  assert.doesNotMatch(io.writes.join(""), /\x1b\[\?1049[hl]|\x1b\[3J|\x1b\[\?100[06][hl]/);
   assert.deepEqual(io.modes, [true, false]);
+});
+
+test("classic expanded tools print command, output and diff on their first completion", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(110, 24), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io, true);
+  context.after(async () => { io.send("\x03"); await done; });
+  const poll = async () => { context.mock.timers.tick(400); await settleTTY(); };
+  io.send("\x0f");
+  await settleTTY();
+  conn.update({ sessionUpdate: "tool_call", toolCallId: "bash", title: "Bash", status: "in_progress", rawInput: { command: "echo done" } });
+  await poll();
+  const start = io.writes.length;
+  const content = [{ type: "diff", path: "result.txt", oldText: "old", newText: "new" }];
+  conn.update({ sessionUpdate: "tool_call_update", toolCallId: "bash", status: "completed",
+    rawOutput: { stdout: "done", stderr: "warning" }, content });
+  await poll();
+  conn.update({ sessionUpdate: "tool_call_update", toolCallId: "bash", status: "completed", rawOutput: "duplicate" });
+  await poll();
+  const text = stripVTControlCharacters(io.writes.slice(start).join(""));
+  assert.match(text, /▾ ✓ Tool done[\s\S]*Input · Command[\s\S]*echo done[\s\S]*Output · stdout[\s\S]*│ done[\s\S]*Output · stderr[\s\S]*│ warning[\s\S]*Diff · result.txt[\s\S]*- old[\s\S]*\+ new/);
+  assert.equal(text.match(/Tool done/g)?.length, 1);
+  assert.doesNotMatch(text, /duplicate/);
+});
+
+test("classic repeats the Thoughts heading before a body interrupted by a plan or tool update", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const io = terminalIO(100, 28), conn = connection();
+  const done = runTtyConversation(conn.transport, {}, io, true);
+  context.after(async () => { io.send("\x03"); await done; });
+  const poll = async () => { context.mock.timers.tick(400); await settleTTY(); };
+  io.send("\x14");
+  await settleTTY();
+  conn.tool("Read", "read");
+  await poll();
+  for (const change of [
+    { sessionUpdate: "plan", entries: [{ content: "Interrupt thoughts", status: "pending" }] },
+    { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed" },
+  ]) {
+    const start = io.writes.length;
+    conn.update({ sessionUpdate: "agent_thought_chunk", content: { text: "Reasoning before " } });
+    await poll();
+    conn.update(change);
+    await poll();
+    conn.update({ sessionUpdate: "agent_thought_chunk", content: { text: "and after interruption" } });
+    conn.chunk("Visible response\n");
+    await poll();
+    const text = stripVTControlCharacters(io.writes.slice(start).join(""));
+    assert.equal(text.match(/▾ Thoughts/g)?.length, 2);
+    assert.match(text, /(?:Plan|Tool done)[\s\S]*▾ Thoughts\r\nReasoning before and after interruption\r\n[\s\S]*Visible response/);
+  }
 });
 
 test("classic appends one tool start and completion, changed plans, and thought text only at its boundary", async (context) => {

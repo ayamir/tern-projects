@@ -542,13 +542,15 @@ test("the shared TUI preserves message chunks and their whitespace across separa
   await eventually(() => app.output().endsWith("\nStream "));
   const title = "Read\x1b]0;fake-title\x07\nSCRIPT LINE ONE\nSCRIPT LINE TWO";
   const toolCallId = "retained-only";
-  update({ sessionUpdate: "tool_call_update", toolCallId, title });
+  update({ sessionUpdate: "tool_call_update", toolCallId, title, rawInput: { command: "printf PRIVATE_COMMAND" } });
   await eventually(() => app.output().endsWith("Tool: Read…\n"));
   for (let count = 0; count < 4; count++) update({ sessionUpdate: "tool_call_update", toolCallId, title, rawOutput: { lines: count } });
   update({ sessionUpdate: "tool_call_update", toolCallId, title, status: "in_progress" });
   chunk("New stream ");
   await eventually(() => app.output().endsWith("New stream "));
-  update({ sessionUpdate: "tool_call_update", toolCallId, title, status: "completed", rawOutput: { summary: "saved\x1bPdiscard\x1b\\\u202e\nRESULT DETAIL" } });
+  update({ sessionUpdate: "tool_call_update", toolCallId, title, status: "completed", rawOutput: {
+    summary: "saved\x1bPdiscard\x1b\\\u202e\nRESULT DETAIL", stdout: "PRIVATE_STDOUT", stderr: "PRIVATE_STDERR",
+  }, content: [{ type: "diff", path: "private.txt", oldText: "PRIVATE_OLD", newText: "PRIVATE_NEW" }] });
   update({ sessionUpdate: "tool_call_update", toolCallId, title, status: "completed", rawOutput: { summary: "duplicate completion" } });
   update({ sessionUpdate: "tool_call_update", toolCallId, title });
   update({ sessionUpdate: "agent_thought_chunk", content: { text: "a hidden thought" } });
@@ -566,7 +568,11 @@ test("the shared TUI preserves message chunks and their whitespace across separa
   assert.deepEqual(app.output().match(/^Tool: Orphan.*$/gm), ["Tool: Orphan… · failed"]);
   writeFileSync(join(thread.thread_dir, "report.md"), "Live report\x1b]0;bogus\x07 👩‍💻");
   await eventually(() => app.output().includes("Live report 👩‍💻"));
-  assert.doesNotMatch(app.output(), /[\x1b\x90\x9b\x9d\u202e]|fake-title|discard|hidden thought|bogus|SCRIPT LINE|RESULT DETAIL|duplicate completion|ignored failure detail/);
+  assert.doesNotMatch(app.output(), /[\x1b\x90\x9b\x9d\u202e▸▾]|fake-title|discard|hidden thought|bogus|SCRIPT LINE|RESULT DETAIL|duplicate completion|ignored failure detail|PRIVATE_|Ctrl\+[OT]|Mouse wheel/);
+  const beforeHelp = app.output().length;
+  app.send("/help");
+  await eventually(() => app.output().length > beforeHelp);
+  assert.equal(app.output().slice(beforeHelp), "Type a prompt or use /stop, /answer ID VALUE, /decline ID, /cursor, /refresh, /help or /quit.\n");
   app.send("/quit");
   assert.equal((await app.closed)[0], 0);
 });
