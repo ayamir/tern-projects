@@ -134,6 +134,8 @@ bin/tp open billing --profile claude
 
 创建时可用 `tp new <slug> --coordinator-profile claude --thread-profile claude` 设置默认值。`tp open` 会复用仍在运行的协调员。可用 `--profile` 切换协调员，或用 `--fresh` 以项目默认 profile 新开会话。单条任务可用 `tp thread start <slug> --profile claude …` 指定 Agent，也可用 `--from-task` 继承 `TASKS.md` 中的 `(claude)`。
 
+在 Tern、Herdr、Paseo 等支持附着视图的前端，`tp open` 也会打开或复用活跃 open 线程的视图。用 `tp open <slug> --frontend ID --coordinator-only` 只附着协调员。单个线程的视图附着失败时，命令继续附着其余线程并汇总错误。支持聚焦的前端会在批量附着后切回协调员视图。
+
 ### 命名档位与配额
 
 在 TP 数据根目录的 `config.json` 加入 `profiles` 和可选的 `defaults`。`provider` 可用 `AGENT` 或 `AGENT/MODEL`。`AGENT` 为 `codex`、`claude` 或 `antigravity`，`MODEL` 使用对应 ACP 服务的模型 ID。可用 `description` 描述任务用途。

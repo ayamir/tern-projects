@@ -37,7 +37,7 @@ import type { AfterRunClose } from "../orchestrator/launches.ts";
 import type { MigrationPreview } from "../orchestrator/migrate.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { EventPage } from "../orchestrator/snapshot.ts";
-import type { CoordinatorRecord, LaunchRecord, ThreadRecord } from "../orchestrator/types.ts";
+import type { CoordinatorRecord, LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
 
 const text = { type: "string" } as const, flag = { type: "boolean" } as const;
 const options = {
@@ -46,7 +46,7 @@ const options = {
   github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
-  frontend: text, settings: text, cursor: text, option: text, turn: text, "launch-id": text, "herdr-binding": text,
+  frontend: text, settings: text, cursor: text, option: text, turn: text, "launch-id": text, "herdr-binding": text, "coordinator-only": flag,
 } satisfies ParseArgsOptionsConfig;
 type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];
 // A thread as the CLI shows it: its record, maybe its board row and the view it opened.
@@ -59,7 +59,7 @@ tp new <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
     [--coordinator-profile NAME] [--thread-profile NAME]
 tp help
 tp skill
-tp open <slug> [--frontend ID] [--profile NAME] [--fresh] [--no-ticker] [--json]
+tp open <slug> [--frontend ID] [--profile NAME] [--fresh] [--coordinator-only] [--no-ticker] [--json]
 tp recover <slug> [--json]
 tp list [--all] [--json]
 tp context [<slug>] [--frontend ID] [--json]
@@ -205,14 +205,15 @@ function dashboardEndpoint(root: string, requested?: string, project?: string): 
 
 // After a launch is confirmed, a view that cannot be opened is reported with the command that
 // retries it (`retry`: the tp arguments after the root); the launch keeps running.
-async function attachView(selected: FrontendSelection, project: Project, owner: Owner, launch: LaunchRecord | null | undefined, retry: string) {
+async function attachView(selected: FrontendSelection, project: Project, owner: Owner, launch: LaunchRecord | null | undefined,
+    retry: string, { bestEffort = false } = {}) {
   if (!runs.owns(launch) || !selected.probe?.operations.includes("attach-view") || !selected.adapter.attachView) return {};
   try {
     const attached = await selected.adapter.attachView(selected.context, presentation.launchTarget(project, owner, launch));
     return { view: presentation.attachReceipt(attached) };
   }
   catch (error) {
-    process.exitCode = 1;
+    if (!bestEffort) process.exitCode = 1;
     return { viewError: `${(error as Error).message}; the launch keeps running, retry with: ${prefix(project.root)} ${retry} --frontend ${selected.id}` };
   }
 }
@@ -306,6 +307,19 @@ async function viewCommand(project: Project, action: string, ownerId: string | u
   }
 }
 const threadRetry = (project: Project, id: string) => `thread attach ${project.slug} ${id}`;
+
+async function attachOpenThreads(selected: FrontendSelection, project: Project) {
+  const attached: ({ id: string; launchId: string; state: LiveState["state"] } & Awaited<ReturnType<typeof attachView>>)[] = [];
+  if (!selected.probe?.operations.includes("attach-view") || !selected.adapter.attachView) return attached;
+  for (const { id, status, launch } of threads.list(project)) {
+    if (status !== "open" || !runs.owns(launch)) continue;
+    const { state } = runs.live(project, launch);
+    if (!["starting", "working", "blocked", "idle"].includes(state)) continue;
+    const result = await attachView(selected, project, { kind: "thread", id }, launch, threadRetry(project, id), { bestEffort: true });
+    attached.push({ id, launchId: launch.id, state, ...result });
+  }
+  return attached;
+}
 const nice = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 // Acceptance by the client and completion of its turn are shown separately.
 const deliveryLine = ({ key, state, completed, error }: Delivery) => [key, state,
@@ -848,14 +862,20 @@ async function main() {
       // open() returns once the coordinator record holds its launch.
       const { launch, profile } = opened.record as CoordinatorRecord & { launch: LaunchRecord };
       const retry = selected.adapter === ternAdapter ? `open ${project.slug}` : `coordinator attach ${project.slug}`;
-      const { view, viewError } = await attachView(selected, project, { kind: "coordinator" }, launch, retry);
+      const owner = { kind: "coordinator" } as const;
+      const { view, viewError } = await attachView(selected, project, owner, launch, retry);
+      const openedThreads = args["coordinator-only"] ? [] : await attachOpenThreads(selected, project);
+      if (openedThreads.length && view && selected.probe?.operations.includes("focus") && selected.adapter.focusView) {
+        try { await selected.adapter.focusView(selected.context, presentation.launchTarget(project, owner, launch)); }
+        catch (error) { console.error(`Could not focus the coordinator view: ${(error as Error).message}`); }
+      }
       if (!args["no-ticker"]) await ticker.start(root);
       const block = view?.block || opened.pane?.block || launch.block;
       if (args.json) {
         nice({
           project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }),
           coordinator: { launchId: launch.id, profile, state: opened.live.state, confirmed: launch.confirmed, ...(block && { block }) },
-          ...(view && { view }), ...(viewError && { viewError }),
+          ...(view && { view }), ...(viewError && { viewError }), threads: openedThreads,
         });
         break;
       }
@@ -864,6 +884,12 @@ async function main() {
       console.log(block
         ? `${project.slug} coordinator · Tern block ${block} · launch ${launch.id}`
         : `${project.slug} coordinator · ${selected.id} · launch ${launch.id} · ${opened.live.state}`);
+      if (openedThreads.length) {
+        const attached = openedThreads.filter((thread) => thread.view).length;
+        const failures = openedThreads.filter((thread) => thread.viewError);
+        console.log(`${attached} thread view${attached === 1 ? "" : "s"} attached${failures.length ? ` · ${failures.length} failed` : ""}`);
+        for (const thread of failures) console.error(`${thread.id} · ${thread.viewError}`);
+      }
       break;
     }
     case "recover": {

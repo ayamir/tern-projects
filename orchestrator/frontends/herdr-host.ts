@@ -207,6 +207,42 @@ export async function getPane(host: HerdrHost, id: string): Promise<(HerdrPane &
   }
 }
 
+export async function idleShell(host: HerdrHost, expected: PaneAddress): Promise<boolean> {
+  const found = await getPane(host, expected.pane);
+  if (!found || !samePane(expected, found) || found.agent || found.sessionSource || found.displayAgent ||
+      found.title?.startsWith("TP view ")) return false;
+  const result = await host.request("pane.process_info", { pane_id: expected.pane });
+  const { pane_id, shell_pid: pid, foreground_process_group_id: group, foreground_processes: foreground } = record(result.process_info);
+  if (result.type !== "pane_process_info" || pane_id !== expected.pane || typeof pid !== "number" ||
+      !Number.isSafeInteger(pid) || pid <= 0 || pid !== group || !Array.isArray(foreground) || foreground.length !== 1) return false;
+  const { pid: foregroundPid, name, argv } = record(foreground[0]);
+  const shell = /^(?:ba|da|z|fi|mk|k|tc|c|a)?sh$/;
+  if (foregroundPid !== pid || typeof name !== "string" || !shell.test(name) || !Array.isArray(argv) ||
+      typeof argv[0] !== "string" || !shell.test(basename(argv[0]).replace(/^-/, "")) ||
+      !argv.slice(1).every((arg: unknown) => arg === "-i" || arg === "-l" || arg === "--login" || arg === "--interactive")) return false;
+
+  // Herdr reports only the foreground group. A background or stopped job can
+  // still be attached to the terminal or be a child of this shell.
+  const { stdout } = await execute("ps", ["-ax", "-o", "pid=,ppid=,pgid=,uid=,tty="], {
+    timeout, maxBuffer: maxReply, env: { ...process.env, LC_ALL: "C" },
+  });
+  const processes = stdout.trim().split("\n").map((line) => line.trim().split(/\s+/));
+  const own = processes.find(([processId]) => Number(processId) === pid);
+  const tty = own?.[4];
+  return Boolean(own && Number(own[2]) === pid && Number(own[3]) === process.getuid?.() &&
+    tty && tty !== "??" && tty !== "?" && tty !== "-" &&
+    processes.every(([processId, parentId, processGroup, uid, terminal, ...extra]) =>
+      [processId, parentId, processGroup, uid].every((value) => /^\d+$/.test(value)) && terminal && !extra.length &&
+      (Number(processId) === pid || (Number(parentId) !== pid && Number(processGroup) !== pid && terminal !== tty))));
+}
+
+export async function closePane(request: HerdrRequest, pane: PaneAddress): Promise<void> {
+  const result = await request("pane.close", { pane_id: pane.pane });
+  if (result.type !== "ok" && (result.type !== "pane_closed" || result.pane_id !== pane.pane || result.workspace_id !== pane.workspace)) {
+    throw new Error("Herdr did not confirm the pane close");
+  }
+}
+
 export async function getAgent(host: HerdrHost, pane: string): Promise<PaneAgent | undefined> {
   try {
     const result = await host.request("agent.get", { target: pane });
@@ -246,18 +282,26 @@ export async function releaseAgent(request: HerdrRequest, params: AgentSource): 
   if (result.type !== "ok") throw new Error("Herdr did not acknowledge the agent release");
 }
 
-interface WorkspaceInfo { id: string; label: string; tokens: Record<string, unknown> }
-
-function workspaceInfo(value: unknown): WorkspaceInfo {
-  const { workspace_id: id, label, tokens } = record(value);
+function workspaceInfo(value: unknown) {
+  const { workspace_id: id, label, tokens, pane_count: paneCount, tab_count: tabCount } = record(value);
   if (!isWorkspaceId(id) || typeof label !== "string") throw new Error("Herdr returned an invalid workspace");
-  return { id, label, tokens: record(tokens) };
+  return {
+    id, label, tokens: record(tokens),
+    paneCount: typeof paneCount === "number" && Number.isSafeInteger(paneCount) && paneCount >= 0 ? paneCount : undefined,
+    tabCount: typeof tabCount === "number" && Number.isSafeInteger(tabCount) && tabCount >= 0 ? tabCount : undefined,
+  };
+}
+type WorkspaceInfo = ReturnType<typeof workspaceInfo>;
+
+function workspaceList(result: Record<string, unknown>): WorkspaceInfo[] {
+  if (!Array.isArray(result.workspaces)) throw new Error("Herdr did not return a workspace inventory");
+  return result.workspaces.map(workspaceInfo);
 }
 
 export async function workspaces(host: HerdrHost): Promise<WorkspaceInfo[]> {
   const result = await host.request("workspace.list");
-  if (result.type !== "workspace_list" || !Array.isArray(result.workspaces)) throw new Error("Herdr did not return a workspace inventory");
-  return result.workspaces.map(workspaceInfo);
+  if (result.type !== "workspace_list") throw new Error("Herdr did not return a workspace inventory");
+  return workspaceList(result);
 }
 
 export async function workspace(host: HerdrHost, id: string): Promise<WorkspaceInfo | undefined> {
@@ -272,11 +316,31 @@ export async function workspace(host: HerdrHost, id: string): Promise<WorkspaceI
   }
 }
 
-export async function createWorkspace(host: HerdrHost, label: string, cwd: string): Promise<WorkspaceInfo> {
+export async function createWorkspace(host: HerdrHost, label: string, cwd: string): Promise<WorkspaceInfo & { rootPane?: PaneAddress }> {
   const result = await host.request("workspace.create", { label, cwd, focus: false });
   const created = workspaceInfo(result.workspace);
   if (result.type !== "workspace_created" || created.label !== label) throw new Error("Herdr did not confirm the workspace creation");
+  try {
+    const rootPane = paneAddress(result.root_pane);
+    if (rootPane.workspace === created.id) return { ...created, rootPane };
+  } catch { /* The workspace receipt can be used without closing its initial pane. */ }
   return created;
+}
+
+export async function moveWorkspace(host: HerdrHost, id: string, insertIndex: number): Promise<WorkspaceInfo[]> {
+  const result = await host.request("workspace.move", { workspace_id: id, insert_index: insertIndex });
+  if (result.type !== "workspace_list" &&
+      (result.type !== "workspace_moved" || result.workspace_id !== id || result.insert_index !== insertIndex)) {
+    throw new Error("Herdr did not confirm the workspace move");
+  }
+  return workspaceList(result);
+}
+
+export async function closeWorkspace(request: HerdrRequest, id: string): Promise<void> {
+  const result = await request("workspace.close", { workspace_id: id });
+  if (result.type !== "ok" && (result.type !== "workspace_closed" || result.workspace_id !== id)) {
+    throw new Error("Herdr did not confirm the workspace close");
+  }
 }
 
 export async function renameWorkspace(request: HerdrRequest, id: string, label: string): Promise<void> {
