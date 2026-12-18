@@ -138,6 +138,8 @@ test("tp-host-test streams output and status from a private host HOME without ho
   for (const [args, message] of [
     [["--env", "HOME=/Users/real", "/usr/bin/true"], /environment variable HOME is not allowed/],
     [["--env", "GH_TOKEN=x", "/usr/bin/true"], /environment variable GH_TOKEN is not allowed/],
+    // Only tp-ide-test --native-codex takes the private Gateway ports.
+    [["--env", "GW_DEV_DATA_PORT=40000", "/usr/bin/true"], /environment variable GW_DEV_DATA_PORT is not allowed/],
   ] as const) await assert.rejects(run([...args]), (error: ExecFailure) => error.code === 1 && message.test(error.stderr));
   await assert.rejects(run(["/usr/bin/true"], { cwd: "/" }), (error: ExecFailure) => error.code === 1 && /outside this thread's writable directories/.test(error.stderr));
   await assert.rejects(run([]), (error: ExecFailure) => error.code === 1 && /usage: tp-host-test/.test(error.stderr));
