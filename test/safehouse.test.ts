@@ -721,9 +721,10 @@ test("tp-ide-test --native-codex runs managed-style Codex initialization that pl
   mkdirSync(cwd);
   for (const name of ["package.json", ".nvmrc"]) copyFileSync(join(process.env.TP_TEST_IDE_ROOT!, name), join(cwd, name));
   // Harness's managed Codex: CODEX_HOME inside CHIPOS_HOME, its own TMPDIR, CODEX_BINARY wrapped in
-  // its own sandbox-exec profile. Failures carry the error code and redacted stderr.
+  // its own sandbox-exec profile. stdin stays open until initialize answers (EOF earlier lets app-server
+  // exit first); a denied launch, error reply, timeout or early exit ends it with a code and redacted stderr.
   writeFileSync(join(cwd, "probe.cjs"), `
-    const { spawnSync } = require("node:child_process");
+    const { spawn } = require("node:child_process");
     const { mkdirSync, mkdtempSync, writeFileSync } = require("node:fs");
     const { join } = require("node:path");
     const home = join(process.env.CHIPOS_HOME, "managed-" + process.argv[2], "codex");
@@ -731,11 +732,36 @@ test("tp-ide-test --native-codex runs managed-style Codex initialization that pl
     const env = { ...process.env, CODEX_HOME: home, TMPDIR: mkdtempSync(join(process.env.TMPDIR, "codex-local-")) };
     const sb = join(home, "chipos-discovery.sb");
     writeFileSync(sb, '(version 1) (allow default) (deny file-read* file-write* (subpath "/etc/codex") (regex #"/[.](agents|codex|claude|pi|dsh)(/|$)"))');
-    const init = spawnSync("/usr/bin/sandbox-exec", ["-f", sb, process.env.CODEX_BINARY, "app-server"], { cwd: home, env, encoding: "utf8", timeout: 20000,
-      input: JSON.stringify({ id: 1, method: "initialize", params: { clientInfo: { name: "chipos_core", version: "0.1.0" } } }) + "\\n" });
-    console.log(JSON.stringify({ mode: process.argv[2], app: init.status, denied: /sandbox_apply: Operation not permitted/.test(init.stderr),
-      initialized: init.stdout.includes('"userAgent"'), privateHome: process.env.HOME === process.env.TP_TEST_RUNTIME_DIR + "/ide-test/home",
-      error: init.error?.code, stderr: init.stderr.replace(/\\/Users\\/[^/\\s"]+/g, "~").slice(-400) }));
+    const redact = text => text.replace(/\\/Users\\/[^/\\s"]+/g, "~").slice(-400);
+    const app = spawn("/usr/bin/sandbox-exec", ["-f", sb, process.env.CODEX_BINARY, "app-server"], { cwd: home, env });
+    let out = "", stderr = "", initialized = false, error, reply, done = false;
+    const fail = code => { error ??= code; app.stdin.end(); };
+    const timer = setTimeout(() => { error ??= "ETIMEDOUT"; app.kill("SIGKILL"); }, 20000);
+    const report = status => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (!initialized) error ??= "EARLYEXIT";
+      console.log(JSON.stringify({ mode: process.argv[2], app: status, denied: /sandbox_apply: Operation not permitted/.test(stderr),
+        initialized, privateHome: process.env.HOME === process.env.TP_TEST_RUNTIME_DIR + "/ide-test/home",
+        error, reply: reply && redact(reply), stderr: redact(stderr) }));
+    };
+    app.on("error", spawnError => { error ??= spawnError.code; report(null); });
+    app.on("close", (status, signal) => report(status ?? signal));
+    app.stdin.on("error", writeError => { error ??= writeError.code; }); // EPIPE: it exited before reading
+    app.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    app.stdout.setEncoding("utf8").on("data", chunk => {
+      out += chunk;
+      for (let end; (end = out.indexOf("\\n")) >= 0; out = out.slice(end + 1)) {
+        const line = out.slice(0, end);
+        let message;
+        try { message = JSON.parse(line); } catch { reply = line; fail("EPROTO"); continue; }
+        if (message.id !== 1 || message.method) continue;
+        initialized = typeof message.result?.userAgent === "string";
+        if (initialized) app.stdin.end(); else { reply = line; fail("EPROTO"); }
+      }
+    });
+    app.stdin.write(JSON.stringify({ id: 1, method: "initialize", params: { clientInfo: { name: "chipos_core", version: "0.1.0" } } }) + "\\n");
   `);
   const script = [
     "set -u",
