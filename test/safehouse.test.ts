@@ -37,7 +37,7 @@ test("local and IDE runtime grants migrate the launch for worker and reviewer pr
   }
   const ide = workerGrants({ ide_test_runtime: true }, { repo: "/projects/ide-dsh" });
   assert.equal(ide.testRuntime, true);
-  assert.equal(ide.ideRuntimeVersion, 5);
+  assert.equal(ide.ideRuntimeVersion, 6);
   assert.equal(workerGrants({ ide_test_runtime: true }, { repo: "/projects/chipos-gateway" }).testRuntime, false);
   assert.equal(workerGrants({}, {}).testRuntimeVersion, undefined);
 });
@@ -709,4 +709,60 @@ test("IDE runtime permits Apple C++ compilation while denying toolchain writes",
   const result = spawnSync(launch.command, launch.args, { cwd, env: launch.env, encoding: "utf8", timeout: 30000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /toolchain write rejected EPERM/);
+});
+
+test("tp-ide-test --native-codex runs managed-style Codex initialization that plain tp-ide-test cannot", {
+  skip: process.platform !== "darwin" || !process.env.TP_TEST_IDE_ROOT || !process.env.TP_TEST_GATEWAY_REPO
+    || !codexRuntimeInputs(realpathSync(homedir())),
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-codex-ide-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "ide-dsh");
+  mkdirSync(cwd);
+  for (const name of ["package.json", ".nvmrc"]) copyFileSync(join(process.env.TP_TEST_IDE_ROOT!, name), join(cwd, name));
+  // Harness's managed Codex: CODEX_HOME inside CHIPOS_HOME, its own TMPDIR, CODEX_BINARY wrapped in
+  // its own sandbox-exec profile. Failures carry the error code and redacted stderr.
+  writeFileSync(join(cwd, "probe.cjs"), `
+    const { spawnSync } = require("node:child_process");
+    const { mkdirSync, mkdtempSync, writeFileSync } = require("node:fs");
+    const { join } = require("node:path");
+    const home = join(process.env.CHIPOS_HOME, "managed-" + process.argv[2], "codex");
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const env = { ...process.env, CODEX_HOME: home, TMPDIR: mkdtempSync(join(process.env.TMPDIR, "codex-local-")) };
+    const sb = join(home, "chipos-discovery.sb");
+    writeFileSync(sb, '(version 1) (allow default) (deny file-read* file-write* (subpath "/etc/codex") (regex #"/[.](agents|codex|claude|pi|dsh)(/|$)"))');
+    const init = spawnSync("/usr/bin/sandbox-exec", ["-f", sb, process.env.CODEX_BINARY, "app-server"], { cwd: home, env, encoding: "utf8", timeout: 20000,
+      input: JSON.stringify({ id: 1, method: "initialize", params: { clientInfo: { name: "chipos_core", version: "0.1.0" } } }) + "\\n" });
+    console.log(JSON.stringify({ mode: process.argv[2], app: init.status, denied: /sandbox_apply: Operation not permitted/.test(init.stderr),
+      initialized: init.stdout.includes('"userAgent"'), privateHome: process.env.HOME === process.env.TP_TEST_RUNTIME_DIR + "/ide-test/home",
+      error: init.error?.code, stderr: init.stderr.replace(/\\/Users\\/[^/\\s"]+/g, "~").slice(-400) }));
+  `);
+  const script = [
+    "set -u",
+    "tp-ide-test node probe.cjs plain",
+    "tp-ide-test --native-codex node probe.cjs native",
+    // A native IDE is left running in the launch's own tmux; the launch must end it.
+    `tp-ide-test --native-codex /bin/sh -c 'tmux new-session -d -s native-ide sleep 600 && echo "$TMUX_TMPDIR" "$(tmux display-message -p "#{pid}")"'`,
+  ].join("\n");
+  const base = { cwd, ideTest: true, testRuntime: true, profile: "claude", gatewayRepo: realpathSync(process.env.TP_TEST_GATEWAY_REPO!) };
+  // Each launch has its own location, as TP gives every launch.
+  const threads = join(root, "project", "threads", "test");
+  mkdirSync(threads, { recursive: true });
+  const run = (config: LaunchConfig) => withWorkerSandbox(config, mkdtempSync(join(threads, "launch-")), process.env, async launch =>
+    promisify(execFile)(launch.command, launch.args, { cwd, env: launch.env, timeout: 120000, encoding: "utf8" })
+      .catch((error: { stdout: string; stderr: string }) => error));
+  const both = await run({ ...base, hostTest: true, adapter: { command: "/bin/sh", args: ["-c", script] } });
+  const results = Object.fromEntries(both.stdout.split("\n").filter(line => line.startsWith("{")).map(line => [JSON.parse(line).mode, JSON.parse(line)]));
+  const pick = ({ mode, app, denied, initialized, privateHome }: Record<string, unknown> = {}) => ({ mode, app, denied, initialized, privateHome });
+  assert.deepEqual(pick(results.plain), { mode: "plain", app: 71, denied: true, initialized: false, privateHome: true }, JSON.stringify(results.plain) + both.stderr);
+  assert.deepEqual(pick(results.native), { mode: "native", app: 0, denied: false, initialized: true, privateHome: true }, JSON.stringify(results.native) + both.stderr);
+  const [tmuxDir, server] = both.stdout.trim().split("\n").at(-1)!.split(" ");
+  assert.match(tmuxDir, /\/native-tmux$/);
+  const alive = () => { try { process.kill(Number(server), 0); return true; } catch { return false; } };
+  for (const deadline = Date.now() + 3000; alive() && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(Number(server) > 0 && !alive(), "the native IDE tmux server outlived its launch");
+  // Without local_test_runtime the native mode adds nothing.
+  const ideOnly = await run({ ...base, adapter: { command: "/bin/sh", args: ["-c", "tp-ide-test --native-codex node probe.cjs native"] } });
+  assert.match(ideOnly.stderr, /needs local_test_runtime as well as ide_test_runtime/);
+  assert.doesNotMatch(ideOnly.stdout, /"native"/);
 });

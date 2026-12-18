@@ -2,11 +2,12 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import { workerBrowser, type BrowserCommandRunner } from "./worker-browser.ts";
 import { browserUploads } from "./browser-uploads.ts";
 import { internalSsh } from "./internal-ssh.ts";
 import { workerHdiutil, type HdiutilOptions, type HdiutilResult } from "./worker-hdiutil.ts";
-import { hostTest, type HostTestOptions, type HostTestResult, type HostTestRuntime } from "./worker-host-test.ts";
+import { hostTest, NATIVE_TMUX, stopLaunchTmux, type HostTestOptions, type HostTestResult, type HostTestRuntime } from "./worker-host-test.ts";
 import type { LaunchGrants } from "./types.ts";
 
 // A runner may install one lossy observer. Only host-selected scalars cross this boundary.
@@ -47,6 +48,8 @@ export interface WorkerServiceOptions {
   hostTestRoots?: string[];
   hostTestRuntime?: HostTestRuntime;
   hostTestOptions?: Pick<HostTestOptions, "environment" | "kill">;
+  // Host-resolved IDE runtime; with ideTest and hostTest it enables tp-ide-test --native-codex.
+  hostTestIde?: Record<string, string>;
 }
 
 // The loopback tool service a sandboxed worker reaches through TP_SERVICE_PORT and TP_SERVICE_TOKEN.
@@ -57,9 +60,9 @@ export interface WorkerServices {
   close(): Promise<{ leaked: number[] }>;
 }
 
-export async function startWorkerServices(config: Pick<LaunchGrants, "browser" | "internalSsh" | "releasePackaging" | "hostTest">, {
+export async function startWorkerServices(config: Pick<LaunchGrants, "browser" | "internalSsh" | "releasePackaging" | "hostTest" | "ideTest">, {
   uploadRoots = [], uploadParent, runBrowserCommand,
-  hdiutilRoots = [], hdiutilOptions, hostTestRoots = [], hostTestRuntime, hostTestOptions,
+  hdiutilRoots = [], hdiutilOptions, hostTestRoots = [], hostTestRuntime, hostTestOptions, hostTestIde,
 }: WorkerServiceOptions = {}): Promise<WorkerServices> {
   const token = randomBytes(32).toString("hex");
   const uploads = config.browser ? browserUploads(uploadRoots, uploadParent) : undefined;
@@ -69,6 +72,9 @@ export async function startWorkerServices(config: Pick<LaunchGrants, "browser" |
   const hdiutilCommands = new Set<Promise<HdiutilResult>>();
   const hostTestLifetime = config.hostTest === true && hostTestRuntime ? new AbortController() : undefined;
   const hostTests = new Set<Promise<HostTestResult>>();
+  // Native IDE tests need both grants; the IDE runtime is never taken from the request.
+  const ide = hostTestLifetime && config.ideTest === true ? hostTestIde : undefined;
+  let ideStarted = false;
   // Process groups that survived SIGKILL and may still use the launch's runtime directory.
   const leaked = new Set<number>();
   let browserCommand: Promise<unknown> | undefined;
@@ -88,13 +94,19 @@ export async function startWorkerServices(config: Pick<LaunchGrants, "browser" |
         chunks.push(chunk);
       }
       const { action, args, cwd, env, timeout } = JSON.parse(Buffer.concat(chunks).toString());
-      if (action === "host-test") {
-        if (!hostTestLifetime) { response.writeHead(403).end(); observeWorkerFailure("service", "host_test", 403); return; }
+      if (action === "host-test" || action === "host-ide-test") {
+        const native = action === "host-ide-test";
+        if (!hostTestLifetime || (native && !ide)) {
+          response.writeHead(403).end(native ? "tp-ide-test --native-codex needs both ide_test_runtime and local_test_runtime in this launch" : "");
+          observeWorkerFailure("service", "host_test", 403);
+          return;
+        }
+        if (native) ideStarted = true;
         // A disconnected client stops the command and its whole process group.
         const disconnected = new AbortController();
         response.once("close", () => disconnected.abort());
         const command = hostTest({ args, cwd, env, timeout }, hostTestRoots, hostTestRuntime!, {
-          ...hostTestOptions, signal: AbortSignal.any([hostTestLifetime.signal, disconnected.signal]),
+          ...hostTestOptions, ...(native && { ide }), signal: AbortSignal.any([hostTestLifetime.signal, disconnected.signal]),
           write: (stream, data) => response.write(JSON.stringify({ [stream]: data.toString("base64") }) + "\n"),
           // A slow client holds back the command's output instead of growing this process.
           drain: () => once(response, "drain", { signal: disconnected.signal }).catch(() => {}),
@@ -156,6 +168,8 @@ export async function startWorkerServices(config: Pick<LaunchGrants, "browser" |
       try {
         await browserCommand?.catch(() => {});
         await Promise.allSettled([...hdiutilCommands, ...hostTests]);
+        // A native IDE outlives its command in tmux; it must not outlive the launch outside Seatbelt.
+        if (ideStarted) stopLaunchTmux(join(hostTestRuntime!.dir, NATIVE_TMUX));
         uploads?.close();
       } finally { await ssh?.close(); }
       return { leaked: [...leaked] };

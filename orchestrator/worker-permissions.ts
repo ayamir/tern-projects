@@ -44,7 +44,7 @@ type Found = { path: string; index: number };
 // cannot add host commands or raw Safehouse rules. Bump a revision when its launch changes.
 export const GRANT_POLICY = 1;
 const CAPABILITIES: Capability[] = ["lark", "browser", "internalSsh", "testRuntime", "hostTest", "docker", "ideTest", "releasePackaging"];
-const REVISIONS = { browser: 4, testRuntime: 4, ideTest: 5, releasePackaging: 1 };
+const REVISIONS = { browser: 4, testRuntime: 4, ideTest: 6, releasePackaging: 1 };
 const VERSION_FLAGS: Partial<Record<Capability, keyof LaunchGrants>> = { browser: "browserRuntimeVersion", testRuntime: "testRuntimeVersion", ideTest: "ideRuntimeVersion", releasePackaging: "releasePackagingVersion" };
 const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read", "colima-docker", "colima-release"];
 const FIELDS: Record<string, string[]> = {
@@ -469,6 +469,9 @@ export function grantInstructions(grant: Grant): string[] {
       "- 需要 macOS 原生 `sandbox-exec` 的测试（如受管 Codex 真机测试）在本沙箱内会以 exit 71 失败。在工作树内把命令前置 `tp-host-test` 运行，例如 `tp-host-test pnpm --filter <包> exec node --import tsx --test tests/<文件>`：它在宿主测试运行时执行，沿用本次启动的 $TMPDIR 与私有工具状态，HOME 为合成的私有目录，可用 `--env KEY=VALUE` 传入 NODE_OPTIONS 等非凭据变量。",
     ] : []),
     ...(has("ideTest") ? ["- Run IDE build, startup and teardown through tp-ide-test in the same launch, e.g. tp-ide-test scripts/dev-private.sh --current --skip-ssh WORKSPACE. It supplies a private HOME and Codex state, pinned Node/Corepack, a read-only Apple C/C++ toolchain with validated DEVELOPER_DIR, build caches and a Gateway checkout with two private loopback ports. To choose ports, set GW_DEV_DATA_PORT and GW_DEV_MGMT_PORT on the first tp-ide-test invocation."] : []),
+    ...(has("ideTest") ? [has("hostTest")
+      ? "- 原生 IDE 中的受管 Codex 会再次调用 `sandbox-exec`，在普通 `tp-ide-test` 下以 exit 71 失败。验收原生 Codex 时把启动和收尾都换成 `tp-ide-test --native-codex`，例如 `tp-ide-test --native-codex scripts/dev-private.sh --current --skip-ssh WORKSPACE` 和 `tp-ide-test --native-codex scripts/dev-private-down.sh`。它在宿主测试运行时执行 TP 自带的 tp-ide-test，沿用本次启动的同一夹具（私有 HOME、Codex/ChipOS 状态、Node、缓存、Gateway 端口和实例），IDE 直接使用宿主 standalone Codex，tmux 与普通模式分开；另一模式正在运行本 IDE 时须先用该模式的 dev-private-down.sh 停止。支持 `--timeout SECONDS` 与 `--env GW_DEV_DATA_PORT=…`；启动结束时 TP 会停止本次启动的 tmux。"
+      : "- 原生 Codex 的 IDE 验收入口 `tp-ide-test --native-codex` 还需要 local_test_runtime；缺少时请协调者开启后空闲重启本线程，不要自行绕过沙箱。"] : []),
     ...(has("releasePackaging") ? [`- With release_packaging, run this repository's packaging command through tp-release-pack, e.g. tp-release-pack ./build-offline.sh all. Use $TP_RELEASE_WORKSPACE for Docker bind mounts and writable packaging copies. ${releaseEnv(grant).join(", ")} are read-only inputs. The wrapper supplies a private HOME and caches, the Node version pinned by the first input, the Apple toolchain, Docker on the Colima instance ${grant.resources.find((resource) => resource.kind === "colima-release")?.instance}, and hdiutil create/verify.`] : []),
   ];
 }

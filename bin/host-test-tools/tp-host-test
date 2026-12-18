@@ -16,12 +16,16 @@ for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 
 try {
   const args = process.argv.slice(2), env = {};
-  let timeout, separated = false;
+  // --ide is how tp-ide-test --native-codex reaches the launch's native IDE runtime.
+  let timeout, separated = false, action = "host-test";
   for (;;) {
     if (args[0] === "--") { args.shift(); separated = true; break; }
     if (args[0] === "--env" && /^[A-Za-z_]\w*=/.test(args[1] ?? "")) {
       const [assignment] = args.splice(0, 2).slice(1);
       env[assignment.slice(0, assignment.indexOf("="))] = assignment.slice(assignment.indexOf("=") + 1);
+    } else if (args[0] === "--ide") {
+      args.shift();
+      action = "host-ide-test";
     } else if (args[0] === "--timeout" && /^\d+$/.test(args[1] ?? "")) {
       timeout = Number(args.splice(0, 2)[1]);
     } else break;
@@ -35,7 +39,7 @@ try {
       headers: { authorization: "Bearer " + token, "content-type": "application/json" },
     }, resolve);
     bridge.once("error", reject);
-    bridge.end(JSON.stringify({ action: "host-test", args, cwd: process.cwd(), env, timeout }));
+    bridge.end(JSON.stringify({ action, args, cwd: process.cwd(), env, timeout }));
   });
   if (response.statusCode !== 200) {
     const chunks = [];

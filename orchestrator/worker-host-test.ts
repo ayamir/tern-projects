@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { REPO } from "./lib.ts";
 import type { TestRuntime } from "./test-runtime.ts";
 
 // A host test request as the worker sent it; validateHostTest checks every field.
@@ -17,6 +18,8 @@ export interface HostTestOptions {
   drain?: () => Promise<unknown>;
   environment?: HostTestEnvironment;
   kill?: Kill;
+  // Host-resolved IDE runtime of a launch with ideTest; set, the command runs under TP's own tp-ide-test.
+  ide?: Record<string, string>;
 }
 // The exit status sent back to tp-host-test; `leaked` is a process group that survived SIGKILL.
 export type HostTestResult = { code: number | null; signal?: NodeJS.Signals; leaked?: number };
@@ -27,13 +30,17 @@ const invalid = (message: string) => new Error(`tp-host-test: ${message}`);
 const DEFAULT_TIMEOUT = 600, MAX_TIMEOUT = 3600, KILL_GRACE = 2000;
 const PATH_VARIABLES = new Set(["CHIPOS_HOME", "CODEX_HOME", "NATIVE_CODEX_BINARY",
   "GATEWAY_RUNTIME_BUNDLE", "GATEWAY_RUNTIME_ARCHIVE", "GOCACHE", "GOMODCACHE", "GOTMPDIR"]);
+// The private Gateway ports are accepted only by tp-ide-test --native-codex.
+const IDE_VARIABLES = new Set(["GW_DEV_DATA_PORT", "GW_DEV_MGMT_PORT"]);
 const ALLOWED_VARIABLES = new Set([...PATH_VARIABLES, "NODE_OPTIONS", "NODE_ENV", "CI", "DEBUG", "FORCE_COLOR", "NO_COLOR",
   "CHIPOS_GATEWAY_VERSION", "CGO_ENABLED", "GOOS", "GOARCH", "GOTOOLCHAIN", "GOPROXY",
   "TZ", "LANG", "LC_ALL", ...["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"].flatMap((key) => [key, key.toLowerCase()])]);
 
-// Go selectors are scalar names, never filesystem paths. Proxy URLs must not carry credentials.
+// Go selectors and Gateway ports are scalars, never filesystem paths. Proxy URLs must not carry credentials.
 const GO_SCALARS: Record<string, RegExp> = {
   CHIPOS_GATEWAY_VERSION: /^[A-Za-z0-9][A-Za-z0-9._+-]*$/,
+  GW_DEV_DATA_PORT: /^[1-9][0-9]{0,4}$/,
+  GW_DEV_MGMT_PORT: /^[1-9][0-9]{0,4}$/,
   CGO_ENABLED: /^[01]$/,
   GOOS: /^[a-z0-9]+$/,
   GOARCH: /^[a-z0-9]+$/,
@@ -69,7 +76,7 @@ function canonical(path: string): string {
   }
 }
 
-export function validateHostTest({ args, cwd, env = {}, timeout = DEFAULT_TIMEOUT }: HostTestRequest, roots: string[]): ValidHostTest {
+export function validateHostTest({ args, cwd, env = {}, timeout = DEFAULT_TIMEOUT }: HostTestRequest, roots: string[], native = false): ValidHostTest {
   if (!Array.isArray(args) || !args[0] || args.some((arg: unknown) => typeof arg !== "string" || arg.includes("\0"))) {
     throw invalid("expected a command and string arguments");
   }
@@ -78,7 +85,7 @@ export function validateHostTest({ args, cwd, env = {}, timeout = DEFAULT_TIMEOU
   if (!statSync(directory).isDirectory()) throw invalid("working directory must be a directory");
   if (!env || typeof env !== "object" || Array.isArray(env)) throw invalid("expected environment variables as an object");
   for (const [key, value] of Object.entries(env)) {
-    if (!ALLOWED_VARIABLES.has(key)) throw invalid(`environment variable ${key} is not allowed`);
+    if (!ALLOWED_VARIABLES.has(key) && !(native && IDE_VARIABLES.has(key))) throw invalid(`environment variable ${key} is not allowed`);
     if (typeof value !== "string" || value.includes("\0")) throw invalid(`invalid value for ${key}`);
     if ((GO_SCALARS[key] && !GO_SCALARS[key].test(value)) || (key === "GOPROXY" && !safeProxy(value))) throw invalid(`invalid value for ${key}`);
     if (PATH_VARIABLES.has(key) && (!isAbsolute(value) || !within(canonical(value), roots))) throw invalid(`${key} must be an absolute path`);
@@ -112,6 +119,25 @@ export function hostTestEnv(runtime: HostTestRuntime, overrides: Record<string, 
   return { ...env, ...overrides };
 }
 
+const TP_IDE_TEST = join(REPO, "bin/runtime-tools/tp-ide-test");
+
+// TMUX_TMPDIR of native IDE tests, apart from the Seatbelt-confined server of plain tp-ide-test.
+export const NATIVE_TMUX = "native-tmux";
+
+// Ends a launch's private tmux server, which daemonizes out of the host test process group.
+// The runtime is writable by the worker, so a socket that is a link or not this user's is left alone.
+// Never throws, so the rest of the launch's teardown always runs.
+export function stopLaunchTmux(dir: string): boolean {
+  const uid = process.getuid!(), socketDir = join(dir, `tmux-${uid}`), socket = join(socketDir, "default");
+  try {
+    const stat = lstatSync(socket, { throwIfNoEntry: false });
+    if (!stat?.isSocket() || stat.uid !== uid || realpathSync.native(socketDir) !== socketDir) return false;
+    execFileSync("tmux", ["-S", socket, "kill-server"], { stdio: "ignore", timeout: 5000,
+      env: { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", TMUX_TMPDIR: dir } });
+    return true;
+  } catch { return false; }
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // Whether the group still has members; EPERM means a member exists that cannot be signalled.
 const signalGroup = (kill: Kill, pid: number, name: NodeJS.Signals | 0): boolean => {
@@ -139,10 +165,19 @@ type Finished = { code?: number | null; name?: NodeJS.Signals | null; error?: Er
 // returns false, reading pauses until drain resolves. The status is resolved only after every
 // member of the group has exited or been killed; a group that survives is reported as leaked.
 export function hostTest(request: HostTestRequest, roots: string[], runtime: HostTestRuntime,
-  { signal, write, drain, environment, kill = process.kill }: HostTestOptions): Promise<HostTestResult> {
-  const { args, cwd, env, timeout } = validateHostTest(request, roots);
+  { signal, write, drain, environment, kill = process.kill, ide }: HostTestOptions): Promise<HostTestResult> {
+  const valid = validateHostTest(request, roots, !!ide);
+  const { cwd, env, timeout } = valid;
+  let args = valid.args, childEnv = hostTestEnv(runtime, env, environment);
+  if (ide) {
+    // TP's read-only wrapper builds the same fixture as in Seatbelt; only the worker's command and
+    // allowlisted variables come from the request. Codex selection is left to the wrapper.
+    const { NATIVE_CODEX_BINARY, CODEX_HOME, ...base } = childEnv;
+    args = [TP_IDE_TEST, ...args];
+    childEnv = { ...base, ...ide, ...(env.NATIVE_CODEX_BINARY && { NATIVE_CODEX_BINARY: env.NATIVE_CODEX_BINARY }) };
+  }
   const child = spawn(args[0], args.slice(1), {
-    cwd, env: hostTestEnv(runtime, env, environment), detached: true, stdio: ["ignore", "pipe", "pipe"],
+    cwd, env: childEnv, detached: true, stdio: ["ignore", "pipe", "pipe"],
   });
   const limit = AbortSignal.any([AbortSignal.timeout(timeout * 1000), ...(signal ? [signal] : [])]);
   let timedOut = false, reaping: Promise<boolean> | undefined, settle!: (finished: Finished) => void;

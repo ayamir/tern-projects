@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -50,9 +51,21 @@ def prepare_gateway_settings(config, env):
 
 
 if not os.environ.get("TP_GATEWAY_COMMIT") or len(sys.argv) < 2:
-    sys.exit("usage: enable ide_test_runtime, then run tp-ide-test COMMAND [ARG ...]")
+    sys.exit("usage: enable ide_test_runtime, then run tp-ide-test [--native-codex] COMMAND [ARG ...]")
+
+# Native mode: the IDE runs outside Seatbelt so managed Codex can apply its own sandbox-exec.
+# The host runs TP's copy of this wrapper with the launch's own IDE runtime.
+if sys.argv[1] == "--native-codex":
+    if not os.environ.get("TP_SERVICE_PORT"):
+        sys.exit("tp-ide-test --native-codex needs local_test_runtime as well as ide_test_runtime; "
+                 "ask the coordinator to enable it, then restart this idle thread")
+    try:
+        os.execvp("tp-host-test", ["tp-host-test", "--ide", *sys.argv[2:]])
+    except OSError as error:
+        sys.exit(f"tp-ide-test --native-codex: tp-host-test is unavailable ({error.strerror}); restart this idle thread to load local_test_runtime")
 
 env = os.environ.copy()
+native = bool(env.get("TP_IDE_NATIVE"))
 if not (Path(env["TP_IDE_NODE"]) / "bin/corepack").is_file():
     sys.exit("install the IDE's pinned Node and Corepack before starting native IDE tests")
 tmp = Path(env.get("TP_TEST_RUNTIME_DIR") or env["TMPDIR"])
@@ -121,21 +134,43 @@ with (tmp / "ide-test.lock").open("a") as lock:
         if not local_codex.is_symlink():
             local_codex.symlink_to(Path(__file__).resolve().with_name("helpers") / "codex")
         tool_targets["codex"] = local_codex
-        env.setdefault("CODEX_BINARY", str(local_codex))
-        env.setdefault("NATIVE_CODEX_BINARY", str(local_codex))
+        # Natively, the IDE gets the host-confirmed release itself, so managed Codex keeps the
+        # CODEX_HOME and TMPDIR it chooses. Plain codex on PATH stays the private wrapper.
+        selected = codex if native else str(local_codex)
+        env.setdefault("CODEX_BINARY", selected)
+        env.setdefault("NATIVE_CODEX_BINARY", selected)
     for name, target in tool_targets.items():
         link = tools / name
         if not link.is_symlink():
             link.symlink_to(target)
 
+# Each mode has its own tmux server: a Seatbelt-confined one must not host native panes, and a
+# native one must not run panes for plain tp-ide-test. dev-private.sh guards its instance only
+# within one server, so starting it is refused while the other mode's server has a session for
+# this IDE checkout, which is this launch's instance. Other commands and sessions are unaffected.
+modes = {False: (tmp, "tp-ide-test"), True: (tmp / "native-tmux", "tp-ide-test --native-codex")}
+tmux_dir = modes[native][0]
+tmux_dir.mkdir(mode=0o700, exist_ok=True)
+other_dir, other_command = modes[not native]
+other_socket = other_dir / f"tmux-{os.getuid()}" / "default"
+tmux = shutil.which("tmux", path=env["PATH"])
+if Path(sys.argv[1]).name == "dev-private.sh" and tmux and other_socket.is_socket():
+    sessions = subprocess.run([tmux, "-S", other_socket, "list-sessions", "-F", "#{session_path}"],
+                              capture_output=True, text=True).stdout.splitlines()
+    if env["TP_IDE_ROOT"] in sessions:
+        sys.exit(f"this launch's IDE instance is already running under `{other_command}`; stop it with "
+                 f"`{other_command} scripts/dev-private-down.sh`, then retry")
+
 codex_home = home / ".codex"
 codex_home.mkdir(mode=0o700, exist_ok=True)
-env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), CODEX_HOME=str(codex_home),
-           ELECTRON_DISABLE_SANDBOX="1", TMPDIR=str(tmp), TP_TEST_RUNTIME_DIR=str(tmp),
+env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), CODEX_HOME=str(codex_home), TMPDIR=str(tmp), TP_TEST_RUNTIME_DIR=str(tmp),
            TP_TEST_CODEX_HOME=str(codex_home),
            CHIPOS_GATEWAY_REPO=str(fixture / gateway), COREPACK_HOME=str(fixture / "corepack"),
            npm_config_devdir=str(fixture / "node-gyp"), electron_config_cache=str(fixture / "electron"),
-           TMUX_TMPDIR=str(tmp), PATH=str(tools) + ":" + env["PATH"])
+           TMUX_TMPDIR=str(tmux_dir), PATH=str(tools) + ":" + env["PATH"])
+# Chromium's own sandbox cannot start inside Seatbelt; the native mode keeps it.
+if not native:
+    env["ELECTRON_DISABLE_SANDBOX"] = "1"
 if env.get("TP_IDE_INSTANCE"):
     env.setdefault("CHIPOS_PRIVATE_INSTANCE", env["TP_IDE_INSTANCE"])
 env.pop("CHIPOS_GATEWAY_RUNTIME", None)

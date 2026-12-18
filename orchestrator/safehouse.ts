@@ -5,7 +5,7 @@ import { executable, safehouseExecutable } from "./config.ts";
 import { REPO, sh, type ShellResult } from "./lib.ts";
 import { pathsOverlap, protectedReleasePath } from "./release-paths.ts";
 import { prepareReleasePackaging, type ReleasePackaging } from "./release-runtime.ts";
-import { prepareTestRuntime, ideRuntimeInputs, type TestRuntime } from "./test-runtime.ts";
+import { prepareTestRuntime, ideRuntimeInputs, type RuntimeInputs, type TestRuntime } from "./test-runtime.ts";
 import { observeWorkerFailure, startWorkerServices, type WorkerServices } from "./worker-services.ts";
 import { dockerInstanceName, grantedLaunch } from "./worker-permissions.ts";
 import type { LaunchConfig } from "./types.ts";
@@ -91,7 +91,7 @@ const baseReadonly = (config: LaunchConfig, projectDir: string): string[] => [
 ].filter(Boolean) as string[];
 
 export function sandboxWorker(config: LaunchConfig, projectDir: string, env: Env, services?: WorkerServices, runtime?: TestRuntime,
-  release?: ReleasePackaging, dockerAccess?: DockerAccess): SandboxLaunch {
+  release?: ReleasePackaging, dockerAccess?: DockerAccess, ide?: RuntimeInputs): SandboxLaunch {
   const command = safehouseExecutable();
   const home = realpathSync.native(homedir());
   const releasePackaging = config.releasePackaging === true;
@@ -145,7 +145,7 @@ export function sandboxWorker(config: LaunchConfig, projectDir: string, env: Env
   }
   const readonly = [...baseReadonly(config, projectDir), ...(tern?.readonly ?? [])];
   if (config.ideTest) {
-    const inputs = ideRuntimeInputs(config, home, runtime!.instanceId, env);
+    const inputs = ide ?? ideRuntimeInputs(config, home, runtime!.instanceId, env);
     readonly.push(...inputs.readonly);
     Object.assign(launcherEnv, inputs.env);
     pass.push(...Object.keys(inputs.env));
@@ -205,18 +205,22 @@ export async function withWorkerSandbox<T>(config: LaunchConfig, location: strin
       : config.docker === true ? workerDocker(config, home, location) : undefined;
     step = "test_runtime";
     if (config.testRuntime || release) runtime = prepareTestRuntime(location, config.ideTest ? config.cwd : undefined, release?.policy);
+    step = "workspace";
+    const ide = config.ideTest ? ideRuntimeInputs(config, home, runtime!.instanceId, env) : undefined;
     if (config.browser || config.internalSsh || config.hostTest || release) {
-      step = "workspace";
       const roots = config.browser || config.hostTest || release ? workerWritableDirectories(config, home, release?.workDir) : [];
       if (runtime && roots.length) roots.push(runtime.dir);
       step = "services";
       services = await startWorkerServices(config, {
         uploadRoots: roots, hdiutilRoots: roots, hdiutilOptions: { developerDir: release?.env.DEVELOPER_DIR },
         hostTestRoots: roots, hostTestRuntime: runtime,
+        // tp-ide-test --native-codex runs TP's wrapper outside Seatbelt with this host-resolved IDE runtime.
+        hostTestIde: ide && Object.fromEntries(Object.entries({ ...ide.env, TP_TEST_CODEX_BIN: runtime?.codexBin, TP_IDE_NATIVE: "1" })
+          .filter((entry): entry is [string, string] => entry[1] !== undefined)),
       });
     }
     step = "workspace";
-    const launch = sandboxWorker(config, projectDir, env, services, runtime, release, docker);
+    const launch = sandboxWorker(config, projectDir, env, services, runtime, release, docker, ide);
     step = "run";
     return await run(launch);
   } catch (error) {

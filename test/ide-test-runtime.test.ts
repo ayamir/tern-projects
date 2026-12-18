@@ -7,16 +7,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { execFile } from "node:child_process";
 import type { AddressInfo } from "node:net";
+import { stopLaunchTmux } from "../orchestrator/worker-host-test.ts";
+import { startWorkerServices } from "../orchestrator/worker-services.ts";
 import type { RepoEntry } from "../orchestrator/project.ts";
 import type { WorkerSettings } from "../orchestrator/worker-permissions.ts";
 
 const wrapper = fileURLToPath(new URL("../bin/runtime-tools/tp-ide-test", import.meta.url));
+const hostCli = fileURLToPath(new URL("../bin/host-test-tools/tp-host-test", import.meta.url));
 
 test("tp-ide-test pairs private Gateway config with the IDE ports and reuses the fixture", {
   skip: process.platform !== "darwin",
 }, async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-ide-fixture-")));
+  // tmux sockets under the launch must fit in sun_path.
+  const root = realpathSync(mkdtempSync(join(tmpdir().length < 40 ? tmpdir() : "/private/tmp", "tpi-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const gateway = join(root, "gateway");
   const ide = join(root, "ide-dsh");
@@ -107,6 +113,83 @@ test("tp-ide-test pairs private Gateway config with the IDE ports and reuses the
   const changed = run({ GW_DEV_MGMT_PORT: data });
   assert.equal(changed.status, 1);
   assert.match(changed.stderr, /GW_DEV_MGMT_PORT is already assigned/);
+
+  // --native-codex reaches the same fixture through the host test service. The IDE runtime is the
+  // host's; the request carries only the command and allowlisted variables.
+  const runtime = { dir: launch, chiposHome: join(launch, "chipos-home"), hostHome: join(launch, "host-test-home"), codexBin: codex, codexHome: join(launch, "codex-home") };
+  const ideEnv = Object.fromEntries(["TP_IDE_ROOT", "TP_IDE_NODE", "TP_IDE_HOST_HOME", "DEVELOPER_DIR", "TP_GATEWAY_OBJECTS", "TP_GATEWAY_COMMIT", "TP_TEST_CODEX_BIN"]
+    .map(key => [key, env[key] as string]));
+  const native = (grants: object, hostTestIde: Record<string, string> | undefined, args: string[], extra = {}) => startWorkerServices(
+    { hostTest: true, ideTest: true, ...grants }, { hostTestRoots: [ide, launch], hostTestRuntime: runtime, hostTestIde },
+  ).then(async services => {
+    try {
+      return await promisify(execFile)(wrapper, ["--native-codex", ...args], {
+        cwd: ide, encoding: "utf8", env: { ...env, ...extra, ...services.env, PATH: `${join(hostCli, "..")}:${join(process.execPath, "..")}:/usr/bin:/bin` } })
+        .catch((error: { code: number; stdout: string; stderr: string }) => error);
+    } finally { await services.close(); }
+  });
+  const nativeIde = { ...ideEnv, TP_IDE_NATIVE: "1" };
+  const shellCheck = ["/bin/sh", "-ec", `test -z "$\{ELECTRON_DISABLE_SANDBOX:-}" && test -z "$\{TP_SERVICE_TOKEN:-}" && test "$HOME" = "$TP_TEST_RUNTIME_DIR/ide-test/home" && test "$NATIVE_CODEX_BINARY" = "$TP_TEST_CODEX_BIN" && test "$CODEX_BINARY" = "$TP_TEST_CODEX_BIN" && test "$(PATH="$HOME/.local/bin:$PATH" CODEX_HOME="$TP_IDE_HOST_HOME/.codex" codex --version)" = "codex fixture" && printf '%s %s\\n' "$GW_DEV_DATA_PORT" "$GW_DEV_MGMT_PORT"`];
+  const reused = await native({}, nativeIde, shellCheck);
+  assert.equal(reused.stdout, first.stdout, (reused as { stderr: string }).stderr);
+  // Ports pass the allowlist, and a conflicting one is still refused by the shared wrapper.
+  const conflict = await native({}, nativeIde, ["--env", `GW_DEV_MGMT_PORT=${data}`, "/usr/bin/true"]);
+  assert.match((conflict as { stderr: string }).stderr, /GW_DEV_MGMT_PORT is already assigned/);
+  // Paths that choose the IDE runtime are not request variables.
+  const injected = await native({}, nativeIde, ["--env", "TP_IDE_ROOT=/tmp", "/usr/bin/true"]);
+  assert.match((injected as { stderr: string }).stderr, /environment variable TP_IDE_ROOT is not allowed/);
+  // Missing either grant adds nothing: no host run without ideTest, no service without hostTest.
+  for (const [grants, ideRuntime] of [[{ ideTest: false }, nativeIde], [{}, undefined]] as const) {
+    const denied = await native(grants, ideRuntime, ["/usr/bin/true"]);
+    assert.match((denied as { stderr: string }).stderr, /needs both ide_test_runtime and local_test_runtime/);
+  }
+  const noHost = spawnSync(wrapper, ["--native-codex", "/usr/bin/true"], { cwd: ide, env: { ...env, TP_SERVICE_PORT: "" }, encoding: "utf8" });
+  assert.equal(noHost.status, 1);
+  assert.match(noHost.stderr, /needs local_test_runtime as well as ide_test_runtime/);
+  const noIde = spawnSync(wrapper, ["--native-codex", "/usr/bin/true"], { cwd: ide, env: { ...env, TP_GATEWAY_COMMIT: "" }, encoding: "utf8" });
+  assert.match(noIde.stderr, /enable ide_test_runtime/);
+
+  // Each mode has its own tmux server. Only dev-private.sh is refused, and only while the other
+  // mode's server has a session for this IDE checkout; unrelated sessions and helpers still run.
+  const tmux = (dir: string, ...args: string[]) => spawnSync("tmux", args, { env: { ...process.env, TMUX_TMPDIR: dir, TMUX: "" }, encoding: "utf8" });
+  const devPrivate = join(ide, "scripts/dev-private.sh");
+  mkdirSync(join(ide, "scripts"));
+  writeFileSync(devPrivate, "#!/bin/sh\necho started \"$TMUX_TMPDIR\"\n", { mode: 0o700 });
+  if (tmux(launch, "-V").status === 0) {
+    for (const [dir, start, other] of [
+      [launch, () => native({}, nativeIde, [devPrivate]), "tp-ide-test"],
+      [join(launch, "native-tmux"), async () => spawnSync(wrapper, [devPrivate], { cwd: ide, env, encoding: "utf8" }), "tp-ide-test --native-codex"],
+    ] as const) {
+      assert.equal(tmux(dir, "new-session", "-d", "-s", "unrelated", "-c", launch, "sleep 60").status, 0);
+      try {
+        const unrelated = (await start()) as { stdout: string; stderr: string };
+        assert.match(unrelated.stdout, /started/, unrelated.stderr);
+        assert.equal(tmux(dir, "new-session", "-d", "-s", "ide", "-c", ide, "sleep 60").status, 0);
+        const conflict = (await start()) as { stdout: string; stderr: string };
+        assert.match(conflict.stderr, new RegExp(`already running under \`${other}\`; stop it with \`${other} scripts/dev-private-down.sh\``));
+        assert.equal(run().status, 0, "helpers keep working while the other mode runs the IDE");
+      } finally { tmux(dir, "kill-server"); }
+    }
+    assert.equal(run().status, 0);
+  }
+});
+
+test("the launch's tmux server is stopped only through its own socket", { skip: process.platform !== "darwin" || spawnSync("tmux", ["-V"]).status !== 0 }, async t => {
+  const root = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "tmx-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const own = join(root, "own"), other = join(root, "other"), linked = join(root, "linked");
+  for (const dir of [own, other, linked]) mkdirSync(dir);
+  const tmux = (dir: string, ...args: string[]) => spawnSync("tmux", args, { env: { ...process.env, TMUX_TMPDIR: dir, TMUX: "" }, encoding: "utf8" });
+  for (const dir of [own, other]) assert.equal(tmux(dir, "new-session", "-d", "-s", "probe", "sleep 60").status, 0);
+  t.after(() => { for (const dir of [own, other]) tmux(dir, "kill-server"); });
+  // A worker-made link to another server's socket directory is not followed.
+  symlinkSync(join(other, `tmux-${process.getuid!()}`), join(linked, `tmux-${process.getuid!()}`));
+  assert.equal(stopLaunchTmux(linked), false);
+  assert.equal(tmux(other, "has-session", "-t", "probe").status, 0);
+  assert.equal(stopLaunchTmux(join(root, "missing")), false);
+  assert.equal(stopLaunchTmux(own), true);
+  assert.notEqual(tmux(own, "has-session", "-t", "probe").status, 0);
+  assert.equal(tmux(other, "has-session", "-t", "probe").status, 0);
 });
 
 test("Apple developer grants accept only canonical toolchain installations", async () => {
