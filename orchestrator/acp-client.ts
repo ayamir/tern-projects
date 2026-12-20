@@ -24,7 +24,14 @@ export interface AcpMessage {
 // Payload shapes TP reads, by method. Readers cast `params`/`result` to one of these where they
 // have already matched the method or request; every field a peer may omit stays optional.
 export interface PromptBlock { type: string; text?: string; [key: string]: unknown }
-export interface ConfigSelect { id: string; currentValue?: unknown; [key: string]: unknown }
+export interface ConfigSelect {
+  id: string;
+  currentValue?: unknown;
+  category?: string | null;
+  type?: string;
+  options?: { value?: string; options?: { value: string }[] }[];
+  [key: string]: unknown;
+}
 // session/prompt params.
 export interface PromptParams { sessionId: string; prompt: PromptBlock[]; [key: string]: unknown }
 // session/prompt and _session/steering results.

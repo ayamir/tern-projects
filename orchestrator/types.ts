@@ -1,6 +1,7 @@
 // Records TP persists under a project's .state/ and threads/ and shares across modules.
 // Type-only: nothing here runs, and it imports no module that could reach Tern.
 import type { ProfileSettings } from "./config.ts";
+import type { ConfigSelection } from "./session-config.ts";
 
 // A launch as its owner (thread or coordinator record) keeps it. `ui` "run" is an independent
 // runner under .state/runs/<id>/; any other value is a legacy Tern pane under .state/panes/<id>/.
@@ -299,6 +300,8 @@ export interface LaunchConfig extends LaunchGrants {
   resume?: string;
   // The resumed session's configuration, kept until the session opens.
   original?: SessionConfig | null;
+  // Model and thinking choices from a Tern view of the session being resumed.
+  viewConfig?: ConfigSelection[];
   // tp thread restart --profile: the resumed session is set to this launch's model, thinking and mode.
   reconfigure?: boolean;
   recheckCommit?: string;

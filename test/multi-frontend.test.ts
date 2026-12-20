@@ -127,6 +127,8 @@ test("CLI, Tern, Paseo terminal and gated ACP, and Herdr share one launch under 
   native.send({ method: "session/cancel", params: { sessionId } });
   native.send({ id: 4, method: "session/set_config_option", params: { sessionId, configId: "auto_accept", value: true } });
   assert.equal((await native.reply(4)).error?.code, -32601);
+  native.send({ id: 5, method: "session/set_config_option", params: { sessionId, configId: "model", value: "another-model" } });
+  assert.equal((await native.reply(5)).error?.code, -32601);
   assert.deepEqual(native.requests("session/request_permission"), []);
   assert.equal(s.json<Interaction>(["interaction", "show", slug, request]).state, "pending");
 

@@ -4,8 +4,9 @@
 // the project lock, start the runner outside it, then record the runner's reply.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { agentAdapter, agentProfile } from "./config.ts";
 import { readEvents } from "./acp-client.ts";
 import { REPO, now, readJson, readText, writeJson } from "./lib.ts";
@@ -16,6 +17,8 @@ import {
 import { cancelTurn } from "./interactions.ts";
 import { dirIdentity } from "./working-copy.ts";
 import { isOpen, load } from "./thread-records.ts";
+import { configChanges, configChangeTimeout, configReplyGrace, configSnapshot, sessionConfigOf, thinkingConfigId, viewSelections,
+  type ConfigChange, type ConfigChangeReply, type ConfigSnapshot } from "./session-config.ts";
 import { hintConfirmation, hintLaunch } from "./watcher/launch.ts";
 import type { Project } from "./project.ts";
 import type { TranscriptEvent } from "./acp-client.ts";
@@ -54,7 +57,22 @@ export function dispatch(project: Project, record: (launch: LaunchRecord) => voi
   mkdirSync(join(location, "queue"), { recursive: true, mode: 0o700 });
   mkdirSync(join(location, "sent"), { mode: 0o700 });
   const { previous, previousLocation, ...config } = options;
-  if (previousLocation) carryPrompts(previousLocation, location);
+  if (previousLocation) {
+    carryPrompts(previousLocation, location);
+    if (config.resume && !config.reconfigure) {
+      const saved = readJson<ConfigSnapshot>(configSnapshot(previousLocation));
+      if (saved?.sessionId === config.resume && saved.edited) {
+        config.viewConfig = viewSelections(saved.configOptions);
+        const { model, thinking } = sessionConfigOf(saved.configOptions, thinkingConfigId(config.profile));
+        const final = readJson<RuntimeRecord>(join(previousLocation, "runtime.json"))?.session_config ?? config.original;
+        config.original = { ...final, model, thinking };
+      } else if (!saved) {
+        // A failed resume may have ended before it could write its own options snapshot.
+        const previous = readJson<LaunchConfig>(join(previousLocation, "launch.json"));
+        if (previous?.resume === config.resume && previous.viewConfig) config.viewConfig = previous.viewConfig;
+      }
+    }
+  }
   writeJson(join(location, "launch.json"), { ...config, identity: dirIdentity(options.cwd), id, adapter, executor: "run" }, true);
   if (options.prompt) queuePrompt(location, options.prompt, "launch");
   const launch: LaunchRecord = { id, at: now(), confirmed: false, ui: "run", ...(config.fresh_from && { fresh_from: config.fresh_from }) };
@@ -203,6 +221,39 @@ export function assertCurrent(project: Project, id: string): LaunchRecord {
   const { state } = live(project, owner!.launch);
   if (!["starting", "idle", "working", "blocked"].includes(state)) throw new Error(`launch ${id} is ${state}; restart ${name} with tp`);
   return owner!.launch!;
+}
+
+// Publish under the project lock for the current launch; the caller waits for its reply outside
+// the lock. A private directory per request keeps simultaneous views from overwriting each other.
+export function queueConfigChange(project: Project, launch: LaunchRecord, change: Omit<ConfigChange, "deadline">, poll: number): () => Promise<ConfigChangeReply> {
+  const location = runPath(project, launch.id);
+  if (shutdownAccepted(location)) throw new Error(`launch ${launch.id} is stopping; attach to its next launch with tp`);
+  if (!existsSync(configSnapshot(location))) throw new Error(`launch ${launch.id} does not support changes to session configuration`);
+  const submitted = Date.now();
+  const deadline = submitted + configChangeTimeout;
+  const dir = join(configChanges(location), `${submitted}-${randomUUID()}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { writeJson(join(dir, "request.json"), { ...change, deadline }, true); }
+  catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  const response = join(dir, "response.json");
+  return async () => {
+    try {
+      for (;;) {
+        const reply = readJson<ConfigChangeReply>(response);
+        if (reply) return reply;
+        if (released(location)) {
+          const final = readJson<ConfigChangeReply>(response);
+          if (final) return final;
+          throw new Error(`launch ${launch.id} ended before answering the configuration change`);
+        }
+        if (Date.now() >= deadline + configReplyGrace) throw new Error(`launch ${launch.id} timed out answering the configuration change`);
+        await sleep(poll);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
 }
 
 // Ends the runner and waits until its agent lock is free. An intent that never started is

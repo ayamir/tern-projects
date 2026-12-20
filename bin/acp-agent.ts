@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { closeSync, existsSync, openSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,12 +9,15 @@ import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.ts
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { now, readJson, readText, sh, writeJson } from "../orchestrator/lib.ts";
 import { withWorkerSandbox, type SandboxLaunch } from "../orchestrator/safehouse.ts";
-import { headlessClient, unknownSession, type AcpMessage, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
+import { headlessClient, unknownSession, type AcpError, type AcpMessage, type ConfigSelect, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
 import {
   acceptDelivery, acceptShutdown, beginDelivery, bootstrapFile, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles, type PromptRecord,
 } from "../orchestrator/prompt-queue.ts";
 import { verifyLaunch, type LaunchPlacement } from "../orchestrator/working-copy.ts";
 import * as interactions from "../orchestrator/interactions.ts";
+import { acceptsConfigValue, configChanges, configChangeTimeout, configKind, configOption, configReplyGrace, configSnapshot, sessionConfigOf,
+  setConfigMethod, thinkingConfigId,
+  type ConfigChange, type ConfigChangeReply, type ConfigSnapshot } from "../orchestrator/session-config.ts";
 import type { Decision, InteractionParams } from "../orchestrator/interactions.ts";
 import type { LaunchConfig, RuntimeRecord, SessionConfig } from "../orchestrator/types.ts";
 import { hostEmitter } from "../orchestrator/telemetry/emit.ts";
@@ -32,7 +35,6 @@ type Env = Record<string, string | undefined>;
 type Written = (error?: Error | null) => void;
 // A session configuration option this launch sets: model, thinking setting or mode.
 interface ConfigOption { configId: string; value: unknown }
-interface SelectOption { id: string; currentValue?: unknown; [key: string]: unknown }
 // A session open this runner relays: its expected options, whether a profile switch configures it,
 // and the place it opens (cwd, directories, Claude routing) a new session would start in.
 interface Setup { resumed?: string; expected: ConfigOption[]; reconfigure?: boolean; place?: SessionParams & { cwd: string; additionalDirectories?: string[] } }
@@ -105,6 +107,8 @@ const client = config.executor === "run"
 const runtime = join(location, "runtime.json");
 // A resumed launch keeps the original session's configuration until its session opens.
 const original = config.resume ? config.original : undefined;
+const viewConfig = config.resume && !config.reconfigure ? config.viewConfig : undefined;
+const launchModel = viewConfig ? original?.model : config.model;
 const shutdown = join(location, "shutdown.json");
 const interrupt = join(location, "interrupt.json");
 const sessionMethods = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
@@ -128,7 +132,7 @@ function useNativeClaude(params: SessionParams, env: Env): void {
   const settings = typeof options.settings === "string" ? readJson<ClaudeSettings>(resolve(config.cwd, options.settings), {}) : options.settings;
   claude.options = {
     ...options, env: { ...options.env, ...env },
-    settings: { ...settings, ...(config.model && { model: config.model }), apiKeyHelper: "", env: { ...settings?.env, ...env } },
+    settings: { ...settings, ...(launchModel && { model: launchModel }), apiKeyHelper: "", env: { ...settings?.env, ...env } },
   };
 }
 
@@ -163,11 +167,11 @@ async function startAgent(): Promise<void> {
   if (!searchPath.includes(localBin)) inheritedEnv.PATH = [...searchPath, localBin].join(delimiter);
   const agentEnv = config.native && config.profile === "codex" ? nativeCodexEnv(inheritedEnv) : inheritedEnv;
   const claudeEnv = claude && config.native
-    ? { ...nativeClaudeEnv, ANTHROPIC_CUSTOM_MODEL_OPTION: config.model ?? "" } : undefined;
+    ? { ...nativeClaudeEnv, ANTHROPIC_CUSTOM_MODEL_OPTION: launchModel ?? "" } : undefined;
   if (claude) {
     delete agentEnv.CLAUDECODE;
     if (claudeEnv) Object.assign(agentEnv, claudeEnv);
-    else if (config.model?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = config.model;
+    else if (launchModel?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = launchModel;
   }
   const run = (launch: SandboxLaunch) => relay(launch, claudeEnv);
   if (sandboxed) return withWorkerSandbox(config, location, agentEnv, run);
@@ -178,19 +182,22 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   const claude = config.profile === "claude";
   const antigravity = config.profile === "antigravity";
   const fullAccess = antigravity && config.mode === antigravityFullAccess;
-  const thinkingOption = antigravity ? "thought_level" : claude ? "effort" : "reasoning_effort";
+  const thinkingOption = thinkingConfigId(config.profile);
   const initialOptions: ConfigOption[] = [
     ["model", config.model], [thinkingOption, config.thinking], ["mode", fullAccess ? "default" : config.mode],
   ].filter(([, value]) => value !== undefined).map(([configId, value]) => ({ configId: configId as string, value }));
   // The mode TP opens a new session with when the profile names none: Claude's default, or the one
   // Codex takes from INITIAL_AGENT_MODE. Otherwise the client reports its own (session/options).
   const freshMode = claude ? "default" : config.adapter.env?.INITIAL_AGENT_MODE;
-  // A resumed session keeps its own model and thinking setting unless routing is native or a
-  // profile switch (reconfigure) asks for this launch's.
-  const resumedOptions = config.native || config.reconfigure ? initialOptions : initialOptions.filter(({ configId }) => configId === "mode");
+  // An ordinary resume carries the view's latest choices along with the mode from TP. Sessions
+  // with no view edits keep the client-specific resume behavior.
+  const modeOptions = initialOptions.filter(({ configId }) => configId === "mode");
+  const resumedOptions = viewConfig ? [...viewConfig, ...modeOptions]
+    : config.native || config.reconfigure || antigravity ? initialOptions : modeOptions;
   // stdin, stdout and stderr are always pipes; lifecycleStdio() only adds lock descriptors after them.
   const child = spawn(launch.command, launch.args, { cwd: config.cwd, env: launch.env, stdio: lifecycleStdio() }) as ChildProcessWithoutNullStreams;
-  const optionRequests = new Map<Rpc, { timer: NodeJS.Timeout; resolve: (result: { configOptions?: SelectOption[] }) => void; reject: (error: Error) => void }>();
+  const optionRequests = new Map<Rpc, { timer: NodeJS.Timeout; resolve: (result: SessionResult) => void; reject: (error: Error) => void }>();
+  let currentOptions: ConfigSelect[] = [], changingConfig = false, viewEdited = Boolean(viewConfig), lastViewConfig: string | undefined;
   // The client answers session/options: the options a new session would start with.
   let startOptions = false;
   const setups = new Map<Rpc, Setup>();
@@ -361,10 +368,10 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   function finishSetup(message: AcpMessage, opened: unknown, expected: ConfigOption[]): AcpMessage {
     setups.delete(message.id);
     if (typeof opened === "string" && opened) {
-      const options: SelectOption[] = (message.result as SessionResult).configOptions ?? [];
+      const options = (message.result as SessionResult).configOptions ?? [];
       const refused = expected.find(({ configId, value }) => options.find(({ id }) => id === configId)?.currentValue !== value);
       if (refused) return refuseSetup(message.id, `ACP did not apply ${refused.configId} ${JSON.stringify(refused.value)}`);
-      const actual = readConfig(options);
+      const actual = sessionConfigOf(options, thinkingOption);
       // A resumed session keeps the original session's configuration, except what this launch sets.
       // A profile switch confirmed every option the new model offers above instead.
       const requested = new Set(expected.map(({ configId }) => (configId === thinkingOption ? "thinking" : configId)));
@@ -374,8 +381,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         const [key, value] = changed;
         return refuseSetup(message.id, `ACP resumed session ${opened} with ${key} ${JSON.stringify(actual[key as keyof SessionConfig] ?? null)}, not the original ${JSON.stringify(value)}`);
       }
-      sessionConfig = actual;
       session = opened;
+      rememberConfig(options);
       startupMode = fullAccess ? antigravityFullAccess : options.find(({ id }) => id === "mode")?.currentValue as string | undefined;
       ready = true;
       error = "";
@@ -391,9 +398,11 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     return message;
   }
 
-  function readConfig(options: SelectOption[]): SessionConfig {
-    const current = (id: string) => options.find((option) => option.id === id)?.currentValue;
-    return { model: current("model"), mode: current("mode"), thinking: current(thinkingOption) } as SessionConfig;
+  function rememberConfig(options: ConfigSelect[], edited = false): void {
+    currentOptions = options;
+    sessionConfig = sessionConfigOf(options, thinkingOption);
+    viewEdited ||= edited;
+    if (client && session) writeJson(configSnapshot(location), { sessionId: session, configOptions: options, edited: viewEdited } satisfies ConfigSnapshot, true);
   }
 
   // Keeps the recorded configuration current when a frontend changes it during the session.
@@ -401,32 +410,90 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     if (!ready || setups.has(message.id)) return;
     const update = (message.params as SessionUpdate | undefined)?.sessionId === session ? (message.params as SessionUpdate).update : undefined;
     const options = (message.result as SessionResult | undefined)?.configOptions ?? update?.configOptions;
-    if (Array.isArray(options)) sessionConfig = readConfig(options);
+    if (Array.isArray(options)) rememberConfig(options);
     else if (update?.sessionUpdate === "current_mode_update") sessionConfig = { ...sessionConfig, mode: update.currentModeId };
     else return;
     status();
   }
 
   // A request of the runner's own to the agent, answered through optionRequests.
-  function request(method: string, params: object): Promise<{ configOptions?: SelectOption[] }> {
-    const id = `tp-option-${randomUUID()}`;
+  function request(method: string, params: object, timeout = inputTimeout, id = `tp-option-${randomUUID()}`): Promise<SessionResult> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         optionRequests.delete(id);
         reject(new Error(`ACP did not respond to ${method}`));
-      }, inputTimeout);
+      }, timeout);
       optionRequests.set(id, { timer, resolve, reject });
       writeFrame(child.stdin, { jsonrpc: "2.0", id, method, params });
     });
   }
 
+  function publishViewConfig(options: ConfigSelect[]): void {
+    rememberConfig(options, true);
+    status();
+    writeFrame(toClient, { jsonrpc: "2.0", method: "session/update", params: { sessionId: session,
+      update: { sessionUpdate: "config_option_update", configOptions: options } } });
+  }
+
+  async function applyViewConfig(change: ConfigChange): Promise<ConfigChangeReply> {
+    const invalid = (message: string): ConfigChangeReply => ({ error: { code: -32602, message } });
+    if (change.expectedLaunchId !== config.id) return invalid("configuration change belongs to a different launch");
+    if (change.sessionId !== session) return invalid("session does not match this launch");
+    const { configId, value, type } = change;
+    const option = configOption(currentOptions, configId);
+    const kind = option && configKind(option);
+    if (configId === "mode" || kind === "mode") return invalid("permission mode is managed by TP and cannot be changed in an attached view");
+    if (!option) return invalid(`the current session does not declare configuration option ${configId}`);
+    if (!kind) return invalid(`configuration option ${configId} cannot be changed in an attached view`);
+    if (!acceptsConfigValue(option, change)) return invalid(`the current session does not offer ${JSON.stringify(value)} for ${option.id}`);
+    const timeout = change.deadline - Date.now();
+    if (timeout <= 0) return { error: { code: -32000, message: "configuration change timed out before it reached the ACP agent" } };
+    try {
+      lastViewConfig = `tp-view-config-${randomUUID()}`;
+      const result = await request(setConfigMethod, { sessionId: session, configId: option.id, value, ...(type && { type }) }, timeout, lastViewConfig);
+      const options = result.configOptions;
+      if (!Array.isArray(options) || options.find(({ id }) => id === option.id)?.currentValue !== value) {
+        return { error: { code: -32000, message: `ACP did not apply ${option.id} ${JSON.stringify(value)}` } };
+      }
+      publishViewConfig(options);
+      return { result: { configOptions: options } };
+    } catch (failure) {
+      const error = failure as Error & { rpcError?: AcpError };
+      return { error: error.rpcError ?? { code: -32000, message: ending ? `launch ${config.id} stopped before answering the configuration change` : error.message } };
+    }
+  }
+
+  function pollConfig(): void {
+    if (!client || !ready || changingConfig) return;
+    const root = configChanges(location);
+    if (!existsSync(root)) return;
+    for (const name of readdirSync(root).sort()) {
+      if (!/^\d+-[a-f0-9-]{36}$/.test(name)) continue;
+      const dir = join(root, name);
+      if (Date.now() >= Number(name.split("-", 1)[0]) + configChangeTimeout + 2 * configReplyGrace) {
+        rmSync(dir, { recursive: true, force: true });
+        continue;
+      }
+      const response = join(dir, "response.json");
+      if (existsSync(response)) continue;
+      const change = readJson<ConfigChange>(join(dir, "request.json"));
+      if (!change) continue;
+      changingConfig = true;
+      void applyViewConfig(change).then((reply) => writeJson(response, reply, true)).catch((failure: NodeJS.ErrnoException) => {
+        // The view can close or remove its request while the agent is answering.
+        if (failure.code !== "ENOENT") console.error(`ACP configuration change: ${failure.message}`);
+      }).finally(() => { changingConfig = false; });
+      return;
+    }
+  }
+
   async function configureSession(message: AcpMessage, opened: string, setup: Setup): Promise<void> {
-    const current = (): SelectOption[] => (message.result as SessionResult).configOptions ?? [];
+    const current = () => (message.result as SessionResult).configOptions ?? [];
     // Sets each option that differs; false once the setup was cancelled or the runner is ending.
     const apply = async (options: ConfigOption[]): Promise<boolean> => {
       for (const option of options) {
         if (current().find(({ id }) => id === option.configId)?.currentValue === option.value) continue;
-        const result = await request("session/set_config_option", { sessionId: opened, ...option });
+        const result = await request(setConfigMethod, { sessionId: opened, ...option });
         if (ending || !setups.has(message.id)) return false;
         (message.result as SessionResult).configOptions = result.configOptions;
       }
@@ -436,7 +503,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     // a new session in the same place starts with, as the client reports it: the model first, then
     // the thinking level (known only for that starting model) and the mode TP or the client starts in.
     const reset: ConfigOption[] = [];
-    let start: SelectOption[] | undefined;
+    let start: ConfigSelect[] | undefined;
     const startValue = async (id: string): Promise<unknown> => {
       if (!startOptions) return undefined;
       const { cwd, additionalDirectories, _meta } = setup.place!;
@@ -524,7 +591,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       }
       if (claudeEnv) useNativeClaude(params, claudeEnv);
       const fresh = message.method === "session/new" && !config.resume;
-      const expected = message.method === "session/fork" && !config.native ? [] : fresh || antigravity ? initialOptions : resumedOptions;
+      const expected = message.method === "session/fork" && !config.native ? [] : fresh ? initialOptions : resumedOptions;
       if (!antigravity) {
         const options: ConfigOption[] = (params.configOptions ?? []).filter(({ configId }: ConfigOption) => !expected.some((entry) => entry.configId === configId));
         options.push(...expected);
@@ -604,8 +671,15 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     if (optionRequest) {
       optionRequests.delete(message.id);
       clearTimeout(optionRequest.timer);
-      if (message.result) optionRequest.resolve(message.result);
-      else optionRequest.reject(new Error(message.error?.message ?? "Could not set ACP configuration"));
+      if (message.result && typeof message.result === "object") optionRequest.resolve(message.result as SessionResult);
+      else optionRequest.reject(Object.assign(new Error(message.error?.message ?? "Could not set ACP configuration"), { rpcError: message.error }));
+      return false;
+    }
+    if (client && typeof message.id === "string" && message.id.startsWith("tp-view-config-")) {
+      // A timed-out caller may be gone when its agent finally applies the change. A response to
+      // a superseded request cannot replace the current options.
+      const options = (message.result as SessionResult | undefined)?.configOptions;
+      if (message.id === lastViewConfig && Array.isArray(options)) publishViewConfig(options);
       return false;
     }
     trackConfig(message);
@@ -644,7 +718,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       if (opened && !ready && config.resume && opened !== config.resume) {
         throw new Error(`ACP resumed a different session (${opened}, not the original ${config.resume})`);
       }
-      if (opened && (setup.reconfigure || (antigravity && setup.expected.length))) {
+      if (opened && (setup.reconfigure || ((antigravity || viewConfig) && setup.expected.length))) {
         void configureSession(message, opened as string, setup);
         return false;
       }
@@ -691,6 +765,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     if (!ready || setups.size) return "its session is opening";
     if (dialogs.size) return "a request waits for an answer";
     if (prompts.size) return "a turn is running";
+    if (changingConfig) return "a session configuration change is pending";
     if (delivery || delivering(location)) return "a prompt is claimed";
     return promptFiles(join(location, "queue")).length ? "a prompt is queued" : "";
   }
@@ -734,6 +809,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       const decision = interactions.read(location, id)?.decision;
       if (decision) settleDialog(rpc, decision);
     }
+    pollConfig();
     if (delivery) {
       // The headless client may confirm synchronously, clearing `delivery`.
       if (client && !delivery.attempt && !prompts.size) return handOver();

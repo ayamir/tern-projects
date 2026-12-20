@@ -42,7 +42,10 @@ const orchestrator = "gemini-pro-orchestrator";
 if (antigravity) models.push([orchestrator, "Orchestrator"]);
 const customModel = process.env.ANTHROPIC_CUSTOM_MODEL_OPTION;
 if (profile === "claude" && customModel) models.push([customModel, customModel]);
-const thinkingId = antigravity ? "thought_level" : profile === "claude" ? "effort" : "reasoning_effort";
+const customConfigIds = process.env.TP_FIXTURE_CUSTOM_CONFIG_IDS;
+const modeId = customConfigIds ? "access-policy" : "mode";
+const modelId = customConfigIds ? "engine" : "model";
+const thinkingId = customConfigIds ? "thinking-budget" : antigravity ? "thought_level" : profile === "claude" ? "effort" : "reasoning_effort";
 // TP_FIXTURE_EFFORTS: the thinking levels as the pinned Codex ACP lists them (no "default" choice).
 // A new session starts at the first one, or at the level a .fixture-effort file in its working
 // directory names, as a workspace configuration would set it.
@@ -60,15 +63,15 @@ const emit = (message: AcpMessage): void => console.log(JSON.stringify({ jsonrpc
 const reply = (id: Id, result: unknown): void => emit({ id, result });
 const update = (fields: Record<string, unknown>): void => emit({ method: "session/update", params: { sessionId, update: fields } });
 const chunk = (text: string): void => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
-const select = (id: string, name: string, currentValue: string, options: Choice[]) => ({
-  id, name, category: id, type: "select", currentValue,
+const select = (id: string, category: string, name: string, currentValue: string, options: Choice[]) => ({
+  id, name, category, type: "select", currentValue,
   options: options.map(([value, name]) => ({ value, name })),
 });
 // The options of the open session, or of a new one in the same place (session/options).
 const configOptions = (current = { mode, model, effort }) => [
-  select("mode", "Mode", current.mode, modes),
-  select("model", "Model", current.model, models),
-  ...(current.model === orchestrator ? [] : [select(thinkingId, "Effort", current.effort, efforts)]),
+  select(modeId, "mode", "Mode", current.mode, modes),
+  select(modelId, "model", "Model", current.model, models),
+  ...(current.model === orchestrator ? [] : [select(thinkingId, "thought_level", "Effort", current.effort, efforts)]),
 ];
 
 function complete(stopReason = "end_turn") {
@@ -179,8 +182,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (requestedMode !== undefined) mode = requestedMode;
     } else if (!antigravity) assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
     for (const { configId, value } of antigravity ? [] : params.configOptions ?? []) {
-      if (configId === "mode" && modes.some(([option]) => option === value)) mode = value;
-      if (configId === "model" && models.some(([option]) => option === value)) model = value;
+      if (configId === modeId && modes.some(([option]) => option === value)) mode = value;
+      if (configId === modelId && models.some(([option]) => option === value)) model = value;
       if (configId === thinkingId && efforts.some(([option]) => option === value)) effort = value;
     }
     sessionId = params.sessionId && !process.env.TP_FIXTURE_RESUME_OTHER ? params.sessionId : randomUUID();
@@ -240,6 +243,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (promptId !== undefined) complete();
     } else reply(id, { outcome: "injected" });
   } else if (method === "session/set_config_option" || method === "session/set_mode") {
+    if (process.env.TP_FIXTURE_BUSY_CONFIG && promptId !== undefined && params.configId === modelId) {
+      if (pending) emit({ id, error: { code: -32004, message: "Fixture cannot switch model with a pending permission", data: { sessionId } } });
+      return;
+    }
     if (antigravity) {
       const { configId, value } = params;
       const option = configOptions().find(({ id }) => id === configId);
@@ -248,8 +255,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         return;
       }
     }
-    if (params.configId === "model") model = params.value;
-    else if (["effort", "reasoning_effort", "thought_level"].includes(params.configId)) effort = params.value;
+    if (params.configId === modelId) model = params.value;
+    else if (params.configId === thinkingId || (!customConfigIds && ["effort", "reasoning_effort", "thought_level"].includes(params.configId))) effort = params.value;
     else mode = params.modeId ?? params.value;
     saveSession();
     reply(id, { configOptions: configOptions() });
