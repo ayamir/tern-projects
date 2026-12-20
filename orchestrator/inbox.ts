@@ -82,9 +82,13 @@ function needsNudge({ kind, event }: { kind: string; event: string }): boolean {
   return kind === "thread-completion" || kind === "routine-approval" || (kind === "cleanup" && event === "resource blocked");
 }
 
-export function pendingNudges(project: Project): InboxItem[] {
+export function pendingNudges(project: Project, quietThreads?: ReadonlySet<string>): InboxItem[] {
   const read = seen(project);
-  return unhandled(project).filter((item) => item.silent !== true && !read.has(item.id) && needsNudge(item));
+  return unhandled(project).filter((item) => {
+    // Already recorded reminders stay readable after opting in, without waking the coordinator.
+    if (quietThreads?.has(item.subject) && (item.kind === "thread-completion" || item.kind === "thread-state" && item.event === "waiting on you")) return false;
+    return item.silent !== true && !read.has(item.id) && needsNudge(item);
+  });
 }
 
 /** Records items shown by `context` or a delivered completion reminder. */

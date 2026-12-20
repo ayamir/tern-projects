@@ -32,8 +32,31 @@ send_all = "Send All to Coordinator"
 sending = "Sending to the coordinator…"
 sent = "Submitted to the coordinator."
 failed = "Could not send · {detail}"
-coordinator_unready = "The coordinator is still starting. Try again when it is ready."
 prompt = "Review these governance alerts for {project}."
+
+[gates]
+title = "Pending Gates ({count})"
+empty = "Pending Gates · 0"
+wip = "Clear some gates before starting new work"
+approve = "Approve"
+alternatives = "Send back / Defer"
+reject = "Send back"
+defer = "Defer"
+discuss = "Discuss in chat"
+sending = "Submitting…"
+sent = "Recorded and submitted to the coordinator."
+deferred = "Deferred."
+discussed = "Question submitted to the coordinator."
+retry = "Retry sending"
+failed = "Could not send · {detail}"
+resolve_failed = "Could not record the decision · {detail}"
+send_failed = "Decision on {title} recorded. Could not notify the coordinator · {detail}"
+focus_failed = "Question submitted. Could not open the coordinator chat · {detail}"
+
+[gates.kind]
+dispatch = "Dispatch"
+merge = "Merge"
+decision = "Decision"
 
 [view]
 native-chat = "Native chat"
@@ -158,6 +181,7 @@ pending = "Pending sync"
 reviewed = "Review {label}"
 
 [error]
+coordinator_unready = "The coordinator is still starting. Try again when it is ready."
 focus_session = "Could not find TP session"
 install = "Run bin/tp dashboard install from the TP repository."
 invalid_board = "TP returned invalid dashboard data."

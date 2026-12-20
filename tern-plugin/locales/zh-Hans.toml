@@ -32,8 +32,31 @@ send_all = "全部发给协调者"
 sending = "正在发送给协调者…"
 sent = "已提交给协调者。"
 failed = "发送失败，{detail}"
-coordinator_unready = "协调者还在启动，请就绪后重试。"
 prompt = "请核对 {project} 的以下治理告警。"
+
+[gates]
+title = "待我决策（{count}）"
+empty = "待我决策 · 0"
+wip = "积压较多，建议先清队列再开新任务"
+approve = "批准"
+alternatives = "打回 / 暂缓"
+reject = "打回"
+defer = "暂缓"
+discuss = "进聊天细问"
+sending = "正在提交…"
+sent = "已记录并提交给协调者。"
+deferred = "已暂缓。"
+discussed = "已向协调者提交问题。"
+retry = "重试发送"
+failed = "发送失败，{detail}"
+resolve_failed = "决策记录失败，{detail}"
+send_failed = "「{title}」的决策已记录，通知协调者失败。{detail}"
+focus_failed = "问题已提交，打开协调者会话失败。{detail}"
+
+[gates.kind]
+dispatch = "派工"
+merge = "合并"
+decision = "拍板"
 
 [view]
 native-chat = "原生对话"
@@ -158,6 +181,7 @@ pending = "待同步"
 reviewed = "复审 {label}"
 
 [error]
+coordinator_unready = "协调者还在启动，请就绪后重试。"
 focus_session = "无法定位 TP 会话"
 install = "请在 TP 仓库运行 bin/tp dashboard install。"
 invalid_board = "TP 返回了无效的看板数据。"

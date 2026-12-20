@@ -1,0 +1,11 @@
+[data-surface="plugin.tp-dashboard.board"] [data-role="tp.gates"] {
+	padding: 10px 12px;
+	border: 1px solid light-dark(#db817a, #87433e);
+	border-radius: 8px;
+	background: light-dark(#fff5f4, #2c1d20);
+}
+
+[data-surface="plugin.tp-dashboard.board"] [data-role="tp.gates.card"] {
+	padding-block: 7px 2px;
+	border-top: 1px solid light-dark(#e8c9c5, #5b393a);
+}

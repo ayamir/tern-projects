@@ -366,7 +366,7 @@ export function set(project: Project, key: string, value: string | string[]): Pr
       fields[key] = [...new Set(text.split(/[\s,]+/).filter(Boolean))].map((name) => namedProfile(profiles, name).name);
     } else if (key === "start_threads" && dispatchModes.includes(text)) fields[key] = value;
     else if (Object.hasOwn(DEFAULTS, key) && typeof DEFAULTS[key as keyof KnownSettings] === "boolean" && ["true", "false"].includes(text)) fields[key] = value === "true";
-    else if (["max_parallel_threads", "auto_resolve_days"].includes(key) && /^\d+$/.test(text) && Number.isSafeInteger(Number(value))) {
+    else if (["max_parallel_threads", "auto_resolve_days", "governance_max_pending_gates"].includes(key) && /^\d+$/.test(text) && Number.isSafeInteger(Number(value))) {
       fields[key] = key === "max_parallel_threads" ? Math.max(1, Number(value)) : Number(value);
     } else if (key === "repos.add") {
       const path = repoPath(text);

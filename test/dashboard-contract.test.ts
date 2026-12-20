@@ -76,6 +76,24 @@ test("board, context, thread show, attach and dashboard keep their CLI JSON path
   assert.equal(typeof index.updated, "string");
 });
 
+test("dashboard v1 projects the ordered pending gates and project WIP limit through the shared contract", (context) => {
+  const run = fixture(context), slug = "gate-contract";
+  run.tp(["new", slug]);
+  const show = () => dashboard.parse(run.json(["dashboard", slug])).project;
+  const empty = show();
+  assert.deepEqual(empty.pendingGates, []);
+  assert.equal(empty.wipLimit, 3);
+  const add = (title: string) => run.json(["gate", "add", slug, "--kind", "dispatch", "--title", title, "--summary", "本轮工作范围。"]);
+  const first = add("核对工作项"), next = add("确认派工"), last = add("安排验收");
+  run.tp(["gate", "resolve", slug, next.id, "--action", "defer"]);
+  run.tp(["set", slug, "governance_max_pending_gates", "1"]);
+  const project = show();
+  assert.deepEqual(project.pendingGates, [first, last]);
+  assert.equal(project.wipLimit, 1);
+  assert.deepEqual(paseoBoard.parse({ ...project, localFrontend: "paseo" }).pendingGates, [first, last]);
+  assert.deepEqual(run.json<{ projects: DashboardProject[] }>(["dashboard"]).projects, [project]);
+});
+
 test("dashboard probes a shared canonical endpoint once and keeps project-specific Tern overrides", (context) => {
   const s = fixture(context), log = join(s.temp, "tern-calls.txt");
   const shared = join(s.temp, "shared.sock"), alias = join(s.temp, "alias.sock"), dedicated = join(s.temp, "dedicated.sock");
@@ -118,7 +136,8 @@ test("help documents the public frontend commands and README always gives board 
     "tp coordinator restart <slug> [--profile NAME] [--fresh] [--frontend ID] [--json]",
     "tp set <slug> frontend ID|default",
     "tp gc <slug> [--dry-run] [--ignore-keep] [--json]",
-    "tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--revoke] [--frontend ID] [--json]",
+    "tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--quiet | --no-quiet] [--revoke] [--frontend ID] [--json]",
+    "tp gate list <slug> [--all] [--json]",
     "tp thread prompt <slug> <id> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]",
     "tp routine approve <slug> <name>",
   ]) assert.ok(help.split("\n").includes(command), command);
