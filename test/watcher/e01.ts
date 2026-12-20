@@ -112,6 +112,13 @@ for (const [fact, key] of examples) {
   });
 }
 
+test("v1 accepts the Triager role in thread events", () => {
+  for (const name of ["thread.recorded", "thread.started", "thread.restarted", "thread.prompted"] as const) {
+    const event = { ...sample(name), role: "triager" as const, profile: "Triager" };
+    assert.deepEqual(parseEventLine(serializeEventLine(event)), event);
+  }
+});
+
 test("canonical JSON sorts nested names including numeric-looking names, preserves arrays and matches the published SHA-256", () => {
   assert.equal(canonicalJson({ z: ["甲", false, { b: 0, a: null }], "2": 2, "10": 10, a: true }),
     '{"10":10,"2":2,"a":true,"z":["甲",false,{"a":null,"b":0}]}');

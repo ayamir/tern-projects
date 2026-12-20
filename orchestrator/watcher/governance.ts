@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { readProfiles, type Profile } from "../config.ts";
+import { readProfiles, TRIAGER_PROFILE, type Profile } from "../config.ts";
 import { readText, sha256, splitFront } from "../lib.ts";
 import { resolveRepoPath, type Project, type ProjectSettings } from "../project.ts";
 import { hasQuotaPool } from "../quota.ts";
@@ -58,7 +58,8 @@ function checkProfiles(settings: ProjectSettings, profiles: Map<string, Profile>
       continue;
     }
     const { agent, model, quota_provider, quota_model } = profile;
-    if (!familyOf(agent, model)) {
+    // The built-in Triager may inherit a client default with no model ID until launch.
+    if (!(name === TRIAGER_PROFILE && model === undefined) && !familyOf(agent, model)) {
       report("B2", configPath, "档位的模型未登记路由", `${name} · ${agent}/${model ?? "未指定模型"}`,
         "选择显式指定模型且已登记路由的档位，或核实后在 ROUTES 登记该模型。", name);
     }

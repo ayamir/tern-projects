@@ -134,6 +134,8 @@ function readLatestChannelJson<T>(dir: string): T | null {
 test("tern-plugin locales have identical key sets and placeholders", () => {
   const en = parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "en.toml"), "utf8"));
   const zh = parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "zh-Hans.toml"), "utf8"));
+  assert.equal(en.get("role.triager"), "Triager");
+  assert.equal(zh.get("role.triager"), "Triager");
   assert.deepEqual([...en.keys()].sort(), [...zh.keys()].sort());
   for (const [key, enValue] of en) {
     const zhValue = zh.get(key);
@@ -911,6 +913,37 @@ real_tern.fs.write(${JSON.stringify(resultPath)}, real_tern.json.encode({ ok = t
   const result = JSON.parse(readFileSync(resultPath, "utf8")) as { ok: boolean };
   assert.equal(result.ok, true);
 }
+
+test("Triager 看板徽章标黄，独立标签页标黄，共享标签页沿用协调者红色", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+reset_env()
+local vm = make_vm({ context = "window" })
+local snapshot = vm.require("./snapshot")
+local badge = snapshot.role_badge("triager")
+assert_eq(badge.text, "role.triager")
+assert_eq(badge.tone, "warning")
+
+local cx = make_window_cx({ window_key = "", panes = {} })
+local tabs = { { id = 1 }, { id = 2 } }
+local tabs_by_block = { [10] = 1, [11] = 1, [12] = 2, [13] = 2 }
+cx.session.tabs = function() return tabs end
+cx.session.tab_of = function(_, block) return tabs_by_block[block] end
+cx.layout.color_tab = function(_, id, color) tabs[id].color = color end
+vm.require("./window")
+vm.fire_timers(cx, 0)
+local request = table.remove(vm.pending_procs, 1)
+request.cb({ status = 0, stdout = real_tern.json.encode({ projects = { {
+	coordinator = { block = 10 },
+	threads = {
+		{ id = "t-0001", role = "triager", block = 11 },
+		{ id = "t-0002", role = "triager", block = 12 },
+		{ id = "t-0003", role = "worker", block = 13 },
+	},
+} } }) }, cx)
+assert_eq(tabs[1].color, "red")
+assert_eq(tabs[2].color, "yellow")
+`);
+});
 
 test("tern-plugin Luau session sync, Quick auto-follow, focus routing, and race protection", { skip: !TERN_BIN }, async (context) => {
   await runBoardLuau(context, `

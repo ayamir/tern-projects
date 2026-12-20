@@ -1,10 +1,10 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { sha256 } from "../lib.ts";
+import type { ThreadRole } from "../types.ts";
 import schema from "./event.schema.json" with { type: "json" };
 
 type Client = "codex" | "claude" | "antigravity";
 type Family = "gpt" | "claude" | "gemini";
-type WorkerRole = "worker" | "reviewer" | "researcher";
 type Executor = "run" | "pane" | "unknown";
 type Phase = "prepare" | "startup" | "adapter" | "delivery" | "turn" | "service" | "tool" | "test" | "ci" | "cleanup" | "unknown";
 type Denial = "eperm" | "eacces" | "capability_denied" | "http_403" | "unknown";
@@ -18,7 +18,7 @@ interface NullableFields {
   policy_version: string | null;
   thread_id: string | null;
   launch_id: string | null;
-  role: WorkerRole | "coordinator" | null;
+  role: ThreadRole | "coordinator" | null;
   profile: string | null;
   provider: Client | null;
   model: string | null;
@@ -50,7 +50,7 @@ export interface CommonFields extends NullableFields {
 }
 
 type Thread = { thread_id: string };
-type Start = Thread & { launch_id: string; role: WorkerRole; outcome: "ok" };
+type Start = Thread & { launch_id: string; role: ThreadRole; outcome: "ok" };
 type PullRequest = { repo: string; pr: number };
 type PrData = {
   state: "OPEN" | "MERGED" | "CLOSED"; sequence: Count;
@@ -72,7 +72,7 @@ interface EventDetails {
     previous_launch: string | null; from_profile: string | null; to_profile: string | null; fresh: Flag;
     reason: "manual" | "profile" | "grant" | "recover" | "recheck" | "resume_failed" | "unknown";
   } };
-  "thread.prompted": Thread & { role: WorkerRole; outcome: "accepted"; payload: {
+  "thread.prompted": Thread & { role: ThreadRole; outcome: "accepted"; payload: {
     delivery_id: string; at_ms: number; purpose: "repair" | "review" | "routine" | "followup" | "unknown"; steer: Flag; review_id: string | null;
   } };
   "inbox.changed": { payload: {

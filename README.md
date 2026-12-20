@@ -29,7 +29,7 @@ bin/tp dashboard install billing --frontend tern
 
 在 Tern 会话切换器打开 `tp-billing-…`，选择协调员标签。已有独立协调员也可用 `bin/tp coordinator attach billing --frontend tern` 打开视图。按 Enter 发送，按 Shift+Enter 换行。协调员给出派工提案后可在原对话确认。Paseo 和 Herdr 的显式接入命令见[前端矩阵](docs/frontends.md)。
 
-macOS 上新派工的 Worker、Reviewer 和 Researcher 默认通过 Agent Safehouse 启动，重启和恢复保留线程的沙箱设置，旧记录未设置时仍使用 Safehouse。沙盒启动失败时线程会报错。沙箱线程的 Codex、Claude Code 和 Antigravity Full Access 设置仅在沙盒内生效。协调者仍在宿主机运行，已启动的线程要在下次实际启动进程时才会使用新策略。
+macOS 上新派工的 Worker、Reviewer、Researcher 和 Triager 默认通过 Agent Safehouse 启动，重启和恢复保留线程的沙箱设置，旧记录未设置时仍使用 Safehouse。沙盒启动失败时线程会报错。沙箱线程的 Codex、Claude Code 和 Antigravity Full Access 设置仅在沙盒内生效。协调者仍在宿主机运行，已启动的线程要在下次实际启动进程时才会使用新策略。
 
 需要完整宿主文件、SSH 和工具环境的常驻排查线程，可显式使用 `tp thread start <slug> --title TITLE --task-file FILE --unsandboxed`，记录为 `sandbox: "none"`。已有线程用 `tp thread restart <slug> <id> --unsandboxed` 切换，用 `--sandboxed` 切回 Safehouse；两个开关互斥。不传开关时保留原设置，含 `--fresh`。模式切换会重启实际进程，保留工作目录、分支和可恢复的会话；忙碌时先等待本轮结束或用 `thread stop`，需要立即切换可加 `--revoke`。`thread show` 的文本和 JSON 都展示沙箱模式，并为无沙箱线程标明 `unsandboxed`。无沙箱启动直接继承宿主环境，不创建 Safehouse 专用代理、授权路径或私有测试运行时，任务书会注明当前模式；普通线程的默认沙箱边界保持不变。
 
@@ -145,7 +145,7 @@ Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归�
 
 看板和命令面板的文案跟随 Tern 的界面语言，目前提供简体中文和英文，其他语言回退到英文。刷新时间、项目动态和线程历史按运行看板的宿主时区显示。看板顶部的刷新时间和线程历史会标出对应时刻的 UTC 偏移。
 
-安装插件后，协调员标签为红色，`worker` 为蓝色，`reviewer` 为绿色，`researcher` 为紫色。标签每 30 秒更新，显示线程编号、最近进度及自己的 PR 或正在复审的 PR，例如 `t-0005 100% #95 Open`。
+安装插件后，协调员标签为红色，`worker` 为蓝色，`reviewer` 为绿色，`researcher` 为紫色，`triager` 为黄色并显示 `Triager`。与协调员共享标签页时优先显示红色。标签每 30 秒更新，显示线程编号、最近进度及自己的 PR 或正在复审的 PR，例如 `t-0005 100% #95 Open`。
 
 ## 选择 Agent
 
@@ -194,6 +194,8 @@ bin/tp open billing --profile claude
 
 项目中的 `coordinator_profile` 和 `thread_profile` 优先于根目录默认值。`tp context` 显示可用档位。TP 将模型、可选 `thinking` 和可选 `mode` 传给 ACP 并核对结果。`mode` 可以使用 Codex 的 `agent-full-access` 或 Claude Code 的 `bypassPermissions`。
 
+内置 `Triager` 档位沿用数据根 `defaults.thread_profile` 的设置，未配置时使用 `codex`。可以在 `config.json` 的 `profiles.Triager` 覆写 `provider`、`thinking` 和 `description`。如果项目设置了非空 `thread_profiles`，使用该档位前先将 `Triager` 加入列表。
+
 根目录的 `defaults.modes` 可按 Agent 设置默认权限模式。内置档位和省略 `mode` 的命名档位继承这个映射。例如 `"modes": { "codex": "agent", "claude": "auto", "antigravity": "auto" }` 分别启用 Codex Auto Review、Claude Code Auto 和 Antigravity Auto。
 
 要让使用原生登录的协调员和线程在下次启动时默认使用 Full Access，将以下设置合并进数据根目录的 `config.json`。
@@ -232,7 +234,13 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 - **回收条件与锁**　TP 核查数据根下所有已登记项目（含已归档项目，以及 `PROJECT.md` 缺失但 `.state/project.json` 仍在的项目）的仓库和线程引用。归档未完成、Agent 退出未经确认、路径或挂载点无法核实、存在依赖或保留声明时，回收项会显示阻塞原因。同一数据根内的项目若共用一个发布工作区且线程 ID 相同，TP 保留归属不明的子目录。普通项目记录只取该项目的 `.state/.project.lock`。新建项目、登记仓库、新建线程和最终回收先取数据根的 `.working-copy.lock`，再取项目锁。预览只使用已存在的锁文件。
 - **项目巡检**　`tp gc <slug> --dry-run` 预览已结案线程的残留资源、线程索引中已无记录的 scratch 和可回收的旧运行目录。去掉 `--dry-run` 执行，加 `--json` 获取分类数量、路径、状态和估算字节数。超期历史 run 的对应视图记录也会进入 `views` 分类，遇到风险或视图锁时保留 run 以便重试。已被早期 GC 清掉的 run 如留有视图目录，确认无当前启动引用后也可回收。`--ignore-keep` 只跳过保留声明。历史启动须超过 14 天、归属已归档线程且确认退出才能回收。当前启动及协调员记录保留。
 - **与旧版 TP 混用**　旧版只认根锁，且旧版 `tp new --repo` 完全不取锁。让旧版写同一数据根之前，先用新版运行 `tp legacy-writers on`。它在根锁内写入 `.legacy-writers`，再逐个排空在途的项目锁，返回后所有新版写入都先取根锁，与旧版串行。开启期间，资源回收与巡检都会报告阻塞原因。旧版 CLI、ticker 和可写前端全部升级或停止后，运行 `tp legacy-writers off` 恢复项目间并行和回收。
-- **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。显式 `--role worker|reviewer|researcher` 优先，未指定时从关联复审或档位推导。角色决定看板标签颜色与归档类别 `Work`、`Review`、`Research`。报告首段的 `Reviewed-PR:` 也可使其归入 `Review`。工作树已确认消失后，只要线程目录和报告仍能核实，仍可归档结案。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
+- **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。显式 `--role worker|reviewer|researcher|triager` 优先，未指定时从关联复审或档位推导。角色决定看板标签颜色与归档类别 `Work`、`Review`、`Research`、`Triage`。其余角色的报告首段可用 `Reviewed-PR:` 归入 `Review`。工作树已确认消失后，只要线程目录和报告仍能核实，仍可归档结案。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
+
+### 常驻排查线程
+
+用 `tp thread start <slug> --profile Triager --role triager --title TITLE --task-file FILE` 启动常驻 Bug 排查。省略角色时，`triage` 和 `triager` 档位前缀也会推导出 `triager`，大小写均可。新建 Triager 默认静默，显式加 `--no-quiet` 可开启通知。Ticker 保留常驻线程，手动结案时归档到 `library/Triage/`。排查与建单流程见 [Triager 指引](skill/TRIAGER.md)。
+
+空闲时用 `tp thread restart <slug> <id> --role triager` 迁移现有线程，并续接原会话。加 `--profile Triager` 可同时切换档位，同一客户端可以续接，跨客户端仍需 `--fresh`。重启沿用现有静默设置，可加 `--quiet` 启用静默。
 
 ### 手工会话与外部终端交接
 

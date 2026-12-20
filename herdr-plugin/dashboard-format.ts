@@ -1,5 +1,6 @@
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { QuotaSnapshot } from "../orchestrator/quota.ts";
+import type { ThreadRole } from "../orchestrator/types.ts";
 import { clean, clipLine, displayWidth, graphemes, graphemeWidth, inlineText, lineWidth, paint, span, stateStyle } from "../orchestrator/frontends/tui-format.ts";
 import type { Style, StyledLine } from "../orchestrator/frontends/tui-format.ts";
 import type { PendingRequest } from "../orchestrator/frontends/tui-interaction.ts";
@@ -18,7 +19,7 @@ export interface BoardRow {
   requests?: PendingRequest[];
 }
 
-const roles: Record<string, Style> = { worker: "accent", reviewer: "violet", researcher: "good", coordinator: "violet" };
+const roles: Record<ThreadRole | "coordinator", Style> = { worker: "accent", reviewer: "violet", researcher: "good", triager: "warning", coordinator: "violet" };
 const dot = span(" · ", "border");
 const field = (value: string, style?: Style) => span(inlineText(value), style);
 
@@ -28,7 +29,7 @@ export function projectRows(project: DashboardProject | undefined, section: Sect
   switch (section) {
     case "Threads": {
       const rows: BoardRow[] = [];
-      const owner = (id: string, title: string, state: string, role: string, launch: DashboardProject["threads"][number] | NonNullable<DashboardProject["coordinator"]>, facts: string[]) => {
+      const owner = (id: string, title: string, state: string, role: ThreadRole | "coordinator", launch: DashboardProject["threads"][number] | NonNullable<DashboardProject["coordinator"]>, facts: string[]) => {
         const requests = launch.interactions ?? [];
         rows.push({
           id, title, state, requests,

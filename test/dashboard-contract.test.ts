@@ -170,7 +170,7 @@ test("help documents the public frontend commands and README always gives board 
     "tp coordinator restart <slug> [--profile NAME] [--fresh] [--frontend ID] [--json]",
     "tp set <slug> frontend ID|default",
     "tp gc <slug> [--dry-run] [--ignore-keep] [--json]",
-    "tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--quiet | --no-quiet] [--revoke] [--frontend ID] [--json]",
+    "tp thread restart <slug> <id> [--profile NAME] [--role worker|reviewer|researcher|triager] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--quiet | --no-quiet] [--revoke] [--frontend ID] [--json]",
     "tp gate list <slug> [--all] [--json]",
     "tp thread prompt <slug> <id> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]",
     "tp routine approve <slug> <name>",

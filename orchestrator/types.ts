@@ -42,7 +42,7 @@ export interface DispatcherRecord {
 
 export type ThreadKind = "worktree" | "tab" | "checkout";
 export type ThreadStatus = "starting" | "open" | "failed" | "deferred" | "resolved";
-export type ThreadRole = "worker" | "reviewer" | "researcher";
+export type ThreadRole = "worker" | "reviewer" | "researcher" | "triager";
 
 // Filesystem identity of a managed worktree: "dev:ino" file IDs for a worktree TP created.
 export interface CreatedGitIdentity {
