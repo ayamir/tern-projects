@@ -28,7 +28,7 @@
     "policy_version": {"$ref":"#/$defs/maybeHash"},
     "thread_id": {"$ref":"#/$defs/maybeThread"},
     "launch_id": {"anyOf":[{"$ref":"#/$defs/uuid"},{"type":"null"}]},
-    "role": {"anyOf":[{"enum":["worker","reviewer","researcher","coordinator"]},{"type":"null"}]},
+    "role": {"anyOf":[{"enum":["worker","reviewer","researcher","triager","coordinator"]},{"type":"null"}]},
     "role_source": {"enum":["explicit","inferred","binding","unknown"]},
     "profile": {"anyOf":[{"$ref":"#/$defs/name"},{"type":"null"}]},
     "provider": {"anyOf":[{"$ref":"#/$defs/client"},{"type":"null"}]},
@@ -225,7 +225,7 @@
         "thread_id": {"$ref":"#/$defs/thread"},
         "launch_id": {"$ref":"#/$defs/uuid"},
         "outcome": {"const":"ok"},
-        "role": {"enum":["worker","reviewer","researcher"]}
+        "role": {"enum":["worker","reviewer","researcher","triager"]}
       }
     },
     {
@@ -246,7 +246,7 @@
         "thread_id": {"$ref":"#/$defs/thread"},
         "launch_id": {"$ref":"#/$defs/uuid"},
         "outcome": {"const":"ok"},
-        "role": {"enum":["worker","reviewer","researcher"]}
+        "role": {"enum":["worker","reviewer","researcher","triager"]}
       }
     },
     {
@@ -266,7 +266,7 @@
         },
         "thread_id": {"$ref":"#/$defs/thread"},
         "outcome": {"const":"accepted"},
-        "role": {"enum":["worker","reviewer","researcher"]}
+        "role": {"enum":["worker","reviewer","researcher","triager"]}
       }
     },
     {

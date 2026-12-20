@@ -10,6 +10,7 @@ import { Project, SCHEMA_VERSION, listSlugs, prefix, type ProjectSettings } from
 import { promptReceipt } from "./prompt-queue.ts";
 import { fault, owns } from "./runs.ts";
 import { row as threadRow } from "./thread-records.ts";
+import { threadRole } from "./thread-role.ts";
 import * as launches from "./launches.ts";
 import * as threads from "./threads.ts";
 import * as inbox from "./inbox.ts";
@@ -430,6 +431,7 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
   if (active) thread = followups(project, thread, observer);
   // An unobservable launch is "unknown", so nothing below acts on a state it cannot see.
   if (thread.pr_unknown || states.has(state) || row.group === "waiting-on-you" || requested || thread.status !== "open" || thread.research) return;
+  if (threadRole(thread) === "triager") return;
   const ownMerged = thread.pr_state === "MERGED";
   const reviewedMerged = thread.reviewed_pr?.state === "MERGED" && (!thread.pr || ownMerged);
   const mergedAt = ownMerged ? thread.merged_at : reviewedMerged ? thread.reviewed_pr!.merged_at : "";

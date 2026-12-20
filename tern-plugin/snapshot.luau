@@ -776,8 +776,8 @@ function snapshot.update_repos(cwd, action, paths, done)
 	end, done)
 end
 
-local role_colors = { coordinator = "red", reviewer = "green", researcher = "purple", worker = "blue" }
-local badge_tones = { red = "error", green = "success", purple = "pending", blue = "accent" }
+local role_colors = { coordinator = "red", reviewer = "green", researcher = "purple", triager = "yellow", worker = "blue" }
+local badge_tones = { red = "error", green = "success", purple = "pending", yellow = "warning", blue = "accent" }
 
 function snapshot.role_color(role)
 	return role_colors[role] or role_colors.worker

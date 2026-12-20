@@ -13,7 +13,7 @@ import {
   type TelemetryEvent,
 } from "../telemetry/codec.ts";
 import { ROLES } from "../thread-role.ts";
-import type { ThreadRecord } from "../types.ts";
+import type { ThreadRecord, ThreadRole } from "../types.ts";
 import {
   advanceIncidents,
   computeAlertKey,
@@ -174,7 +174,7 @@ export interface ResolutionWatch {
 }
 
 export interface ThreadMeta {
-  explicit_role: "worker" | "reviewer" | "researcher" | null;
+  explicit_role: ThreadRole | null;
   profile: string | null;
   has_reviews: boolean;
   has_research: boolean;
@@ -1962,7 +1962,7 @@ export function evaluateRules(
       }
       explicitResearcher = explicitRole === "researcher";
     } else {
-      if (ev.role === "reviewer" || meta?.has_reviews || prefix === "reviewer") {
+      if (ev.role === "reviewer" || ev.role === "triager" || meta?.has_reviews || prefix === "reviewer") {
         delete resolutions[threadId];
         continue;
       }

@@ -5,7 +5,7 @@ import { sha256 } from "../lib.ts";
 import { validPrUrl } from "../pr.ts";
 import { computeEventId, factKey, validateEvent, type TelemetryEvent, type TelemetryFact } from "../telemetry/codec.ts";
 import { ROLES, threadRole } from "../thread-role.ts";
-import type { ThreadRecord } from "../types.ts";
+import type { ThreadRecord, ThreadRole } from "../types.ts";
 
 export type Family = "gpt" | "claude" | "gemini";
 export type PrState = "OPEN" | "MERGED" | "CLOSED";
@@ -14,7 +14,7 @@ export interface PrTarget { repo: string; pr: number }
 
 // Who ran a thread: only values that match the v1 patterns are kept. Anything else is null.
 export interface ThreadIdentity {
-  role: "worker" | "reviewer" | "researcher";
+  role: ThreadRole;
   role_source: "explicit" | "inferred";
   profile: string | null;
   provider: "codex" | "claude" | "antigravity" | null;

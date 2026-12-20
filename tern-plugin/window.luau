@@ -3,7 +3,7 @@ local snapshot = require("./snapshot")
 local block = "tp-dashboard.board"
 local quick_window = "quick"
 local open_prefix = tern.plugin.data .. "/open-board/"
-local color_priority = { red = 4, green = 3, purple = 2, blue = 1 }
+local color_priority = { red = 5, green = 4, purple = 3, yellow = 2, blue = 1 }
 local sidebar_width_key = "sidebar_width"
 local sidebar_width
 local thread_tabs = {}

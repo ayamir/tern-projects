@@ -43,6 +43,7 @@ import type { AfterRunClose } from "../orchestrator/launches.ts";
 import type { MigrationPreview } from "../orchestrator/migrate.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { EventPage } from "../orchestrator/snapshot.ts";
+import { ROLES } from "../orchestrator/thread-role.ts";
 import type { CoordinatorRecord, LaunchConfig, LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
 
 const text = { type: "string" } as const, flag = { type: "boolean" } as const;
@@ -107,8 +108,8 @@ tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp legacy-writers on|off
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
-    [--kind worktree|tab|checkout] [--profile NAME] [--role worker|reviewer|researcher] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
-    [--unsandboxed] [--quiet] [--frontend ID] [--json]
+    [--kind worktree|tab|checkout] [--profile NAME] [--role ${ROLES.join("|")}] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
+    [--unsandboxed] [--quiet | --no-quiet] [--frontend ID] [--json]
 tp thread list <slug> [--frontend ID] [--json]
 tp thread show <slug> <id> [--frontend ID] [--json]
 tp thread focus <slug> <id> [--frontend ID] [--launch-id ID]
@@ -116,7 +117,7 @@ tp thread stop <slug> <id> [--launch-id ID] [--turn TURN] [--json]
 tp thread attach <slug> <id> [--frontend ID] [--launch-id ID] [--cursor CURSOR] [--json]
 tp thread events <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
-tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--quiet | --no-quiet] [--revoke] [--frontend ID] [--json]
+tp thread restart <slug> <id> [--profile NAME] [--role ${ROLES.join("|")}] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--quiet | --no-quiet] [--revoke] [--frontend ID] [--json]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE] [--json]
 tp thread recheck <slug> <id> --ref REF [--fresh] [--json]
 tp thread ack <slug> <id>
@@ -176,6 +177,8 @@ client resumes its session with the new model, thinking setting and mode (those
 the profile leaves out return to what the client reports a new session starts
 with; when it cannot tell, use --fresh); another
 client (or routing) needs --fresh. A running turn needs --revoke to end it now.
+thread restart --role changes the role and resumes the existing session.
+New Triager threads default to --quiet. Use --no-quiet to enable notifications.
 coordinator restart gracefully closes an idle runner and reopens its session.
 While a turn is active, finish it before retrying.
 --fresh or a different --profile starts a new session.
@@ -402,6 +405,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
   if ((action === "start" || action === "restart") && args.unsandboxed && args.sandboxed) {
     throw new Error("--unsandboxed 与 --sandboxed 不能同时使用，请选择一种沙箱模式。");
   }
+  const quiet = args["no-quiet"] ? false : args.quiet;
   if (action === "start") {
     if (args.repo?.length! > 1) throw new Error("a thread takes one --repo");
     // Thread start requires the preferred frontend to be available before it dispatches.
@@ -411,7 +415,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
       requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], docker: args.docker,
       lark: args.lark, browser: args.browser,
-      sandbox: args.unsandboxed ? "none" : "safehouse", quiet: args.quiet,
+      sandbox: args.unsandboxed ? "none" : "safehouse", quiet,
     });
     return showThread(await attachStartedThread(selected, project, started), args.json);
   }
@@ -505,7 +509,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
       const restarted = threads.restart(project, id, args.fresh, {
         ...args, sandbox: args.unsandboxed ? "none" : args.sandboxed ? "safehouse" : undefined,
-        quiet: args["no-quiet"] ? false : args.quiet,
+        quiet,
       }, detach);
       showThread({ ...restarted, ...await attachView(selected, project, owner, restarted.launch, threadRetry(project, id)) }, args.json);
       break;

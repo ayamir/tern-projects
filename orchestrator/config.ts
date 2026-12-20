@@ -5,10 +5,11 @@ export const defaultRoot = () => process.env.TP_ROOT || join(REPO, "projects");
 export type AgentName = "codex" | "claude" | "antigravity";
 export const agentNames: Record<AgentName, string> = { codex: "Codex", claude: "Claude Code", antigravity: "Google Antigravity" };
 export const agentProfiles = Object.keys(agentNames) as AgentName[];
+export const TRIAGER_PROFILE = "Triager";
 
 const isAgent = (name: unknown): name is AgentName => agentProfiles.includes(name as AgentName);
 
-// A launchable profile: a built-in agent or a named entry from the root's config.json.
+// A launchable profile: a built-in profile or a named entry from the root's config.json.
 export interface Profile {
   name: string;
   agent: AgentName;
@@ -64,7 +65,7 @@ export function readProfiles(root: string): { profiles: Map<string, Profile>; de
   const profiles = new Map<string, Profile>(agentProfiles.map((agent) => [agent, {
     name: agent, agent, provider: agent, quota_provider: agent, ...(modes[agent] && { mode: modes[agent] }), ...routing,
   }]));
-  for (const [name, config] of Object.entries(configured)) {
+  function addProfile(name: string, config: unknown): void {
     validateProfileName(name);
     if (isAgent(name)) throw new Error(`${file}: ${name} is a built-in profile`);
     const { provider, description, thinking, mode, quota_provider, quota_model } = (config ?? {}) as Record<string, string | undefined>;
@@ -83,6 +84,20 @@ export function readProfiles(root: string): { profiles: Map<string, Profile>; de
       name, agent, provider: provider as string, model, description, thinking, mode: mode ?? modes[agent], quota_provider: quota_provider ?? agent, quota_model, ...routing,
     });
   }
+  for (const [name, config] of Object.entries(configured)) {
+    if (name !== TRIAGER_PROFILE) addProfile(name, config);
+  }
+  const base = namedProfile(profiles, defaults.thread_profile === TRIAGER_PROFILE ? "codex" : defaults.thread_profile ?? "codex");
+  const configuredTriager = configured[TRIAGER_PROFILE];
+  if (configuredTriager !== undefined && (!configuredTriager || typeof configuredTriager !== "object" || Array.isArray(configuredTriager))) {
+    throw new Error(`${file}: ${TRIAGER_PROFILE} must be an object`);
+  }
+  const overrides = (configuredTriager ?? {}) as { provider?: unknown };
+  addProfile(TRIAGER_PROFILE, {
+    ...(overrides.provider === undefined || overrides.provider === base.provider ? base : {}),
+    description: "常驻 Bug 排查与根因定位 (Triager)",
+    ...overrides,
+  });
   for (const key of ["coordinator_profile", "thread_profile"]) {
     if (defaults[key] !== undefined) namedProfile(profiles, defaults[key] as string);
   }
