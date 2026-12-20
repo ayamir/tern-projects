@@ -1,6 +1,6 @@
 # 前端接入与看板契约
 
-TP 用数据根、项目、owner 和 `launchId` 标识一个启动。owner 是线程 ID 或 `coordinator`。独立启动的执行进程持有 Provider 的 ACP 会话，启动记录和 `events.jsonl` 在 `.state/runs/<launchId>/`。各宿主的显示绑定在 `.state/views/<adapter>/<launchId>/<endpointKey>/`。同一启动可同时接 CLI、Tern 原生对话、Paseo 终端及原生 ACP、Herdr 受管 pane。每次审批或表单都经过 TP 的项目写锁，互相冲突的决定只有一个可以生效。
+TP 用数据根、项目、owner 和 `launchId` 标识一个启动。owner 是线程 ID、`coordinator` 或 Tern 调度员的 `dispatcher`。独立启动的执行进程持有 Provider 的 ACP 会话，启动记录和 `events.jsonl` 在 `.state/runs/<launchId>/`。各宿主的显示绑定在 `.state/views/<adapter>/<launchId>/<endpointKey>/`。线程和协调员可同时接 CLI、Tern 原生对话、Paseo 终端及原生 ACP、Herdr 受管 pane。调度员通过 `tp dispatcher attach` 挂载到 Tern。每次审批或表单都经过 TP 的项目写锁，互相冲突的决定只有一个可以生效。
 
 ## 选择端点
 
@@ -65,10 +65,10 @@ Herdr 原生 **Agents** 面板按项目排列，项目显示名位于每组首�
 | 读取命令 | 兼容字段与取值路径 |
 | --- | --- |
 | `tp board billing --json` | 根级 `snapshotVersion`、`settings`、`status`、`activity`、`inbox`。线程审批位于 `threads[i].live.interactions`，协调员审批位于 `coordinator.interactions`。视图位于同级 `views`，Tern 历史字段为 `block`。有视图错误时返回 `viewErrors`，Tern 旧兼容入口为 `ternError`。 |
-| `tp context billing --json` | 同一组项目字段。上下文还会为非完成通知记录已读回执。 |
+| `tp context billing --json` | 同一组项目字段及可选的 `pendingGates`。未启用调度员时，上下文为非完成通知记录已读回执。 |
 | `tp thread show billing t-0001 --json` | `live.interactions`、`report`、`grant_status`。 |
 | `tp thread attach billing t-0001 --frontend cli --json` | `thread.live.interactions` 和根级 `report`。`tp coordinator attach billing --frontend cli --json` 的待决请求在根级 `interactions`。 |
-| `tp dashboard billing --json` | 三端共用的 `{ snapshotVersion, project, updated }`。省略项目时返回 `projects` 列表。详情包含状态、仓库、线程角色和分组、协调员、活动、Inbox、`interactions`、`views` 与前端诊断。 |
+| `tp dashboard billing --json` | 三端共用的 `{ snapshotVersion, project, updated }`。省略项目时返回 `projects` 列表。已登记的调度员在可选的 `project.dispatcher` 中提供 `enabled`、`profile`、`state` 和选定 Tern 端点的 `block`。 |
 | `tp quota --json` | 三端按需读取 `{ snapshotVersion, sources, updated }`。`sources[].subscriptions[].windows` 包含剩余百分比、重置时间或不限量标记。Provider 读取失败时保留对应来源的 `error`。 |
 
 看板保留 `project.threads` 的未结案列表。`resolvedThreads` 提供既有的结案线程浏览。概览的待决审批是 `project.threads[i].interactions` 和 `project.coordinator.interactions`，用于识别请求。回答前读取当前启动的详情。`views` 列出 `adapter`、`frontendId`、`endpointKey`、`viewId` 和 `kind`（`terminal` 或 `native-chat`）。`project.frontends` 报告逐端点探测结果，`project.viewErrors` 用 `adapter`、可解析的 `frontendId`/`endpointKey` 和 `message` 标记视图查询故障。`warning` 保留旧插件使用的 Tern 或协调员诊断。`dashboard --frontend TERN_ID` 只选择兼容 `block` 所属的端点，跨端视图和探测状态仍可读。

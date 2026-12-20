@@ -94,6 +94,23 @@ test("dashboard v1 projects the ordered pending gates and project WIP limit thro
   assert.deepEqual(run.json<{ projects: DashboardProject[] }>(["dashboard"]).projects, [project]);
 });
 
+test("dashboard v1 keeps dispatcher status optional and preserves it through the shared contract", async (context) => {
+  const run = fixture(context), slug = "dispatcher-contract";
+  run.tp(["new", slug]);
+  const snapshot = () => run.json<{ project: DashboardProject }>(["dashboard", slug]);
+  assert.equal(snapshot().project.dispatcher, undefined);
+  run.tp(["dispatcher", "start", slug]);
+  await eventually(() => run.json(["dispatcher", "status", slug]).state === "idle");
+  const raw = snapshot();
+  const expected = { enabled: true, profile: "codex", state: "idle" };
+  assert.deepEqual(raw.project.dispatcher, expected);
+  assert.deepEqual(dashboard.parse(raw).project.dispatcher, expected);
+  assert.deepEqual(paseoBoard.parse({ ...raw.project, localFrontend: "paseo" }).dispatcher, expected);
+  assert.equal(raw.project.coordinator?.state, "unstarted");
+  run.tp(["dispatcher", "stop", slug]);
+  assert.deepEqual(snapshot().project.dispatcher, { enabled: false, profile: "codex", state: "exited" });
+});
+
 test("dashboard probes a shared canonical endpoint once and keeps project-specific Tern overrides", (context) => {
   const s = fixture(context), log = join(s.temp, "tern-calls.txt");
   const shared = join(s.temp, "shared.sock"), alias = join(s.temp, "alias.sock"), dedicated = join(s.temp, "dedicated.sock");

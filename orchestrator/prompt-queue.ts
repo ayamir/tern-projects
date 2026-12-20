@@ -52,12 +52,13 @@ export const delivering = (location: string): boolean => promptFiles(join(locati
   .some((file) => stateOf("claimed", readJson<PromptRecord | Record<string, never>>(join(location, "claimed", file), {})) === "delivering");
 
 // Carries undelivered and delivered prompts (except the launch prompt) into a new launch.
-export function carryPrompts(from: string, to: string): void {
+export function carryPrompts(from: string, to: string, keepQueued?: (record: PromptRecord) => boolean): void {
   reconcile(from);
   for (const folder of ["queue", "claimed", "sent"]) {
     for (const file of promptFiles(join(from, folder))) {
       if (file === bootstrapFile) continue;
       let record = readJson<PromptRecord>(join(from, folder, file))!;
+      if (folder === "queue" && keepQueued && !keepQueued(record)) continue;
       // The previous runner could not be verified as stopped, so it may still deliver this claim.
       if (stateOf(folder, record) === "delivering") record = { ...record, state: "uncertain", error: "its runner was not verified as stopped" };
       mkdirSync(join(to, folder), { recursive: true, mode: 0o700 });

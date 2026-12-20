@@ -4,7 +4,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { defaultRoot, namedProfile, readProfiles, validateProfileName, type Profile, type ProfileDefaults } from "./config.ts";
 import { TP_LAUNCHER, git, humanize, now, parseToml, quote, readJson, readText, scanToml, splitFront, tomlLine, validateSlug, writeAtomic, writeJson, type TomlPairItem, type TomlTableItem } from "./lib.ts";
 import { holds, withLifecycleLock } from "./lifecycle-lock.ts";
-import type { CoordinatorRecord } from "./types.ts";
+import type { CoordinatorRecord, DispatcherRecord } from "./types.ts";
 
 export type StartThreads = "propose" | "auto";
 
@@ -39,6 +39,7 @@ export interface KnownSettings {
 
 // PROJECT.md front matter after defaults are applied. Unknown keys are kept as written.
 export interface ProjectSettings extends KnownSettings {
+  dispatcher_profile?: string;
   repos: RepoEntry[];
   [key: string]: unknown;
 }
@@ -180,6 +181,8 @@ export class Project {
   setState(change: Partial<ProjectState>): void { this.lock(() => writeJson(this.path(".state", "project.json"), { ...this.state(), ...change }, true)); }
   coordinator(): CoordinatorRecord | null { return readJson<CoordinatorRecord>(this.path(".state", "coordinator.json")); }
   setCoordinator(record: CoordinatorRecord): void { this.lock(() => writeJson(this.path(".state", "coordinator.json"), record, true)); }
+  dispatcher(): DispatcherRecord | null { return readJson<DispatcherRecord>(this.path(".state", "dispatcher.json")); }
+  setDispatcher(record: DispatcherRecord): void { this.lock(() => writeJson(this.path(".state", "dispatcher.json"), record, true)); }
 
   read(): { settings: ProjectSettings; instructions: string; profiles: Map<string, Profile> } {
     const { profiles, defaults } = readProfiles(this.root);
@@ -208,6 +211,10 @@ export class Project {
         throw new Error(`${this.slug}: ${key} must be an array of profile names`);
       }
       names.forEach(validateProfileName);
+    }
+    if (fields.dispatcher_profile !== undefined) {
+      if (typeof fields.dispatcher_profile !== "string") throw new Error(`${this.slug}: dispatcher_profile must be a string`);
+      validateProfileName(fields.dispatcher_profile);
     }
     // Every other setting TP knows keeps the type of its default, so a hand-edited value cannot break its callers.
     for (const [key, fallback] of Object.entries(DEFAULTS)) {
@@ -361,7 +368,7 @@ export function set(project: Project, key: string, value: string | string[]): Pr
     const text = value as string, fields = settings as Record<string, unknown>;
     const before = { ...settings, repos: [...settings.repos], paths: settings.repos.map((repo) => repo.path), ids: settings.repos.map((repo) => repo.id) };
     if (["name", "goal", "frontend"].includes(key)) fields[key] = value;
-    else if (["coordinator_profile", "thread_profile"].includes(key)) fields[key] = namedProfile(profiles, text).name;
+    else if (["coordinator_profile", "dispatcher_profile", "thread_profile"].includes(key)) fields[key] = namedProfile(profiles, text).name;
     else if ((profileLists as readonly string[]).includes(key)) {
       fields[key] = [...new Set(text.split(/[\s,]+/).filter(Boolean))].map((name) => namedProfile(profiles, name).name);
     } else if (key === "start_threads" && dispatchModes.includes(text)) fields[key] = value;

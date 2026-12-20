@@ -677,12 +677,12 @@ export function deliveries(project: Project, thread: ThreadRecord, key?: string)
   return project.writable ? project.lock(() => read(true)) : read(false);
 }
 
-// Finds a request among this project's launches: the current launch of an open thread or of the
-// coordinator, otherwise an earlier launch (kept for the record, no longer answerable).
+// Finds a request among current project launches and earlier launches (no longer answerable).
 function findInteraction(project: Project, id: string): FoundInteraction {
   if (!interactions.idPattern.test(id ?? "")) throw new Error("expected an interaction ID");
   const owners = [...list(project).filter(isOpen).map(({ id: thread, launch }) => ({ thread, launch })),
-    { thread: "coordinator", launch: project.coordinator()?.launch }].filter(({ launch }) => launch) as { thread: string; launch: LaunchRecord }[];
+    { thread: "coordinator", launch: project.coordinator()?.launch },
+    { thread: "dispatcher", launch: project.dispatcher()?.launch }].filter(({ launch }) => launch) as { thread: string; launch: LaunchRecord }[];
   for (const owner of owners) {
     const location = launches.location(project, owner.launch);
     const record = interactions.read(location, id);
@@ -704,8 +704,8 @@ export function interaction(project: Project, id: string) {
   return { ...interactions.settle(record, launchState()), thread: thread ?? null };
 }
 
-// Answers a pending request of one of this project's current launches (a thread's or the
-// coordinator's) in a short commit under the project lock. The first decision wins and never
+// Answers a pending request of a current launch in a short commit under the project lock.
+// The first decision wins and never
 // changes; repeating it returns its result while it is in force. An answer to a cancelled, expired
 // or other launch's request is refused, and so is a retry whose delivery cannot be confirmed.
 // `flags` are the CLI's --option/--text, or `reply`: a frontend's native ACP reply.

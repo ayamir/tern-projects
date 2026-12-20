@@ -12,7 +12,7 @@ import { readEvents } from "./acp-client.ts";
 import { REPO, now, readJson, readText, writeJson } from "./lib.ts";
 import { released } from "./lifecycle-lock.ts";
 import {
-  busyError, carryPrompts, delivering, shutdownAccepted, interruptTurn, promptFiles, queuePrompt, requestShutdown, withdrawShutdown,
+  busyError, carryPrompts, delivering, shutdownAccepted, interruptTurn, promptFiles, queuePrompt, requestShutdown, withdrawShutdown, type PromptRecord,
 } from "./prompt-queue.ts";
 import { cancelTurn } from "./interactions.ts";
 import { dirIdentity } from "./working-copy.ts";
@@ -22,16 +22,17 @@ import { configChanges, configChangeTimeout, configReplyGrace, configSnapshot, s
 import { hintConfirmation, hintLaunch } from "./watcher/launch.ts";
 import type { Project } from "./project.ts";
 import type { TranscriptEvent } from "./acp-client.ts";
-import type { CoordinatorRecord, LaunchConfig, LaunchRecord, LiveState, RuntimeRecord, ThreadRecord } from "./types.ts";
+import type { LaunchConfig, LaunchRecord, LiveState, RuntimeRecord, ThreadRecord } from "./types.ts";
 
 // What dispatch() persists as launch.json besides the caller's options.
 export interface RunOptions extends Partial<LaunchConfig> {
   cwd: string;
   previous?: unknown;
   previousLocation?: string;
+  keepQueuedPrompt?: (record: PromptRecord) => boolean;
 }
 
-// A record that owns a launch: a thread or the coordinator.
+// The project record that owns a launch.
 type Owner = { launch?: LaunchRecord | null };
 
 // TP_RUNNER: test hook for a stand-in that holds the launch's agent lock and start marker like the runner.
@@ -56,9 +57,9 @@ export function dispatch(project: Project, record: (launch: LaunchRecord) => voi
   const location = runPath(project, id);
   mkdirSync(join(location, "queue"), { recursive: true, mode: 0o700 });
   mkdirSync(join(location, "sent"), { mode: 0o700 });
-  const { previous, previousLocation, ...config } = options;
+  const { previous, previousLocation, keepQueuedPrompt, ...config } = options;
   if (previousLocation) {
-    carryPrompts(previousLocation, location);
+    carryPrompts(previousLocation, location, keepQueuedPrompt);
     if (config.resume && !config.reconfigure) {
       const saved = readJson<ConfigSnapshot>(configSnapshot(previousLocation));
       if (saved?.sessionId === config.resume && saved.edited) {
@@ -117,15 +118,15 @@ export function settle<R extends Owner>(project: Project, launch: LaunchRecord |
   project.lock(() => {
     const record = read();
     if (record?.launch?.id !== launch.id || record.launch.confirmed) return;
-    const thread_id = label === "coordinator" ? undefined : label;
+    const thread_id = label.startsWith("t-") ? label : undefined;
     if (!status.pid || status.state === "uncertain") {
       const reason = status.reason ?? `the runner did not start (${status.state}); see ${runPath(project, launch.id, "runner.log")}`;
       write(record, { error: reason });
-      hintLaunch?.({ event: "launch.observed", project: project.slug, thread_id, launch_id: launch.id, stage: "unconfirmed", at_ms: Date.now() });
+      if (label !== "dispatcher") hintLaunch?.({ event: "launch.observed", project: project.slug, thread_id, launch_id: launch.id, stage: "unconfirmed", at_ms: Date.now() });
       throw new Error(`${label}: launch ${launch.id} is unconfirmed: ${reason}. Check it, then run tp recover ${project.slug}.`);
     }
     write(record, { launch: { ...record.launch!, confirmed: true, pid: status.pid }, error: "" });
-    hintConfirmation(project.slug, launch, thread_id);
+    if (label !== "dispatcher") hintConfirmation(project.slug, launch, thread_id);
   });
   fault("after-ack");
 }
@@ -213,9 +214,9 @@ export function interrupt(project: Project, launch: LaunchRecord, turn?: string)
 // hold the project lock, so a restart, resolve or newer-format upgrade in between is seen here.
 export function assertCurrent(project: Project, id: string): LaunchRecord {
   project.assertWritable();
-  const { thread, coordinator } = readJson<{ binding?: { thread?: string; coordinator?: boolean } }>(runPath(project, id, "launch.json"))?.binding ?? {};
-  const owner: ThreadRecord | CoordinatorRecord | null | undefined = thread ? load(project, thread) : coordinator ? project.coordinator() : undefined;
-  const name = thread ?? "the coordinator";
+  const { thread, coordinator, dispatcher } = readJson<LaunchConfig>(runPath(project, id, "launch.json"))?.binding ?? {};
+  const owner = thread ? load(project, thread) : dispatcher === project.slug ? project.dispatcher() : coordinator ? project.coordinator() : undefined;
+  const name = thread ?? (dispatcher ? "the dispatcher" : "the coordinator");
   if (owner?.launch?.id !== id) throw new Error(`launch ${id} is no longer the current launch of ${name}`);
   if (thread && !isOpen(owner as ThreadRecord)) throw new Error(`${thread} is resolved`);
   const { state } = live(project, owner!.launch);

@@ -32,6 +32,14 @@ export interface CoordinatorRecord {
   error?: string;
 }
 
+// .state/dispatcher.json
+export interface DispatcherRecord {
+  enabled: boolean;
+  profile: string;
+  launch?: LaunchRecord | null;
+  agent_settings?: ProfileSettings;
+}
+
 export type ThreadKind = "worktree" | "tab" | "checkout";
 export type ThreadStatus = "starting" | "open" | "failed" | "deferred" | "resolved";
 export type ThreadRole = "worker" | "reviewer" | "researcher";
@@ -294,6 +302,7 @@ export interface LaunchConfig extends LaunchGrants {
   grant?: Grant;
   adapter: { command: string; args: string[]; env?: Record<string, string> };
   cwd: string;
+  binding?: { coordinator?: string; dispatcher?: string; thread?: string; request_id?: string; fingerprint?: string };
   // dirIdentity(cwd) when the launch was recorded; the runner refuses another directory.
   identity?: string;
   workingCopy?: WorkingCopyRecord | null;

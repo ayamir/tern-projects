@@ -18,6 +18,7 @@ interface DisplayedThread extends ThreadRow {
 
 interface LegacyBoard extends Board {
   coordinator: DisplayedLive & { profile: string };
+  dispatcher?: DisplayedLive & { enabled: boolean; profile: string };
   threads: DisplayedThread[];
   ternError?: string;
   viewErrors?: readonly ViewError[];
@@ -77,7 +78,10 @@ function projection(project: Project, sources: readonly ViewSource[], tern?: Ter
       return live;
     },
     async collect() {
-      const results = targets.length ? await Promise.allSettled(sources.map(async (source) => source.read(targets))) : [];
+      const results = targets.length ? await Promise.allSettled(sources.map(async (source) => {
+        const shown = source.adapter === "tern" ? targets : targets.filter(({ owner }) => owner.kind !== "dispatcher");
+        return shown.length ? source.read(shown) : { views: [] };
+      })) : [];
       for (const [index, observation] of results.entries()) {
         const source = sources[index];
         if (observation.status === "rejected") {
@@ -118,9 +122,10 @@ export async function board(project: Project, { seen = false, views = [], tern }
   const data = snapshot.board(project, { seen, observe: projected.observe });
   await projected.collect();
   const coordinator = projected.display(data.coordinator, { kind: "coordinator" });
+  const dispatcher = data.dispatcher && projected.display(data.dispatcher, { kind: "dispatcher" });
   const threads = data.threads.map((row) => ({ ...row, live: projected.display(row.live, { kind: "thread", id: row.id }) }));
   const { ternError, viewErrors } = projected;
-  return { ...data, coordinator, threads, ...(ternError !== undefined && { ternError }), ...(viewErrors.length && { viewErrors }) };
+  return { ...data, coordinator, ...(dispatcher && { dispatcher }), threads, ...(ternError !== undefined && { ternError }), ...(viewErrors.length && { viewErrors }) };
 }
 
 export async function threadRow(project: Project, thread: ThreadRecord, views: readonly ViewSource[] = []): Promise<DisplayedThread> {
@@ -143,11 +148,14 @@ export function renderBoard(data: LegacyBoard, details = false): string {
     `# ${data.settings.name || data.slug} · ${data.status}`,
     ...(data.settings.goal ? [`Goal: ${data.settings.goal}`] : []),
     `Coordinator: ${data.coordinator.profile} · ${data.coordinator.state}${data.coordinator.block ? ` · block ${data.coordinator.block}` : ""}${otherViews(data.coordinator)}`,
+    ...(data.dispatcher?.enabled ? [`Dispatcher: ${data.dispatcher.profile} · ${data.dispatcher.state}`] : []),
     ...(data.coordinator.interactions ?? []).map((request) => `  ${interactions.line(request as interactions.Interaction)}`),
     ...(data.ternError ? [`Tern: ${data.ternError}`] : []),
     ...(data.viewErrors ?? []).filter(({ adapter, message }) => adapter !== "tern" || message !== data.ternError)
       .map(({ adapter, frontendId, message }) => (frontendId ?? adapter) + ": " + message),
   ];
+  if (data.pendingGates?.length) lines.push("", "## Pending Gates", ...data.pendingGates.map(({ id, kind, title, ref }) =>
+    `- ${id} · ${kind} · ${title}${ref ? ` · ${ref}` : ""}`), "");
   if (details) lines.push(
     `Commands: ${data.command}`,
     `Default worker: ${data.settings.thread_profile} · dispatch: ${data.settings.start_threads} · cap ${data.settings.max_parallel_threads}`,

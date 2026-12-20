@@ -43,7 +43,7 @@ export interface RoutineRun extends RoutineState {
   uncertain?: RoutineClaim & { item: string };
 }
 
-// The coordinator nudge that reported thread completions, until its prompt is delivered.
+// A nudge tied to the launch selected when queued, until that prompt is delivered.
 interface CompletionNudge {
   launch: string;
   key: string;
@@ -498,22 +498,25 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
     const filedReports = activity.fileReports(project, inbox.unhandled(project));
     if (filedReports.length) inbox.done(project, filedReports);
     const due = active ? runRoutines(project, state, at) : [];
-    const coordinator = project.coordinator();
-    const coordinatorState = observer.live(coordinator?.launch).state;
-    if (state.completion_nudge && !completionNudgePending(project, state.completion_nudge, coordinator?.launch?.id)) {
+    const dispatcher = project.dispatcher();
+    const target = dispatcher?.enabled ? dispatcher.launch : project.coordinator()?.launch;
+    const targetState = observer.live(target).state;
+    if (state.completion_nudge && !completionNudgePending(project, state.completion_nudge, target?.id)) {
       delete state.completion_nudge;
     }
     const quietThreads = new Set(records.filter(({ quiet }) => quiet === true).map(({ id }) => id));
     const messages = settings.nudge && active && !state.completion_nudge ? inbox.pendingNudges(project, quietThreads) : [];
-    if (messages.length && coordinatorState === "idle") {
-      const key = `inbox:${inbox.hashIds(messages.map((item) => item.id))}`;
-      const completionIds = messages.filter(({ kind }) => kind === "thread-completion").map(({ id }) => id);
-      if (completionIds.length) {
-        state.completion_nudge = { launch: coordinator!.launch!.id, key, ids: completionIds };
+    if (messages.length && target && targetState === "idle") {
+      const ids = messages.map(({ id }) => id);
+      const key = `inbox:${inbox.hashIds(ids)}`;
+      // The dispatcher owns its Inbox receipts even if the coordinator reads the shared context.
+      const receiptIds = dispatcher?.enabled ? ids : messages.filter(({ kind }) => kind === "thread-completion").map(({ id }) => id);
+      if (receiptIds.length) {
+        state.completion_nudge = { launch: target.id, key, ids: receiptIds };
         writeJson(path, state, true);
       }
-      if (!promptReceipt(launches.location(project, coordinator!.launch!), key)) {
-        observer.queue(coordinator!.launch!, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key);
+      if (!promptReceipt(launches.location(project, target), key)) {
+        observer.queue(target, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key);
       }
     }
     const probe = observer.legacyProbe;

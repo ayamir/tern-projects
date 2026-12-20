@@ -7,6 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { readEvents, type AcpMessage, type InitializeResult, type PromptParams, type SessionResult, type SessionUpdate, type TranscriptEvent, type TurnResult } from "../orchestrator/acp-client.ts";
 import * as coordinator from "../orchestrator/coordinator.ts";
+import * as dispatcher from "../orchestrator/dispatcher.ts";
 import { nativeLaunch } from "../orchestrator/frontends/paseo-bindings.ts";
 import * as interactions from "../orchestrator/interactions.ts";
 import { readJson, sha256 } from "../orchestrator/lib.ts";
@@ -47,7 +48,7 @@ try {
   console.error("tp attach: " + (error as Error).message);
   process.exit(2);
 }
-const config = launchFile ? readJson<LaunchConfig & { binding?: { thread?: string } }>(launchFile) : null;
+const config = launchFile ? readJson<LaunchConfig>(launchFile) : null;
 if (!config || config.executor !== "run" || typeof config.id !== "string" || (!paseo && process.argv[3] !== `tp-launch-${config.id}`)) {
   console.error("tp attach: expected a bound independent launch");
   process.exit(2);
@@ -170,11 +171,15 @@ function answer({ id, result, error }: AcpMessage & { result?: interactions.Repl
   catch (failure) { console.error(`tp attach: ignored the answer to ${record.id}: ${(failure as Error).message}`); }
 }
 
-// Queues input as the thread's or coordinator's own follow-up would be.
+// Queues input through the launch owner's prompt command.
 function enqueue(text: string, key: string, steer: boolean) {
-  const { thread } = config!.binding ?? {};
+  const owner = config!.binding;
   const options = { steer, expectedLaunchId: launchId };
-  locked(() => thread ? threads.prompt(project!, thread, text, key, options) : coordinator.prompt(project!, text, key, options));
+  locked(() => {
+    if (owner?.thread) return threads.prompt(project!, owner.thread, text, key, options);
+    if (owner?.dispatcher) dispatcher.prompt(project!, text, key, options);
+    else coordinator.prompt(project!, text, key, options);
+  });
 }
 
 // Follows a delivery this view queued until `settle` returns true or the launch ends.

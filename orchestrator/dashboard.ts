@@ -47,6 +47,7 @@ export interface DashboardProject {
   viewErrors: readonly ViewError[];
   frontends: readonly DashboardFrontend[];
   coordinator?: DashboardLaunch & { profile: string };
+  dispatcher?: { enabled: boolean; profile?: string; state: string; block?: number };
   threads: DashboardThread[];
   resolvedThreads: DashboardThread[];
   inbox: { id: string; summary: string; body: string }[];
@@ -75,6 +76,7 @@ function launch({ state, block, error, views = [], interactions = [] }: Displaye
 
 async function projectSnapshot(project: Project, display: BoardSource, probe: FrontendsSource): Promise<DashboardProject> {
   const [data, hosts] = await Promise.all([display(project), probe(project)]);
+  const { dispatcher } = data;
   const limit = data.settings.governance_max_pending_gates;
   const threads: DashboardThread[] = [], resolvedThreads: DashboardThread[] = [];
   for (const thread of data.threads) {
@@ -93,6 +95,7 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
     slug: project.slug, name: project.displayName(data.settings), status: data.status, repos: data.settings.repos,
     goal: data.settings.goal,
     coordinator: { ...launch(data.coordinator), profile: data.coordinator.profile },
+    ...(dispatcher && { dispatcher: { enabled: dispatcher.enabled, profile: dispatcher.profile, state: dispatcher.state, block: dispatcher.block } }),
     warning: data.ternError || data.coordinator.error || undefined,
     ternError: data.ternError, viewErrors: data.viewErrors ?? [], ...hosts,
     threads, resolvedThreads,
