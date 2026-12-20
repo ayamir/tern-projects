@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { agentAdapter, agentExecutable, profileSettings, requireAllowedProfile } from "./config.ts";
+import * as dispatcher from "./dispatcher.ts";
 import { prefix } from "./project.ts";
 import * as launches from "./launches.ts";
 import * as runs from "./runs.ts";
@@ -9,7 +10,7 @@ import type { AfterRunClose, ExecutionObservation } from "./launches.ts";
 import type { Project } from "./project.ts";
 import type { CoordinatorRecord, LaunchRecord, ThreadRecord } from "./types.ts";
 
-// One coordinator or thread launch in a recover() result.
+// One project agent or thread launch in a recover() result.
 export interface RecoverResult {
   id: string;
   launchId?: string;
@@ -121,7 +122,7 @@ function openIntent(project: Project, fresh: boolean, requested?: string, afterR
   return launch;
 }
 
-// For each coordinator and open thread launch: its last verifiable state and what recovery did.
+// For the coordinator, enabled dispatcher and open threads: observed state and recovery result.
 // outcome is running, unstarted, started or confirmed (an unconfirmed independent launch),
 // restarted (an ended launch resumed), needs_reconcile (state unverifiable; slot kept) or error.
 export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<RecoverResult, "launch">[] {
@@ -129,11 +130,16 @@ export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<R
     if (project.status !== "active") throw new Error("recovery needs an active project");
     const observer = launches.observer(project);
     const record = project.coordinator();
+    const dispatch = project.dispatcher();
     const targets: { id: string; launch: LaunchRecord | null | undefined; reopen: () => LaunchRecord }[] = [
       {
         id: "coordinator", launch: record?.launch,
         reopen: () => openIntent(project, false, record!.profile ?? "codex", afterRunClose),
       },
+      ...(dispatch?.enabled ? [{
+        id: "dispatcher", launch: dispatch.launch,
+        reopen: () => dispatcher.startIntent(project, { ifEnabled: true, afterRunClose }),
+      }] : []),
       ...threads.list(project).filter((thread) => threads.isOpen(thread) && !threads.isDeferred(thread) && thread.launch).map((thread) => ({
         id: thread.id, launch: thread.launch, reopen: () => threads.restartIntent(project, thread.id, false, {}, afterRunClose, "recover").launch!,
       })),
@@ -155,7 +161,7 @@ export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<R
           return { id, launchId, state: status.state, outcome: "needs_reconcile", reason: status.reason ?? observationError ?? "the launch could not be verified" };
         }
         if (!status.ended) throw new Error(`could not confirm the previous agent exited (${status.state})`);
-        if (!status.session) throw new Error("previous agent has no saved session");
+        if (!status.session && id !== "dispatcher") throw new Error("previous agent has no saved session");
         const next = reopen();
         return { id, launchId: next.id, previousLaunchId: launchId, state: "starting", launch: next, outcome: "restarted" };
       } catch (error) { return { id, launchId, state: "error", outcome: "error", error: (error as Error).message }; }
@@ -169,13 +175,16 @@ export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<R
     try {
       if (result.opening) delete result.opening;
       else if (result.id === "coordinator") settle(project, result.launch);
+      else if (result.id === "dispatcher") dispatcher.settle(project, result.launch);
       else threads.settle(project, { id: result.id, launch: result.launch } as ThreadRecord);
     } catch (error) {
       Object.assign(result, { state: "uncertain", outcome: "needs_reconcile", reason: (error as Error).message });
       continue;
     }
     try {
-      const fresh = result.id === "coordinator" ? `${command} open ${project.slug} --fresh` : `${command} thread restart ${project.slug} ${result.id} --fresh`;
+      const fresh = result.id === "coordinator" ? `${command} open ${project.slug} --fresh`
+        : result.id === "dispatcher" ? `${command} dispatcher restart ${project.slug} --fresh`
+        : `${command} thread restart ${project.slug} ${result.id} --fresh`;
       Object.assign(result, { state: runs.ready(project, result.launch!, { fresh, check: `${command} recover ${project.slug}` }).state });
     } catch (error) {
       // Still opening or unverifiable: unconfirmed, left running; ended: failed.

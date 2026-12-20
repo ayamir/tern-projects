@@ -174,18 +174,21 @@ function gates.event(state, act, live, refresh)
 		end)
 		return true
 	end
+	local background = snapshot.dispatcher_enabled(project)
+	local send = background and snapshot.send_to_dispatcher or snapshot.send_to_coordinator
 	snapshot.resolve_gate(cwd, id, action, choice, function(record, err)
 		if not record or record.id ~= id or record.status ~= outcomes[action] or type(record.title) ~= "string" then
 			return finish(t("gates.resolve_failed", { detail = err and err ~= "" and err or t("error.invalid_data") }), "error")
 		end
 		if action == "defer" then return finish(t("gates.deferred"), "success", true) end
-		snapshot.send_to_coordinator(cwd, prompt_for(record, action), function(send_error)
+		send(cwd, prompt_for(record, action), function(send_error)
 			if send_error then
-				activity.retries[id] = { action = action, choice = choice, message = t("gates.send_failed", { title = record.title, detail = send_error }) }
+				local failure = background and "gates.dispatcher_failed" or "gates.send_failed"
+				activity.retries[id] = { action = action, choice = choice, message = t(failure, { title = record.title, detail = send_error }) }
 				finish(nil, nil, true)
 			else
 				activity.retries[id] = nil
-				finish(t("gates.sent"), "success", true)
+				finish(t(background and "gates.dispatcher_sent" or "gates.sent"), "success", true)
 			end
 		end, "gate:" .. id .. ":" .. action)
 	end)

@@ -678,37 +678,66 @@ function snapshot.open_coordinator(cwd, done)
 	end, done)
 end
 
-function snapshot.prompt_coordinator(cwd, text, done, request_id)
+local function prompt_agent(role, cwd, text, done, request_id)
 	request(function(config)
-		local args = { "coordinator", "prompt", require_project(config, cwd), "--text-file", "-" }
+		local args = { role, "prompt", require_project(config, cwd), "--text-file", "-" }
 		if request_id then
 			table.insert(args, "--request-id")
 			table.insert(args, request_id)
 		end
 		table.insert(args, "--json")
 		return args
-	end, done, text)
+	end, function(data, err)
+		if data and data.state == "queued" then done()
+		else done(err and err ~= "" and err or translate("error.invalid_data")) end
+	end, text)
 end
 
-local ready_coordinator = { idle = true, working = true, blocked = true }
+local ready_agent = { idle = true, working = true, blocked = true }
+
+function snapshot.dispatcher_enabled(project)
+	local dispatcher = project and project.dispatcher
+	return type(dispatcher) == "table" and dispatcher.enabled == true
+end
 
 function snapshot.send_to_coordinator(cwd, text, done, request_id)
 	local function prompt()
-		snapshot.prompt_coordinator(cwd, text, function(data, err)
-			if data and data.state == "queued" then done()
-			else done(err and err ~= "" and err or translate("error.invalid_data")) end
-		end, request_id)
+		prompt_agent("coordinator", cwd, text, done, request_id)
 	end
 	snapshot.coordinator_status(cwd, function(data, err)
 		if not data or type(data.state) ~= "string" then
 			done(err and err ~= "" and err or translate("error.invalid_data"))
-		elseif ready_coordinator[data.state] then
+		elseif ready_agent[data.state] then
 			prompt()
 		else
 			-- Open waits for the session to be ready before a prompt can be submitted.
 			snapshot.open_coordinator(cwd, function(opened, open_error)
-				if opened and type(opened.coordinator) == "table" and ready_coordinator[opened.coordinator.state] then prompt()
+				if opened and type(opened.coordinator) == "table" and ready_agent[opened.coordinator.state] then prompt()
 				else done(open_error and open_error ~= "" and open_error or translate("error.coordinator_unready")) end
+			end)
+		end
+	end)
+end
+
+function snapshot.send_to_dispatcher(cwd, text, done, request_id)
+	local function prompt()
+		prompt_agent("dispatcher", cwd, text, done, request_id)
+	end
+	request(function(config)
+		return { "dispatcher", "status", require_project(config, cwd), "--json" }
+	end, function(data, err)
+		if not data or type(data.state) ~= "string" then
+			done(err and err ~= "" and err or translate("error.invalid_data"))
+		elseif data.enabled ~= true then
+			done(translate("dispatcher.disabled"))
+		elseif ready_agent[data.state] and not data.stopping then
+			prompt()
+		else
+			request(function(config)
+				return { "dispatcher", "start", require_project(config, cwd), "--if-enabled", "--json" }
+			end, function(opened, open_error)
+				if opened and opened.enabled == true and ready_agent[opened.state] then prompt()
+				else done(open_error and open_error ~= "" and open_error or translate("dispatcher.unready")) end
 			end)
 		end
 	end)
@@ -717,6 +746,12 @@ end
 function snapshot.attach_coordinator(cwd, done)
 	request(function(config)
 		return { "coordinator", "attach", require_project(config, cwd), "--frontend", config.frontend or "tern", "--json" }
+	end, done)
+end
+
+function snapshot.attach_dispatcher(cwd, done)
+	request(function(config)
+		return { "dispatcher", "attach", require_project(config, cwd), "--frontend", config.frontend or "tern", "--json" }
 	end, done)
 end
 

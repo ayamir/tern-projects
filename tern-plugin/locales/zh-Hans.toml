@@ -45,18 +45,27 @@ defer = "暂缓"
 discuss = "进聊天细问"
 sending = "正在提交…"
 sent = "已记录并提交给协调者。"
+dispatcher_sent = "已记录并提交给调度员。"
 deferred = "已暂缓。"
 discussed = "已向协调者提交问题。"
 retry = "重试发送"
 failed = "发送失败，{detail}"
 resolve_failed = "决策记录失败，{detail}"
 send_failed = "「{title}」的决策已记录，通知协调者失败。{detail}"
+dispatcher_failed = "「{title}」的决策已记录，通知调度员失败。{detail}"
 focus_failed = "问题已提交，打开协调者会话失败。{detail}"
 
 [gates.kind]
 dispatch = "派工"
 merge = "合并"
 decision = "拍板"
+
+[dispatcher]
+title = "调度员"
+attach = "查看"
+disabled = "调度员已停用，请刷新看板。"
+unready = "调度员还在启动，请就绪后重试。"
+attach_failed = "打开调度员会话失败。{detail}"
 
 [view]
 native-chat = "原生对话"

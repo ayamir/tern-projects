@@ -104,10 +104,14 @@ export function listViews(project: Project, targets: readonly LaunchTarget[], en
   return { views, ...(issues.length && { error: issues[0].message, issues }) };
 }
 
+function targetLaunch(project: Project, { owner }: LaunchTarget) {
+  if (owner.kind === "thread") return load(project, owner.id).launch;
+  return (owner.kind === "dispatcher" ? project.dispatcher() : project.coordinator())?.launch;
+}
+
 function currentConfig(project: Project, target: LaunchTarget): LaunchConfig {
   const launch = assertCurrent(project, target.launchId);
-  const owner = target.owner.kind === "thread" ? load(project, target.owner.id) : project.coordinator();
-  if (!owns(launch) || owner?.launch?.id !== launch.id) throw new Error(`launch ${launch.id} does not belong to this target`);
+  if (!owns(launch) || targetLaunch(project, target)?.id !== launch.id) throw new Error(`launch ${launch.id} does not belong to this target`);
   return readJson<LaunchConfig>(runPath(project, launch.id, "launch.json"))!;
 }
 
@@ -218,15 +222,15 @@ export function closeView(project: Project, view: ViewRef, { withAttachments, sk
 }
 
 export function focus(project: Project, target: LaunchTarget, frontendId: string, endpoint: TernEndpoint): ViewRef {
-  const owner = target.owner.kind === "thread" ? load(project, target.owner.id) : project.coordinator();
-  const launch = owner?.launch;
+  const launch = targetLaunch(project, target);
   if (!launch || launch.id !== target.launchId) throw new Error("pane is unstarted");
   const view = inspect(project, endpoint);
   const key = endpointKey(endpoint);
   let pane: TernPane | undefined;
   if (owns(launch)) {
     if (bindings(project, launch.id).some((binding) => binding.key === key)) pane = matching(view, launch.id);
-    const retry = target.owner.kind === "thread" ? `thread attach --frontend ${frontendId}` : `open --frontend ${frontendId}`;
+    const action = target.owner.kind === "thread" ? "thread attach" : target.owner.kind === "dispatcher" ? "dispatcher attach" : "open";
+    const retry = `${action} --frontend ${frontendId}`;
     if (!pane) throw new Error(`no Tern view shows this launch; run tp ${retry} first`);
   } else {
     const legacy: typeof LegacyPane = require("./legacy/tern-pane.ts");

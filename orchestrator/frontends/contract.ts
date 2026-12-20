@@ -3,7 +3,7 @@ export type Operation =
   | "attach-view" | "list-views" | "focus" | "close-view"
   | "install-plugin" | "native-chat" | "terminal-view";
 
-export type Owner = { kind: "coordinator" } | { kind: "thread"; id: string };
+export type Owner = { kind: "coordinator" } | { kind: "dispatcher" } | { kind: "thread"; id: string };
 
 export type LaunchTarget = Readonly<{
   root: string;

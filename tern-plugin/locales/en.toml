@@ -45,18 +45,27 @@ defer = "Defer"
 discuss = "Discuss in chat"
 sending = "Submitting…"
 sent = "Recorded and submitted to the coordinator."
+dispatcher_sent = "Recorded and submitted to the dispatcher."
 deferred = "Deferred."
 discussed = "Question submitted to the coordinator."
 retry = "Retry sending"
 failed = "Could not send · {detail}"
 resolve_failed = "Could not record the decision · {detail}"
 send_failed = "Decision on {title} recorded. Could not notify the coordinator · {detail}"
+dispatcher_failed = "Decision on {title} recorded. Could not notify the dispatcher · {detail}"
 focus_failed = "Question submitted. Could not open the coordinator chat · {detail}"
 
 [gates.kind]
 dispatch = "Dispatch"
 merge = "Merge"
 decision = "Decision"
+
+[dispatcher]
+title = "Dispatcher"
+attach = "View"
+disabled = "The dispatcher is disabled. Refresh the dashboard."
+unready = "The dispatcher is still starting. Try again when it is ready."
+attach_failed = "Could not open the dispatcher session · {detail}"
 
 [view]
 native-chat = "Native chat"

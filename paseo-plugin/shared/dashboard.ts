@@ -47,6 +47,7 @@ const project = z.object({
   viewErrors: z.array(z.object({ adapter: z.string(), message: z.string(), frontendId: z.string().optional(), endpointKey: z.string().optional() })).default([]),
   frontends: z.array(frontend).default([]),
   coordinator: shownLaunch.extend({ profile: z.string() }).optional(),
+  dispatcher: state.extend({ enabled: z.boolean(), profile: z.string().optional(), block: z.number().optional() }).optional(),
   threads: z.array(dashboardThread), resolvedThreads: z.array(dashboardThread).default([]),
   activity: z.array(activity),
   inbox: z.array(z.object({ id: z.string(), summary: z.string(), body: z.string().default("") })),

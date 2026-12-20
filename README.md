@@ -127,7 +127,15 @@ Tern 标签侧边栏默认宽度为 265px，上限为窗口宽度的 50%。可�
 
 切到 **仓库** 查看当前项目可用于派工的本地 Git 仓库。可添加仓库、修改路径或移除登记。保存后，TP 会更新项目 `PROJECT.md` 中的 `[[repos]]`。
 
-Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归档后，Ticker 会在协调者空闲时合并发送待提醒的线程编号。同一线程的同一份报告只提醒一次。协调者对话也会收到线程阻塞、审批和已配置的例行任务提醒。对话里可以请协调者汇总近况、记录决定或置顶一个问题，也可用 `tp activity list <slug>` 和 `tp activity show <slug> <id>` 查阅。
+Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归档后，Ticker 会合并发送待提醒的线程编号。同一线程的同一份报告只提醒一次。未启用调度员时，协调者空闲后收到完成、阻塞等 Inbox 提醒。对话里可以请协调者汇总近况、记录决定或置顶一个问题，也可用 `tp activity list <slug>` 和 `tp activity show <slug> <id>` 查阅。
+
+### 后台调度员
+
+`tp dispatcher start <slug>` 为项目启用独立的后台调度会话。项目可在 `PROJECT.md` 设置 `dispatcher_profile` 或在启动时传 `--profile NAME`，首次启动缺省使用 `coordinator_profile`。后续启动沿用已保存的档位。会话沿用协调者的宿主机权限，按需从 Tern 概览点 **查看** 或运行 `tp dispatcher attach <slug>` 挂载。
+
+启用后，Ticker 等调度员空闲再投递 Inbox 提醒。Tern「待我决策」的 **批准** 和 **打回** 由调度员执行，离线时先启动调度员。**进聊天细问** 会打开前台协调者的会话。`tp context <slug>` 显示调度员状态和待决闸门。
+
+用 `tp dispatcher status <slug>` 看状态，`tp dispatcher prompt <slug> --text TEXT` 提交后台消息。空闲时运行 `tp dispatcher restart <slug>` 续接会话，加 `--fresh` 开新会话。调度员意外退出后，`tp recover <slug>` 恢复会话和待投递提醒。`tp dispatcher stop <slug>` 停用调度员，后续 Inbox 提醒回到协调者。
 
 打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。移动 TP 仓库或从旧版迁移时，重新运行安装命令更新看板的启动入口。
 

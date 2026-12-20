@@ -8,6 +8,7 @@ import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, 
 import { REPO, readJson, readText } from "../orchestrator/lib.ts";
 import { Project, create, legacyWriters, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.ts";
 import * as coordinator from "../orchestrator/coordinator.ts";
+import * as dispatcher from "../orchestrator/dispatcher.ts";
 import * as threads from "../orchestrator/threads.ts";
 import { cliAdapter } from "../orchestrator/frontends/cli.ts";
 import { herdrAdapter, herdrTuiBinding } from "../orchestrator/frontends/herdr.ts";
@@ -40,14 +41,14 @@ import type { AfterRunClose } from "../orchestrator/launches.ts";
 import type { MigrationPreview } from "../orchestrator/migrate.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { EventPage } from "../orchestrator/snapshot.ts";
-import type { CoordinatorRecord, LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
+import type { CoordinatorRecord, LaunchConfig, LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
 
 const text = { type: "string" } as const, flag = { type: "boolean" } as const;
 const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
   github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag, unsandboxed: flag, sandboxed: flag,
-  quiet: flag, "no-quiet": flag,
+  quiet: flag, "no-quiet": flag, "if-enabled": flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
   frontend: text, settings: text, cursor: text, option: { ...text, multiple: true }, turn: text, "launch-id": text, "herdr-binding": text, "coordinator-only": flag,
@@ -83,6 +84,12 @@ tp coordinator attach <slug> [--frontend ID] [--launch-id ID] [--json]
 tp coordinator restart <slug> [--profile NAME] [--fresh] [--frontend ID] [--json]
 tp coordinator prompt <slug> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]
 tp coordinator stop <slug> [--launch-id ID] [--turn TURN] [--json]
+tp dispatcher start <slug> [--profile NAME] [--fresh] [--json]
+tp dispatcher stop <slug> [--json]
+tp dispatcher restart <slug> [--profile NAME] [--fresh] [--json]
+tp dispatcher status <slug> [--json]
+tp dispatcher prompt <slug> (--text TEXT | --text-file PATH) [--request-id ID] [--json]
+tp dispatcher attach <slug> [--frontend tern] [--json]
 tp set <slug> KEY VALUE [--json]
 tp set <slug> frontend ID|default
 tp set <slug> release_packaging true|false
@@ -238,11 +245,13 @@ async function attachView(selected: FrontendSelection, project: Project, owner: 
 // Explicit lifecycle commands clean up registered views after execution has ended.
 const pendingViewCloses: { target: LaunchTarget; withAttachments: boolean }[] = [];
 const detach: AfterRunClose = (project, launch, { withAttachments = false }) => {
-  const binding = readJson<{ binding?: { thread?: string; coordinator?: string } }>(runs.runPath(project, launch.id, "launch.json"))?.binding;
+  const binding = readJson<LaunchConfig>(runs.runPath(project, launch.id, "launch.json"))?.binding;
   const owner: Owner | undefined = binding?.thread ? { kind: "thread", id: binding.thread }
+    : binding?.dispatcher === project.slug ? { kind: "dispatcher" }
     : binding?.coordinator ? { kind: "coordinator" } : undefined;
   if (!owner) return;
   const target = presentation.launchTarget(project, owner, launch);
+  if (owner.kind === "dispatcher") return ternAdapter.closeLaunchBeforeCommit(target, { withAttachments, skipOffline: true });
   pendingViewCloses.push({ target, withAttachments });
   for (const adapter of adapters) adapter.closeLaunchBeforeCommit?.(target, { withAttachments, skipOffline: true });
 };
@@ -550,9 +559,36 @@ function activityCommand(project: Project, action: string, id: string, args: Arg
   else console.log(`${id} activity updated`);
 }
 
+async function dispatcherCommand(project: Project, action: string, args: Args): Promise<void> {
+  if (action === "prompt") {
+    if (args.text !== undefined && args["text-file"] !== undefined) throw new Error("use either --text or --text-file");
+    dispatcher.prompt(project, message(args), args["request-id"]);
+    if (args.json) nice({ state: "queued" });
+    else console.log("dispatcher follow-up queued");
+    return;
+  }
+  const data = action === "start" || action === "restart" ? dispatcher.start(project, {
+    profile: args.profile, fresh: args.fresh, restart: action === "restart", ifEnabled: args["if-enabled"], afterRunClose: detach,
+  }) : action === "stop" ? dispatcher.stop(project, detach) : dispatcher.status(project);
+  let view: Awaited<ReturnType<typeof attachView>> = {};
+  if (action === "attach") {
+    if (!data.enabled || !runs.owns(data.launch) || data.ended) throw new Error(`start the dispatcher with tp dispatcher start ${project.slug}`);
+    const frontend = dashboardEndpoint(project.root, args.frontend, project.slug);
+    if (!frontend) throw new Error("the dispatcher requires a Tern frontend to attach");
+    const selected = await frontends.select(project.root, frontend.id, { project: project.slug, operation: "attach-view" });
+    view = await attachView(selected, project, { kind: "dispatcher" }, data.launch, `dispatcher attach ${project.slug}`);
+  }
+  if (args.json) nice({ ...data, ...view });
+  else {
+    if (view.viewError) console.error(view.viewError);
+    console.log([project.slug + " dispatcher", data.enabled ? "enabled" : "disabled", data.profile, data.state,
+      data.pid && `pid ${data.pid}`, data.launch && `launch ${data.launch.id}`, view.view?.block && `Tern block ${view.view.block}`].filter(Boolean).join(" · "));
+  }
+}
+
 function archive(project: Project) {
   return project.lock(() => {
-    for (const launch of [project.coordinator()?.launch, ...threads.list(project).filter(threads.isOpen).map((item) => item.launch)]) {
+    for (const launch of [project.dispatcher()?.launch, project.coordinator()?.launch, ...threads.list(project).filter(threads.isOpen).map((item) => item.launch)]) {
       launches.close(project, launch, {}, detach);
     }
     project.setState({ status: "archived" });
@@ -851,6 +887,12 @@ async function main() {
   }
   if (command === "library" && rest[0] === "organize") return nice(threads.organizeLibrary(openProject(rest[1])));
   if (command === "activity") return activityCommand(openProject(rest[1]), rest[0], rest[2], args);
+  if (command === "dispatcher") {
+    if (rest.length !== 2 || !["start", "stop", "restart", "status", "prompt", "attach"].includes(rest[0])) {
+      throw new Error("use tp dispatcher start|stop|restart|status|prompt|attach <slug>");
+    }
+    return dispatcherCommand(openProject(rest[1]), rest[0], args);
+  }
   if (command === "coordinator") {
     const project = openProject(rest[1]);
     const expectedLaunchId = args["launch-id"];

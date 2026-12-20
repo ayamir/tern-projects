@@ -34,6 +34,8 @@ When you reach a new conclusion about a thread, save the result and relevant PR 
 
 For a ticker reminder, surface the blocking question, approval or scheduled work that prompted it. For `completed` items, review every completion in the Inbox batch, record each result in project activity and give the user one update covering the batch.
 
+When `tp context` shows a `Dispatcher` line, the dispatcher handles Inbox reminders, independent reviews and execution of gate decisions. Use `Pending Gates` and the task list to answer the user's current question. Use `tp dispatcher status <slug>` to check the background session and `tp dispatcher attach <slug>` when the user wants to view or intervene in Tern.
+
 Maintain the task list at the path in `tp context`. Use `##` list headings and `- [ ] Title (owner) · t-0001` task lines with indented notes. Use `(me)` for the user's own work and `(profile-name)` for an assigned worker. Leave unassigned work without an owner. Save durable project facts and preferences in the memory directory from `tp context` and update its memory index. Review a report's `## Remember` section before adding it to project memory.
 
 When the user keeps a research issue open for a later check, use `tp thread defer <slug> <id> --github URL --base REF --text-file -` with the known affected commit and reproduction steps. After the upstream bump is integrated, use `tp thread recheck <slug> <id> --ref COMMIT` with the project commit that includes it. Read the new report and record the result. Use `thread defer` again for a reproduced or inconclusive result. Use `thread resolve` once the user accepts that the issue is fixed or ends tracking.

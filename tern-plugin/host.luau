@@ -480,10 +480,49 @@ local function labels(values)
 	return table.concat(parts, ", ")
 end
 
+local dispatcher_attachable = { starting = true, idle = true, working = true, blocked = true }
+
+local function attach_dispatcher(state, slug)
+	local cwd = state.cwd
+	if state.page ~= "overview" or state.slug ~= slug or not snapshot.dispatcher_enabled(state.data)
+		or not dispatcher_attachable[state.data.dispatcher.state] or state.dispatcher_attaching == cwd then return end
+	state.dispatcher_attaching = cwd
+	state.dispatcher_error = nil
+	state.cx:render()
+	snapshot.attach_dispatcher(cwd, function(data, err)
+		if state.dispatcher_attaching == cwd then state.dispatcher_attaching = nil end
+		if not live(state) or state.cwd ~= cwd or state.slug ~= slug or state.page ~= "overview" then return end
+		local view = data and data.view
+		local block = type(view) == "table" and view.block
+		if type(block) == "number" then
+			state.cx:open(snapshot.focus_url(block, slug))
+		else
+			local detail = err and err ~= "" and err or (data and data.viewError) or translate("error.focus_session")
+			state.dispatcher_error = { cwd = cwd, message = translate("dispatcher.attach_failed", { detail = detail }) }
+		end
+		state.cx:render()
+	end)
+end
+
 local function board_view(state, nodes)
 	local project = state.data
-	gates.view(state, nodes)
 	local slug = project.slug
+	if snapshot.dispatcher_enabled(project) then
+		local dispatcher = project.dispatcher
+		local status = state_label(dispatcher.state or "unknown")
+		if dispatcher.profile then status = dispatcher.profile .. " · " .. status end
+		table.insert(nodes, ui.node("row", { key = "dispatcher", align = "center", gap = "sm", wrap = true }, {
+			ui.text({ ui.span(translate("dispatcher.title"), "strong"), ui.span(" · " .. status, "muted") }),
+			ui.button(translate("dispatcher.attach"), {
+				variant = "quiet", size = "sm", disabled = not dispatcher_attachable[dispatcher.state] or state.dispatcher_attaching == state.cwd,
+				actions = { click = "dispatcher:attach:" .. slug },
+			}),
+		}))
+		if state.dispatcher_error and state.dispatcher_error.cwd == state.cwd then
+			table.insert(nodes, ui.text({ ui.span(state.dispatcher_error.message, "error") }))
+		end
+	end
+	gates.view(state, nodes)
 	local coordinator = project.coordinator
 	if project.error or not coordinator then
 		table.insert(nodes, ui.text({ ui.span(project.error or translate("error.invalid_board"), "error") }))
@@ -795,6 +834,8 @@ tern.block.define("board", {
 		end
 		if gates.event(state, ev.act, live, refresh) then return end
 		if governance.event(state, ev.act, live) then return end
+		local dispatcher_slug = string.match(ev.act or "", "^dispatcher:attach:([a-z0-9][a-z0-9-]*)$")
+		if dispatcher_slug then return attach_dispatcher(state, dispatcher_slug) end
 		if ev.act == "sync-project" then
 			sync_follow(state, true)
 			if board_runs[state.cx.pane] == state then

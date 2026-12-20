@@ -8,6 +8,7 @@ import * as inbox from "./inbox.ts";
 import * as tasks from "./tasks.ts";
 import * as routines from "./routines.ts";
 import * as activity from "./activity.ts";
+import { list as listGates, type Gate } from "./gates.ts";
 import type { Project, ProjectSettings } from "./project.ts";
 import type { Profile } from "./config.ts";
 import type { InboxItem } from "./inbox.ts";
@@ -26,6 +27,8 @@ export interface Board {
   status: string | undefined;
   command: string;
   coordinator: LiveState & { profile: string };
+  dispatcher?: LiveState & { enabled: boolean; profile: string };
+  pendingGates?: Gate[];
   threads: records.ThreadRow[];
   activity: ActivityCard[];
   paths: { coordinatorScratch: string; tasks: string; memory: string; memoryDirectory: string };
@@ -51,10 +54,14 @@ export const SNAPSHOT_VERSION = 1;
 export function board(project: Project, { seen = false, observe = records.unobserved }: { seen?: boolean; observe?: records.Observe } = {}): Board {
   const { settings, instructions, profiles } = project.read();
   const messages = inbox.unhandled(project);
-  if (seen) {
+  const dispatcher = project.dispatcher();
+  if (seen && !dispatcher?.enabled) {
     const readIds = messages.filter(({ kind }) => kind !== "thread-completion").map(({ id }) => id);
-    inbox.markSeen(project, readIds);
+    if (readIds.length) project.lock(() => {
+      if (!project.dispatcher()?.enabled) inbox.markSeen(project, readIds);
+    });
   }
+  const pendingGates = seen ? listGates(project) : [];
   const record = project.coordinator();
   const threads = records.list(project);
   const assignable = [...profiles.values()].filter(({ name }) => !settings.thread_profiles.length || settings.thread_profiles.includes(name));
@@ -67,6 +74,8 @@ export function board(project: Project, { seen = false, observe = records.unobse
   return {
     snapshotVersion: SNAPSHOT_VERSION, slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),
     coordinator: { ...observe(record?.launch, { kind: "coordinator" }), profile: record ? record.profile ?? "codex" : settings.coordinator_profile },
+    ...(dispatcher && { dispatcher: { ...observe(dispatcher.launch, { kind: "dispatcher" }), enabled: dispatcher.enabled, profile: dispatcher.profile } }),
+    ...(pendingGates.length && { pendingGates }),
     threads: threads.map((thread) => records.row(project, thread, observe)),
     activity: activity.list(project, threads),
     paths, tasks: tasks.compact(readText(paths.tasks)).trim(),

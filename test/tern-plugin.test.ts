@@ -1884,5 +1884,69 @@ board.project.pendingGates = {}
 refresh()
 assert_ok(text("待我决策 · 0") and text("已暂缓"), "deferral refreshes and leaves a compact empty row")
 assert_eq(#vm.pending_procs, 0, "deferral does not wake the coordinator")
+assert_ok(not text("调度员"), "projects without a dispatcher take no space")
+
+local background_merge = gate("g-0005", "merge", "调度员合并")
+local background_dispatch = gate("g-0006", "dispatch", "后台派工")
+board.project.pendingGates = { background_merge, background_dispatch, discuss }
+board.project.dispatcher = { enabled = true, profile = "ops", state = "gone" }
+click("refresh")
+refresh()
+assert_ok(text("调度员") and text("ops"), "enabled dispatcher status is visible")
+focus_url = nil
+click(action(background_merge.id, "approve"))
+click(action(background_merge.id, "approve"))
+assert_eq(#vm.pending_procs, 1, "double-click starts one decision")
+reply(request("gate", "resolve", slug, background_merge.id, "--action", "approve", "--json"),
+  { id = background_merge.id, status = "approved", title = background_merge.title })
+reply(request("dispatcher", "status", slug, "--json"), { enabled = true, state = "gone", ended = true })
+local start = request("dispatcher", "start", slug, "--if-enabled", "--json")
+assert_eq(#vm.pending_procs, 0, "offline approval waits for the dispatcher")
+reply(start, { enabled = true, state = "idle" })
+local background_approval = request("dispatcher", "prompt", slug, "--text-file", "-", "--request-id", "gate:g-0005:approve", "--json")
+assert_ok(background_approval.opts.stdin:find("[tp gate approve g-0005]", 1, true), "dispatcher receives the approval")
+reply(background_approval, { state = "queued" })
+board.project.pendingGates = { background_dispatch, discuss }
+board.project.dispatcher.state = "idle"
+refresh()
+assert_ok(text("已记录并提交给调度员"), "the board confirms the background submission")
+assert_eq(focus_url, nil, "approval never focuses a chat")
+
+click(action(background_dispatch.id, "alternatives"))
+click(action(background_dispatch.id, "reject"))
+reply(request("gate", "resolve", slug, background_dispatch.id, "--action", "reject", "--json"),
+  { id = background_dispatch.id, status = "rejected", title = background_dispatch.title })
+reply(request("dispatcher", "status", slug, "--json"), { enabled = true, state = "working" })
+local background_rejection = request("dispatcher", "prompt", slug, "--text-file", "-", "--request-id", "gate:g-0006:reject", "--json")
+assert_ok(background_rejection.opts.stdin:find("[tp gate reject g-0006]", 1, true), "dispatcher receives the rejection")
+background_rejection.cb({ status = 1, stdout = "", stderr = "fixture dispatcher prompt failed" })
+board.project.pendingGates = { discuss }
+refresh()
+assert_ok(text("fixture dispatcher prompt failed") and button(background_dispatch.id, "retry"), "dispatcher failure can be retried")
+click(action(background_dispatch.id, "retry"))
+reply(request("gate", "resolve", slug, background_dispatch.id, "--action", "reject", "--json"),
+  { id = background_dispatch.id, status = "rejected", title = background_dispatch.title })
+reply(request("dispatcher", "status", slug, "--json"), { enabled = true, state = "idle" })
+local background_retry = request("dispatcher", "prompt", slug, "--text-file", "-", "--request-id", "gate:g-0006:reject", "--json")
+assert_eq(background_retry.opts.stdin, background_rejection.opts.stdin, "dispatcher retry keeps the same request and text")
+reply(background_retry, { state = "queued" })
+refresh()
+assert_ok(not button(background_dispatch.id, "retry"), "dispatcher retry clears the feedback")
+assert_eq(focus_url, nil, "rejection never focuses a chat")
+
+click(action(discuss.id, "discuss"))
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "idle" })
+reply(request("coordinator", "prompt", slug, "--text-file", "-", "--json"), { state = "queued" })
+reply(request("coordinator", "attach", slug, "--frontend", "tern", "--json"), { view = { block = 44 } })
+assert_eq(focus_url, "tern://tp-dashboard/focus/44?project=" .. slug, "discussion still focuses the coordinator")
+
+local attach = find(def.view(state).main, function(node)
+  return node.k == "button" and node.p.actions and node.p.actions.click == "dispatcher:attach:" .. slug
+end)
+assert_ok(attach, "the dispatcher row has an explicit attach action")
+click(attach.p.actions.click)
+reply(request("dispatcher", "attach", slug, "--frontend", "tern", "--json"), { view = { block = 45 } })
+assert_eq(focus_url, "tern://tp-dashboard/focus/45?project=" .. slug, "attach focuses the dispatcher on demand")
+assert_eq(#vm.pending_procs, 0, "all requests reached their intended destination")
 `);
 });
