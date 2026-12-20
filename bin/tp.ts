@@ -25,6 +25,8 @@ import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
 import * as ticker from "../orchestrator/ticker.ts";
 import * as inbox from "../orchestrator/inbox.ts";
 import * as gates from "../orchestrator/gates.ts";
+import * as claims from "../orchestrator/claims.ts";
+import { brief as contextBrief } from "../orchestrator/context.ts";
 import * as routines from "../orchestrator/routines.ts";
 import * as dashboard from "../orchestrator/dashboard.ts";
 import { createRegistry, requireOperation, setEnabled } from "../orchestrator/frontends.ts";
@@ -45,14 +47,15 @@ import type { CoordinatorRecord, LaunchConfig, LaunchRecord, LiveState, ThreadRe
 
 const text = { type: "string" } as const, flag = { type: "boolean" } as const;
 const options = {
-  root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
+  root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag, brief: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
   github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag, unsandboxed: flag, sandboxed: flag,
   quiet: flag, "no-quiet": flag, "if-enabled": flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
   frontend: text, settings: text, cursor: text, option: { ...text, multiple: true }, turn: text, "launch-id": text, "herdr-binding": text, "coordinator-only": flag,
-  summary: text, action: text, choice: text, note: text,
+  summary: text, behavior: text, architecture: text, risks: text, action: text, choice: text, note: text, branch: text, owner: text,
+  "author-family": text,
   "configure-sidebar": flag,
 } satisfies ParseArgsOptionsConfig;
 type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];
@@ -70,6 +73,12 @@ tp open <slug> [--frontend ID] [--profile NAME] [--fresh] [--coordinator-only] [
 tp recover <slug> [--json]
 tp list [--all] [--json]
 tp context [<slug>] [--frontend ID] [--json]
+tp context <slug> --brief
+tp chat <slug> [--title TITLE] [--repo PATH] [--profile NAME] [--unsandboxed] [--no-quiet] [--frontend tern] [--json]
+tp claim <slug> --repo PATH_OR_ID [--branch NAME] --note TEXT [--owner NAME] [--json]
+tp unclaim <slug> <id> [--json]
+tp claims <slug> [--json]
+tp submit-pr <slug> <PR_URL> [--note TEXT] [--author-family codex|claude|gemini] [--json]
 tp board <slug> [--frontend ID] [--json]
 tp dashboard [<slug>] [--frontend TERN_ID] --json
 tp dashboard install [<slug>] [--frontend ID] [--configure-sidebar]
@@ -127,7 +136,8 @@ tp activity pin <slug> <id> [--text FOCUS | --text-file FILE] [--json]
 tp activity unpin <slug> <id> [--json]
 tp inbox list <slug>
 tp inbox done <slug> [id ... | --all] [--json]
-tp gate add <slug> --kind dispatch|merge|decision --title TITLE --summary SUMMARY [--ref REF] [--option TEXT ...] [--json]
+tp gate add <slug> --kind dispatch|merge|decision --title TITLE [--summary SUMMARY]
+    [--behavior TEXT] [--architecture TEXT] [--risks TEXT] [--ref REF] [--option TEXT ...] [--json]
 tp gate list <slug> [--all] [--json]
 tp gate resolve <slug> <id> --action approve|reject|defer|close [--choice TEXT] [--note TEXT] [--json]
 tp routine list <slug>
@@ -153,6 +163,7 @@ archived projects. Use --root PATH to select a TP root. migrate preview reads
 the root. apply moves legacy projects to schemaVersion 2, and rollback restores
 the project registration if its snapshot still matches and no newer data exists.
 Use --task-file - or --text-file - to read multiline text from standard input.
+gate add takes --summary or at least one of --behavior, --architecture and --risks.
 thread prompt and next --line start a turn when idle and require steering
 support during an active turn. Check pending input with thread show or attach
 and submit a decision with interaction answer. Use --launch-id to guard an
@@ -374,8 +385,14 @@ function showThread(thread: ShownThread, json: boolean | undefined) {
     ? " · " + (view.adapter === "paseo" ? "Paseo terminal" : `${String(view.adapter)} view`) + " " + view.viewId : "";
   if (json) nice({ ...thread, sandbox, unsandboxed: sandbox === "none", quiet: thread.quiet === true });
   else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : terminal}\n${thread.cwd}\nSandbox: ${sandbox}${sandbox === "none" ? " [unsandboxed]" : ""}`);
+  if (!json && thread.interactive) console.log(["手工会话", thread.repo || "独立目录", thread.branch].filter(Boolean).join(" · "));
   if (!json && thread.quiet === true) console.log("Quiet: on");
   if (!json && thread.viewError) console.error(thread.viewError);
+}
+
+async function attachStartedThread(selected: FrontendSelection, project: Project, started: ThreadRecord): Promise<ShownThread> {
+  if (!threads.isOpen(started) || threads.isDeferred(started)) return started;
+  return { ...started, ...await attachView(selected, project, { kind: "thread", id: started.id }, started.launch, threadRetry(project, started.id)) };
 }
 
 async function threadCommand(project: Project, action: string, id: string, args: Args) {
@@ -396,8 +413,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       lark: args.lark, browser: args.browser,
       sandbox: args.unsandboxed ? "none" : "safehouse", quiet: args.quiet,
     });
-    return showThread(threads.isOpen(started) && !threads.isDeferred(started)
-      ? { ...started, ...await attachView(selected, project, { kind: "thread", id: started.id }, started.launch, threadRetry(project, started.id)) } : started, args.json);
+    return showThread(await attachStartedThread(selected, project, started), args.json);
   }
   if (action === "list") {
     const data = await board(project, false, args.frontend);
@@ -948,13 +964,20 @@ async function main() {
   if (command === "gate") {
     const project = openProject(rest[1]);
     if (rest[0] === "add") {
-      const gate = gates.add(project, { kind: args.kind, title: args.title, summary: args.summary, ref: args.ref, options: args.option });
+      const gate = gates.add(project, { kind: args.kind, title: args.title, summary: args.summary, behavior: args.behavior,
+        architecture: args.architecture, risks: args.risks, ref: args.ref, options: args.option });
       if (args.json) nice(gate);
       else console.log(gate.id);
     } else if (rest[0] === "list") {
       const list = gates.list(project, args.all);
       if (args.json) nice(list);
-      else if (list.length) console.log(list.map(({ id, kind, status, title, summary }) => `${id} · ${kind} · ${status} · ${title}\n  ${summary}`).join("\n"));
+      else if (list.length) console.log(list.map((gate) => [
+        `${gate.id} · ${gate.kind} · ${gate.status} · ${gate.title}`,
+        ...(!gates.summaryDerived(gate) ? [`  ${gate.summary}`] : []),
+        ...(gate.behavior ? [`  行为变化 · ${gate.behavior}`] : []),
+        ...(gate.architecture ? [`  架构影响 · ${gate.architecture}`] : []),
+        ...(gate.risks ? [`  风险/未闭环 · ${gate.risks}`] : []),
+      ].join("\n")).join("\n"));
       else console.log("暂无闸门");
     } else if (rest[0] === "resolve") {
       const gate = gates.resolve(project, rest[2], requireOne(args.action, "--action"), { choice: args.choice, note: args.note });
@@ -1024,9 +1047,57 @@ async function main() {
     }
     case "context":
     case "board": {
+      if (command === "context" && args.brief) {
+        if (args.json) throw new Error("--brief 输出纯文本，请单独使用");
+        process.stdout.write(contextBrief(project));
+        break;
+      }
       const data = await board(project, command === "context", args.frontend);
       if (args.json) nice(data);
       else console.log(presentation.renderBoard(data, command === "context"));
+      break;
+    }
+    case "chat": {
+      if ((args.repo?.length ?? 0) > 1 || rest.length !== 1) throw new Error("tp chat 需要一个项目，且最多指定一个 --repo");
+      const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
+      const started = threads.startChat(project, { title: args.title, repo: args.repo?.[0], profile: args.profile,
+        quiet: !args["no-quiet"], sandbox: args.unsandboxed ? "none" : "safehouse" });
+      const owner = { kind: "thread", id: started.id } as const;
+      if (!args.json && selected.fallback) console.error(`前端 ${selected.fallback.from} 不可用，使用 ${selected.id} · ${selected.fallback.reason}`);
+      if (!args.json && selected.adapter === cliAdapter && process.stdin.isTTY && process.stdout.isTTY) {
+        await runTui(terminalConnection(project, owner), { launchId: started.launch?.id });
+        break;
+      }
+      showThread(await attachStartedThread(selected, project, started), args.json);
+      if (!args.json && selected.adapter === cliAdapter) console.log(`${prefix(project.root)} view tui ${project.slug} ${started.id}`);
+      break;
+    }
+    case "claim": {
+      if (args.repo?.length !== 1 || rest.length !== 1) throw new Error("tp claim 需要一个项目和一个 --repo");
+      const claim = claims.add(project, { repo: args.repo[0], branch: args.branch, note: requireOne(args.note, "--note"), owner: args.owner });
+      if (args.json) nice(claim);
+      else console.log(claim.id);
+      break;
+    }
+    case "unclaim": {
+      if (rest.length !== 2) throw new Error("请使用 tp unclaim <slug> <id>");
+      const claim = claims.remove(project, rest[1]);
+      if (args.json) nice(claim);
+      else console.log(`${claim.id} 已释放`);
+      break;
+    }
+    case "claims": {
+      if (rest.length !== 1) throw new Error("请使用 tp claims <slug>");
+      const records = claims.list(project);
+      if (args.json) nice(records);
+      else console.log(records.length ? records.map(presentation.claimLine).join("\n") : "暂无外部手工声明");
+      break;
+    }
+    case "submit-pr": {
+      if (rest.length !== 2) throw new Error("请使用 tp submit-pr <slug> <PR_URL>");
+      const item = inbox.submitPr(project, rest[1], { note: args.note, authorFamily: args["author-family"] });
+      if (args.json) nice(item);
+      else console.log(`${item.subject} 已提交复审 · ${item.id}`);
       break;
     }
     case "set": {

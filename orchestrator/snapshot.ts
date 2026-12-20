@@ -8,6 +8,7 @@ import * as inbox from "./inbox.ts";
 import * as tasks from "./tasks.ts";
 import * as routines from "./routines.ts";
 import * as activity from "./activity.ts";
+import { list as listClaims, type ClaimRecord } from "./claims.ts";
 import { list as listGates, type Gate } from "./gates.ts";
 import type { Project, ProjectSettings } from "./project.ts";
 import type { Profile } from "./config.ts";
@@ -29,6 +30,7 @@ export interface Board {
   coordinator: LiveState & { profile: string };
   dispatcher?: LiveState & { enabled: boolean; profile: string };
   pendingGates?: Gate[];
+  claims?: ClaimRecord[];
   threads: records.ThreadRow[];
   activity: ActivityCard[];
   paths: { coordinatorScratch: string; tasks: string; memory: string; memoryDirectory: string };
@@ -56,12 +58,13 @@ export function board(project: Project, { seen = false, observe = records.unobse
   const messages = inbox.unhandled(project);
   const dispatcher = project.dispatcher();
   if (seen && !dispatcher?.enabled) {
-    const readIds = messages.filter(({ kind }) => kind !== "thread-completion").map(({ id }) => id);
+    const readIds = messages.filter(({ kind }) => !inbox.needsDeliveryReceipt(kind)).map(({ id }) => id);
     if (readIds.length) project.lock(() => {
       if (!project.dispatcher()?.enabled) inbox.markSeen(project, readIds);
     });
   }
   const pendingGates = seen ? listGates(project) : [];
+  const claims = listClaims(project);
   const record = project.coordinator();
   const threads = records.list(project);
   const assignable = [...profiles.values()].filter(({ name }) => !settings.thread_profiles.length || settings.thread_profiles.includes(name));
@@ -76,6 +79,7 @@ export function board(project: Project, { seen = false, observe = records.unobse
     coordinator: { ...observe(record?.launch, { kind: "coordinator" }), profile: record ? record.profile ?? "codex" : settings.coordinator_profile },
     ...(dispatcher && { dispatcher: { ...observe(dispatcher.launch, { kind: "dispatcher" }), enabled: dispatcher.enabled, profile: dispatcher.profile } }),
     ...(pendingGates.length && { pendingGates }),
+    ...(claims.length && { claims }),
     threads: threads.map((thread) => records.row(project, thread, observe)),
     activity: activity.list(project, threads),
     paths, tasks: tasks.compact(readText(paths.tasks)).trim(),

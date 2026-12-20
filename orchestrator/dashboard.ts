@@ -1,5 +1,5 @@
 import { board } from "./frontends/presentation.ts";
-import { DEFAULT_WIP_LIMIT, list as listGates, type Gate } from "./gates.ts";
+import { DEFAULT_WIP_LIMIT, list as listGates, summaryDerived, type Gate } from "./gates.ts";
 import { now } from "./lib.ts";
 import { listSlugs, Project } from "./project.ts";
 import { validPrUrl } from "./pr.ts";
@@ -13,6 +13,7 @@ import type { ViewRef } from "./frontends/contract.ts";
 import type { DisplayedLive, ViewError } from "./frontends/presentation.ts";
 import type { Interaction } from "./interactions.ts";
 import type { BoardGroup, Progress } from "./thread-records.ts";
+import type { ClaimRecord } from "./claims.ts";
 import type { RepoEntry } from "./project.ts";
 import type { ThreadRole } from "./types.ts";
 
@@ -29,6 +30,7 @@ interface DashboardLaunch {
 }
 interface DashboardThread extends DashboardLaunch {
   id: string; title: string; profile?: string; role: ThreadRole; group: BoardGroup;
+  interactive?: boolean; repo?: string; branch?: string;
   progress: Pick<Progress, "percent" | "activity"> | null | undefined; pr?: PullRequest; reviewedPr?: PullRequest;
   research: { github?: string; lastChecked?: string } | undefined;
 }
@@ -53,7 +55,8 @@ export interface DashboardProject {
   inbox: { id: string; summary: string; body: string }[];
   activity: ActivityCard[];
   governanceAlerts?: GovernanceAlert[];
-  pendingGates?: Gate[];
+  pendingGates?: (Gate & { summaryDerived?: boolean })[];
+  claims?: ClaimRecord[];
   wipLimit?: number;
 }
 
@@ -84,6 +87,7 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
     rows.push({
       id: thread.id, title: thread.title, profile: thread.profile, role: threadRole(thread),
       group: thread.group, ...launch(thread.live),
+      ...(thread.interactive && { interactive: true, repo: thread.repo || undefined, branch: thread.branch || undefined }),
       progress: thread.progress && { percent: thread.progress.percent, activity: thread.progress.activity },
       error: thread.error || thread.live.error || thread.sync_error,
       pr: pullRequest(thread.pr, thread.pr_state, thread.pr_review),
@@ -101,7 +105,8 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
     threads, resolvedThreads,
     inbox: data.inbox.map(({ id, summary, body }) => ({ id, summary, body })),
     activity: data.activity,
-    pendingGates: listGates(project),
+    pendingGates: listGates(project).map((gate) => summaryDerived(gate) ? { ...gate, summaryDerived: true } : gate),
+    ...(data.claims?.length && { claims: data.claims }),
     wipLimit: typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0 ? limit : DEFAULT_WIP_LIMIT,
   };
 }

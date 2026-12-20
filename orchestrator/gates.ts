@@ -12,6 +12,9 @@ export interface Gate {
   kind: typeof kinds[number];
   title: string;
   summary: string;
+  behavior?: string;
+  architecture?: string;
+  risks?: string;
   ref?: string;
   options: string[];
   status: "pending" | typeof actions[keyof typeof actions];
@@ -45,10 +48,27 @@ export function list(project: Project, all = false): Gate[] {
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id, "en", { numeric: true }));
 }
 
-export function add(project: Project, input: { kind?: string; title?: string; summary?: string; ref?: string; options?: string[] }): Gate {
+type GateInput = Partial<Pick<Gate, "title" | "summary" | "behavior" | "architecture" | "risks" | "ref" | "options">> & { kind?: string };
+
+function summarize(details: (string | undefined)[]): string {
+  return details.filter((detail): detail is string => !!detail).map((detail) => {
+    const chars = [...detail.replace(/\s+/g, " ")];
+    return chars.length > 28 ? chars.slice(0, 28).join("") + "…" : chars.join("");
+  }).join(" · ");
+}
+
+export function summaryDerived(gate: Gate): boolean {
+  return gate.summary === summarize([gate.behavior, gate.architecture, gate.risks]);
+}
+
+export function add(project: Project, input: GateInput): Gate {
   const kind = kinds.find((value) => value === input.kind);
   if (!kind) throw new Error("--kind 接受 dispatch、merge 或 decision");
-  const title = input.title?.trim(), summary = input.summary?.trim();
+  const title = input.title?.trim();
+  const behavior = input.behavior?.trim() || undefined;
+  const architecture = input.architecture?.trim() || undefined;
+  const risks = input.risks?.trim() || undefined;
+  const summary = input.summary?.trim() || summarize([behavior, architecture, risks]);
   if (!title || [...title].length > 40 || /[\r\n]/.test(title)) throw new Error("--title 需要 1 至 40 个字符的单行标题");
   if (!summary) throw new Error("--summary 需要填写摘要");
   const options = input.options?.map((option) => option.trim()) ?? ["批准", "打回"];
@@ -59,7 +79,7 @@ export function add(project: Project, input: { kind?: string; title?: string; su
     const sequence = ids(project).reduce((last, id) => Math.max(last, Number(id.slice(2))), 0) + 1;
     if (!Number.isSafeInteger(sequence)) throw new Error("闸门编号超出可用范围");
     const id = `g-${String(sequence).padStart(4, "0")}`;
-    const gate: Gate = { id, kind, title, summary, ref: input.ref?.trim() || undefined, options, status: "pending", createdAt: now() };
+    const gate: Gate = { id, kind, title, summary, behavior, architecture, risks, ref: input.ref?.trim() || undefined, options, status: "pending", createdAt: now() };
     mkdirSync(project.path("gates"), { recursive: true });
     writeJson(project.path("gates", `${id}.json`), gate, true);
     return gate;

@@ -36,6 +36,7 @@ export type DashboardLaunch = z.infer<typeof shownLaunch>;
 const pr = z.object({ url: z.string(), state: z.string().optional(), review: z.string().optional() });
 const dashboardThread = shownLaunch.extend({
   id: thread, title: z.string(), group: z.string(), role: z.string(), profile: z.string().optional(),
+  interactive: z.boolean().optional(), repo: z.string().optional(), branch: z.string().optional(),
   progress: z.object({ percent: z.number(), activity: z.string() }).nullish(),
   pr: pr.optional(), reviewedPr: pr.optional(),
   research: z.object({ github: z.string().optional(), lastChecked: z.string().optional() }).optional(),
@@ -57,7 +58,12 @@ const project = z.object({
   })).optional(),
   pendingGates: z.array(z.object({
     id: z.string(), kind: z.enum(["dispatch", "merge", "decision"]), title: z.string(), summary: z.string(),
+    behavior: z.string().optional(), architecture: z.string().optional(), risks: z.string().optional(),
+    summaryDerived: z.boolean().optional(),
     ref: z.string().optional(), options: z.array(z.string()), status: z.literal("pending"), createdAt: z.string(),
+  })).optional(),
+  claims: z.array(z.object({
+    id: z.string(), repo: z.string(), branch: z.string().optional(), note: z.string(), owner: z.string().optional(), createdAt: z.string(),
   })).optional(),
   wipLimit: z.number().int().nonnegative().optional(),
 });

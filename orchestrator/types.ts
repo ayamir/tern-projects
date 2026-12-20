@@ -94,6 +94,7 @@ export interface ThreadRecord {
   thread_dir: string;
   sandbox?: "safehouse" | "none";
   quiet?: boolean;
+  interactive?: boolean;
   docker?: boolean;
   lark?: boolean;
   browser?: boolean;

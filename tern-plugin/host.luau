@@ -388,6 +388,23 @@ local function section(heading, count)
 	return ui.text({ ui.span(heading, "strong"), ui.span("  " .. count, "num muted") })
 end
 
+local function workspace_label(repo, branch)
+	local repository = repo:match("[^/]+$") or repo
+	return type(branch) == "string" and branch ~= "" and repository .. " · " .. branch or repository
+end
+
+local function claim_rows(project, nodes)
+	if type(project.claims) ~= "table" or #project.claims == 0 then return end
+	local rows = { section(translate("board.claims"), #project.claims) }
+	for _, claim in project.claims do
+		local scope = workspace_label(claim.repo, claim.branch)
+		local owner = claim.owner and " · " .. claim.owner or ""
+		table.insert(rows, ui.text({ ui.span(claim.id .. "  ", "num muted"), ui.span(scope, "strong"),
+			ui.span(owner .. " · " .. claim.note:gsub("%s+", " "), "muted") }))
+	end
+	table.insert(nodes, ui.node("col", { key = "claims", gap = "xs" }, rows))
+end
+
 local function focus_action(block, slug)
 	if slug then
 		return string.format("focus:%s:%.0f", slug, block)
@@ -523,6 +540,7 @@ local function board_view(state, nodes)
 		end
 	end
 	gates.view(state, nodes)
+	claim_rows(project, nodes)
 	local coordinator = project.coordinator
 	if project.error or not coordinator then
 		table.insert(nodes, ui.text({ ui.span(project.error or translate("error.invalid_board"), "error") }))
@@ -566,16 +584,23 @@ local function board_view(state, nodes)
 		table.insert(nodes, ui.text({ ui.span(coordinator.error, "error") }))
 	end
 
-	local threads, inbox, totals = {}, {}, {}
+	local threads, inbox, totals, workspaces = {}, {}, {}, {}
 	for _, thread in project.threads do
 		local rank = group_order[thread.group] or #groups
 		local group = groups[rank]
 		local block = snapshot.focus_block(project, thread)
 		local detail = launch_detail(thread)
+		local role = snapshot.role_badge(thread.role)
+		if thread.interactive == true then
+			role.text = translate("board.interactive")
+			if type(thread.repo) == "string" and thread.repo ~= "" then
+				workspaces[thread.id] = { text = workspace_label(thread.repo, thread.branch), title = thread.repo }
+			end
+		end
 		totals[rank] = (totals[rank] or 0) + 1
 		table.insert(threads, { id = thread.id, rank = rank, cells = {
 			thread_cell(thread, block, slug),
-			{ badge = snapshot.role_badge(thread.role) },
+			{ badge = role },
 			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
 			block and session_cell(translate("board.session"), block, slug)
@@ -603,7 +628,7 @@ local function board_view(state, nodes)
 		return first.id > second.id
 	end)
 	table.insert(nodes, section(translate("board.threads"), #threads))
-	local thread_table = ui.table({
+	local columns = {
 		{ id = "thread", head = translate("column.thread"), grow = 2, priority = 3 },
 		{ id = "role", head = translate("column.role"), priority = 3 },
 		{ id = "group", head = translate("column.status"), priority = 3 },
@@ -611,7 +636,12 @@ local function board_view(state, nodes)
 		{ id = "pr", head = "PR", priority = 2 },
 		{ id = "session", head = "", align = "end", priority = 3 },
 		{ id = "views", head = translate("board.views"), grow = 1, priority = 1 },
-	}, threads, { empty = translate("board.empty_threads") })
+	}
+	if next(workspaces) then
+		table.insert(columns, 4, { id = "workspace", head = translate("board.workspace"), grow = 1, priority = 2 })
+		for _, row in threads do table.insert(row.cells, 4, workspaces[row.id] or "") end
+	end
+	local thread_table = ui.table(columns, threads, { empty = translate("board.empty_threads") })
 	thread_table.p.role = "tp.thread.table"
 	table.insert(nodes, thread_table)
 	governance.view(state, nodes)

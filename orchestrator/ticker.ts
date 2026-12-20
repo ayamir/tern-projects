@@ -510,7 +510,7 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
       const ids = messages.map(({ id }) => id);
       const key = `inbox:${inbox.hashIds(ids)}`;
       // The dispatcher owns its Inbox receipts even if the coordinator reads the shared context.
-      const receiptIds = dispatcher?.enabled ? ids : messages.filter(({ kind }) => kind === "thread-completion").map(({ id }) => id);
+      const receiptIds = dispatcher?.enabled ? ids : messages.filter(({ kind }) => inbox.needsDeliveryReceipt(kind)).map(({ id }) => id);
       if (receiptIds.length) {
         state.completion_nudge = { launch: target.id, key, ids: receiptIds };
         writeJson(path, state, true);

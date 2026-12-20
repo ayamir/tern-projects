@@ -1799,7 +1799,13 @@ local function gate(id, kind, title, options)
 end
 local first = gate("g-0001", "merge", "合并本轮变更")
 first.ref = "https://github.com/fixtures/example/pull/17 · head 0123456789abcdef"
+first.behavior = "口头交接 → 提交复审"
+first.architecture = "无劣化，复用收件箱"
+first.risks = "先核实作者家族"
 local choice = gate("g-0002", "decision", "选择试点范围", { "小范围", "全量" })
+choice.risks = "无"
+choice.summary = "自动拼装的摘要"
+choice.summaryDerived = true
 local dispatch = gate("g-0003", "dispatch", "确认派工")
 local discuss = gate("g-0004", "decision", "讨论排期")
 board.project.pendingGates = {}
@@ -1811,6 +1817,44 @@ click("refresh")
 refresh()
 assert_ok(text("待我决策"), "pending heading")
 assert_ok(text(first.title) and text(first.summary) and text(first.ref), "card includes decision context")
+for _, label in { "行为变化", "架构影响", "风险/未闭环" } do
+  assert_ok(text(label), "card displays " .. label)
+end
+assert_ok(text(first.behavior) and text(first.architecture), "both changes appear on their own rows")
+local risk = text(first.risks)
+assert_ok(risk and risk.p.spans[#risk.p.spans].s:find("warning", 1, true), "open risk is highlighted")
+local none = find(def.view(state).main, function(node)
+  for _, span in node.p.spans or {} do if span.t == "无" then return true end end
+  return false
+end)
+assert_ok(none and none.p.spans[#none.p.spans].s == "muted", "no risks uses a softer tone")
+assert_ok(not text(choice.summary), "a generated summary is already covered by the structured fields")
+assert_ok(not text("外部手工声明"), "the claims section is absent on older snapshots")
+board.project.claims = { { id = "c-0001", repo = "/fixtures/example", branch = "manual/signoff", note = "终端验收", owner = "维护者" } }
+click("refresh")
+refresh()
+assert_ok(text("外部手工声明"), "active external claims appear on the overview")
+assert_ok(text("c-0001") and text("manual/signoff") and text("终端验收") and text("维护者"), "the claim includes its scope and note")
+board.project.claims = {}
+click("refresh")
+refresh()
+assert_ok(not text("外部手工声明"), "an empty claims section occupies no space")
+local thread = board.project.threads[1]
+thread.interactive = true
+thread.repo = "/fixtures/example"
+thread.branch = "tp-manual-branch"
+click("refresh")
+refresh()
+local table_node = find(def.view(state).main, function(node) return node.p.role == "tp.thread.table" end)
+assert_eq(table_node.p.rows[1].cells[2].badge.text, "手工会话", "manual sessions are marked regardless of title")
+local scope_written = false
+for index, column in table_node.p.cols do
+  if column.id == "workspace" then
+    assert_eq(table_node.p.rows[1].cells[index].text, "example · tp-manual-branch", "manual sessions show their repository and branch")
+    scope_written = true
+  end
+end
+assert_ok(scope_written, "an occupied manual workspace has a column")
 assert_ok(not text("积压较多"), "equal to limit stays quiet")
 board.project.wipLimit = nil
 click("refresh")

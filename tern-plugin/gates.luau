@@ -46,8 +46,15 @@ local function card(state, gate)
 			ui.badge(t("gates.kind." .. tostring(gate.kind), { default = t("gates.kind.decision") }), "error"),
 			ui.text({ ui.span(gate.title, "strong") }),
 		}),
-		ui.text({ ui.span(gate.summary, "muted") }),
 	}
+	if gate.summaryDerived ~= true then table.insert(rows, ui.text({ ui.span(gate.summary, "muted") })) end
+	for _, field in { "behavior", "architecture", "risks" } do
+		local value = gate[field]
+		if type(value) == "string" and value ~= "" then
+			local tone = field == "risks" and (value == "无" and "muted" or "warning") or nil
+			table.insert(rows, ui.text({ ui.span(t("gates." .. field) .. "  ", "strong"), ui.span(value, tone) }))
+		end
+	end
 	if type(gate.ref) == "string" and gate.ref ~= "" then
 		local url = gate.ref:match("^https?://%S+")
 		local reference = url and ui.link(gate.ref, url) or ui.span(gate.ref, "muted")
