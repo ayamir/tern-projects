@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { namedProfile, readProfiles } from "../orchestrator/config.ts";
+import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import { writeJson } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
 import type { ThreadRow } from "../orchestrator/thread-records.ts";
@@ -11,6 +12,8 @@ import { tick } from "../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
 import { checkGovernance } from "../orchestrator/watcher/governance.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
+
+const reviewUrl = "https://github.com/example/product/pull/7";
 
 test("Triager 继承数据根的默认档位，支持同名覆写", (context) => {
   const run = fixture(context);
@@ -65,7 +68,34 @@ test("线程角色从 triage 或 triager 前缀推导，显式角色优先", () 
   }
   assert.equal(threadRole({ profile: "triagerish" }), "worker");
   assert.equal(threadRole({ profile: "Triager", role: "researcher" }), "researcher");
-  assert.equal(threadRole({ profile: "reviewer-gpt", role: "triager" }), "triager");
+  assert.equal(threadRole({ profile: "reviewer-gpt", role: "triager", reviews: reviewUrl }), "triager");
+});
+
+for (const profile of ["triage", "Triager"]) {
+  test(`PR 复审使用 ${profile} 档位时保持 Reviewer 和默认通知`, (context) => {
+    const run = fixture(context), slug = "triager-review";
+    run.tp(["new", slug]);
+    writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex" } } });
+    const started = run.json<ThreadRecord>([
+      "thread", "start", slug, "--title", "复审", "--task-file", "-", "--frontend", "cli",
+      "--profile", profile, "--reviews", reviewUrl,
+    ], { input: "Fixture review." });
+    assert.deepEqual([started.role, started.quiet], ["reviewer", false]);
+  });
+}
+
+test("PR 复审的旧线程记录没有显式角色时在看板仍显示为 Reviewer", (context) => {
+  const run = fixture(context), slug = "triager-review", id = "t-0001";
+  run.tp(["new", slug]);
+  const project = Project.open(run.root, slug);
+  writeJson(project.path("threads", `${id}.json`), {
+    id, title: "旧复审", status: "open", kind: "tab", profile: "triage", launch: null,
+    cwd: project.dir, thread_dir: project.agentPath("threads", id),
+    reviewed_pr: { url: reviewUrl, state: "OPEN", merged_at: "" },
+  } satisfies Partial<ThreadRecord>);
+
+  const { project: { threads } } = run.json<{ project: DashboardProject }>(["dashboard", slug]);
+  assert.deepEqual(threads.map(({ id, role, reviewedPr }) => [id, role, reviewedPr?.url]), [[id, "reviewer", reviewUrl]]);
 });
 
 test("新建 Triager 默认静默，可以显式关闭并正确识别派工重试", (context) => {

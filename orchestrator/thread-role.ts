@@ -7,7 +7,7 @@ export const ROLES: ThreadRole[] = ["worker", "reviewer", "researcher", "triager
 export function threadRole(thread: { role?: unknown; profile?: string; reviews?: unknown; reviewed_pr?: { url?: unknown } | null }): ThreadRole {
   if (ROLES.includes(thread.role as ThreadRole)) return thread.role as ThreadRole;
   const profile = thread.profile?.split("-", 1)[0];
-  if (/^triager?$/i.test(profile ?? "")) return "triager";
   if (profile === "reviewer" || thread.reviews || thread.reviewed_pr?.url) return "reviewer";
+  if (/^triager?$/i.test(profile ?? "")) return "triager";
   return profile === "research" ? "researcher" : "worker";
 }

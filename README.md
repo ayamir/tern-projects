@@ -238,7 +238,7 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 
 ### 常驻排查线程
 
-用 `tp thread start <slug> --profile Triager --role triager --title TITLE --task-file FILE` 启动常驻 Bug 排查。省略角色时，`triage` 和 `triager` 档位前缀也会推导出 `triager`，大小写均可。新建 Triager 默认静默，显式加 `--no-quiet` 可开启通知。Ticker 保留常驻线程，手动结案时归档到 `library/Triage/`。排查与建单流程见 [Triager 指引](skill/TRIAGER.md)。
+用 `tp thread start <slug> --profile Triager --role triager --title TITLE --task-file FILE` 启动常驻 Bug 排查。显式角色优先。省略角色时，关联复审 PR 优先判为 `reviewer`，随后按档位推导角色。`triage` 和 `triager` 档位前缀大小写均可，均推导为 `triager`。新建 Triager 默认静默，显式加 `--no-quiet` 可开启通知。Ticker 保留常驻线程，手动结案时归档到 `library/Triage/`。排查与建单流程见 [Triager 指引](skill/TRIAGER.md)。
 
 空闲时用 `tp thread restart <slug> <id> --role triager` 迁移现有线程，并续接原会话。加 `--profile Triager` 可同时切换档位，同一客户端可以续接，跨客户端仍需 `--fresh`。重启沿用现有静默设置，可加 `--quiet` 启用静默。
 
