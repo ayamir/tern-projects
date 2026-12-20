@@ -1738,3 +1738,151 @@ assert_ok(not find(def.view(state).main, function(node)
 end), "fixed alerts disappear on refresh")
 `);
 });
+
+test("Tern 待我决策置顶，超阈值软提示，决策防重入并可重试发送和进聊天", { skip: !TERN_BIN }, async context => {
+  const zh = Object.fromEntries(parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "zh-Hans.toml"), "utf8")));
+  await runBoardLuau(context, `
+reset_env()
+local slug = "decisions"
+local focus_url
+local cx = { pane = 7, cwd = root .. "/" .. slug, render = function() end, save = function() end,
+  open = function(_, url) focus_url = url end }
+local vm = make_vm({ context = "host", host_panes = { { pane = cx.pane } } })
+local zh = real_tern.json.decode([====[${JSON.stringify(zh)}]====])
+vm.tern.i18n.t = function(key, args)
+  return (zh[key] or key):gsub("{(%w+)}", function(name) return args and tostring(args[name]) end)
+end
+vm.require("./host")
+local def = vm.block_defs.board
+local state = def.init(cx, {}, nil)
+local board = real_tern.json.decode(make_project_payload(slug, "Gate Demo", nil, nil))
+local function reply(proc, value)
+  proc.cb({ status = 0, stdout = real_tern.json.encode(value), stderr = "", timed_out = false })
+end
+local function request(...)
+  local expected = { "/usr/local/bin/tp", "--root", root, ... }
+  local proc = assert(table.remove(vm.pending_procs, 1), "CLI command expected: " .. table.concat(expected, " "))
+  assert_eq(table.concat(proc.argv, " "), table.concat(expected, " "), "CLI command")
+  return proc
+end
+local function find(node, predicate)
+  if predicate(node) then return node end
+  for _, child in node.c or {} do
+    local matched = find(child, predicate)
+    if matched then return matched end
+  end
+end
+local function text(fragment)
+  return find(def.view(state).main, function(node)
+    if type(node.p.text) == "string" and node.p.text:find(fragment, 1, true) then return true end
+    for _, span in node.p.spans or {} do
+      if span.t:find(fragment, 1, true) then return true end
+    end
+    return false
+  end)
+end
+local function action(id, verb) return "gate:" .. slug .. ":" .. id .. ":" .. verb end
+local function button(id, verb)
+  local node = find(def.view(state).main, function(node)
+    return node.k == "button" and node.p.actions and node.p.actions.click == action(id, verb)
+  end)
+  return node and node.p
+end
+local function click(act)
+  def.event(state, { ev = "action", act = act }, cx)
+end
+local function refresh()
+  reply(request("dashboard", slug, "--json"), board)
+end
+local function gate(id, kind, title, options)
+  return { id = id, kind = kind, title = title, summary = "变更范围与影响", status = "pending", options = options or { "批准", "打回" } }
+end
+local first = gate("g-0001", "merge", "合并本轮变更")
+first.ref = "https://github.com/fixtures/example/pull/17 · head 0123456789abcdef"
+local choice = gate("g-0002", "decision", "选择试点范围", { "小范围", "全量" })
+local dispatch = gate("g-0003", "dispatch", "确认派工")
+local discuss = gate("g-0004", "decision", "讨论排期")
+board.project.pendingGates = {}
+refresh()
+assert_ok(text("待我决策 · 0"), "compact empty row")
+board.project.pendingGates = { first, choice, dispatch, discuss }
+board.project.wipLimit = 4
+click("refresh")
+refresh()
+assert_ok(text("待我决策"), "pending heading")
+assert_ok(text(first.title) and text(first.summary) and text(first.ref), "card includes decision context")
+assert_ok(not text("积压较多"), "equal to limit stays quiet")
+board.project.wipLimit = nil
+click("refresh")
+refresh()
+assert_eq(def.view(state).main.c[1].c[3].p.role, "tp.gates", "gate queue before coordinator and governance")
+assert_ok(text("积压较多"), "four pending gates exceed the default soft limit")
+assert_eq(#vm.pending_procs, 0, "rendering never sends a prompt")
+
+click(action(first.id, "approve"))
+assert_eq(button(first.id, "approve").disabled, true, "approval disabled during submission")
+assert_eq(button(first.id, "discuss").disabled, true, "discussion disabled during approval")
+click(action(first.id, "approve"))
+assert_eq(#vm.pending_procs, 1, "duplicate click coalesces")
+reply(request("gate", "resolve", slug, first.id, "--action", "approve", "--json"), { id = first.id, status = "approved", title = first.title, ref = first.ref })
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "working" })
+local approval = request("coordinator", "prompt", slug, "--text-file", "-", "--request-id", "gate:" .. first.id .. ":approve", "--json")
+assert_ok(approval.opts.stdin:find("[tp gate approve g-0001]", 1, true), "approval uses structured instruction")
+assert_ok(approval.opts.stdin:find(first.ref, 1, true), "approval includes the frozen reference")
+reply(approval, { state = "queued" })
+board.project.pendingGates = { choice, dispatch, discuss }
+refresh()
+assert_ok(text("已记录并提交给协调者"), "recorded and queued feedback")
+assert_ok(not button(first.id, "approve") and not text("积压较多"), "resolved gate disappears on refresh")
+
+click(action(choice.id, "approve"))
+assert_ok(button(choice.id, "choice-2"), "custom choices are selectable")
+click(action(choice.id, "choice-2"))
+local selected = { id = choice.id, status = "approved", title = choice.title, choice = "全量" }
+reply(request("gate", "resolve", slug, choice.id, "--action", "approve", "--choice=全量", "--json"), selected)
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "unstarted" })
+local open = request("open", slug, "--coordinator-only", "--frontend", "cli", "--no-ticker", "--json")
+assert_eq(#vm.pending_procs, 0, "wait for the coordinator to be ready")
+reply(open, { coordinator = { state = "idle" } })
+local notification = request("coordinator", "prompt", slug, "--text-file", "-", "--request-id", "gate:" .. choice.id .. ":approve", "--json")
+assert_ok(notification.opts.stdin:find("全量", 1, true), "option passed to the coordinator")
+notification.cb({ status = 1, stdout = "", stderr = "fixture prompt failed" })
+board.project.pendingGates = { dispatch, discuss }
+refresh()
+assert_ok(text("fixture prompt failed") and button(choice.id, "retry"), "a recorded decision can retry a failed notification")
+click(action(choice.id, "retry"))
+reply(request("gate", "resolve", slug, choice.id, "--action", "approve", "--choice=全量", "--json"), selected)
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "idle" })
+local retry = request("coordinator", "prompt", slug, "--text-file", "-", "--request-id", "gate:" .. choice.id .. ":approve", "--json")
+assert_eq(retry.opts.stdin, notification.opts.stdin, "retry keeps the same request ID and prompt")
+reply(retry, { state = "queued" })
+refresh()
+assert_ok(not button(choice.id, "retry"), "success clears retry feedback")
+
+click(action(discuss.id, "discuss"))
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "idle" })
+local inquiry = request("coordinator", "prompt", slug, "--text-file", "-", "--json")
+assert_ok(inquiry.opts.stdin:find("[tp gate discuss g-0004]", 1, true), "discussion requests details")
+reply(inquiry, { state = "queued" })
+reply(request("coordinator", "attach", slug, "--frontend", "tern", "--json"), { view = { block = 44 } })
+assert_eq(focus_url, "tern://tp-dashboard/focus/44?project=" .. slug, "discussion focuses the coordinator")
+assert_ok(button(discuss.id, "approve"), "discussion leaves the gate pending")
+
+click(action(dispatch.id, "alternatives"))
+click(action(dispatch.id, "reject"))
+reply(request("gate", "resolve", slug, dispatch.id, "--action", "reject", "--json"), { id = dispatch.id, status = "rejected", title = dispatch.title })
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "idle" })
+local rejection = request("coordinator", "prompt", slug, "--text-file", "-", "--request-id", "gate:" .. dispatch.id .. ":reject", "--json")
+assert_ok(rejection.opts.stdin:find("[tp gate reject g-0003]", 1, true), "rejection reaches coordinator")
+reply(rejection, { state = "queued" })
+board.project.pendingGates = { discuss }
+refresh()
+click(action(discuss.id, "alternatives"))
+click(action(discuss.id, "defer"))
+reply(request("gate", "resolve", slug, discuss.id, "--action", "defer", "--json"), { id = discuss.id, status = "deferred", title = discuss.title })
+board.project.pendingGates = {}
+refresh()
+assert_ok(text("待我决策 · 0") and text("已暂缓"), "deferral refreshes and leaves a compact empty row")
+assert_eq(#vm.pending_procs, 0, "deferral does not wake the coordinator")
+`);
+});

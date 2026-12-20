@@ -46,6 +46,7 @@ export interface StartOptions {
   lark?: boolean;
   browser?: boolean;
   sandbox?: "safehouse" | "none";
+  quiet?: boolean;
 }
 
 // Settings tp thread restart applies, and whether it may end a running launch to apply them.
@@ -55,6 +56,7 @@ export interface RestartOptions {
   revoke?: boolean;
   profile?: string;
   sandbox?: "safehouse" | "none";
+  quiet?: boolean;
 }
 
 export type RestartGrants = RestartOptions;
@@ -326,6 +328,7 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
     if (options.lark || options.browser) inputs.push({ lark: !!options.lark, browser: !!options.browser });
     if (options.role) inputs.push({ role: options.role });
     if (options.sandbox === "none") inputs.push({ sandbox: "none" });
+    if (options.quiet === true) inputs.push({ quiet: true });
     const fingerprint = sha256(JSON.stringify(inputs));
     if (!options.requestId) thread = threads.find((item) => isOpen(item) && item.fingerprint === fingerprint);
     if (thread && ((thread.profile ?? "codex") !== profile || (thread.fingerprint && thread.fingerprint !== fingerprint))) {
@@ -359,6 +362,7 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
         docker: options.docker === true,
         lark: !!options.lark, browser: !!options.browser,
         sandbox: options.sandbox === "none" ? "none" : "safehouse",
+        quiet: options.quiet === true,
         directory: kind === "checkout" ? worktree.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
         created: now(), fingerprint, request_id: options.requestId ?? "", reviews: options.reviews ?? "",
       };
@@ -397,7 +401,10 @@ export function restartIntent(project: Project, id: string, fresh?: boolean, gra
   const thread = load(project, id);
   if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
   if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
-  const updated = { ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser) };
+  const updated = {
+    ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser),
+    ...(grants.quiet !== undefined && { quiet: grants.quiet }),
+  };
   const configured = grants.sandbox === undefined ? updated : { ...updated, sandbox: grants.sandbox };
   const sandboxChange = (configured.sandbox === "none") !== (thread.sandbox === "none");
   const ran = launchConfig(project, thread.launch);
@@ -444,7 +451,7 @@ export function restartIntent(project: Project, id: string, fresh?: boolean, gra
   const migrate = status.state === "idle" && (fresh || grantChange || profileChange || sandboxChange || !runs.owns(thread.launch) || status.steering === undefined
     || (mode !== undefined && status.startup_mode !== mode));
   if (liveStates.includes(status.state) && !migrate) {
-    return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant
+    return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant || updated.quiet !== thread.quiet
       ? save(project, updated, { pending_grant: undefined }) : thread;
   }
   if (["uncertain", "unknown"].includes(status.state) || (thread.launch && !status.ended && !migrate)) {
@@ -507,6 +514,7 @@ function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pa
         const saved = load(project, thread.id);
         const retry = `${fresh ? " --fresh" : ""}${reconfigure ? ` --profile ${thread.profile}` : ""}`
           + `${thread.lark && !saved.lark ? " --lark" : ""}${thread.browser && !saved.browser ? " --browser" : ""}`
+          + `${thread.quiet !== saved.quiet ? thread.quiet ? " --quiet" : " --no-quiet" : ""}`
           + `${(thread.sandbox === "none") !== (saved.sandbox === "none") ? thread.sandbox === "none" ? " --unsandboxed" : " --sandboxed" : ""}`;
         if ((error as CloseError).older) throw new Error(`${(error as Error).message}, then run ${prefix(project.root)} thread restart ${project.slug} ${thread.id}${retry} once it has exited`);
         if (!(error as CloseError).busy) throw error;
@@ -940,8 +948,10 @@ export function markResolved(project: Project, id: string, reason = "manual", af
       // Explicit resolve can retry view cleanup after archival, including when an endpoint was offline.
       afterRunClose?.(project, thread.launch, { withAttachments: true });
     }
-    inbox.write(project, "thread-state", id, "resolved", `${id} ${thread.title} was resolved (${thread.resolved_reason})`,
-      "", `resolved:${id}`, { silent: thread.resolved_reason === "manual" });
+    if (thread.quiet !== true) {
+      inbox.write(project, "thread-state", id, "resolved", `${id} ${thread.title} was resolved (${thread.resolved_reason})`,
+        "", `resolved:${id}`, { silent: thread.resolved_reason === "manual" });
+    }
     return thread;
   });
 }

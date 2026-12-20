@@ -3,7 +3,6 @@ local snapshot = require("./snapshot")
 local ui = tern.ui
 local t = tern.i18n.t
 local sending = {}
-local ready = { idle = true, working = true, blocked = true }
 
 local function alerts_for(project)
 	if not project or type(project.governanceAlerts) ~= "table" then return nil end
@@ -16,28 +15,6 @@ local function alerts_for(project)
 		end
 	end
 	return alerts
-end
-
-local function send(cwd, text, done)
-	local function prompt()
-		snapshot.prompt_coordinator(cwd, text, function(data, err)
-			if data and data.state == "queued" then done()
-			else done(err and err ~= "" and err or t("error.invalid_data")) end
-		end)
-	end
-	snapshot.coordinator_status(cwd, function(data, err)
-		if not data or type(data.state) ~= "string" then
-			done(err and err ~= "" and err or t("error.invalid_data"))
-		elseif ready[data.state] then
-			prompt()
-		else
-			-- A successful open waits for the coordinator's session to be ready.
-			snapshot.open_coordinator(cwd, function(opened, open_error)
-				if opened and type(opened.coordinator) == "table" and ready[opened.coordinator.state] then prompt()
-				else done(open_error and open_error ~= "" and open_error or t("governance.coordinator_unready")) end
-			end)
-		end
-	end)
 end
 
 function governance.view(state, nodes)
@@ -87,7 +64,7 @@ function governance.event(state, act, live)
 	table.insert(prompts, 1, t("governance.prompt", { project = slug }))
 	sending[cwd] = true
 	state.cx:render()
-	send(cwd, table.concat(prompts, "\n\n"), function(err)
+	snapshot.send_to_coordinator(cwd, table.concat(prompts, "\n\n"), function(err)
 		sending[cwd] = nil
 		state.governance_status = state.governance_status or {}
 		state.governance_status[cwd] = { error = err }

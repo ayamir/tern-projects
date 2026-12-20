@@ -5,6 +5,7 @@ local activity = require("./activity")
 local quota = require("./quota")
 local repositories = require("./repositories")
 local governance = require("./governance")
+local gates = require("./gates")
 local board_runs = {}
 local pages = { "overview", "activity", "repositories", "quota" }
 
@@ -481,6 +482,7 @@ end
 
 local function board_view(state, nodes)
 	local project = state.data
+	gates.view(state, nodes)
 	local slug = project.slug
 	local coordinator = project.coordinator
 	if project.error or not coordinator then
@@ -791,6 +793,7 @@ tern.block.define("board", {
 		if ev.ev ~= "action" then
 			return
 		end
+		if gates.event(state, ev.act, live, refresh) then return end
 		if governance.event(state, ev.act, live) then return end
 		if ev.act == "sync-project" then
 			sync_follow(state, true)
@@ -818,11 +821,7 @@ tern.block.define("board", {
 			link_slug = (state.data and state.data.slug) or state.slug
 		end
 		if focus_block then
-			local url = "tern://tp-dashboard/focus/" .. focus_block
-			if link_slug then
-				url = url .. "?project=" .. link_slug
-			end
-			cx:open(url)
+			cx:open(snapshot.focus_url(focus_block, link_slug))
 		end
 	end,
 })

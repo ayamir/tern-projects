@@ -84,6 +84,7 @@ export interface ThreadRecord {
   cwd: string;
   thread_dir: string;
   sandbox?: "safehouse" | "none";
+  quiet?: boolean;
   docker?: boolean;
   lark?: boolean;
   browser?: boolean;
@@ -102,6 +103,7 @@ export interface ThreadRecord {
   pending_grant?: PendingGrant;
   report_hash?: string;
   acked_report_hash?: string;
+  quiet_report_hash?: string;
   activity_report_hash?: string;
   last_report_change?: string;
   pr?: string;

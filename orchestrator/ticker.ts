@@ -397,7 +397,7 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
   if (thread.last_state !== state || thread.last_group !== row.group) {
     const change = (thread.state_sequence ?? 0) + 1;
     // A launch that cannot be observed is not reported as waiting on the user.
-    if ((state !== "unknown" && row.group === "waiting-on-you") || row.group === "landing") {
+    if (thread.quiet !== true && ((state !== "unknown" && row.group === "waiting-on-you") || row.group === "landing")) {
       const locator = pane ? ` · ${pane.label}` : "";
       inbox.write(project, "thread-state", thread.id, row.group === "landing" ? "landing" : "waiting on you",
         `${thread.id} ${thread.title}: ${state}${locator}`, "", `state:${change}`);
@@ -406,8 +406,10 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
   }
   if (thread.status === "open" && ["idle", "exited"].includes(state) && ["ready-for-review", "landing"].includes(row.group)
       && row.progress?.percent === 100 && thread.report_hash && thread.activity_report_hash === thread.report_hash
-      && thread.acked_report_hash !== thread.report_hash) {
-    inbox.write(project, "thread-completion", thread.id, "completed",
+      && thread.acked_report_hash !== thread.report_hash && thread.quiet_report_hash !== thread.report_hash) {
+    // Keep the report available for review without replaying its reminder when quiet is disabled.
+    if (thread.quiet === true) thread = threads.save(project, thread, { quiet_report_hash: thread.report_hash });
+    else inbox.write(project, "thread-completion", thread.id, "completed",
       `${thread.id} completed. Review threads/${thread.id}.md.`, "", `completed:${thread.report_hash}`);
   }
   let prUnknown = false;
@@ -485,7 +487,8 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
     const active = project.status === "active";
     const pollPrs = forcePr || !state.last_pr_poll || secondsSince(state.last_pr_poll, at) >= 120;
     const observer = launches.observer(project);
-    for (const thread of threads.list(project)) {
+    const records = threads.list(project);
+    for (const thread of records) {
       try {
         if (threads.isDeferred(thread)) continue;
         if (threads.isOpen(thread)) updateThread(project, thread, observer, { pollPrs, settings, at, started, active });
@@ -500,7 +503,8 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
     if (state.completion_nudge && !completionNudgePending(project, state.completion_nudge, coordinator?.launch?.id)) {
       delete state.completion_nudge;
     }
-    const messages = settings.nudge && active && !state.completion_nudge ? inbox.pendingNudges(project) : [];
+    const quietThreads = new Set(records.filter(({ quiet }) => quiet === true).map(({ id }) => id));
+    const messages = settings.nudge && active && !state.completion_nudge ? inbox.pendingNudges(project, quietThreads) : [];
     if (messages.length && coordinatorState === "idle") {
       const key = `inbox:${inbox.hashIds(messages.map((item) => item.id))}`;
       const completionIds = messages.filter(({ kind }) => kind === "thread-completion").map(({ id }) => id);

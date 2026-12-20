@@ -1,4 +1,5 @@
 import { board } from "./frontends/presentation.ts";
+import { DEFAULT_WIP_LIMIT, list as listGates, type Gate } from "./gates.ts";
 import { now } from "./lib.ts";
 import { listSlugs, Project } from "./project.ts";
 import { validPrUrl } from "./pr.ts";
@@ -51,6 +52,8 @@ export interface DashboardProject {
   inbox: { id: string; summary: string; body: string }[];
   activity: ActivityCard[];
   governanceAlerts?: GovernanceAlert[];
+  pendingGates?: Gate[];
+  wipLimit?: number;
 }
 
 function pullRequest(url: string | undefined, state?: string, review?: string): PullRequest | undefined {
@@ -72,6 +75,7 @@ function launch({ state, block, error, views = [], interactions = [] }: Displaye
 
 async function projectSnapshot(project: Project, display: BoardSource, probe: FrontendsSource): Promise<DashboardProject> {
   const [data, hosts] = await Promise.all([display(project), probe(project)]);
+  const limit = data.settings.governance_max_pending_gates;
   const threads: DashboardThread[] = [], resolvedThreads: DashboardThread[] = [];
   for (const thread of data.threads) {
     const rows = isOpen(thread) ? threads : resolvedThreads;
@@ -94,6 +98,8 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
     threads, resolvedThreads,
     inbox: data.inbox.map(({ id, summary, body }) => ({ id, summary, body })),
     activity: data.activity,
+    pendingGates: listGates(project),
+    wipLimit: typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0 ? limit : DEFAULT_WIP_LIMIT,
   };
 }
 

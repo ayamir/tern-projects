@@ -54,6 +54,11 @@ const project = z.object({
     id: z.string(), rule: z.string(), severity: z.string(),
     title: z.string(), detail: z.string(), path: z.string(), prompt: z.string(),
   })).optional(),
+  pendingGates: z.array(z.object({
+    id: z.string(), kind: z.enum(["dispatch", "merge", "decision"]), title: z.string(), summary: z.string(),
+    ref: z.string().optional(), options: z.array(z.string()), status: z.literal("pending"), createdAt: z.string(),
+  })).optional(),
+  wipLimit: z.number().int().nonnegative().optional(),
 });
 const version = z.literal(1).default(1);
 export const dashboard = z.object({ snapshotVersion: version, project, updated: z.string() });

@@ -23,6 +23,7 @@ import * as runs from "../orchestrator/runs.ts";
 import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
 import * as ticker from "../orchestrator/ticker.ts";
 import * as inbox from "../orchestrator/inbox.ts";
+import * as gates from "../orchestrator/gates.ts";
 import * as routines from "../orchestrator/routines.ts";
 import * as dashboard from "../orchestrator/dashboard.ts";
 import { createRegistry, requireOperation, setEnabled } from "../orchestrator/frontends.ts";
@@ -46,9 +47,11 @@ const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
   github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag, unsandboxed: flag, sandboxed: flag,
+  quiet: flag, "no-quiet": flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
-  frontend: text, settings: text, cursor: text, option: text, turn: text, "launch-id": text, "herdr-binding": text, "coordinator-only": flag,
+  frontend: text, settings: text, cursor: text, option: { ...text, multiple: true }, turn: text, "launch-id": text, "herdr-binding": text, "coordinator-only": flag,
+  summary: text, action: text, choice: text, note: text,
   "configure-sidebar": flag,
 } satisfies ParseArgsOptionsConfig;
 type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];
@@ -83,12 +86,13 @@ tp coordinator stop <slug> [--launch-id ID] [--turn TURN] [--json]
 tp set <slug> KEY VALUE [--json]
 tp set <slug> frontend ID|default
 tp set <slug> release_packaging true|false
+tp set <slug> governance_max_pending_gates N
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp legacy-writers on|off
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile NAME] [--role worker|reviewer|researcher] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
-    [--unsandboxed] [--frontend ID] [--json]
+    [--unsandboxed] [--quiet] [--frontend ID] [--json]
 tp thread list <slug> [--frontend ID] [--json]
 tp thread show <slug> <id> [--frontend ID] [--json]
 tp thread focus <slug> <id> [--frontend ID] [--launch-id ID]
@@ -96,7 +100,7 @@ tp thread stop <slug> <id> [--launch-id ID] [--turn TURN] [--json]
 tp thread attach <slug> <id> [--frontend ID] [--launch-id ID] [--cursor CURSOR] [--json]
 tp thread events <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
-tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--revoke] [--frontend ID] [--json]
+tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--quiet | --no-quiet] [--revoke] [--frontend ID] [--json]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE] [--json]
 tp thread recheck <slug> <id> --ref REF [--fresh] [--json]
 tp thread ack <slug> <id>
@@ -116,6 +120,9 @@ tp activity pin <slug> <id> [--text FOCUS | --text-file FILE] [--json]
 tp activity unpin <slug> <id> [--json]
 tp inbox list <slug>
 tp inbox done <slug> [id ... | --all] [--json]
+tp gate add <slug> --kind dispatch|merge|decision --title TITLE --summary SUMMARY [--ref REF] [--option TEXT ...] [--json]
+tp gate list <slug> [--all] [--json]
+tp gate resolve <slug> <id> --action approve|reject|defer|close [--choice TEXT] [--note TEXT] [--json]
 tp routine list <slug>
 tp routine approve <slug> <name>
 tp ticker start|status|stop|run
@@ -356,12 +363,16 @@ function showThread(thread: ShownThread, json: boolean | undefined) {
   const view = thread.view;
   const terminal = view && "adapter" in view && typeof view.viewId === "string"
     ? " · " + (view.adapter === "paseo" ? "Paseo terminal" : `${String(view.adapter)} view`) + " " + view.viewId : "";
-  if (json) nice({ ...thread, sandbox, unsandboxed: sandbox === "none" });
+  if (json) nice({ ...thread, sandbox, unsandboxed: sandbox === "none", quiet: thread.quiet === true });
   else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : terminal}\n${thread.cwd}\nSandbox: ${sandbox}${sandbox === "none" ? " [unsandboxed]" : ""}`);
+  if (!json && thread.quiet === true) console.log("Quiet: on");
   if (!json && thread.viewError) console.error(thread.viewError);
 }
 
 async function threadCommand(project: Project, action: string, id: string, args: Args) {
+  if ((action === "start" || action === "restart") && args.quiet && args["no-quiet"]) {
+    throw new Error("--quiet 与 --no-quiet 不能同时使用。");
+  }
   if ((action === "start" || action === "restart") && args.unsandboxed && args.sandboxed) {
     throw new Error("--unsandboxed 与 --sandboxed 不能同时使用，请选择一种沙箱模式。");
   }
@@ -374,7 +385,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
       requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], docker: args.docker,
       lark: args.lark, browser: args.browser,
-      sandbox: args.unsandboxed ? "none" : "safehouse",
+      sandbox: args.unsandboxed ? "none" : "safehouse", quiet: args.quiet,
     });
     return showThread(threads.isOpen(started) && !threads.isDeferred(started)
       ? { ...started, ...await attachView(selected, project, { kind: "thread", id: started.id }, started.launch, threadRetry(project, started.id)) } : started, args.json);
@@ -428,7 +439,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       const sandbox: NonNullable<ThreadRecord["sandbox"]> = thread.sandbox === "none" ? "none" : "safehouse";
       const row = { ...await presentation.threadRow(project, thread, displayViews(project, args.frontend)), sandbox, unsandboxed: sandbox === "none", grant_status: threads.grantStatus(project, thread) };
       const report = threads.reportText(project, thread);
-      if (args.json) nice({ ...row, report });
+      if (args.json) nice({ ...row, report, quiet: row.quiet === true });
       else {
         showThread(row, false);
         console.log(`${threads.GROUPS[row.group]} · ${row.live.state}`);
@@ -469,6 +480,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
       const restarted = threads.restart(project, id, args.fresh, {
         ...args, sandbox: args.unsandboxed ? "none" : args.sandboxed ? "safehouse" : undefined,
+        quiet: args["no-quiet"] ? false : args.quiet,
       }, detach);
       showThread({ ...restarted, ...await attachView(selected, project, owner, restarted.launch, threadRetry(project, id)) }, args.json);
       break;
@@ -820,7 +832,7 @@ async function main() {
   if (command === "interaction") {
     if (!["answer", "show"].includes(rest[0]) || rest.length !== 3) throw new Error("use tp interaction answer <slug> <interaction-id> --option ID | --text TEXT, or tp interaction show <slug> <interaction-id>");
     const result = rest[0] === "show" ? threads.interaction(openProject(rest[1]), rest[2])
-      : threads.answer(openProject(rest[1]), rest[2], { option: args.option, text: args.text, expectedLaunchId: args["launch-id"] });
+      : threads.answer(openProject(rest[1]), rest[2], { option: args.option?.at(-1), text: args.text, expectedLaunchId: args["launch-id"] });
     if (args.json) nice(result);
     else console.log([result.id, result.thread, result.state, result.decision && interactions.describe(result.decision), result.delivery?.reason ?? result.reason].filter(Boolean).join(" · "));
     return;
@@ -889,6 +901,24 @@ async function main() {
     }
     else if (rest[0] === "list") nice(inbox.unhandled(project));
     else throw new Error("inbox takes list or done");
+    return;
+  }
+  if (command === "gate") {
+    const project = openProject(rest[1]);
+    if (rest[0] === "add") {
+      const gate = gates.add(project, { kind: args.kind, title: args.title, summary: args.summary, ref: args.ref, options: args.option });
+      if (args.json) nice(gate);
+      else console.log(gate.id);
+    } else if (rest[0] === "list") {
+      const list = gates.list(project, args.all);
+      if (args.json) nice(list);
+      else if (list.length) console.log(list.map(({ id, kind, status, title, summary }) => `${id} · ${kind} · ${status} · ${title}\n  ${summary}`).join("\n"));
+      else console.log("暂无闸门");
+    } else if (rest[0] === "resolve") {
+      const gate = gates.resolve(project, rest[2], requireOne(args.action, "--action"), { choice: args.choice, note: args.note });
+      if (args.json) nice(gate);
+      else console.log(`${gate.id} · ${gate.status}`);
+    } else throw new Error("请使用 tp gate add|list|resolve <slug>");
     return;
   }
   if (command === "routine") {
