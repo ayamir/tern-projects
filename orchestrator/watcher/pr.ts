@@ -45,12 +45,13 @@ const CLIENTS: readonly string[] = ["codex", "claude", "antigravity"];
 // Versioned exact mapping from a verified route `(client, actual model)` to its family. A model
 // name prefix, the client or the profile name proves nothing: Antigravity also carries Claude.
 // A route missing from this table, such as an alias or an unverified model, has no family.
-export const FAMILY_MAP_VERSION = "2026-12-16.1";
+export const FAMILY_MAP_VERSION = "2026-12-20.1";
 const ROUTES: Readonly<Record<string, Family>> = {
   "claude/claude-opus-5-5": "claude", "claude/claude-opus-5-5[1m]": "claude", "claude/claude-fable-5-2": "claude",
   "claude/claude-fable-5-2[1m]": "claude", "claude/claude-sonnet-5-5": "claude", "claude/claude-sonnet-5-5[1m]": "claude",
   "claude/claude-haiku-5-5": "claude", "antigravity/claude-opus-5-5": "claude",
   "antigravity/gemini-4-neon": "gemini", "antigravity/gemini-4-carbon": "gemini", "antigravity/gemini-4-hydrogen": "gemini",
+  "antigravity/gemini-helium": "gemini",
   "codex/gpt-6.1-terra": "gpt", "codex/gpt-6.1-sol": "gpt", "codex/gpt-6.2-sol": "gpt", "codex/gpt-6.2-astra": "gpt", "codex/gpt-6.3-astra": "gpt",
 };
 export const familyOf = (provider: string | null | undefined, model: string | null | undefined): Family | null =>
