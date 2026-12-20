@@ -14,7 +14,7 @@ import * as worktree from "./working-copy.ts";
 import { assertDirectory, file, homeReportPath, isDeferred, isOpen, list, load, metadata, nextLines, pathExists } from "./thread-records.ts";
 import * as inbox from "./inbox.ts";
 import * as activity from "./activity.ts";
-import { worktreeDisposal } from "./git-disposal.ts";
+import { inside, worktreeDisposal } from "./git-disposal.ts";
 import { lifecycleStdio } from "./lifecycle-lock.ts";
 import { assertNoLegacyWriters, checkRetention, reclaimScratch, reclamation, scratchPath, worktreeResidue } from "./reclamation.ts";
 import { problem } from "./reclamation/directory.ts";
@@ -132,7 +132,7 @@ function verify(thread: ThreadRecord): string {
     worktree.verify(host, thread.working_copy);
   }
   assertDirectory(thread.cwd);
-  if (thread.directory !== worktree.dirIdentity(thread.cwd)) throw new Error(`thread directory changed: ${thread.cwd}`);
+  if (!worktree.sameDirIdentity(thread.directory, worktree.dirIdentity(thread.cwd))) throw new Error(`thread directory changed: ${thread.cwd}`);
   return thread.cwd;
 }
 
@@ -789,10 +789,21 @@ function worktreeGone(thread: ThreadRecord): boolean {
     && worktreeDisposal({ action: "check-resolved", w: copy, dependencies: [] }, { stdio: lifecycleStdio() }).gone === true;
 }
 
-// `resolving` archives from thread_dir even after the managed worktree is gone.
+// Project-managed thread_dir (<project>/agent/threads/<id>) lives outside thread.cwd, so
+// resolving can archive from it even when thread.cwd is orphaned or unverifiable.
+function managedThreadDir(project: Project, thread: ThreadRecord): boolean {
+  if (!thread.thread_dir || thread.thread_dir !== project.agentPath("threads", thread.id)) return false;
+  if (thread.cwd && inside(thread.thread_dir, thread.cwd) && !inside(project.dir, thread.cwd)) return false;
+  for (const dir of [project.dir, project.agentPath(), project.agentPath("threads"), thread.thread_dir]) {
+    assertDirectory(dir);
+  }
+  return true;
+}
+
+// `resolving` archives from thread_dir even after the managed worktree is gone or orphaned.
 export function sync(project: Project, thread: ThreadRecord, final = false, resolving = false): ThreadRecord {
   if (!thread.directory) return thread;
-  if (!(resolving && worktreeGone(thread))) verify(thread);
+  if (!(resolving && (managedThreadDir(project, thread) || worktreeGone(thread)))) verify(thread);
   const location = metadata(thread);
   const report = join(location, "report.md");
   if (pathExists(report)?.isFile()) {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { LifecycleBusy } from "../lifecycle-lock.ts";
@@ -8,7 +8,7 @@ import { Project } from "../project.ts";
 import { runIdPattern } from "../runs.ts";
 import { load as loadThread } from "../thread-records.ts";
 import type { LaunchConfig, ThreadRecord } from "../types.ts";
-import { dirIdentity } from "../working-copy.ts";
+import { dirIdentity, sameDirIdentity } from "../working-copy.ts";
 import { isBindingId, location, matching, savedBinding, title, type Binding } from "./herdr-bindings.ts";
 import { configureSidebar } from "./herdr-config.ts";
 import {
@@ -133,7 +133,9 @@ function launchDirectory({ cwd, identity }: LaunchConfig): string {
     if (!isAbsolute(cwd)) throw new Error("expected an absolute directory");
     const dir = realpathSync(cwd);
     const actual = dirIdentity(dir);
-    if (identity !== undefined && (dir !== cwd || actual !== identity)) throw new Error("the directory was replaced");
+    if (identity !== undefined && (!lstatSync(cwd).isDirectory() || dir !== cwd || !sameDirIdentity(identity, actual))) {
+      throw new Error("the directory was replaced");
+    }
     return dir;
   } catch (error) {
     throw new Error(`Cannot attach the Herdr view: launch working directory is missing or invalid at ${cwd}`, { cause: error });
