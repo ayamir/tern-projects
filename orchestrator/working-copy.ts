@@ -265,8 +265,19 @@ export const dirIdentity = (path: string): string => {
   return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
 };
 
+const validDirId = (value: unknown): value is string => typeof value === "string" && /^\d+:\d+:\d+$/.test(value);
+
+export function sameDirIdentity(saved: unknown, observed: unknown): boolean {
+  if (!validDirId(saved) || !validDirId(observed)) return false;
+  if (saved === observed) return true;
+  const [, savedIno, savedBirth] = saved.split(":");
+  const [, observedIno, observedBirth] = observed.split(":");
+  return savedIno === observedIno && savedBirth === observedBirth && BigInt(savedBirth) > 0n;
+}
+
 export function verifyLaunch(config: LaunchPlacement): void {
-  if (realpathSync(process.cwd()) !== config.cwd || dirIdentity(config.cwd) !== config.identity) {
+  if (realpathSync(process.cwd()) !== config.cwd || !lstatSync(config.cwd, { throwIfNoEntry: false })?.isDirectory()
+      || realpathSync(config.cwd) !== config.cwd || !sameDirIdentity(config.identity, dirIdentity(config.cwd))) {
     throw new Error("Agent started in an unexpected working directory");
   }
   if (config.workingCopy) {
