@@ -14,7 +14,7 @@ import { create, type Project } from "../../orchestrator/project.ts";
 import { parseEventLine, serializeEventLine, type TelemetryEvent } from "../../orchestrator/telemetry/codec.ts";
 import { setTickerHintSender, tick, type TickerHint } from "../../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../../orchestrator/types.ts";
-import { authorView, changeOf, prEvents, reviewerView, type PrView } from "../../orchestrator/watcher/pr.ts";
+import { authorView, changeOf, familyOf, prEvents, reviewerView, type PrView } from "../../orchestrator/watcher/pr.ts";
 import {
   clearance, collapse, launchBinder, launchModels, parseReport, reportVersions, reviewEvents, reviewRounds, scanReviews,
 } from "../../orchestrator/watcher/review.ts";
@@ -757,4 +757,10 @@ test("archive directories, indexes and snapshots that are links or the wrong typ
   renameSync(project.path("activity"), join(root, "elsewhere"));
   symlinkSync(join(root, "elsewhere"), project.path("activity"));
   assert.deepEqual(shape(reportVersions(project, "t-1002")), { versions: 0, gaps: 1 });
+});
+
+test("familyOf maps antigravity/gemini-helium to gemini and returns null for unknown routes", () => {
+  assert.equal(familyOf("antigravity", "gemini-helium"), "gemini");
+  assert.equal(familyOf("antigravity", "gemini-unmapped"), null);
+  assert.equal(familyOf("codex", "gemini-helium"), null);
 });
