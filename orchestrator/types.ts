@@ -83,6 +83,7 @@ export interface ThreadRecord {
   agent_settings?: ProfileSettings;
   cwd: string;
   thread_dir: string;
+  sandbox?: "safehouse" | "none";
   docker?: boolean;
   lark?: boolean;
   browser?: boolean;

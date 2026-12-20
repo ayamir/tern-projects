@@ -45,7 +45,7 @@ const text = { type: "string" } as const, flag = { type: "boolean" } as const;
 const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
-  github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag,
+  github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag, unsandboxed: flag, sandboxed: flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
   frontend: text, settings: text, cursor: text, option: text, turn: text, "launch-id": text, "herdr-binding": text, "coordinator-only": flag,
@@ -88,7 +88,7 @@ tp pause|resume|archive|unarchive <slug>
 tp legacy-writers on|off
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile NAME] [--role worker|reviewer|researcher] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
-    [--frontend ID] [--json]
+    [--unsandboxed] [--frontend ID] [--json]
 tp thread list <slug> [--frontend ID] [--json]
 tp thread show <slug> <id> [--frontend ID] [--json]
 tp thread focus <slug> <id> [--frontend ID] [--launch-id ID]
@@ -96,7 +96,7 @@ tp thread stop <slug> <id> [--launch-id ID] [--turn TURN] [--json]
 tp thread attach <slug> <id> [--frontend ID] [--launch-id ID] [--cursor CURSOR] [--json]
 tp thread events <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
-tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--revoke] [--frontend ID] [--json]
+tp thread restart <slug> <id> [--profile NAME] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--revoke] [--frontend ID] [--json]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE] [--json]
 tp thread recheck <slug> <id> --ref REF [--fresh] [--json]
 tp thread ack <slug> <id>
@@ -351,16 +351,20 @@ const contents = (file: string) => file === "-" ? readFileSync(0, "utf8") : read
 const message = (args: Args) => args["text-file"] ? contents(args["text-file"]) : requireOne(args.text, "--text or --text-file");
 
 function showThread(thread: ShownThread, json: boolean | undefined) {
+  const sandbox = thread.sandbox === "none" ? "none" : "safehouse";
   const block = thread.view?.block ?? thread.live?.block ?? thread.launch?.block;
   const view = thread.view;
   const terminal = view && "adapter" in view && typeof view.viewId === "string"
     ? " · " + (view.adapter === "paseo" ? "Paseo terminal" : `${String(view.adapter)} view`) + " " + view.viewId : "";
-  if (json) nice(thread);
-  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : terminal}\n${thread.cwd}`);
+  if (json) nice({ ...thread, sandbox, unsandboxed: sandbox === "none" });
+  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : terminal}\n${thread.cwd}\nSandbox: ${sandbox}${sandbox === "none" ? " [unsandboxed]" : ""}`);
   if (!json && thread.viewError) console.error(thread.viewError);
 }
 
 async function threadCommand(project: Project, action: string, id: string, args: Args) {
+  if ((action === "start" || action === "restart") && args.unsandboxed && args.sandboxed) {
+    throw new Error("--unsandboxed 与 --sandboxed 不能同时使用，请选择一种沙箱模式。");
+  }
   if (action === "start") {
     if (args.repo?.length! > 1) throw new Error("a thread takes one --repo");
     // Thread start requires the preferred frontend to be available before it dispatches.
@@ -370,6 +374,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
       requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], docker: args.docker,
       lark: args.lark, browser: args.browser,
+      sandbox: args.unsandboxed ? "none" : "safehouse",
     });
     return showThread(threads.isOpen(started) && !threads.isDeferred(started)
       ? { ...started, ...await attachView(selected, project, { kind: "thread", id: started.id }, started.launch, threadRetry(project, started.id)) } : started, args.json);
@@ -420,7 +425,8 @@ async function threadCommand(project: Project, action: string, id: string, args:
       break;
     }
     case "show": {
-      const row = { ...await presentation.threadRow(project, thread, displayViews(project, args.frontend)), grant_status: threads.grantStatus(project, thread) };
+      const sandbox: NonNullable<ThreadRecord["sandbox"]> = thread.sandbox === "none" ? "none" : "safehouse";
+      const row = { ...await presentation.threadRow(project, thread, displayViews(project, args.frontend)), sandbox, unsandboxed: sandbox === "none", grant_status: threads.grantStatus(project, thread) };
       const report = threads.reportText(project, thread);
       if (args.json) nice({ ...row, report });
       else {
@@ -461,7 +467,9 @@ async function threadCommand(project: Project, action: string, id: string, args:
       // The new launch is shown in the requested frontend, else where the project or root prefers; an
       // unavailable preference needs no view. An unavailable --frontend fails before any launch.
       const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
-      const restarted = threads.restart(project, id, args.fresh, args, detach);
+      const restarted = threads.restart(project, id, args.fresh, {
+        ...args, sandbox: args.unsandboxed ? "none" : args.sandboxed ? "safehouse" : undefined,
+      }, detach);
       showThread({ ...restarted, ...await attachView(selected, project, owner, restarted.launch, threadRetry(project, id)) }, args.json);
       break;
     }
