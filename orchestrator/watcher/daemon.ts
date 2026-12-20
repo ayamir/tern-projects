@@ -18,6 +18,7 @@ import { Capacity, withTelemetryStore } from "../telemetry/store.ts";
 import { assertDirectory, list, pathExists } from "../thread-records.ts";
 import { status as tickerStatus, type TickerRecord, type TickerState } from "../ticker.ts";
 import type { CoordinatorRecord, LaunchRecord, RuntimeRecord } from "../types.ts";
+import { checkGovernance, type GovernanceAlert } from "./governance.ts";
 import { checkedEvent, HealthFiles, observation, type Health } from "./health.ts";
 import { scanInbox, sourceJson, type InboxCursor } from "./inbox.ts";
 import { grants, observeProject, type ObservationState } from "./index.ts";
@@ -402,19 +403,46 @@ type Sample = Awaited<ReturnType<typeof collect>>;
 // Synchronous TP readers include ps and read-only lock probes. Give each scan a
 // separate execution context, no inherited lifecycle lock and a hard time budget.
 const sampler = "tp-watcher-sample";
+const governanceSampler = "tp-watcher-governance";
 if (!isMainThread && workerData?.kind === sampler) {
   collect(workerData.request).then(result => parentPort!.postMessage({ result }), () => parentPort!.postMessage({ error: true }));
 }
+if (!isMainThread && workerData?.kind === governanceSampler) {
+  try {
+    const { project, status, id } = registered(workerData.root, workerData.slug);
+    const result = status === "active" ? { id, alerts: checkGovernance(project) } : undefined;
+    parentPort!.postMessage({ result });
+  } catch { parentPort!.postMessage({ error: true }); }
+}
 
-function sample(request: Request): Promise<Sample> {
-  const worker = new Worker(new URL(import.meta.url), { workerData: { kind: sampler, request } });
-  return new Promise<Sample>((resolve, reject) => {
+function sampleWorker<T>(input: { kind: string }): Promise<T> {
+  const worker = new Worker(new URL(import.meta.url), { workerData: input });
+  return new Promise<T>((resolve, reject) => {
     const fail = () => reject(new Error("无法完成本轮监护采样"));
     const timer = setTimeout(fail, 3000);
     worker.once("message", message => message.error ? fail() : resolve(message.result));
     worker.once("error", fail);
     worker.once("exit", () => { clearTimeout(timer); fail(); });
   }).finally(() => worker.terminate());
+}
+
+function sample(request: Request): Promise<Sample> {
+  const input = { kind: sampler, request };
+  return sampleWorker<Sample>(input);
+}
+
+async function syncGovernance(files: HealthFiles, root: string, slug: string, checkedAt: string) {
+  try {
+    const input = { kind: governanceSampler, root, slug };
+    const result = await sampleWorker<{ id: string; alerts: GovernanceAlert[] } | undefined>(input);
+    const current = registered(root, slug);
+    if (result && current.status === "active" && current.id === result.id) {
+      files.publishGovernance(slug, checkedAt, result.alerts);
+    }
+  } catch {
+    // This snapshot is local diagnostic data. Dashboard and doctor always check
+    // the source files, even when Watcher cannot refresh its own snapshot.
+  }
 }
 
 interface Checkpoint {
@@ -601,6 +629,7 @@ async function serve(files: HealthFiles, options: DaemonOptions) {
       offset = now - monotonic;
       const totals = empty(at);
       const deliveries: Promise<void>[] = [];
+      const governanceScans: Promise<void>[] = [];
       const faults: Record<string, string> = {};
       let failed = false, unsupported = 0;
       for (const slug of order) {
@@ -618,8 +647,9 @@ async function serve(files: HealthFiles, options: DaemonOptions) {
         } catch (error) {
           monitor.fault = reason(error);
         }
+        if (monitor.status === "active") governanceScans.push(syncGovernance(files, options.root, slug, at));
       }
-      await Promise.all(deliveries);
+      await Promise.all([...deliveries, ...governanceScans]);
       for (const [slug, monitor] of monitors) {
         if (!monitor.fault) continue;
         failed = true;

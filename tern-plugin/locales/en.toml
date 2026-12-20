@@ -25,6 +25,16 @@ threads = "Open Threads"
 updated = "Updated {time}"
 views = "Views and pending input"
 
+[governance]
+title = "Governance Alerts"
+send = "Send to Coordinator"
+send_all = "Send All to Coordinator"
+sending = "Sending to the coordinator…"
+sent = "Submitted to the coordinator."
+failed = "Could not send · {detail}"
+coordinator_unready = "The coordinator is still starting. Try again when it is ready."
+prompt = "Review these governance alerts for {project}."
+
 [view]
 native-chat = "Native chat"
 terminal = "Terminal"

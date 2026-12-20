@@ -552,13 +552,13 @@ local function node_executable(node)
 	return node
 end
 
-local function request(build_args, done)
+local function request(build_args, done, stdin)
 	local ok, err = pcall(function()
 		local config = snapshot.config()
 		local args = { "--root", config.root, table.unpack(build_args(config)) }
 		local argv = if config.tp then { config.tp, table.unpack(args) }
 			else { node_executable(config.node), tern.plugin.dir .. "/../bin/tp.ts", table.unpack(args) }
-		tern.process.run(argv, { timeout_ms = 30000, env = { TP_TERN = config.tern } }, function(result, cx)
+		tern.process.run(argv, { timeout_ms = 30000, env = { TP_TERN = config.tern }, stdin = stdin }, function(result, cx)
 			if result.status == 0 then
 				local decoded, data = pcall(tern.json.decode, result.stdout)
 				if decoded and type(data) == "table" then
@@ -650,6 +650,33 @@ function snapshot.load_quota(done)
 			done(data, err)
 		end
 	end)
+end
+
+function snapshot.coordinator_status(cwd, done)
+	request(function(config)
+		return { "view", "snapshot", require_project(config, cwd), "coordinator", "--json" }
+	end, function(data, err)
+		if data and data.state == "legacy" then
+			snapshot.load_project(cwd, function(project, board_error)
+				local coordinator = project and project.coordinator
+				done(coordinator, board_error or (project and project.error))
+			end)
+		else
+			done(data, err)
+		end
+	end)
+end
+
+function snapshot.open_coordinator(cwd, done)
+	request(function(config)
+		return { "open", require_project(config, cwd), "--coordinator-only", "--frontend", "cli", "--no-ticker", "--json" }
+	end, done)
+end
+
+function snapshot.prompt_coordinator(cwd, text, done)
+	request(function(config)
+		return { "coordinator", "prompt", require_project(config, cwd), "--text-file", "-", "--json" }
+	end, done, text)
 end
 
 function snapshot.activity(cwd, action, id, done)

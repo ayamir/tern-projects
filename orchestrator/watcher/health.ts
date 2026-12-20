@@ -6,6 +6,7 @@ import { assertDirectory, pathExists } from "../thread-records.ts";
 import { computeEventId, factKey, validateEvent, type CommonFields, type TelemetryEvent, type TelemetryFact } from "../telemetry/codec.ts";
 import { privateDirectory, readRegular, regular } from "../telemetry/segments.ts";
 import { checkStateBudget } from "../telemetry/store.ts";
+import type { GovernanceAlert } from "./governance.ts";
 
 const limit = 32 * 1024 * 1024;
 export interface Health {
@@ -114,6 +115,10 @@ export class HealthFiles {
 
   publish<T extends Health>(slug: string, health: T) {
     this.write("health.json", { version: 1, ...health }, slug);
+  }
+
+  publishGovernance(slug: string, checkedAt: string, alerts: GovernanceAlert[]) {
+    this.write("governance.json", { version: 1, checkedAt, alerts }, slug);
   }
 
   // A partially written or foreign checkpoint cannot safely reset episode numbers.

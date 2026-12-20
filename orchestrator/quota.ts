@@ -302,6 +302,12 @@ export function quotaPool(model: string): "gemini" | "3p" | undefined {
   return /^gemini(?:-|$)/i.test(model) ? "gemini" : /^(?:claude|gpt)(?:-|$)/i.test(model) ? "3p" : undefined;
 }
 
+// Codex and Claude have shared windows. Antigravity additionally requires a model pool.
+export function hasQuotaPool({ quota_provider, quota_model, model }: Omit<QuotaCandidate, "name">): boolean {
+  return Object.hasOwn(quotaReaders, quota_provider)
+    && (quota_provider !== "antigravity" || quotaPool(quota_model ?? model ?? "") !== undefined);
+}
+
 function windowScore(window: QuotaWindow, profile: { quota_model?: string; model?: string }, now: number): RatedWindow | undefined {
   const { duration, scopeModel } = windowShape(window);
   const model = String(profile.quota_model ?? profile.model ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-");

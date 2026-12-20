@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { defaultRoot, namedProfile, readProfiles, validateProfileName, type Profile } from "./config.ts";
+import { defaultRoot, namedProfile, readProfiles, validateProfileName, type Profile, type ProfileDefaults } from "./config.ts";
 import { TP_LAUNCHER, git, humanize, now, parseToml, quote, readJson, readText, scanToml, splitFront, tomlLine, validateSlug, writeAtomic, writeJson, type TomlPairItem, type TomlTableItem } from "./lib.ts";
 import { holds, withLifecycleLock } from "./lifecycle-lock.ts";
 import type { CoordinatorRecord } from "./types.ts";
@@ -182,10 +182,15 @@ export class Project {
   setCoordinator(record: CoordinatorRecord): void { this.lock(() => writeJson(this.path(".state", "coordinator.json"), record, true)); }
 
   read(): { settings: ProjectSettings; instructions: string; profiles: Map<string, Profile> } {
+    const { profiles, defaults } = readProfiles(this.root);
+    return { ...this.readSettings(defaults), profiles };
+  }
+
+  // Diagnostics can still read the project registration when the root profiles are broken.
+  readSettings(defaults: ProfileDefaults = {}): { settings: ProjectSettings; instructions: string } {
     const split = splitFront(readText(this.path("PROJECT.md")));
     if (!split) throw new Error(`${this.slug}: PROJECT.md has no front matter`);
     const front = parseToml(split.front, this.path("PROJECT.md"));
-    const { profiles, defaults } = readProfiles(this.root);
     const { coordinator_profile, thread_profile } = defaults;
     const fields: Record<string, unknown> = {
       ...DEFAULTS, coordinator_profile: coordinator_profile ?? DEFAULTS.coordinator_profile,
@@ -208,7 +213,7 @@ export class Project {
     for (const [key, fallback] of Object.entries(DEFAULTS)) {
       if (typeof fields[key] !== typeof fallback) throw new Error(`${this.slug}: ${key} must be a ${typeof fallback}`);
     }
-    return { settings: fields as ProjectSettings, instructions: split.body.trim(), profiles };
+    return { settings: fields as ProjectSettings, instructions: split.body.trim() };
   }
 
   displayName(settings: { name?: string } = this.read().settings): string { return settings.name || humanize(this.slug); }
@@ -235,7 +240,7 @@ export const registrations = (root: string): { slug: string; status: Registratio
 
 export const listSlugs = (root: string): string[] => projectDirectories(root).filter(({ status }) => status === "registered").map(({ slug }) => slug);
 
-function resolveRepoPath(path: string): string {
+export function resolveRepoPath(path: string): string {
   return path.startsWith("~/") ? join(homedir(), path.slice(2)) : resolve(path);
 }
 

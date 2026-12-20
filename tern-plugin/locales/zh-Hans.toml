@@ -25,6 +25,16 @@ threads = "未结案线程"
 updated = "{time} 更新"
 views = "视图与待决输入"
 
+[governance]
+title = "治理告警"
+send = "发给协调者"
+send_all = "全部发给协调者"
+sending = "正在发送给协调者…"
+sent = "已提交给协调者。"
+failed = "发送失败，{detail}"
+coordinator_unready = "协调者还在启动，请就绪后重试。"
+prompt = "请核对 {project} 的以下治理告警。"
+
 [view]
 native-chat = "原生对话"
 terminal = "终端"

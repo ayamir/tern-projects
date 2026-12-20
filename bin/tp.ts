@@ -31,6 +31,7 @@ import * as migrate from "../orchestrator/migrate.ts";
 import * as gc from "../orchestrator/gc.ts";
 import * as interactions from "../orchestrator/interactions.ts";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.ts";
+import { checkGovernance } from "../orchestrator/watcher/governance.ts";
 import type { SessionUpdate } from "../orchestrator/acp-client.ts";
 import type { FrontendListing, FrontendSelection } from "../orchestrator/frontends.ts";
 import type { FrontendAdapter, FrontendSettings, LaunchTarget, Owner, Probe } from "../orchestrator/frontends/contract.ts";
@@ -754,6 +755,12 @@ async function main() {
   }
   if (command === "doctor") {
     const project = rest[0] ? openProject(rest[0]) : undefined;
+    if (project) {
+      const alerts = checkGovernance(project);
+      console.log(`## 治理告警 · ${alerts.length} 条`);
+      for (const { rule, title, path, detail } of alerts) console.log(`${rule} · ${title} · ${path} · ${detail}`);
+      console.log("");
+    }
     const { settings, profiles }: { settings?: ReturnType<Project["read"]>["settings"]; profiles: ReturnType<typeof readProfiles>["profiles"] } = project ? project.read() : readProfiles(root);
     const names = args.profile !== undefined ? [args.profile] : settings ? [settings.coordinator_profile, settings.thread_profile] : ["codex"];
     // Core and Worker problems fail the check; an unavailable frontend only reports its reason.

@@ -109,6 +109,40 @@ function declarations(settings: WorkerSettings): { resources: ResourceDeclaratio
   return { resources, workflows };
 }
 
+function repositoriesById(entries: RepoEntry[]) {
+  const ids = repoIds(entries);
+  return new Map(entries.flatMap((repo, index) => ids[index] === undefined ? [] : [[ids[index], repo] as const]));
+}
+
+function missingWorkflowRepo(workflow: WorkflowDeclaration): string {
+  const where = workflow.capability ? WORKFLOWS[workflow.capability].setting : "[[workflows]]";
+  return `${where}: workflow ${workflow.id} names unregistered repository ID ${workflow.repo}`;
+}
+
+// Check dormant declarations too. Launch resolution below only binds enabled capabilities
+// for the repository the thread is using.
+export function workerBindingProblems(settings: WorkerSettings): string[] {
+  const { resources, workflows } = declarations(settings);
+  const repos = repositoriesById(settings.repos ?? []);
+  const problems: string[] = [];
+  for (const { id, repo } of resources) {
+    if (repo !== undefined && !repos.has(repo)) problems.push(`[[resources]] ${id}: unregistered repository ID ${repo}`);
+  }
+  for (const workflow of workflows) {
+    if (!repos.has(workflow.repo)) {
+      problems.push(missingWorkflowRepo(workflow));
+    } else if (workflow.capability) {
+      try { bindWorkflow(workflow.capability, workflow, resources, repos); }
+      catch (error) { problems.push((error as Error).message); }
+    } else {
+      for (const input of workflow.inputs ?? []) {
+        if (!resources.some(({ id }) => id === input)) problems.push(`[[workflows]] ${workflow.id}: input ${input} is not a registered resource`);
+      }
+    }
+  }
+  return problems;
+}
+
 // GC also sees disabled workflows: their directories can outlive the capability switch.
 export function configuredReleaseWorkspaces(settings: WorkerSettings): string[] {
   const { resources, workflows } = declarations(settings);
@@ -325,8 +359,7 @@ function sealed(record: { client?: string; capabilities?: Capabilities; resource
  */
 export function resolveWorkerGrant(settings: WorkerSettings, thread: GrantRequest, { legacy = false, client = thread.agent_settings?.agent, bind = true }: { legacy?: boolean; client?: string; bind?: boolean } = {}): Grant {
   const { resources, workflows } = declarations(settings);
-  const ids = repoIds(settings.repos ?? []);
-  const repos = new Map((settings.repos ?? []).map((repo, index) => [ids[index], repo] as const).filter(([id]) => id !== undefined));
+  const repos = repositoriesById(settings.repos ?? []);
   const capabilities: Capabilities = {};
   const bound: GrantResource[] = [];
   for (const [capability, { flag, setting }] of Object.entries(WORKFLOWS)) {
@@ -334,7 +367,7 @@ export function resolveWorkerGrant(settings: WorkerSettings, thread: GrantReques
     const declared = workflows.filter((workflow) => workflow.capability === capability);
     if (declared.length) {
       const unknown = declared.find((workflow) => !repos.has(workflow.repo));
-      if (unknown) throw new Error(`${setting}: workflow ${unknown.id} names unregistered repository ID ${unknown.repo}`);
+      if (unknown) throw new Error(missingWorkflowRepo(unknown));
       const matches = declared.filter((workflow) => thread.repo && repos.get(workflow.repo)?.path === thread.repo);
       if (matches.length > 1) throw new Error(`${setting}: workflows ${matches.map(({ id }) => id).join(", ")} all apply to ${thread.repo}`);
       if (!matches.length) continue;
