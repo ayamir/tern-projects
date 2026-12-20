@@ -29,7 +29,9 @@ bin/tp dashboard install billing --frontend tern
 
 在 Tern 会话切换器打开 `tp-billing-…`，选择协调员标签。已有独立协调员也可用 `bin/tp coordinator attach billing --frontend tern` 打开视图。按 Enter 发送，按 Shift+Enter 换行。协调员给出派工提案后可在原对话确认。Paseo 和 Herdr 的显式接入命令见[前端矩阵](docs/frontends.md)。
 
-macOS 上新派工、重启和恢复的任务线程都通过 Agent Safehouse 启动。沙盒启动失败时线程会报错。Codex、Claude Code 和 Antigravity 的 Full Access 设置仅在沙盒内生效。协调者仍在宿主机运行，已启动的线程要在下次实际启动进程时才会使用新策略。
+macOS 上新派工的 Worker、Reviewer 和 Researcher 默认通过 Agent Safehouse 启动，重启和恢复保留线程的沙箱设置，旧记录未设置时仍使用 Safehouse。沙盒启动失败时线程会报错。沙箱线程的 Codex、Claude Code 和 Antigravity Full Access 设置仅在沙盒内生效。协调者仍在宿主机运行，已启动的线程要在下次实际启动进程时才会使用新策略。
+
+需要完整宿主文件、SSH 和工具环境的常驻排查线程，可显式使用 `tp thread start <slug> --title TITLE --task-file FILE --unsandboxed`，记录为 `sandbox: "none"`。已有线程用 `tp thread restart <slug> <id> --unsandboxed` 切换，用 `--sandboxed` 切回 Safehouse；两个开关互斥。不传开关时保留原设置，含 `--fresh`。模式切换会重启实际进程，保留工作目录、分支和可恢复的会话；忙碌时先等待本轮结束或用 `thread stop`，需要立即切换可加 `--revoke`。`thread show` 的文本和 JSON 都展示沙箱模式，并为无沙箱线程标明 `unsandboxed`。无沙箱启动直接继承宿主环境，不创建 Safehouse 专用代理、授权路径或私有测试运行时，任务书会注明当前模式；普通线程的默认沙箱边界保持不变。
 
 线程可以写入分配的工作目录、报告、Library 和 scratch。Safehouse 还允许使用 Agent 的本地状态、部分开发工具缓存和当前仓库的共享 Git 元数据。TP 额外保护了 `~/.config`、常用 shell 启动文件以及 Neovim 插件目录。可用 `tp doctor` 检查 Safehouse 安装。[Agent Safehouse](https://github.com/eugene1g/agent-safehouse)
 

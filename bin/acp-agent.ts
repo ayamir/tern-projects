@@ -88,7 +88,7 @@ interface ShutdownRequest { id?: string; ifIdle?: boolean }
 // The runner starts only for a launch record; without one it fails at once, as before.
 const config = readJson<LaunchConfig>(process.argv[2])!;
 // Older thread launch records carry the brief but predate the sandbox field.
-const sandboxed = config.sandbox === "safehouse" || Boolean(config.brief);
+const sandboxed = config.sandbox !== "none" && (config.sandbox === "safehouse" || Boolean(config.brief));
 const location = dirname(process.argv[2]);
 const binding = config.binding as { coordinator?: string; thread?: string } | undefined;
 const project = basename(resolve(location, "../../.."));
