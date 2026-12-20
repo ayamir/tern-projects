@@ -2,6 +2,7 @@
 import { readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { readText, readJson, writeJson, writeAtomic, splitFront, parseToml, tomlLine, now, sha256 } from "./lib.ts";
+import { validPrUrl } from "./pr.ts";
 import type { Project } from "./project.ts";
 
 // An inbox item file (inbox/<id>.md): TOML front matter and an optional body.
@@ -40,7 +41,7 @@ export function safeSubject(subject: unknown): string {
 /**
  * Writes one item: `<UTC stamp>-<n>-<kind>-<subject>`, `n` from a counter
  * under the project lock. `event` is a fixed phrase from this program (nudges
- * are built from it, never from the summary); `body` is for routine items.
+ * are built from it, never from the summary); `body` holds the handoff details.
  */
 export function write(project: Project, kind: string, subject: string, event: string, summary: unknown, body = "", key = "", { silent = false }: { silent?: boolean } = {}): string {
   return project.lock(() => {
@@ -67,6 +68,21 @@ export function write(project: Project, kind: string, subject: string, event: st
   });
 }
 
+export function submitPr(project: Project, input: string, { note, authorFamily }: { note?: string; authorFamily?: string }) {
+  const url = input.trim();
+  const [, , , owner, repo, , number] = url.split("/");
+  if (!validPrUrl(url) || Number(number) < 1) throw new Error("PR 地址格式为 https://github.com/<owner>/<repo>/pull/<num>");
+  if (authorFamily !== undefined && !["codex", "claude", "gemini"].includes(authorFamily)) {
+    throw new Error("--author-family 接受 codex、claude 或 gemini");
+  }
+  const kind = "external-pr", subject = `${owner}/${repo}#${Number(number)}`, event = "submitted for review";
+  const body = [
+    `PR: ${url}`, authorFamily && `author-family: ${authorFamily}`, note?.trim() && `交接说明\n${note.trim()}`,
+  ].filter(Boolean).join("\n\n");
+  const id = write(project, kind, subject, event, `${subject} ${event}`, body);
+  return { id, kind, subject, event };
+}
+
 /** Unhandled items, oldest first (ids start with a UTC stamp). */
 export function unhandled(project: Project): InboxItem[] {
   let names: string[] = [];
@@ -76,10 +92,13 @@ export function unhandled(project: Project): InboxItem[] {
 
 export const seen = (project: Project): Set<string> => new Set(readJson<string[]>(project.path(".state", "inbox-seen.json"), []) ?? []);
 
+// Reading full context cannot consume these reminders before the ticker delivers them.
+export const needsDeliveryReceipt = (kind: string): boolean => kind === "thread-completion" || kind === "external-pr";
+
 function needsNudge({ kind, event }: { kind: string; event: string }): boolean {
   if (kind === "routine") return ["due", "output", "uncertain", "config error"].includes(event);
   if (kind === "thread-state") return ["waiting on you", "report sync blocked"].includes(event);
-  return kind === "thread-completion" || kind === "routine-approval" || (kind === "cleanup" && event === "resource blocked");
+  return needsDeliveryReceipt(kind) || kind === "routine-approval" || (kind === "cleanup" && event === "resource blocked");
 }
 
 export function pendingNudges(project: Project, quietThreads?: ReadonlySet<string>): InboxItem[] {
@@ -138,7 +157,8 @@ const NUDGE_SUBJECTS = 5;
  * phrases only, newest first; summaries may quote GitHub and are never used.
  */
 export function nudgeText(items: Pick<InboxItem, "id" | "kind" | "subject" | "event">[]): string {
-  const ordered = [...items].sort((a, b) => b.id.localeCompare(a.id));
+  const priority = (item: Pick<InboxItem, "kind">): number => item.kind === "external-pr" ? 1 : 0;
+  const ordered = [...items].sort((a, b) => priority(b) - priority(a) || b.id.localeCompare(a.id));
   const parts: { who: string; events: string[] }[] = [];
   for (const item of ordered) {
     const subject = safeSubject(item.subject);

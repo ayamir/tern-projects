@@ -111,6 +111,23 @@ test("dashboard v1 keeps dispatcher status optional and preserves it through the
   assert.deepEqual(snapshot().project.dispatcher, { enabled: false, profile: "codex", state: "exited" });
 });
 
+test("dashboard v1 carries optional claims and structured Gate data through the shared contract", (context) => {
+  const run = fixture(context), slug = "claims-contract", repo = run.repo("source");
+  run.tp(["new", slug, "--repo", repo]);
+  const snapshot = () => run.json<{ project: DashboardProject }>(["dashboard", slug]);
+  assert.equal(dashboard.parse(snapshot()).project.claims, undefined);
+  const claim = run.json(["claim", slug, "--repo", "source", "--branch", "manual/test", "--note", "手工验收"]);
+  const gate = run.json(["gate", "add", slug, "--kind", "merge", "--title", "合并交接", "--behavior", "新增交接命令",
+    "--architecture", "复用收件箱", "--risks", "无"]);
+  const raw = snapshot();
+  for (const parsed of [dashboard.parse(raw).project, paseoBoard.parse({ ...raw.project, localFrontend: "paseo" })]) {
+    assert.deepEqual(parsed.claims, [claim]);
+    assert.deepEqual(parsed.pendingGates, [{ ...gate, summaryDerived: true }]);
+  }
+  run.tp(["unclaim", slug, claim.id]);
+  assert.equal(dashboard.parse(snapshot()).project.claims, undefined);
+});
+
 test("dashboard probes a shared canonical endpoint once and keeps project-specific Tern overrides", (context) => {
   const s = fixture(context), log = join(s.temp, "tern-calls.txt");
   const shared = join(s.temp, "shared.sock"), alias = join(s.temp, "alias.sock"), dedicated = join(s.temp, "dedicated.sock");

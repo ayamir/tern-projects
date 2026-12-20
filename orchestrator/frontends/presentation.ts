@@ -9,6 +9,7 @@ import type { AttachedView, LaunchTarget, Owner, ViewIssue, ViewObservation, Vie
 import type { Project } from "../project.ts";
 import type { Board, EventPage } from "../snapshot.ts";
 import type { BoardGroup, ThreadRow } from "../thread-records.ts";
+import type { ClaimRecord } from "../claims.ts";
 import type { LaunchRecord, LiveState, ThreadRecord } from "../types.ts";
 
 export type DisplayedLive = LiveState & { block?: number; views?: readonly ViewRef[] };
@@ -143,6 +144,8 @@ export async function events(project: Project, thread: ThreadRecord, cursor?: st
 
 const otherViews = (live: DisplayedLive) => (live.views ?? []).filter((view) => view.adapter !== "tern").map((view) => " · " + viewLabel(view)).join("");
 
+export const claimLine = ({ id, repo, branch, owner, note }: ClaimRecord): string => [id, repo, branch, owner, note].filter(Boolean).join(" · ");
+
 export function renderBoard(data: LegacyBoard, details = false): string {
   const lines = [
     `# ${data.settings.name || data.slug} · ${data.status}`,
@@ -156,6 +159,7 @@ export function renderBoard(data: LegacyBoard, details = false): string {
   ];
   if (data.pendingGates?.length) lines.push("", "## Pending Gates", ...data.pendingGates.map(({ id, kind, title, ref }) =>
     `- ${id} · ${kind} · ${title}${ref ? ` · ${ref}` : ""}`), "");
+  if (details && data.claims?.length) lines.push("", "## 外部手工声明", ...data.claims.map((claim) => `- ${claimLine(claim)}`), "");
   if (details) lines.push(
     `Commands: ${data.command}`,
     `Default worker: ${data.settings.thread_profile} · dispatch: ${data.settings.start_threads} · cap ${data.settings.max_parallel_threads}`,
@@ -180,6 +184,7 @@ export function renderBoard(data: LegacyBoard, details = false): string {
       const progress = thread.progress ? ` · ${thread.progress.percent}% ${thread.progress.activity}` : "";
       const pr = thread.pr ? ` · PR ${thread.pr_state}: ${thread.pr}` : "";
       lines.push(`- ${thread.id} ${thread.title} · ${thread.profile ?? "codex"} · ${thread.live.state}${locator}${progress}${pr}`);
+      if (details && thread.interactive) lines.push("  " + ["手工会话", thread.repo || "独立目录", thread.branch].filter(Boolean).join(" · "));
       if (records.isDeferred(thread)) {
         const { github, baseline, last_checked } = thread.research!;
         lines.push(`  GitHub: ${github} · Last checked: ${last_checked ?? baseline}`);

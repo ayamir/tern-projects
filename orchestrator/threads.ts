@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.ts";
 import { agentAdapter, agentExecutable, namedProfile, profileSettings, requireAllowedProfile, safehouseExecutable, type ProfileSettings } from "./config.ts";
-import { prefix, Project, repoPath, type RepoEntry } from "./project.ts";
+import { prefix, Project, repoPath, resolveRepoPath, type RepoEntry } from "./project.ts";
+import { brief as contextBrief } from "./context.ts";
 import { reviewedPrLine, validPrUrl } from "./pr.ts";
 import * as tasks from "./tasks.ts";
 import * as launches from "./launches.ts";
@@ -47,6 +48,7 @@ export interface StartOptions {
   browser?: boolean;
   sandbox?: "safehouse" | "none";
   quiet?: boolean;
+  interactive?: boolean;
 }
 
 // Settings tp thread restart applies, and whether it may end a running launch to apply them.
@@ -272,7 +274,9 @@ function startLaunch(project: Project, thread: ThreadRecord, { program, agentSet
     title: thread.id, sandbox: thread.sandbox === "none" ? "none" : "safehouse",
     docker: thread.docker === true,
     ...launchGrants(grant), grant,
-    prompt: `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
+    prompt: thread.interactive
+      ? `请阅读 ${JSON.stringify(brief)} 了解项目和测试环境。这是由用户手工驱动的会话，请等待用户发来任务。`
+      : `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
     cwd: thread.cwd, workingCopy: thread.working_copy, brief, resume, original, fresh_from, previous, profile: agent, program,
     ...(reconfigure && { reconfigure }),
     previousLocation: (previous && launches.location(project, previous)) as string | undefined,
@@ -291,6 +295,20 @@ export function settle(project: Project, thread: ThreadRecord): ThreadRecord {
     ...change, ...(change.launch && current.status === "starting" && { status: "open" }),
   }), thread.id);
   return runs.owns(thread.launch) ? load(project, thread.id) : thread;
+}
+
+export function startChat(project: Project, options: Pick<StartOptions, "repo" | "title" | "profile" | "sandbox" | "quiet">): ThreadRecord {
+  const { settings, profiles } = project.read();
+  const allowed = settings.thread_profiles;
+  const triage = profiles.has("triage") && (!allowed.length || allowed.includes("triage"));
+  const title = options.title ?? (options.repo ? `手工会话 · ${basename(resolveRepoPath(options.repo))}` : "手工会话");
+  const task = [
+    "本会话由用户手工驱动。读取项目上下文后等待用户指定任务，后续按用户指示处理。",
+    `PR 就绪后，把地址交给用户。用户可以在启动 TP 的终端运行 \`${prefix(project.root)} submit-pr ${project.slug} PR_URL\` 交棒复审。`,
+    "", contextBrief(project),
+  ].join("\n");
+  return start(project, { ...options, title, task, profile: options.profile ?? (triage ? "triage" : settings.thread_profile),
+    role: "researcher", interactive: true, quiet: options.quiet ?? true, requestId: randomUUID() });
 }
 
 // A new thread's repository and directory are references other projects' cleanup reads.
@@ -329,6 +347,7 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
     if (options.role) inputs.push({ role: options.role });
     if (options.sandbox === "none") inputs.push({ sandbox: "none" });
     if (options.quiet === true) inputs.push({ quiet: true });
+    if (options.interactive) inputs.push({ interactive: true });
     const fingerprint = sha256(JSON.stringify(inputs));
     if (!options.requestId) thread = threads.find((item) => isOpen(item) && item.fingerprint === fingerprint);
     if (thread && ((thread.profile ?? "codex") !== profile || (thread.fingerprint && thread.fingerprint !== fingerprint))) {
@@ -363,6 +382,7 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
         lark: !!options.lark, browser: !!options.browser,
         sandbox: options.sandbox === "none" ? "none" : "safehouse",
         quiet: options.quiet === true,
+        ...(options.interactive && { interactive: true }),
         directory: kind === "checkout" ? worktree.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
         created: now(), fingerprint, request_id: options.requestId ?? "", reviews: options.reviews ?? "",
       };

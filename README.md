@@ -135,6 +135,8 @@ Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归�
 
 启用后，Ticker 等调度员空闲再投递 Inbox 提醒。Tern「待我决策」的 **批准** 和 **打回** 由调度员执行，离线时先启动调度员。**进聊天细问** 会打开前台协调者的会话。`tp context <slug>` 显示调度员状态和待决闸门。
 
+派工和合并闸门可以用 `--behavior`、`--architecture`、`--risks` 分别记录改前改后、架构影响和风险/未闭环项。Tern 按项展示。省略 `--summary` 时，TP 从已填字段生成摘要。
+
 用 `tp dispatcher status <slug>` 看状态，`tp dispatcher prompt <slug> --text TEXT` 提交后台消息。空闲时运行 `tp dispatcher restart <slug>` 续接会话，加 `--fresh` 开新会话。调度员意外退出后，`tp recover <slug>` 恢复会话和待投递提醒。`tp dispatcher stop <slug>` 停用调度员，后续 Inbox 提醒回到协调者。
 
 打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。移动 TP 仓库或从旧版迁移时，重新运行安装命令更新看板的启动入口。
@@ -231,6 +233,14 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 - **项目巡检**　`tp gc <slug> --dry-run` 预览已结案线程的残留资源、线程索引中已无记录的 scratch 和可回收的旧运行目录。去掉 `--dry-run` 执行，加 `--json` 获取分类数量、路径、状态和估算字节数。超期历史 run 的对应视图记录也会进入 `views` 分类，遇到风险或视图锁时保留 run 以便重试。已被早期 GC 清掉的 run 如留有视图目录，确认无当前启动引用后也可回收。`--ignore-keep` 只跳过保留声明。历史启动须超过 14 天、归属已归档线程且确认退出才能回收。当前启动及协调员记录保留。
 - **与旧版 TP 混用**　旧版只认根锁，且旧版 `tp new --repo` 完全不取锁。让旧版写同一数据根之前，先用新版运行 `tp legacy-writers on`。它在根锁内写入 `.legacy-writers`，再逐个排空在途的项目锁，返回后所有新版写入都先取根锁，与旧版串行。开启期间，资源回收与巡检都会报告阻塞原因。旧版 CLI、ticker 和可写前端全部升级或停止后，运行 `tp legacy-writers off` 恢复项目间并行和回收。
 - **Library 归档**　结案产物保存在 `library/<用途>/<线程编号>/`。显式 `--role worker|reviewer|researcher` 优先，未指定时从关联复审或档位推导。角色决定看板标签颜色与归档类别 `Work`、`Review`、`Research`。报告首段的 `Reviewed-PR:` 也可使其归入 `Review`。工作树已确认消失后，只要线程目录和报告仍能核实，仍可归档结案。用 `tp library organize <slug>` 整理旧归档。旧路径保留指向新目录的符号链接，历史报告里的引用仍可打开。
+
+### 手工会话与外部终端交接
+
+用 `tp chat <slug> --repo PATH --frontend tern` 打开手工会话。指定仓库时创建隔离工作树和分支，省略时使用独立目录。会话从项目精简上下文开始，默认静默，可用 `--no-quiet` 恢复面向协调者或调度员的常规提醒。在 Tern 对话中可以切换模型和思考强度。项目使用 CLI 时，交互终端直接打开同一会话。
+
+在外部 Claude、Codex 或 Antigravity 终端，可直接运行 `tp context <slug> --brief` 获取记忆路径、分支指针和当前占用。用 `tp claim <slug> --repo PATH_OR_ID --branch NAME --note TEXT` 登记，省略 `--branch` 表示占用整个仓库。用 `tp claims <slug>` 查看，用 `tp unclaim <slug> ID` 释放。
+
+两种会话都可由用户在终端运行 `tp submit-pr <slug> PR_URL --author-family codex|claude|gemini`，把已开的 PR 交给复审流程。后台调度员启用时优先收到通知，停用时由前台协调者接手。合并按项目授权和闸门决定执行。
 
 ### 研究线程待复查
 
