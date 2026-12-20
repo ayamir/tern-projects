@@ -12,7 +12,8 @@ import * as interactions from "../orchestrator/interactions.ts";
 import { readJson, sha256 } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
 import { delivery } from "../orchestrator/prompt-queue.ts";
-import { assertCurrent, interrupt, live } from "../orchestrator/runs.ts";
+import { assertCurrent, interrupt, live, queueConfigChange } from "../orchestrator/runs.ts";
+import { configSnapshot, setConfigMethod, type ConfigChange, type ConfigSnapshot } from "../orchestrator/session-config.ts";
 import * as threads from "../orchestrator/threads.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { LaunchConfig, LaunchRecord, RuntimeRecord } from "../orchestrator/types.ts";
@@ -105,6 +106,14 @@ function newEvents(): Shown[] {
 
 const textOf = (prompt: PromptBlock[] = []) => prompt.filter(({ type }) => type === "text").map(({ text }) => text).join("\n");
 const update = (fields: unknown) => write({ method: "session/update", params: { sessionId: session, update: fields } });
+const optionUpdate = ({ direction, message }: Shown) => {
+  const fields = (message?.params as SessionUpdate | undefined)?.update;
+  if (direction === "in" && message?.method === "session/update" && fields?.sessionUpdate === "config_option_update") return fields.configOptions;
+};
+const latestOptions = () => {
+  const snapshot = readJson<ConfigSnapshot>(configSnapshot(location));
+  if (snapshot && snapshot.sessionId === session) return snapshot.configOptions;
+};
 
 // One transcript event as the native view shows it: agent updates as they came, and prompts that
 // reached the agent from another connection (the launch prompt, the CLI, the ticker) as user text.
@@ -113,6 +122,7 @@ function show({ direction, message, gap }: Shown) {
     text: `\n[tp] Events ${gap.from}-${gap.to} of launch ${launchId} are no longer retained; showing from event ${gap.to + 1}.\n` } });
   if (direction === "in" && message!.method === "session/update") {
     const fields = (message!.params as SessionUpdate).update;
+    if (fields?.sessionUpdate === "config_option_update") return;
     if (!paseo || fields?.sessionUpdate === "tool_call" || fields?.sessionUpdate === "tool_call_update" ||
         (fields?.content?.type === "text" && ["agent_message_chunk", "agent_thought_chunk", "user_message_chunk"].includes(fields.sessionUpdate ?? ""))) {
       update(fields);
@@ -241,10 +251,25 @@ function steer(id: AcpMessage["id"], params: Partial<PromptParams> | undefined) 
   });
 }
 
+async function changeConfig(id: AcpMessage["id"], input: Partial<ConfigChange> | undefined) {
+  const { sessionId, configId, value, type } = input ?? {};
+  if (!session || sessionId !== session) return write({ id, error: { code: -32602, message: "session does not match this launch" } });
+  if (typeof configId !== "string" || !configId || (typeof value !== "string" && typeof value !== "boolean") || (type === "boolean") !== (typeof value === "boolean")) {
+    return write({ id, error: { code: -32602, message: "expected a configId and an ACP option value" } });
+  }
+  try {
+    const reply = locked((launch) => queueConfigChange(project!, launch, { sessionId, expectedLaunchId: launchId, configId, value,
+      ...(type === "boolean" && { type }) }, poll));
+    write({ id, ...await reply() });
+  } catch (failure) {
+    write({ id, error: { code: -32000, message: (failure as Error).message } });
+  }
+}
+
 // Waits for the runner to open its session, then shows the history and follows the launch.
 async function open(id: AcpMessage["id"], method: string, requested: unknown) {
   const state = await waitSession();
-  if (!state.session) return write({ id, error: { code: -32000, message: state.error || "the launch has no session yet; retry attaching with tp" } });
+  if (!state.session || (!paseo && state.state === "starting")) return write({ id, error: { code: -32000, message: state.error || "the launch has no session yet; retry attaching with tp" } });
   const viewSession = paseo ? `tp-launch-${launchId}` : state.session;
   if (paseo) {
     locked(() => {});
@@ -254,7 +279,8 @@ async function open(id: AcpMessage["id"], method: string, requested: unknown) {
   }
   session = viewSession;
   const history = newEvents();
-  const options = !paseo && (history.findLast(({ direction, message }) => direction === "in" && (message!.result as SessionResult | undefined)?.configOptions) as { message: { result: SessionResult } } | undefined)?.message!.result.configOptions;
+  const historyOptions = (event: Shown) => optionUpdate(event) ?? (event.direction === "in" ? (event.message?.result as SessionResult | undefined)?.configOptions : undefined);
+  const options = !paseo && (latestOptions() ?? historyOptions(history.findLast(historyOptions) ?? {}));
   const result = { sessionId: session, ...(options && { configOptions: options }) };
   // session/load replays history before its reply; session/new opens first.
   if (method === "session/new") write({ id, result });
@@ -263,14 +289,24 @@ async function open(id: AcpMessage["id"], method: string, requested: unknown) {
   if (paseo) update({ sessionUpdate: "available_commands_update", availableCommands: [] });
   syncRequests();
   timer = setInterval(() => {
-    for (const event of newEvents()) show(event);
+    const batch = newEvents();
+    for (const event of batch) show(event);
+    // The open reply already contains the latest choices. During follow, publish the current
+    // snapshot once per batch, including when retention may have removed a configuration update.
+    if (!paseo) {
+      const changed = batch.findLast(optionUpdate);
+      if (changed || batch[0]?.gap) {
+        const options = latestOptions() ?? (changed && optionUpdate(changed));
+        if (options) update({ sessionUpdate: "config_option_update", configOptions: options });
+      }
+    }
     syncRequests();
   }, poll);
 }
 
 async function waitSession() {
   let state = runtime();
-  for (const until = Date.now() + 30_000; !state.session && !state.ended && Date.now() < until; state = runtime()) {
+  for (const until = Date.now() + 30_000; (!state.session || (!paseo && state.state === "starting")) && !state.ended && Date.now() < until; state = runtime()) {
     await new Promise((resolve) => setTimeout(resolve, poll));
   }
   return state;
@@ -307,6 +343,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     return prompt(id, input);
   }
   if (!paseo && method === "_session/steering") return steer(id, params as Partial<PromptParams> | undefined);
+  if (!paseo && method === setConfigMethod && id !== undefined) return void changeConfig(id, params as Partial<ConfigChange> | undefined);
   // Paseo sends identical cancel notifications for interrupt and lifecycle close. Only an
   // explicit TP stop carrying the observed launch and turn may interrupt a runner from Paseo.
   if (paseo && method === "session/cancel" && id === undefined) return;
