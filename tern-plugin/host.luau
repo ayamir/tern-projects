@@ -4,6 +4,7 @@ local snapshot = require("./snapshot")
 local activity = require("./activity")
 local quota = require("./quota")
 local repositories = require("./repositories")
+local governance = require("./governance")
 local board_runs = {}
 local pages = { "overview", "activity", "repositories", "quota" }
 
@@ -478,11 +479,13 @@ local function labels(values)
 	return table.concat(parts, ", ")
 end
 
-local function board_view(project, nodes)
+local function board_view(state, nodes)
+	local project = state.data
 	local slug = project.slug
 	local coordinator = project.coordinator
 	if project.error or not coordinator then
 		table.insert(nodes, ui.text({ ui.span(project.error or translate("error.invalid_board"), "error") }))
+		governance.view(state, nodes)
 		return
 	end
 	local coordinator_badge = snapshot.role_badge("coordinator")
@@ -570,6 +573,7 @@ local function board_view(project, nodes)
 	}, threads, { empty = translate("board.empty_threads") })
 	thread_table.p.role = "tp.thread.table"
 	table.insert(nodes, thread_table)
+	governance.view(state, nodes)
 	table.insert(nodes, section(translate("board.inbox"), #inbox))
 	table.insert(nodes, ui.table({
 		{ id = "summary", head = translate("column.message"), grow = 1, priority = 3 },
@@ -741,7 +745,7 @@ tern.block.define("board", {
 			elseif state.page == "repositories" then
 				repositories.view(state, nodes)
 			else
-				board_view(state.data, nodes)
+				board_view(state, nodes)
 			end
 		elseif state.loading then
 			table.insert(nodes, ui.progress(nil, translate("board.loading")))
@@ -787,6 +791,7 @@ tern.block.define("board", {
 		if ev.ev ~= "action" then
 			return
 		end
+		if governance.event(state, ev.act, live) then return end
 		if ev.act == "sync-project" then
 			sync_follow(state, true)
 			if board_runs[state.cx.pane] == state then

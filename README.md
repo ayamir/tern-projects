@@ -107,6 +107,18 @@ bin/tp thread resolve billing t-0001
 
 可用 `bin/tp dashboard install chipos-fullstack` 设置默认项目，供在普通 Tern 会话中打开看板时使用。
 
+概览的「治理告警」和 `tp doctor <slug>` 会读取本地项目登记、档位、任务及治理文档。告警旁的「发给协调者」可提交单条，顶部可一次提交全部。协调者离线时会先启动。修复后刷新即可看到告警消失。
+
+`PROJECT.md` 顶层可以设置以下字节阈值。超过阈值时提示整理相应文件。
+
+| 字段 | 默认字节数 | 文件 |
+| --- | ---: | --- |
+| `governance_memory_bytes` | 3072 | `MEMORY.md` |
+| `governance_tasks_bytes` | 8192 | `TASKS.md` |
+| `governance_rules_bytes` | 10240 | 单份活跃记忆、简报或 `scratch/arch-rootcause/common-rules.md` |
+
+模型路由可通过显式配置 `provider/MODEL` 的档位核对。文档中的档位可用 `--profile NAME` 或 ``Profile `NAME` `` 明确标记。
+
 Tern 标签侧边栏默认宽度为 265px，上限为窗口宽度的 50%。可从命令面板打开 **TP 侧边栏宽度** 调整本机设置。
 
 切到 **项目动态** 分页查看各线程的最新结论和待决定问题。单击仍有标签的线程编号或标题即可跳到该标签。点 **历史** 展开历次报告、协调者结论和决定，也可以打开原始报告或置顶该线程。置顶线程排在列表顶部，可以用线程编号、标题或关注的问题搜索。报告和决定保存在项目的 `activity/` 下，结案及移除 WorkTree 后仍可查看。

@@ -5,6 +5,7 @@ import { validPrUrl } from "./pr.ts";
 import { SNAPSHOT_VERSION } from "./snapshot.ts";
 import { threadRole } from "./thread-role.ts";
 import { isOpen } from "./threads.ts";
+import { checkGovernance, type GovernanceAlert } from "./watcher/governance.ts";
 import type { ActivityCard } from "./activity.ts";
 import type { FrontendListing } from "./frontends.ts";
 import type { ViewRef } from "./frontends/contract.ts";
@@ -49,6 +50,7 @@ export interface DashboardProject {
   resolvedThreads: DashboardThread[];
   inbox: { id: string; summary: string; body: string }[];
   activity: ActivityCard[];
+  governanceAlerts?: GovernanceAlert[];
 }
 
 function pullRequest(url: string | undefined, state?: string, review?: string): PullRequest | undefined {
@@ -96,16 +98,28 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
 }
 
 export async function snapshot(root: string, slug?: string, display: BoardSource = board, probe: FrontendsSource = async () => ({ frontends: [] })) {
-  if (slug !== undefined) return { snapshotVersion: SNAPSHOT_VERSION, project: await projectSnapshot(Project.open(root, slug), display, probe), updated: now() };
+  const unavailable = (slug: string, error: unknown): DashboardProject => ({
+    slug, name: slug, error: (error as Error).message, threads: [], resolvedThreads: [], inbox: [], activity: [], viewErrors: [], frontends: [],
+  });
+  const read = async (project: Project, index = false): Promise<DashboardProject> => {
+    // Read current files on every explicit refresh, even during a Watcher shutdown or between cycles.
+    const governanceAlerts = checkGovernance(project);
+    try { return { ...await projectSnapshot(project, display, probe), governanceAlerts }; }
+    catch (error) {
+      if (!index && !governanceAlerts.length) throw error;
+      return { ...unavailable(project.slug, error), governanceAlerts };
+    }
+  };
+  if (slug !== undefined) return { snapshotVersion: SNAPSHOT_VERSION, project: await read(Project.open(root, slug)), updated: now() };
 
   const projects: DashboardProject[] = [];
   for (const slug of listSlugs(root)) {
     try {
       const project = Project.open(root, slug);
       if (project.status === "archived") continue;
-      projects.push(await projectSnapshot(project, display, probe));
+      projects.push(await read(project, true));
     } catch (error) {
-      projects.push({ slug, name: slug, error: (error as Error).message, threads: [], resolvedThreads: [], inbox: [], activity: [], viewErrors: [], frontends: [] });
+      projects.push(unavailable(slug, error));
     }
   }
   return { snapshotVersion: SNAPSHOT_VERSION, projects, updated: now() };

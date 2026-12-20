@@ -50,6 +50,10 @@ const project = z.object({
   threads: z.array(dashboardThread), resolvedThreads: z.array(dashboardThread).default([]),
   activity: z.array(activity),
   inbox: z.array(z.object({ id: z.string(), summary: z.string(), body: z.string().default("") })),
+  governanceAlerts: z.array(z.object({
+    id: z.string(), rule: z.string(), severity: z.string(),
+    title: z.string(), detail: z.string(), path: z.string(), prompt: z.string(),
+  })).optional(),
 });
 const version = z.literal(1).default(1);
 export const dashboard = z.object({ snapshotVersion: version, project, updated: z.string() });

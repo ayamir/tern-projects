@@ -421,11 +421,11 @@ tern.timer(2, tick)
   assert.equal(lostBoardDisplay, 0, `lost ${lostBoardDisplay} board_display writes across ${rounds} concurrent rounds`);
 });
 
-test("tern-plugin Luau session sync, Quick auto-follow, focus routing, and race protection", { skip: !TERN_BIN }, async (context) => {
+async function runBoardLuau(context: TestContext, checks: string) {
   const harnessDir = realpathSync(mkdtempSync(join(tmpdir(), "tp-luau-suite-")));
   context.after(() => rmSync(harnessDir, { recursive: true, force: true }));
 
-  const modules = ["snapshot", "activity", "quota", "repositories", "host", "window"];
+  const modules = readdirSync(PLUGIN_DIR).filter(name => name.endsWith(".luau")).map(name => name.slice(0, -5));
   for (const name of modules) {
     const source = readFileSync(join(PLUGIN_DIR, `${name}.luau`), "utf8");
     const wrapped = `return function(tern, require)\n${source}\nend\n`;
@@ -445,12 +445,7 @@ test("tern-plugin Luau session sync, Quick auto-follow, focus routing, and race 
   const runnerLuau = `
 local real_tern = tern
 local wrapped = {
-	snapshot = require("./wrapped_snapshot"),
-	activity = require("./wrapped_activity"),
-	quota = require("./wrapped_quota"),
-	repositories = require("./wrapped_repositories"),
-	host = require("./wrapped_host"),
-	window = require("./wrapped_window"),
+	${modules.map(name => `[${JSON.stringify(name)}] = require("./wrapped_${name}"),`).join("\n\t")}
 }
 
 local function assert_eq(actual, expected, label)
@@ -905,6 +900,20 @@ local function make_project_payload(slug, name, coord_block, thread_block)
 	})
 end
 
+${checks}
+real_tern.fs.write(${JSON.stringify(resultPath)}, real_tern.json.encode({ ok = true }))
+`;
+  writeFileSync(join(harnessDir, "runner.luau"), runnerLuau);
+  const { env } = await withIsolatedTernDaemon(context, "tp-dashboard-test", harnessDir);
+  const reload = spawnSync(TERN_BIN!, ["plugin", "reload", "--json"], { env, encoding: "utf8", timeout: 15_000 });
+  assert.equal(reload.status, 0, reload.stderr || reload.stdout);
+  assert.ok(existsSync(resultPath), `Luau test runner did not write result: ${reload.stdout}`);
+  const result = JSON.parse(readFileSync(resultPath, "utf8")) as { ok: boolean };
+  assert.equal(result.ok, true);
+}
+
+test("tern-plugin Luau session sync, Quick auto-follow, focus routing, and race protection", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
 -- Test 1: Main window session sync, M1 (background startup/session_ended isolation & write-failure retry), M2 (ordinary open + source fallback), M3 (reload reuses publish_id)
 do
 	reset_env()
@@ -1630,15 +1639,102 @@ do
 	assert_eq(rec_act, nil, "R4 M5: stale KV is not returned on transient fs.read error")
 end
 
-real_tern.fs.write(${JSON.stringify(resultPath)}, real_tern.json.encode({ ok = true }))
-`;
+`);
+});
 
-  writeFileSync(join(harnessDir, "runner.luau"), runnerLuau);
+test("Tern 治理告警单条、全部发送，防重入，离线先就绪及失败反馈", { skip: !TERN_BIN }, async context => {
+  await runBoardLuau(context, `
+reset_env()
+local slug = "governance"
+local cx = { pane = 7, cwd = root .. "/" .. slug, render = function() end, save = function() end }
+local vm = make_vm({ context = "host", host_panes = { { pane = cx.pane } } })
+vm.tern.i18n.t = function(key, args)
+	return key .. (args and args.detail and (" " .. args.detail) or "")
+end
+vm.require("./host")
+local def = vm.block_defs.board
+local state = def.init(cx, {}, nil)
+local function reply(proc, value)
+	proc.cb({ status = 0, stdout = real_tern.json.encode(value), stderr = "", timed_out = false })
+end
+local function request(...)
+	local expected = { "/usr/local/bin/tp", "--root", root, ... }
+	local next = assert(table.remove(vm.pending_procs, 1), "CLI command expected: " .. table.concat(expected, " "))
+	assert_eq(table.concat(next.argv, " "), table.concat(expected, " "), "CLI command")
+	return next
+end
+local board = real_tern.json.decode(make_project_payload(slug, "Governance Demo", nil, nil))
+board.project.governanceAlerts = {
+	{ id = "B1-one", rule = "B1", title = "Repository missing", path = "PROJECT.md", detail = "/var/fixture", prompt = "[B1] PROJECT.md repo missing; check registration" },
+	{ id = "B4-two", rule = "B4", title = "Link broken", path = "MEMORY.md", detail = "old.md", prompt = "[B4] MEMORY.md old.md missing; check the link" },
+}
+reply(request("dashboard", slug, "--json"), board)
+assert_eq(#vm.pending_procs, 0, "reading governance alerts never sends a prompt")
 
-  const { env } = await withIsolatedTernDaemon(context, "tp-dashboard-test", harnessDir);
-  const reload = spawnSync(TERN_BIN!, ["plugin", "reload", "--json"], { env, encoding: "utf8", timeout: 15_000 });
-  assert.equal(reload.status, 0, reload.stderr || reload.stdout);
-  assert.ok(existsSync(resultPath), `Luau test runner did not write result: ${reload.stdout}`);
-  const result = JSON.parse(readFileSync(resultPath, "utf8")) as { ok: boolean };
-  assert.equal(result.ok, true);
+local function find(node, predicate)
+	if predicate(node) then return node end
+	for _, child in node.c or {} do
+		local matched = find(child, predicate)
+		if matched then return matched end
+	end
+end
+local function button(suffix)
+	return assert(find(def.view(state).main, function(node)
+		local action = node.k == "button" and node.p.actions and node.p.actions.click
+		return action and action:sub(-#suffix) == suffix
+	end), "missing governance button " .. suffix).p
+end
+local function status(expected)
+	return assert(find(def.view(state).main, function(node)
+		for _, span in node.p and node.p.spans or {} do
+			if span.t:find(expected, 1, true) then return true end
+		end
+	end), "missing send status " .. expected)
+end
+local function click(action)
+	def.event(state, { ev = "action", act = action }, cx)
+end
+local one, all = button(":B1-one").actions.click, button(":all").actions.click
+click(one)
+assert_eq(button(":B1-one").disabled, true, "clicked button immediately disabled")
+assert_eq(button(":all").disabled, true, "all disabled while single send is pending")
+click(one)
+click(all)
+assert_eq(#vm.pending_procs, 1, "repeated clicks coalesce")
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "working" })
+local prompt = request("coordinator", "prompt", slug, "--text-file", "-", "--json")
+assert_ok(prompt.opts.stdin:find(board.project.governanceAlerts[1].prompt, 1, true), "single structured alert sent")
+assert_ok(not prompt.opts.stdin:find(board.project.governanceAlerts[2].prompt, 1, true), "single click leaves other alerts out")
+reply(prompt, { state = "queued" })
+status("governance.sent")
+assert_ok(not button(":all").disabled, "buttons available after sending")
+assert_ok(button(":B4-two"), "sending keeps the alert visible")
+
+click(all)
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "unstarted" })
+local open = request("open", slug, "--coordinator-only", "--frontend", "cli", "--no-ticker", "--json")
+assert_eq(#vm.pending_procs, 0, "no prompt while the coordinator is starting")
+reply(open, { coordinator = { state = "idle" } })
+local batch = request("coordinator", "prompt", slug, "--text-file", "-", "--json")
+for _, alert in board.project.governanceAlerts do
+	assert_ok(batch.opts.stdin:find(alert.prompt, 1, true), "batch includes " .. alert.rule)
+end
+batch.cb({ status = 1, stdout = "", stderr = "fixture prompt failed\\n" })
+status("governance.failed fixture prompt failed")
+assert_ok(not button(":all").disabled, "buttons available after failure")
+
+click(all)
+reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "exited" })
+local failed = request("open", slug, "--coordinator-only", "--frontend", "cli", "--no-ticker", "--json")
+failed.cb({ status = 1, stdout = "", stderr = "fixture launch failed" })
+status("governance.failed fixture launch failed")
+assert_eq(#vm.pending_procs, 0, "failed launch never prompts")
+
+board.project.governanceAlerts = {}
+click("refresh")
+reply(request("dashboard", slug, "--json"), board)
+assert_ok(not find(def.view(state).main, function(node)
+	return node.k == "button" and node.p.actions and node.p.actions.click == all
+end), "fixed alerts disappear on refresh")
+`);
 });
