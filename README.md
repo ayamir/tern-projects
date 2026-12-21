@@ -135,6 +135,8 @@ Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归�
 
 启用后，Ticker 等调度员空闲再投递 Inbox 提醒。Tern「待我决策」的 **批准** 和 **打回** 由调度员执行，离线时先启动调度员。**进聊天细问** 会打开前台协调者的会话。`tp context <slug>` 显示调度员状态和待决闸门。
 
+需求、架构和安全语义由前台协调者与用户决定。调度员只做机械编排与执行，不重审、否决或暂停已授权的变更。遇到 head 漂移、目标分支不符、复审未通过等超出授权范围的异常时，经 `decision` 闸门或项目动态交回用户或协调者。
+
 派工和合并闸门可以用 `--behavior`、`--architecture`、`--risks` 分别记录改前改后、架构影响和风险/未闭环项。Tern 按项展示。省略 `--summary` 时，TP 从已填字段生成摘要。
 
 用 `tp dispatcher status <slug>` 看状态，`tp dispatcher prompt <slug> --text TEXT` 提交后台消息。空闲时运行 `tp dispatcher restart <slug>` 续接会话，加 `--fresh` 开新会话。调度员意外退出后，`tp recover <slug>` 恢复会话和待投递提醒。`tp dispatcher stop <slug>` 停用调度员，后续 Inbox 提醒回到协调者。
