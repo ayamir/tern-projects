@@ -4,12 +4,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import * as interactions from "./interactions.ts";
-import { queuePrompt, stoppingError } from "./prompt-queue.ts";
+import { queuePrompt, stoppingError, type PromptOptions } from "./prompt-queue.ts";
 import * as runs from "./runs.ts";
 import type { Project } from "./project.ts";
 import type { LaunchRecord, LiveState } from "./types.ts";
 
-interface PromptOptions { steer?: boolean }
+export type LaunchPromptOptions = PromptOptions & { expectedLaunchId?: string };
 interface CloseOptions { ifIdle?: boolean; withAttachments?: boolean }
 
 export type AfterRunClose = (project: Project, launch: LaunchRecord, options: CloseOptions) => void;

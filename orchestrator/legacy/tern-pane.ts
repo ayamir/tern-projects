@@ -7,7 +7,7 @@ import { cancelTurn } from "../interactions.ts";
 import { released } from "../lifecycle-lock.ts";
 import { readJson } from "../lib.ts";
 import {
-  busyError, delivering, interruptTurn, promptFiles, queuePrompt, requestShutdown, shutdownAccepted, stoppingError, withdrawShutdown,
+  busyError, delivering, interruptTurn, promptFiles, queuePrompt, requestShutdown, shutdownAccepted, stoppingError, withdrawShutdown, type PromptOptions,
 } from "../prompt-queue.ts";
 import type { ExecutionObservation, LegacyExecutor, LegacyObserver, LegacyProbe } from "../launches.ts";
 import type { TernView } from "../frontends/tern-host.ts";
@@ -69,10 +69,11 @@ function dispatch(project: Project, existing: LaunchRecord, record: (launch: Lau
   return found;
 }
 
-function queue(project: Project, launch: LaunchRecord, text: string, key: string, { steer = false }: { steer?: boolean } = {}, view: TernView = inspect(project)): void {
+function queue(project: Project, launch: LaunchRecord, text: string, key: string, { steer = false, prompt }: PromptOptions = {}, view: TernView = inspect(project)): void {
   const { live: status } = live(project, launch, view);
   if (!["starting", "idle", "working", "blocked"].includes(status.state)) throw new Error(`pane is ${status.state}; restart it before prompting`);
   if (status.stopping) throw stoppingError(launch.id);
+  if (prompt !== undefined) throw new Error("ACP content requires an independent launch");
   queuePrompt(panePath(project, launch.id), text, key, { steer });
 }
 

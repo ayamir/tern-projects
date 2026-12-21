@@ -58,6 +58,8 @@ let sessionId: string | undefined, promptId: Id, pending: { id: string; toolCall
 // TP_FIXTURE_RESUME_DRIFT loses it; TP_FIXTURE_RESUME_OTHER answers a load with another session.
 let sessions: string | undefined;
 const saveSession = () => sessions && writeFileSync(sessions, JSON.stringify({ ...JSON.parse(existsSync(sessions) ? readFileSync(sessions, "utf8") : "{}"), [sessionId as string]: { mode, model, effort } }));
+const promptCapabilities = process.env.TP_FIXTURE_PROMPT_CAPABILITIES && JSON.parse(process.env.TP_FIXTURE_PROMPT_CAPABILITIES);
+const promptText = (prompt: PromptBlock[]) => prompt.filter(({ type }) => type === "text").map(({ text }) => text).join("\n");
 
 const emit = (message: AcpMessage): void => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 const reply = (id: Id, result: unknown): void => emit({ id, result });
@@ -74,8 +76,8 @@ const configOptions = (current = { mode, model, effort }) => [
   ...(current.model === orchestrator ? [] : [select(thinkingId, "thought_level", "Effort", current.effort, efforts)]),
 ];
 
-function complete(stopReason = "end_turn") {
-  chunk(stopReason === "cancelled" ? "Fixture interrupted" : "Fixture done");
+function complete(stopReason = "end_turn", message = stopReason === "cancelled" ? "Fixture interrupted" : "Fixture done") {
+  chunk(message);
   reply(promptId, { stopReason });
   promptId = undefined;
   pending = undefined;
@@ -119,7 +121,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const _meta = antigravity ? { antigravity: { tier: true } }
       : process.env.TP_FIXTURE_NO_STEERING ? {} : { steering: { supported: true } };
     // Like the pinned Codex and Claude adapters, not Antigravity, it reports a new session's options.
-    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, ...(!antigravity && { sessionCapabilities: { options: {} } }) }, authMethods: [], _meta });
+    reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, ...(promptCapabilities && { promptCapabilities }),
+      ...(!antigravity && { sessionCapabilities: { options: {} } }) }, authMethods: [], _meta });
   } else if (method === "session/options") {
     assert.equal(antigravity, false);
     assert.equal(params.cwd, process.cwd());
@@ -192,7 +195,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     reply(id, { sessionId, configOptions: configOptions() });
   } else if (method === "session/prompt") {
     assert.equal(params.sessionId, sessionId);
-    const text: string = params.prompt.find(({ type }: { type: string }) => type === "text")!.text!;
+    const text = promptText(params.prompt);
     if (antigravity && promptId !== undefined) {
       appendFileSync(join(state, "steers.jsonl"), `${JSON.stringify(text)}\n`);
       if (text === "decline steering") emit({ id, error: { code: -32602, message: "Fixture declined steering" } });
@@ -228,13 +231,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     } else if (text !== "wait for interrupt" && text !== "hold for steering") {
       if (text === "ask a question") chunk("Which format?");
       if (text === "Summary") chunk("Question answered");
-      complete();
+      complete("end_turn", attachments.length && promptCapabilities ? `Fixture received: ${params.prompt.map(({ type }) => type).join(", ")}` : undefined);
     }
   } else if (method === "_session/steering") {
     assert.equal(antigravity, false);
     assert.equal(params.sessionId, sessionId);
     assert.equal(params._meta.steering.idleBehavior, "promptRequired");
-    const text: string = params.prompt.find(({ type }: { type: string }) => type === "text")!.text!;
+    const text = promptText(params.prompt);
     appendFileSync(join(state, "steers.jsonl"), `${JSON.stringify(text)}\n`);
     if (text === "decline steering") {
       emit({ id, error: { code: -32602, message: "Fixture declined steering" } });

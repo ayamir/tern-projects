@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { TestContext } from "node:test";
 import { readJson, writeJson } from "../../orchestrator/lib.ts";
-import type { AcpMessage, SessionUpdate } from "../../orchestrator/acp-client.ts";
+import type { AcpMessage, InitializeResult, SessionUpdate } from "../../orchestrator/acp-client.ts";
 import type { ViewRecord } from "../../orchestrator/tern.ts";
 import { eventually } from "./runs.ts";
 
@@ -30,7 +30,7 @@ interface OpenedView {
   closed: Promise<unknown[]>;
   close: () => void;
   // The agent's initialize result, set by load().
-  initialized?: { agentCapabilities: { loadSession?: boolean }; _meta?: unknown };
+  initialized?: InitializeResult & { _meta?: unknown };
   load(sessionId: string): Promise<AcpMessage>;
   text: () => string[];
   requests: (method: string) => AcpMessage[];
@@ -146,8 +146,8 @@ export function openView(context: TestContext, root: string, slug: string, launc
     frames, send, reply, closed, close: () => child.stdin.end(), errors: () => stderr,
     async load(sessionId) {
       send({ id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
-      this.initialized = (await reply(1)).result as { agentCapabilities: { loadSession?: boolean }; _meta?: unknown };
-      assert.equal(this.initialized!.agentCapabilities.loadSession, true);
+      this.initialized = (await reply(1)).result as InitializeResult;
+      assert.equal(this.initialized.agentCapabilities?.loadSession, true);
       send({ id: 2, method: "session/load", params: { sessionId, cwd: "/", mcpServers: [] } });
       return reply(2);
     },

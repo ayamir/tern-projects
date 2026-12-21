@@ -6,7 +6,7 @@ import * as launches from "./launches.ts";
 import * as runs from "./runs.ts";
 import * as threads from "./threads.ts";
 import { hintLaunch } from "./watcher/launch.ts";
-import type { AfterRunClose, ExecutionObservation } from "./launches.ts";
+import type { AfterRunClose, ExecutionObservation, LaunchPromptOptions } from "./launches.ts";
 import type { Project } from "./project.ts";
 import type { CoordinatorRecord, LaunchRecord, ThreadRecord } from "./types.ts";
 
@@ -195,7 +195,7 @@ export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<R
   return results.map(({ launch, ...result }) => result);
 }
 
-export function prompt(project: Project, text: string, key?: string, options?: { steer?: boolean; expectedLaunchId?: string }): void {
+export function prompt(project: Project, text: string, key?: string, options?: LaunchPromptOptions): void {
   return project.lock(() => {
     const record = project.coordinator();
     launches.requireExpected(record?.launch, options?.expectedLaunchId);

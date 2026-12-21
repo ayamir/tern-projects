@@ -8,17 +8,20 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { readEvents, type TurnResult } from "./acp-client.ts";
+import { isPrompt, promptText, readEvents, type PromptBlock, type TurnResult } from "./acp-client.ts";
 import { now, readJson, sha256, writeJson } from "./lib.ts";
 import { released } from "./lifecycle-lock.ts";
 
 export type PromptFolder = "queue" | "claimed" | "sent";
 export type DeliveryState = "queued" | "delivering" | "accepted" | "uncertain" | "failed";
+export interface PromptOptions { steer?: boolean; prompt?: PromptBlock[] }
 
 // A delivery record as stored under queue/, claimed/ or sent/ (<sha256(key)>.json).
 export interface PromptRecord {
   key: string;
   text: string;
+  // Pending content. Once accepted, the transcript retains the blocks for replay.
+  prompt?: PromptBlock[];
   fingerprint: string;
   at: number;
   steer?: boolean;
@@ -89,11 +92,26 @@ function stored(location: string, write: boolean): Map<string, StoredEntry> {
 }
 const present = ({ folder, record }: StoredEntry, key?: string): Delivery => ({ ...record!, key: record!.key ?? key, state: stateOf(folder, record!) });
 
-// The queryable delivery record for a request ID, or null. A different text under the same ID is an error.
-export function delivery(location: string, key: string, text?: string, { write = true }: { write?: boolean } = {}): Delivery | null {
-  const found = stored(location, write).get(fileOf(key));
+// Follow one delivery without reading the payloads of unrelated attachments.
+export function delivery(location: string, key: string, text?: string, {
+  write = true, prompt,
+}: { write?: boolean; prompt?: PromptBlock[] } = {}): Delivery | null {
+  if (write) reconcile(location);
+  const file = fileOf(key);
+  let found: StoredEntry | undefined;
+  for (const folder of ["queue", "claimed", "sent"] as const) {
+    const record = readJson<PromptRecord>(join(location, folder, file));
+    if (record) found = { folder, record };
+  }
+  if (!write && found?.folder === "claimed") found = settlement(location, [file]).get(file) ?? found;
   if (!found?.record) return null;
-  if (text !== undefined && found.record.text !== text.trim()) throw new Error("prompt request ID already has different text");
+  if (text !== undefined) {
+    const clean = text.trim();
+    if (found.record.text !== clean) throw new Error("prompt request ID already has different text");
+    if ((found.record.fingerprint ?? sha256(clean)) !== sha256(prompt === undefined ? clean : JSON.stringify(prompt))) {
+      throw new Error("prompt request ID already has different content");
+    }
+  }
   return present(found, key);
 }
 
@@ -102,11 +120,30 @@ export function deliveries(location: string, { write = true }: { write?: boolean
     .sort((first, second) => first.at - second.at);
 }
 
-export function queuePrompt(location: string, text: string, key: string, { steer = false }: { steer?: boolean } = {}): void {
+const validText = (text: string) => Buffer.byteLength(text) <= 128 * 1024 && !text.includes("\0");
+// The encoded budget accommodates 20 MiB of binary data after ACP base64 encoding.
+const promptLimit = 28 * 1024 * 1024;
+
+export function validatePrompt(text: string, prompt?: PromptBlock[]): string | undefined {
   const clean = text.trim();
-  if (!clean || Buffer.byteLength(clean) > 128 * 1024 || clean.includes("\0")) throw new Error("prompt must be nonempty text under 128 KiB");
-  if (delivery(location, key, clean)) return;
-  writeJson(join(location, "queue", fileOf(key)), { key, text: clean, fingerprint: sha256(clean), at: Date.now(), ...(steer && { steer }) }, true);
+  if (prompt === undefined) {
+    if (!clean || !validText(clean)) throw new Error("prompt must be nonempty text under 128 KiB");
+    return;
+  }
+  if (!isPrompt(prompt)) throw new Error("prompt must contain valid ACP content blocks");
+  const content = promptText(prompt).trim();
+  if (!validText(clean) || !validText(content)) throw new Error("prompt text must be under 128 KiB and cannot contain NUL");
+  if (!content && prompt.every(({ type }) => type === "text")) throw new Error("prompt must be nonempty");
+  const encoded = JSON.stringify(prompt);
+  if (Buffer.byteLength(encoded) > promptLimit) throw new Error("ACP prompt content exceeds 28 MiB");
+  return encoded;
+}
+
+export function queuePrompt(location: string, text: string, key: string, { steer = false, prompt }: PromptOptions = {}): void {
+  const encoded = validatePrompt(text, prompt);
+  const clean = text.trim();
+  if (delivery(location, key, clean, { prompt })) return;
+  writeJson(join(location, "queue", fileOf(key)), { key, text: clean, prompt, fingerprint: sha256(encoded ?? clean), at: Date.now(), ...(steer && { steer }) }, true);
 }
 
 // Legacy pane agents (bin/agent.ts) write the prompt and record it as accepted in one step.
@@ -128,8 +165,12 @@ export function acceptDelivery(location: string, file: string): void {
   const claimed = join(location, "claimed", file);
   const record = readJson<PromptRecord>(claimed);
   if (!record) return;
-  writeJson(join(location, "sent", file), { ...record, state: "accepted", accepted_at: now() }, true);
+  writeJson(join(location, "sent", file), acceptedRecord(record, now()), true);
   rmSync(claimed, { force: true });
+}
+
+function acceptedRecord({ prompt, ...record }: PromptRecord, at: string): PromptRecord {
+  return { ...record, state: "accepted", accepted_at: at };
 }
 
 // `failed` when the agent certainly never received it, `uncertain` when it may have.
@@ -150,9 +191,9 @@ export function completeDelivery(location: string, file: string, outcome: { stop
 // an accepted steer) proves receipt; an unanswered request stays uncertain; a claim never handed
 // to ACP has failed. Without a complete transcript (e.g. a Tern pane) the claim stays uncertain.
 // Returns file → { folder, record } as reconcile() stores it; nothing is written.
-function settlement(location: string): Map<string, StoredEntry> {
+function settlement(location: string, files = promptFiles(join(location, "claimed"))): Map<string, StoredEntry> {
   const settled = new Map<string, StoredEntry>();
-  const claims = promptFiles(join(location, "claimed"))
+  const claims = files
     .map((file) => ({ file, record: readJson<PromptRecord>(join(location, "claimed", file)) }))
     .filter((claim): claim is { file: string; record: PromptRecord } => Boolean(claim.record) && stateOf("claimed", claim.record!) === "delivering");
   if (!claims.length || !released(location)) return settled;
@@ -170,7 +211,7 @@ function settlement(location: string): Map<string, StoredEntry> {
     const received = replies.find(({ message }) => message.id === ids[0] || ["injected", "startedNewTurn"].includes((message.result as TurnResult | undefined)?.outcome as string));
     if (received) {
       const at = now();
-      settled.set(file, { folder: "sent", record: { ...record, state: "accepted", accepted_at: at,
+      settled.set(file, { folder: "sent", record: { ...acceptedRecord(record, at),
         ...(received.message.id === ids[0] && { completed: { at, stopReason: (received.message.result as TurnResult | undefined)?.stopReason, error: received.message.error?.message } }) } });
     } else if (transcript?.[0]?.seq === 1 && frames.length === 2 * replies.length) {
       settled.set(file, { folder: "claimed", record: { ...record, state: "failed", error: "the runner exited before the agent received it" } });
@@ -191,7 +232,7 @@ export function nextPrompt(location: string, { steerOnly = false }: { steerOnly?
   const queue = join(location, "queue");
   return promptFiles(queue)
     .map((file) => ({ file, ...readJson<PromptRecord | Record<string, never>>(join(queue, file), {}) }) as PromptRecord & { file: string })
-    .filter((item) => item.text && (!steerOnly || item.steer))
+    .filter((item) => (item.text || item.prompt?.length) && (!steerOnly || item.steer))
     .sort((first, second) => Number(second.file === bootstrapFile) - Number(first.file === bootstrapFile)
       || first.at - second.at || first.file.localeCompare(second.file))[0];
 }
