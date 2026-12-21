@@ -82,7 +82,7 @@ local function update_tabs(data, cx)
 				if pr then
 					table.insert(parts, snapshot.pr_label(pr, "en"))
 				end
-				titles[block] = table.concat(parts, " ")
+				titles[block] = { id = thread.id, title = table.concat(parts, " ") }
 				local tab = cx.session:tab_of(block)
 				if tab then
 					local color = snapshot.role_color(thread.role)
@@ -457,7 +457,14 @@ local function refresh_thread_tabs(cx)
 end
 
 tern.chrome.tab_title(function(tab)
-	return thread_tabs[tab.pane]
+	local entry = thread_tabs[tab.pane]
+	if not entry then
+		return nil
+	end
+	if type(tab.name) == "string" and tab.name ~= "" and tab.name ~= entry.id then
+		return nil
+	end
+	return entry.title
 end)
 
 apply_sidebar_width(read_sidebar_width())

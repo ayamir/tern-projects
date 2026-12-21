@@ -645,6 +645,7 @@ local function make_vm(opts)
 	local open_routes = {}
 	local link_routes = {}
 	local css_sheets = {}
+	local tab_title_handler
 	local now_ms = 1000
 	local host_panes = opts.host_panes or {}
 	local counters = { config_reads = 0, pane_lists = 0 }
@@ -722,7 +723,7 @@ local function make_vm(opts)
 			link = function(fn) table.insert(link_routes, fn) end,
 		},
 		chrome = {
-			tab_title = function() end,
+			tab_title = function(fn) tab_title_handler = fn end,
 			refresh = function() end,
 		},
 		css = function(name, source)
@@ -791,6 +792,7 @@ local function make_vm(opts)
 		active_timer_count = active_timer_count,
 		fire_timers = fire_timers,
 		css_sheets = css_sheets,
+		tab_title = function(tab) return assert(tab_title_handler)(tab) end,
 		counters = counters,
 	}
 end
@@ -942,6 +944,41 @@ request.cb({ status = 0, stdout = real_tern.json.encode({ projects = { {
 } } }) }, cx)
 assert_eq(tabs[1].color, "red")
 assert_eq(tabs[2].color, "yellow")
+`);
+});
+
+test("线程动态标题保留默认名称并尊重自定义标签名", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+reset_env()
+local vm = make_vm({ context = "window" })
+local cx = make_window_cx({ window_key = "", panes = {} })
+vm.require("./window")
+assert_eq(vm.tab_title({ pane = 11 }), nil, "before first snapshot")
+vm.fire_timers(cx, 0)
+local request = table.remove(vm.pending_procs, 1)
+request.cb({ status = 0, stdout = real_tern.json.encode({ projects = { {
+	coordinator = { block = 10 },
+	threads = {
+		{ id = "t-0786", role = "triager", block = 11, progress = { percent = 100 } },
+		{ id = "t-0793", role = "worker", block = 12, progress = { percent = 50 } },
+	},
+} } }) }, cx)
+assert_eq(vm.tab_title({ pane = 11 }), "t-0786 100%", "nil name")
+assert_eq(vm.tab_title({ pane = 11, name = "" }), "t-0786 100%", "empty name")
+assert_eq(vm.tab_title({ pane = 11, name = "t-0786" }), "t-0786 100%", "default name")
+assert_eq(vm.tab_title({ pane = 11, name = "Triager" }), nil, "user rename")
+assert_eq(vm.tab_title({ pane = 11, name = "Coordinator" }), nil, "shared coordinator tab")
+assert_eq(vm.tab_title({ pane = 12, name = "t-0793" }), "t-0793 50%", "each pane keeps its own id")
+assert_eq(vm.tab_title({ pane = 12, name = "t-0786" }), nil, "another thread id is a custom name")
+assert_eq(vm.tab_title({ pane = 10, name = "Coordinator" }), nil, "non-thread pane")
+assert_eq(vm.tab_title({ pane = 99 }), nil, "unknown pane")
+
+local tab = { pane = 11, name = "Triager" }
+assert_eq(vm.tab_title(tab), nil)
+tab.name = ""
+assert_eq(vm.tab_title(tab), "t-0786 100%", "clearing a rename restores the dynamic title")
+tab.name = "t-0786"
+assert_eq(vm.tab_title(tab), "t-0786 100%", "restoring the default restores the dynamic title")
 `);
 });
 
