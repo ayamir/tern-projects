@@ -803,6 +803,15 @@ local function make_window_cx(state)
 	function cx:toast(level, text, sub)
 		table.insert(state.toasts, { level = level, text = text, sub = sub })
 	end
+	-- Like Tern: nothing posts while it is the active app.
+	function cx:notify(opts)
+		if state.tern_active then return false end
+		table.insert(state.notifications, opts)
+		return true
+	end
+	function cx:remove_notification(id)
+		table.insert(state.withdrawn, id)
+	end
 	cx.sessions = {
 		current = function()
 			return state.session_name and { id = 1, name = state.session_name, current = true } or nil
@@ -2062,5 +2071,220 @@ click(attach.p.actions.click)
 reply(request("dispatcher", "attach", slug, "--frontend", "tern", "--json"), { view = { block = 45 } })
 assert_eq(focus_url, "tern://tp-dashboard/focus/45?project=" .. slug, "attach focuses the dispatcher on demand")
 assert_eq(#vm.pending_procs, 0, "all requests reached their intended destination")
+`);
+});
+
+test("Tern 新增待决策闸门：基线不误报，后台通知或前台 Toast，解决后撤回，点击直达看板，多窗口不重复", { skip: !TERN_BIN }, async (context) => {
+  const zh = Object.fromEntries(parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "zh-Hans.toml"), "utf8")));
+  await runBoardLuau(context, `
+local zh = real_tern.json.decode([====[${JSON.stringify(zh)}]====])
+local function translate(key, values)
+  local text = zh[key] or (values and values.default) or key
+  return (text:gsub("{([%w_]+)}", function(name) return tostring(values[name]) end))
+end
+local function gate(id, kind, title)
+  return { id = id, kind = kind, title = title, summary = title, options = { "批准", "打回" }, status = "pending" }
+end
+local slug, name = "chipos-fullstack", "Chipos Fullstack"
+local function project(gates, project_slug, project_name)
+  return { slug = project_slug or slug, name = project_name or name, coordinator = {}, threads = {}, pendingGates = gates }
+end
+local function broken(project_slug)
+  return { slug = project_slug or slug, name = project_slug or slug, error = "boom", threads = {} }
+end
+local function fire(vm, event, payload, cx)
+  for _, fn in vm.events[event] or {} do fn(payload, cx) end
+end
+
+local function open_window(key)
+  local state = { window_key = key, session_name = "Default", panes = {}, toasts = {}, switched_sessions = {},
+    sent_events = {}, focused_history = {}, created_tabs = {}, notifications = {}, withdrawn = {} }
+  local cx = make_window_cx(state)
+  local vm = make_vm({ context = "window" })
+  vm.tern.i18n.t = translate
+  vm.require("./window")
+  local delay = 0
+  local window = { vm = vm, cx = cx, state = state }
+  -- A refresh is split in two so a test can interleave windows while one is still loading.
+  function window.begin()
+    vm.fire_timers(cx, delay)
+    delay = 30000
+    return assert(table.remove(vm.pending_procs, 1), "dashboard refresh expected")
+  end
+  function window.finish(request, ...)
+    request.cb({ status = 0, stdout = real_tern.json.encode({ projects = { ... } }) }, cx)
+  end
+  function window.poll(...)
+    window.finish(window.begin(), ...)
+  end
+  return window
+end
+
+local old = gate("g-0001", "merge", "历史积压")
+local release = gate("g-0002", "merge", "Gateway #462｜升级冻结放行 MCP 调用")
+local dispatch = gate("g-0003", "dispatch", "派工确认")
+local decision = gate("g-0004", "decision", "正在看板前")
+local unknown = gate("g-0005", "mystery", "看板停在别的项目")
+local background = gate("g-0006", "decision", "后台且看板已打开")
+
+-- Baseline, then background notification, foreground toast, focused board, withdraw and click.
+do
+  reset_env()
+  local main = open_window("")
+  local state = main.state
+  main.poll(project({ old }))
+  assert_eq(#state.notifications + #state.toasts, 0, "the first load is only a baseline")
+
+  main.poll(project({ old, release }))
+  assert_eq(#state.notifications, 1, "a new pending gate notifies")
+  local note = state.notifications[1]
+  assert_eq(note.title, "Chipos Fullstack · 待合并", "title names the project and kind")
+  assert_eq(note.body, release.title, "body is the gate title")
+  assert_eq(note.id, "chipos-fullstack:g-0002", "id")
+  assert_eq(note.pane, nil, "no board is open in this window")
+  assert_eq(#state.toasts, 0, "no toast when the notification posted")
+  main.poll(project({ old, release }))
+  assert_eq(#state.notifications, 1, "the same gate alerts once")
+
+  state.tern_active = true
+  main.poll(project({ old, release, dispatch }))
+  assert_eq(#state.toasts, 1, "Tern in front and the board not focused")
+  assert_eq(state.toasts[1].level, "warning")
+  assert_eq(state.toasts[1].text, "Chipos Fullstack · 待派工")
+  assert_eq(state.toasts[1].sub, dispatch.title)
+
+  local board = { pane = 42, block = "tp-dashboard.board", cwd = root .. "/" .. slug }
+  state.panes, state.focused = { board }, board
+  main.poll(project({ old, release, dispatch, decision }))
+  assert_eq(#state.toasts, 1, "the focused board already shows its gates")
+  write_state_channel("board-display/42", { root = root, slug = "tern-projects", pane = 42 })
+  main.poll(project({ old, release, dispatch, decision, unknown }))
+  assert_eq(#state.toasts, 2, "a board showing another project does not count")
+  assert_eq(state.toasts[2].text, "Chipos Fullstack · 待决策", "unknown kinds read as a decision")
+
+  state.tern_active = false
+  write_state_channel("board-display/42", { root = root, slug = slug, pane = 42 })
+  local all = { old, release, dispatch, decision, unknown, background }
+  main.poll(project(all))
+  assert_eq(#state.notifications, 2)
+  assert_eq(state.notifications[2].pane, 42, "the open board is what a click brings forward")
+
+  main.poll(project({ old, dispatch, decision, unknown }))
+  table.sort(state.withdrawn)
+  assert_eq(table.concat(state.withdrawn, " "), "chipos-fullstack:g-0002 chipos-fullstack:g-0006", "resolved gates are withdrawn")
+  main.poll(project({ old, decision, unknown }))
+  assert_eq(#state.withdrawn, 2, "once each, and a toast-only gate posted nothing to withdraw")
+  main.poll(broken())
+  assert_eq(#state.withdrawn, 2, "a project that failed to load resolves nothing")
+
+  state.focused = nil
+  fire(main.vm, "notification_action", { id = "chipos-fullstack:g-0004" }, main.cx)
+  assert_eq(state.focused_history[#state.focused_history], 42, "click focuses the open board")
+  assert_eq(#main.vm.pending_procs, 0, "without opening another one")
+
+  state.panes = {}
+  fire(main.vm, "notification_action", { id = "chipos-fullstack:g-0004" }, main.cx)
+  local quick = assert(table.remove(main.vm.pending_procs, 1), "click opens the quick terminal")
+  assert_eq(table.concat(quick.argv, " "), "/usr/local/bin/tern quick")
+  fire(main.vm, "notification_action", { id = "chipos-fullstack:g-0004" }, main.cx)
+  assert_eq(#main.vm.pending_procs, 0, "a second click while opening is ignored")
+  quick.cb({ status = 0 }, main.cx)
+  table.remove(main.vm.pending_procs, 1).cb({ status = 0,
+    stdout = real_tern.json.encode({ clients = { { kind = "window", window = "quick" } } }) }, main.cx)
+  local open = table.remove(main.vm.pending_procs, 1)
+  assert_eq(open.argv[#open.argv], plugin_data .. "/open-board/chipos-fullstack", "click opens this project's board")
+  open.cb({ status = 0 }, main.cx)
+  for _, id in { "", "../x:g-0001", "chipos-fullstack:nope" } do
+    fire(main.vm, "notification_action", { id = id }, main.cx)
+  end
+  assert_eq(#main.vm.pending_procs, 0, "foreign ids are ignored")
+end
+
+-- A click delivered to the quick window opens the board in place: tern quick would hide it.
+do
+  reset_env()
+  local quick = open_window("quick")
+  fire(quick.vm, "notification_action", { id = "chipos-fullstack:g-0004" }, quick.cx)
+  assert_eq(#quick.state.created_tabs, 1)
+  assert_eq(quick.state.created_tabs[1].cwd, root .. "/" .. slug)
+  assert_eq(#quick.vm.pending_procs, 0, "no tern quick from inside the quick window")
+end
+
+-- One alert across windows, and any window can withdraw it.
+do
+  reset_env()
+  local first, second = open_window(""), open_window("2")
+  first.poll(project({ old }))
+  second.poll(project({ old }))
+  first.poll(project({ old, release }))
+  second.poll(project({ old, release }))
+  assert_eq(#first.state.notifications + #second.state.notifications, 1, "one notification across windows")
+  first.state.tern_active, second.state.tern_active = true, true
+  second.poll(project({ old, release, dispatch }))
+  first.poll(project({ old, release, dispatch }))
+  assert_eq(#first.state.toasts + #second.state.toasts, 1, "one toast across windows")
+  second.poll(project({ old, dispatch }))
+  assert_eq(second.state.withdrawn[1], release.id and "chipos-fullstack:g-0002", "a window that did not post withdraws it")
+  first.poll(project({ old, dispatch }))
+  assert_eq(#first.state.withdrawn, 1)
+  assert_eq(#second.state.withdrawn, 1)
+end
+
+-- The quick window never toasts over a main window, and still notifies when it is the only one.
+do
+  reset_env()
+  local quick, main = open_window("quick"), open_window("")
+  quick.poll(project({ old }))
+  main.poll(project({ old }))
+  quick.state.tern_active, main.state.tern_active = true, true
+  quick.poll(project({ old, release }))
+  main.poll(project({ old, release }))
+  assert_eq(#quick.state.toasts, 0, "a hidden quick window must not swallow the toast")
+  assert_eq(#main.state.toasts, 1)
+  quick.state.tern_active = false
+  quick.poll(project({ old, release }))
+  assert_eq(#quick.state.notifications, 0, "already alerted by the main window")
+  quick.poll(project({ old, release, dispatch }))
+  assert_eq(#quick.state.notifications, 1, "quick window alone still notifies in the background")
+end
+
+-- A reload re-baselines, yet still withdraws what was posted before it.
+do
+  reset_env()
+  local before = open_window("")
+  before.poll(project({ old }))
+  before.poll(project({ old, release }))
+  local after = open_window("")
+  after.poll(project({ old, release }))
+  assert_eq(#after.state.notifications + #after.state.toasts, 0, "reload does not replay the backlog")
+  after.poll(project({ old }))
+  assert_eq(after.state.withdrawn[1], "chipos-fullstack:g-0002")
+end
+
+-- A load that started before a gate existed must not withdraw its alert.
+do
+  reset_env()
+  local first, second = open_window(""), open_window("2")
+  first.poll(project({}))
+  second.poll(project({}))
+  local slow = second.begin()
+  first.poll(project({ release }))
+  second.finish(slow, project({}))
+  assert_eq(#second.state.withdrawn, 0, "stale data is not a resolution")
+  second.poll(project({}))
+  assert_eq(#second.state.withdrawn, 1)
+end
+
+-- A project that failed at baseline stays quiet about its backlog; a brand-new project does alert.
+do
+  reset_env()
+  local main = open_window("")
+  main.poll(broken())
+  main.poll(project({ old }))
+  assert_eq(#main.state.notifications, 0, "first successful load of a project is its baseline")
+  main.poll(project({ old }), project({ release }, "tern-projects", "Tern Projects"))
+  assert_eq(#main.state.notifications, 1, "a project created later has no backlog")
+  assert_eq(main.state.notifications[1].id, "tern-projects:g-0002")
+end
 `);
 });

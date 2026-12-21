@@ -60,6 +60,12 @@ resolve_failed = "决策记录失败，{detail}"
 send_failed = "「{title}」的决策已记录，通知协调者失败。{detail}"
 dispatcher_failed = "「{title}」的决策已记录，通知调度员失败。{detail}"
 focus_failed = "问题已提交，打开协调者会话失败。{detail}"
+notify_title = "{project} · {kind}"
+
+[gates.pending]
+dispatch = "待派工"
+merge = "待合并"
+decision = "待决策"
 
 [gates.kind]
 dispatch = "派工"

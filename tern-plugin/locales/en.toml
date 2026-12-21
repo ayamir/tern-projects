@@ -60,6 +60,12 @@ resolve_failed = "Could not record the decision · {detail}"
 send_failed = "Decision on {title} recorded. Could not notify the coordinator · {detail}"
 dispatcher_failed = "Decision on {title} recorded. Could not notify the dispatcher · {detail}"
 focus_failed = "Question submitted. Could not open the coordinator chat · {detail}"
+notify_title = "{project} · {kind}"
+
+[gates.pending]
+dispatch = "Dispatch pending"
+merge = "Merge pending"
+decision = "Decision needed"
 
 [gates.kind]
 dispatch = "Dispatch"

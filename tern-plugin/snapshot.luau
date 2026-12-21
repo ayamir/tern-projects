@@ -15,6 +15,7 @@ local snapshot = {
 	quick_targets_prefix = "quick-targets",
 	board_display_prefix = "board-display",
 	board_window_channel_prefix = "board-window",
+	gate_alerts_prefix = "gate-alerts",
 }
 local config_path = tern.plugin.data .. "/tp.json"
 local state_dir = tern.plugin.data .. "/state"
@@ -311,6 +312,40 @@ function snapshot.set_board_window(config, slug, win_key)
 		window = win_key,
 	}, "bw-" .. win_key)
 	return ok_write
+end
+
+local function gate_alerts_channel(config)
+	local root = type(config) == "table" and snapshot.normalize_dir(config.root)
+	if root then
+		return snapshot.gate_alerts_prefix .. "/" .. tern.sha256(root):sub(1, 12)
+	end
+end
+
+-- Shared by every window: which pending gates were already alerted, keyed `<slug>:<gate id>`.
+function snapshot.read_gate_alerts(config)
+	local channel = gate_alerts_channel(config)
+	if not channel then
+		return nil
+	end
+	local ok, record = snapshot.read_channel_status(channel)
+	if not ok then
+		return nil
+	end
+	local ledger = { seq = 0, alerts = {} }
+	if type(record) == "table" and type(record.seq) == "number" and type(record.alerts) == "table" then
+		ledger.seq = record.seq
+		for id, entry in record.alerts do
+			if type(entry) == "table" and type(entry.seq) == "number" then
+				ledger.alerts[id] = table.clone(entry)
+			end
+		end
+	end
+	return ledger
+end
+
+function snapshot.write_gate_alerts(config, ledger)
+	local channel = gate_alerts_channel(config)
+	return channel ~= nil and (snapshot.write_channel(channel, ledger, "gate-alerts"))
 end
 
 function snapshot.read_active_project_record_status()

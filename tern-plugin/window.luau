@@ -1,5 +1,6 @@
 local translate = tern.i18n.t
 local snapshot = require("./snapshot")
+local alerts = require("./alerts")
 local block = "tp-dashboard.board"
 local quick_window = "quick"
 local open_prefix = tern.plugin.data .. "/open-board/"
@@ -444,15 +445,19 @@ end
 local function refresh_thread_tabs(cx)
 	tab_timer = cancel_timer(tab_timer)
 	apply_sidebar_width(read_sidebar_width())
-	if cx:window_key() == quick_window then
-		return
-	end
+	-- The Quick window has no thread tabs; it loads for gate alerts, in case it is the only window.
+	local quick = cx:window_key() == quick_window
+	local alert_gates = alerts.begin()
 	snapshot.load_all(function(data, _, fresh_cx)
-		if data then
+		if data and not quick then
 			update_tabs(data, fresh_cx)
 		end
 		tab_timer = cancel_timer(tab_timer)
 		tab_timer = tern.timer(snapshot.poll_ms, refresh_thread_tabs)
+		-- Last, so a failed alert cannot stop the refresh loop.
+		if data then
+			alert_gates(fresh_cx, data, quick)
+		end
 	end)
 end
 
@@ -752,6 +757,25 @@ local function open_in_quick(cx, config, target)
 		wait_for_window(fresh_cx)
 	end)
 end
+
+tern.on("notification_action", function(ev, cx)
+	local slug = alerts.slug_of(ev.id)
+	local config = slug and read_config(cx)
+	local cwd = config and snapshot.project_dir(config, slug)
+	if not cwd then
+		return
+	end
+	local pane = alerts.board_pane(cx, config, slug)
+	if pane then
+		cx.layout:focus(pane)
+	elseif cx:window_key() == quick_window then
+		-- Not through open_in_quick: `tern quick` hides a Quick window that has focus.
+		open_board(cx, config, slug, cwd, { explicit = true })
+	elseif not opening_quick then
+		opening_quick = true
+		open_in_quick(cx, config, slug)
+	end
+end)
 
 tern.route.open(function(request, cx)
 	if request.origin == "cli" and cx:window_key() == quick_window
