@@ -162,6 +162,9 @@ test("tern-plugin manifest references existing entrypoints and styles", () => {
   for (const file of [host, windowEntry, ...styles]) {
     assert.ok(existsSync(join(PLUGIN_DIR, file)), `missing plugin asset: ${file}`);
   }
+  // Tern owns the side tab column: a plugin rule here overrides its default width and, in Rail, blocks drag resize.
+  const css = styles.map((file) => readFileSync(join(PLUGIN_DIR, file), "utf8")).join("\n");
+  assert.doesNotMatch(css, /--vt-w\b|#(?:tabbar|sidebar|panel)\b/);
 });
 
 test("quota ring sizing outranks Tern's scoped large-meter defaults", () => {
@@ -644,7 +647,6 @@ local function make_vm(opts)
 	local block_defs = {}
 	local open_routes = {}
 	local link_routes = {}
-	local css_sheets = {}
 	local tab_title_handler
 	local now_ms = 1000
 	local host_panes = opts.host_panes or {}
@@ -726,9 +728,6 @@ local function make_vm(opts)
 			tab_title = function(fn) tab_title_handler = fn end,
 			refresh = function() end,
 		},
-		css = function(name, source)
-			css_sheets[name] = source
-		end,
 		block = {
 			define = function(id, def)
 				block_defs[id] = def
@@ -791,7 +790,6 @@ local function make_vm(opts)
 		timers = timers,
 		active_timer_count = active_timer_count,
 		fire_timers = fire_timers,
-		css_sheets = css_sheets,
 		tab_title = function(tab) return assert(tab_title_handler)(tab) end,
 		counters = counters,
 	}
