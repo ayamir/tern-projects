@@ -147,7 +147,7 @@ Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归�
 
 看板和命令面板的文案跟随 Tern 的界面语言，目前提供简体中文和英文，其他语言回退到英文。刷新时间、项目动态和线程历史按运行看板的宿主时区显示。看板顶部的刷新时间和线程历史会标出对应时刻的 UTC 偏移。
 
-安装插件后，协调员标签为红色，`worker` 为蓝色，`reviewer` 为绿色，`researcher` 为紫色，`triager` 为黄色并显示 `Triager`。与协调员共享标签页时优先显示红色。标签每 30 秒更新，显示线程编号、最近进度及自己的 PR 或正在复审的 PR，例如 `t-0005 100% #95 Open`。自定义标签页名称（如 `Triager`、`Coordinator`）优先于动态标题；清空名称或改回线程编号后恢复动态标题。
+安装插件后，协调员标签为红色，`worker` 为蓝色，`reviewer` 为绿色，`researcher` 为紫色，`triager` 为黄色，中文界面显示「排查员」，英文显示 `Triager`。与协调员共享标签页时优先显示红色。标签每 30 秒更新，显示线程编号、最近进度及自己的 PR 或正在复审的 PR，例如 `t-0005 100% #95 Open`。自定义标签页名称（如 `Triager`、`Coordinator`）优先于动态标题；清空名称或改回线程编号后恢复动态标题。
 
 ## 选择 Agent
 
@@ -240,7 +240,7 @@ Antigravity 档位使用 ACP 的模型 ID，例如 `antigravity/gemini-4-neon`�
 
 ### 常驻排查线程
 
-用 `tp thread start <slug> --profile Triager --role triager --title TITLE --task-file FILE` 启动常驻 Bug 排查。显式角色优先。省略角色时，关联复审 PR 优先判为 `reviewer`，随后按档位推导角色。`triage` 和 `triager` 档位前缀大小写均可，均推导为 `triager`。新建 Triager 默认静默，显式加 `--no-quiet` 可开启通知。Ticker 保留常驻线程，手动结案时归档到 `library/Triage/`。排查与建单流程见 [Triager 指引](skill/TRIAGER.md)。
+用 `tp thread start <slug> --profile Triager --role triager --title TITLE --task-file FILE` 启动常驻 Bug 排查。显式角色优先。省略角色时，关联复审 PR 优先判为 `reviewer`，随后按档位推导角色。`triage` 和 `triager` 档位前缀大小写均可，均推导为 `triager`。新建 Triager 默认静默，显式加 `--no-quiet` 可开启通知。Triager 不走报告复审，交付报告后在看板归入「空闲」，只有开着自己的 PR 时才进入待复审或待合并。Ticker 保留常驻线程，手动结案时归档到 `library/Triage/`。排查与建单流程见 [Triager 指引](skill/TRIAGER.md)。
 
 空闲时用 `tp thread restart <slug> <id> --role triager` 迁移现有线程，并续接原会话。加 `--profile Triager` 可同时切换档位，同一客户端可以续接，跨客户端仍需 `--fresh`。重启沿用现有静默设置，可加 `--quiet` 启用静默。
 

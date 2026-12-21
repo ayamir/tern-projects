@@ -405,7 +405,8 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
     }
     thread = threads.save(project, thread, { last_state: state, last_group: row.group, state_sequence: change, last_state_change: now() });
   }
-  if (thread.status === "open" && ["idle", "exited"].includes(state) && ["ready-for-review", "landing"].includes(row.group)
+  // The idle group holds an unacked report only for a standing Triager, which still announces it.
+  if (thread.status === "open" && ["idle", "exited"].includes(state) && ["ready-for-review", "landing", "idle"].includes(row.group)
       && row.progress?.percent === 100 && thread.report_hash && thread.activity_report_hash === thread.report_hash
       && thread.acked_report_hash !== thread.report_hash && thread.quiet_report_hash !== thread.report_hash) {
     // Keep the report available for review without replaying its reminder when quiet is disabled.

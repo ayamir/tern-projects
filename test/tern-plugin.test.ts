@@ -135,7 +135,7 @@ test("tern-plugin locales have identical key sets and placeholders", () => {
   const en = parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "en.toml"), "utf8"));
   const zh = parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "zh-Hans.toml"), "utf8"));
   assert.equal(en.get("role.triager"), "Triager");
-  assert.equal(zh.get("role.triager"), "Triager");
+  assert.equal(zh.get("role.triager"), "排查员");
   assert.deepEqual([...en.keys()].sort(), [...zh.keys()].sort());
   for (const [key, enValue] of en) {
     const zhValue = zh.get(key);

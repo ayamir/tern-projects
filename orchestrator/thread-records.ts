@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { readJson, readText } from "./lib.ts";
 import type { Owner } from "./frontends/contract.ts";
 import type { Project } from "./project.ts";
+import { threadRole } from "./thread-role.ts";
 import type { LaunchRecord, LiveState, ThreadRecord } from "./types.ts";
 
 export type BoardGroup = "waiting-on-you" | "ready-for-review" | "landing" | "working" | "idle" | "deferred" | "resolved";
@@ -84,7 +85,9 @@ export function boardGroup(thread: ThreadRecord, live: LiveState, progress?: Pro
       || (progress?.activity === "Waiting for you" && current !== "working")) return "waiting-on-you";
   if (thread.pr_state === "OPEN" && thread.pr_review === "APPROVED") return "landing";
   if (["working", "starting"].includes(current) || thread.status === "starting") return "working";
-  if (thread.report_hash && (thread.report_hash !== thread.acked_report_hash || thread.pr_state === "OPEN")) return "ready-for-review";
+  // A standing Triager's reports need no review; only its own open PR puts it there.
+  const unreviewed = thread.report_hash !== thread.acked_report_hash && threadRole(thread) !== "triager";
+  if (thread.report_hash && (unreviewed || thread.pr_state === "OPEN")) return "ready-for-review";
   return "idle";
 }
 
