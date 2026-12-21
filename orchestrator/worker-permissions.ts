@@ -44,7 +44,7 @@ type Found = { path: string; index: number };
 // cannot add host commands or raw Safehouse rules. Bump a revision when its launch changes.
 export const GRANT_POLICY = 1;
 const CAPABILITIES: Capability[] = ["lark", "browser", "internalSsh", "testRuntime", "hostTest", "docker", "ideTest", "releasePackaging"];
-const REVISIONS = { browser: 4, testRuntime: 4, ideTest: 6, releasePackaging: 1 };
+const REVISIONS = { browser: 4, testRuntime: 4, ideTest: 6, releasePackaging: 2 };
 const VERSION_FLAGS: Partial<Record<Capability, keyof LaunchGrants>> = { browser: "browserRuntimeVersion", testRuntime: "testRuntimeVersion", ideTest: "ideRuntimeVersion", releasePackaging: "releasePackagingVersion" };
 const RESOURCE_KINDS = ["git-objects-read", "git-checkout-read", "colima-docker", "colima-release"];
 const FIELDS: Record<string, string[]> = {

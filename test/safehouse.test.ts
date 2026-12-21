@@ -492,6 +492,77 @@ test("Safehouse release packaging creates and verifies DMGs within the thread's 
     () => "unix://" + join(fakeHome, ".colima/chipos-release-x64/docker.sock"), outside));
 });
 
+test("Safehouse release packaging lets a worktree of an input repository commit and nothing more", {
+  skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
+}, async t => {
+  // Keep the fixtures out of the system temp roots that Safehouse grants by default.
+  const root = realpathSync(mkdtempSync(join(homedir(), ".tp-release-git-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, "ide-dsh"), sibling = join(root, "sibling"), remote = join(root, "remote.git");
+  const location = join(root, "project/.state/panes/launch");
+  const fakeHome = join(root, "host"), workspaceRoot = join(root, ".tp-release-work");
+  const version = process.versions.node;
+  const nodeBin = join(fakeHome, ".local/share/mise/installs/node", version, "bin");
+  for (const dir of [source, location, workspaceRoot, nodeBin]) mkdirSync(dir, { recursive: true });
+  copyFileSync(process.execPath, join(nodeBin, "node"), constants.COPYFILE_FICLONE);
+  fixtureGit(source, "init", "-q", "-b", "main");
+  fixtureGit(source, "config", "user.name", "Fixture");
+  fixtureGit(source, "config", "user.email", "fixture@example.invalid");
+  writeFileSync(join(source, ".nvmrc"), version + "\n");
+  fixtureGit(source, "add", ".nvmrc");
+  fixtureGit(source, "commit", "-qm", "base");
+  // A slashed name: packing prunes its ref directories, which a commit and a push recreate.
+  const branch = "tp/t-0180";
+  const planned = worktree.plan({ id: "t-0180", repo: source, branch }, fixtureGit(source, "rev-parse", "HEAD"));
+  const created = worktree.create(host, planned);
+  assert.ok(created.ok, created.out);
+  const workingCopy = { ...planned, phase: "ready" as const, identity: worktree.recover(host, planned) };
+  worktree.unlockCreation(host, workingCopy);
+  fixtureGit(source, "worktree", "add", "-q", "-b", "sibling", sibling);
+  fixtureGit(root, "init", "-q", "--bare", remote);
+  fixtureGit(source, "remote", "add", "origin", remote);
+  fixtureGit(source, "update-ref", `refs/remotes/origin/${branch}`, "HEAD");
+  fixtureGit(source, "pack-refs", "--all", "--prune");
+
+  const script = `
+    export GIT_CONFIG_GLOBAL=/dev/null
+    echo change > added
+    git add added
+    out=$(git commit -qm change 2>&1) && test -z "$out" || { echo "commit: $out"; exit 1; }
+    out=$(git push -q origin HEAD 2>&1) && test -z "$out" || { echo "push: $out"; exit 1; }
+    denied() {
+      if out=$("$@" 2>&1); then echo "allowed: $*"; exit 1; fi
+      case $out in *"Operation not permitted"*) ;; *) echo "$*: $out"; exit 1;; esac
+    }
+    denied sh -c 'echo x > "$0/.nvmrc"' "$1"
+    denied git -C "$1" commit -qm no --allow-empty
+    denied sh -c 'echo x > "$0/.nvmrc"' "$2"
+    denied git -C "$2" commit -qm no --allow-empty
+    denied git update-ref refs/heads/main HEAD
+    denied git update-ref refs/heads/sibling HEAD
+    denied git update-ref refs/remotes/origin/main HEAD
+    denied git branch tp/other
+    denied git config user.name no
+    denied sh -c ': > "$0/.git/packed-refs"' "$1"
+    denied sh -c 'mv "$0/.git/refs/heads" "$1"' "$1" "$(git rev-parse --git-dir)/moved"
+    echo only its own commit
+  `;
+  const config = {
+    cwd: planned.path, title: "t-0180", profile: "claude", releasePackaging: true, releaseNode: source,
+    releaseInputs: { ide: source }, releaseInstance: "chipos-release-x64", releaseWorkspace: workspaceRoot, workingCopy,
+    additionalDirectories: [remote],
+    adapter: { command: "/bin/sh", args: ["-ec", script, "sh", source, sibling] },
+  };
+  await withWorkerSandbox(config, location, process.env, async launch => {
+    const { stdout } = await promisify(execFile)(launch.command, launch.args, { cwd: planned.path, env: launch.env, timeout: 60000 });
+    assert.match(stdout, /only its own commit/);
+  }, (cfg, _home, env, _host, outside) => prepareReleasePackaging(cfg, fakeHome, env,
+    () => "unix://" + join(fakeHome, ".colima/chipos-release-x64/docker.sock"), outside));
+  assert.equal(fixtureGit(source, "log", "-1", "--format=%s", branch), "change");
+  assert.equal(fixtureGit(source, "rev-parse", `refs/remotes/origin/${branch}`), fixtureGit(remote, "rev-parse", branch));
+  assert.equal(fixtureGit(source, "log", "-1", "--format=%s", "main"), "base");
+});
+
 test("Safehouse can use the prefilled submodule while its registered source stays unreadable", {
   skip: process.platform !== "darwin" || process.env.TP_REAL_TERN !== "1",
 }, t => {
