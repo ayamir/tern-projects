@@ -48,7 +48,7 @@ async function setup(context: TestContext, version: string) {
   register("paseo", { url: host.url, native_chat: true });
   const install = () => s.background(["frontend", "install-native", "paseo"]);
   const probe = async () => parse<FrontendListing[]>(await s.background(["frontend", "list", "--json"])).find(({ id }) => id === "paseo")!;
-  const start = (request = "run") => s.json<ThreadRecord>(startArgs(slug, repo, request), { input: "Fixture task." });
+  const start = (request = "run", env?: Record<string, string>) => s.json<ThreadRecord>(startArgs(slug, repo, request), { input: "Fixture task.", env });
   const show = (id: string) => s.json<Shown>(["thread", "show", slug, id, "--frontend", "cli"]);
   const state = (id: string, expected: string) => eventually(() => {
     const thread = show(id);
@@ -178,7 +178,7 @@ for (const version of ["0.13.2", "0.16.2"]) {
     register("alias", { url: host.url.replace("127.0.0.1", "localhost"), native_chat: true });
     register("terminals", { url: host.url });
 
-    const thread = start();
+    const thread = start("run", s.adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: '{"image":true}' }));
     const { cwd } = await state(thread.id, "idle");
     assert.equal((await attach(thread.id, "terminals")).status, 1);
     assert.equal(host.agentCreates.length, 0);
@@ -217,6 +217,10 @@ for (const version of ["0.13.2", "0.16.2"]) {
     assert.match((await native.open("some-other-session")).error!.message!, /does not match/);
     const session = (await native.open(undefined, 3)).result as SessionResult;
     assert.equal(session.sessionId, `tp-launch-${launchId(thread)}`);
+    native.send({ id: 5, method: "session/prompt", params: { sessionId: session.sessionId, prompt: [
+      { type: "text", text: "must not queue" }, { type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+    ] } });
+    assert.match((await native.reply(5)).error!.message!, /only text input/);
     prompt(native, "wrong-session", 4, "must not queue");
     assert.equal((await native.reply(4)).error?.code, -32602);
     assert.equal((await attach(thread.id, "paseo", ["--launch-id", randomUUID()])).status, 1);

@@ -5,7 +5,7 @@ import { REPO, quote } from "./lib.ts";
 import * as launches from "./launches.ts";
 import { prefix } from "./project.ts";
 import * as runs from "./runs.ts";
-import type { AfterRunClose } from "./launches.ts";
+import type { AfterRunClose, LaunchPromptOptions } from "./launches.ts";
 import type { Project, ProjectSettings } from "./project.ts";
 import type { DispatcherRecord, LaunchRecord, LiveState } from "./types.ts";
 
@@ -102,7 +102,7 @@ export function stop(project: Project, afterRunClose?: AfterRunClose): Status {
   return describe(project, record);
 }
 
-export function prompt(project: Project, text: string, key?: string, options?: { steer?: boolean; expectedLaunchId?: string }): void {
+export function prompt(project: Project, text: string, key?: string, options?: LaunchPromptOptions): void {
   project.lock(() => {
     const record = project.dispatcher();
     launches.requireExpected(record?.launch, options?.expectedLaunchId);

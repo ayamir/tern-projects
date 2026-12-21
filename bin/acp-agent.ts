@@ -9,7 +9,7 @@ import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.ts
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { now, readJson, readText, sh, writeJson } from "../orchestrator/lib.ts";
 import { withWorkerSandbox, type SandboxLaunch } from "../orchestrator/safehouse.ts";
-import { headlessClient, unknownSession, type AcpError, type AcpMessage, type ConfigSelect, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
+import { headlessClient, unknownSession, type AcpError, type AcpMessage, type AgentCapabilities, type ConfigSelect, type InitializeResult, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
 import {
   acceptDelivery, acceptShutdown, beginDelivery, bootstrapFile, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles, type PromptRecord,
 } from "../orchestrator/prompt-queue.ts";
@@ -218,6 +218,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   let startupMode: string | undefined, resumeFailed: boolean | undefined, sessionConfig: SessionConfig | null | undefined = original, pipeFailed = false;
   let initializeId: Rpc, steering = false, delivery: RunnerDelivery | undefined, deliveryError = "", killTimer: NodeJS.Timeout | undefined,
     interval: NodeJS.Timeout | undefined, crashed = false;
+  let agentCapabilities: AgentCapabilities | undefined;
   // Deliveries accepted into each turn, recorded as completed when that turn ends.
   const turnDeliveries = new Map<string, string[]>();
   const currentTurn = () => prompts.values().next().value?.turn;
@@ -227,6 +228,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       : prompts.size || delivery ? "working" : ready ? "idle" : "starting";
     writeState({
       state, session, session_config: sessionConfig, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode,
+      agent_capabilities: agentCapabilities,
       // The session opened with this launch's configuration confirmed.
       ...(ready && { opened: true }),
       ended, error: error || deliveryError, resume_failed: resumeFailed,
@@ -274,7 +276,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     const outcome = (message.result as TurnResult | undefined)?.outcome;
     if (outcome === "injected" || outcome === "startedNewTurn") confirmDelivery(currentTurn());
     else {
-      // Not steered: the text waits to go out as an ordinary prompt once the turn ends.
+      // Input that wasn't steered goes out as an ordinary prompt once the turn ends.
       delete delivery.steerId;
       delete delivery.attempt;
       if (outcome !== "promptRequired") deliveryError = message.error?.message ?? "ACP could not steer the active turn";
@@ -606,11 +608,17 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       status();
       return JSON.stringify(message);
     }
-    if ((message.method === "session/prompt" || message.method === steeringMethod)
-      && delivery && delivery.steerId === undefined && (message.params as PromptParams | undefined)?.sessionId === session
-      && Array.isArray((message.params as PromptParams).prompt) && (message.params as PromptParams).prompt.some(({ type, text }: { type: string; text?: string }) => type === "text" && text === delivery!.text)) {
-      if (message.method === steeringMethod) delivery!.steerId = message.id;
-      else accepted = delivery;
+    if ((message.method === "session/prompt" || message.method === steeringMethod) && delivery && delivery.steerId === undefined) {
+      const kind = message.method === steeringMethod ? "steer" : "prompt";
+      const params = message.params as Partial<PromptParams> | undefined;
+      // Independent launches assign the RPC ID when sending; legacy panes still submit text
+      // through Tern's composer, which assigns its own ID.
+      const matches = client ? delivery.attempt === kind && message.id === deliveryRpc(delivery.file, kind)
+        : Array.isArray(params?.prompt) && params.prompt.some(({ type, text }) => type === "text" && text === delivery!.text);
+      if (matches && params?.sessionId === session) {
+        if (kind === "steer") delivery.steerId = message.id;
+        else accepted = delivery;
+      }
     }
     if (antigravity && message.method === steeringMethod) {
       const { sessionId, prompt } = message.params as PromptParams;
@@ -686,6 +694,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     let rewritten = false;
     if (initializeId !== undefined && message.id === initializeId) {
       initializeId = undefined;
+      if (client && message.result) agentCapabilities = (message.result as InitializeResult).agentCapabilities ?? {};
       if (antigravity && message.result) {
         (message.result as SessionResult)._meta = { ...(message.result as SessionResult)._meta, steering: { supported: true } };
         rewritten = true;
@@ -757,7 +766,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   // Headless: steer into the active turn, otherwise send an ordinary prompt.
   function handOver(): void {
     delivery!.attempt = prompts.size ? "steer" : "prompt";
-    client![delivery!.attempt](session as string, delivery!.text, deliveryRpc(delivery!.file, delivery!.attempt));
+    client![delivery!.attempt](session as string, delivery!.text, deliveryRpc(delivery!.file, delivery!.attempt), delivery!.prompt);
   }
 
   // What keeps an idle-only shutdown from being accepted, or "" when idle.

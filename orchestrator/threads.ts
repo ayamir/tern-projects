@@ -24,7 +24,7 @@ import { effectiveGrant, grantDrift, grantInstructions, launchGrants, resolveWor
 import { ROLES, threadRole } from "./thread-role.ts";
 import { hintLaunch, rememberLaunch, type RestartReason } from "./watcher/launch.ts";
 import type { Interaction } from "./interactions.ts";
-import type { AfterRunClose, ExecutionObservation, Observer } from "./launches.ts";
+import type { AfterRunClose, ExecutionObservation, LaunchPromptOptions, Observer } from "./launches.ts";
 import type { Delivery } from "./prompt-queue.ts";
 import type { CleanupOutcome, FreshFrom, Grant, LaunchConfig, LaunchRecord, PendingGrant, RuntimeRecord, SessionConfig, ThreadKind, ThreadRecord, ThreadRole } from "./types.ts";
 
@@ -662,8 +662,8 @@ export async function recheck(project: Project, id: string, ref: string, fresh?:
 }
 
 export function prompt(project: Project, id: string, text: string, key: string = randomUUID(), {
-  observer = launches.observer(project), steer = false, expectedLaunchId,
-}: { observer?: Observer; steer?: boolean; expectedLaunchId?: string } = {}): Delivery | null {
+  observer = launches.observer(project), steer = false, expectedLaunchId, prompt,
+}: LaunchPromptOptions & { observer?: Observer } = {}): Delivery | null {
   return project.lock(() => {
     const thread = load(project, id);
     launches.requireExpected(thread.launch, expectedLaunchId);
@@ -671,21 +671,25 @@ export function prompt(project: Project, id: string, text: string, key: string =
     if (!isOpen(thread)) throw new Error("thread is resolved");
     // A retried request returns its original delivery record, whatever the launch's state now.
     const location = thread.launch && launches.location(project, thread.launch);
-    const prior = location && queue.delivery(location, key, text);
+    const prior = location && queue.delivery(location, key, text, { prompt });
     if (prior) return prior;
     const { state, turn, steering, stopping } = observer.live(thread.launch);
     if (!liveStates.includes(state)) throw new Error(`pane is ${state}; restart the thread`);
     if (stopping) throw queue.stoppingError(thread.launch!.id);
     if (steer && turn && steering === undefined) throw new Error("run thread restart after the active turn to enable steering");
     if (steer && turn && !steering) throw new Error("the ACP adapter does not support steering");
-    if (!text.trim() || Buffer.byteLength(text) > 128 * 1024 || text.includes("\0")) throw new Error("invalid prompt");
+    if (prompt !== undefined) {
+      if (!runs.owns(thread.launch)) throw new Error("ACP content requires an independent launch");
+      queue.validatePrompt(text, prompt);
+    } else if (!text.trim() || Buffer.byteLength(text) > 128 * 1024 || text.includes("\0")) throw new Error("invalid prompt");
     const taskFile = file(project, id, "task.md");
     const task = readText(taskFile);
     const marker = `<!-- follow-up ${sha256(key)} -->`;
     if (!task.split("\n").includes(marker)) {
-      writeAtomic(taskFile, `${task.trimEnd()}${task.includes("\n## Follow-ups\n") ? "" : "\n\n## Follow-ups"}\n\n${marker}\n\n${text.trim()}\n`, true);
+      const followUp = text.trim() || "[ACP attachment]";
+      writeAtomic(taskFile, `${task.trimEnd()}${task.includes("\n## Follow-ups\n") ? "" : "\n\n## Follow-ups"}\n\n${marker}\n\n${followUp}\n`, true);
     }
-    observer.queue(thread.launch!, text, key, { steer });
+    observer.queue(thread.launch!, text, key, { steer, prompt });
     return queue.delivery(location!, key);
   });
 }

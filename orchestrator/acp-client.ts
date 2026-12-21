@@ -24,6 +24,27 @@ export interface AcpMessage {
 // Payload shapes TP reads, by method. Readers cast `params`/`result` to one of these where they
 // have already matched the method or request; every field a peer may omit stays optional.
 export interface PromptBlock { type: string; text?: string; [key: string]: unknown }
+export const promptText = (prompt: PromptBlock[] = []): string => prompt.filter(({ type }) => type === "text").map(({ text }) => text).join("\n");
+
+const nonempty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && !value.includes("\0");
+export function isPrompt(value: unknown): value is PromptBlock[] {
+  return Array.isArray(value) && value.length > 0 && value.every((item: unknown) => {
+    if (!item || typeof item !== "object") return false;
+    const block = item as PromptBlock;
+    switch (block.type) {
+      case "text": return typeof block.text === "string";
+      case "image":
+      case "audio": return nonempty(block.data) && nonempty(block.mimeType);
+      case "resource_link": return nonempty(block.name) && nonempty(block.uri);
+      case "resource": {
+        const resource = block.resource as { uri?: unknown; text?: unknown; blob?: unknown } | undefined;
+        return nonempty(resource?.uri) && (nonempty(resource?.text) || nonempty(resource?.blob));
+      }
+      default: return false;
+    }
+  });
+}
+
 export interface ConfigSelect {
   id: string;
   currentValue?: unknown;
@@ -56,7 +77,13 @@ export interface SessionUpdate {
   [key: string]: unknown;
 }
 // initialize result.
-export interface InitializeResult { protocolVersion?: number; agentCapabilities?: { loadSession?: boolean; [key: string]: unknown }; [key: string]: unknown }
+export interface PromptCapabilities { image?: boolean; audio?: boolean; embeddedContext?: boolean }
+export interface AgentCapabilities {
+  loadSession?: boolean;
+  promptCapabilities?: PromptCapabilities;
+  [key: string]: unknown;
+}
+export interface InitializeResult { protocolVersion?: number; agentCapabilities?: AgentCapabilities; [key: string]: unknown }
 
 export interface AcpError {
   code?: number;
@@ -76,8 +103,8 @@ export interface HeadlessClient {
   input: PassThrough;
   output: PassThrough;
   open(): Promise<void>;
-  prompt(sessionId: string, text: string, id?: string): Promise<unknown>;
-  steer(sessionId: string, text: string, id?: string): Promise<unknown>;
+  prompt(sessionId: string, text: string, id?: string, prompt?: PromptBlock[]): Promise<unknown>;
+  steer(sessionId: string, text: string, id?: string, prompt?: PromptBlock[]): Promise<unknown>;
   cancel(sessionId: string): void;
   respond(frame: AcpMessage): void;
 }
@@ -86,16 +113,31 @@ export function headlessClient({ cwd, resume, transcript }: { cwd: string; resum
   const input = new PassThrough(), output = new PassThrough(), waiting = new Map<string | number | undefined, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   // TP_EVENTS_LIMIT (bytes) lets tests shrink the retained transcript.
   const limit = Number(process.env.TP_EVENTS_LIMIT) || 8 * 1024 * 1024;
+  const retained = Math.floor(limit / 2);
   let next = 0, seq = 0, size = 0;
+  let large: { bytes: number; tail: number } | undefined;
   const log = (direction: "in" | "out", message: AcpMessage) => {
     const line = `${JSON.stringify({ seq: ++seq, at: new Date().toISOString(), direction, message })}\n`;
+    const bytes = Buffer.byteLength(line);
     appendFileSync(transcript, line);
-    if ((size += Buffer.byteLength(line)) <= limit) return;
-    // Retention: keep the newer half; a reader whose cursor fell out of it gets a snapshot instead.
-    const lines = readFileSync(transcript, "utf8").split("\n").slice(0, -1);
-    const kept = lines.slice(Math.floor(lines.length / 2)).map((entry) => `${entry}\n`).join("");
-    writeAtomic(transcript, kept);
-    size = Buffer.byteLength(kept);
+    // Keep a large frame intact until at least half the ordinary window of newer events has
+    // arrived. A subsequent large frame can replace it. Cuts always land on a JSONL boundary.
+    if (bytes > retained && hasAttachment(message)) large = { bytes, tail: 0 };
+    else if (large && (large.tail += bytes) > retained) large = undefined;
+    const extra = large?.bytes ?? 0;
+    if ((size += bytes) <= limit + extra) return;
+    if (extra) {
+      const contents = readFileSync(transcript);
+      const start = contents.indexOf(0x0a, contents.length - retained - extra - 1) + 1;
+      const kept = contents.subarray(start);
+      writeAtomic(transcript, kept);
+      size = kept.length;
+    } else {
+      const lines = readFileSync(transcript, "utf8").split("\n");
+      const kept = lines.slice(Math.floor((lines.length - 1) / 2)).join("\n");
+      writeAtomic(transcript, kept);
+      size = Buffer.byteLength(kept);
+    }
   };
   const write = (frame: AcpMessage) => {
     const message = { jsonrpc: "2.0", ...frame };
@@ -134,14 +176,24 @@ export function headlessClient({ cwd, resume, transcript }: { cwd: string; resum
     },
     // The relay observes these frames to confirm delivery and tracks the turn's outcome; `id`
     // ties the transcript to the delivery record.
-    prompt: (sessionId, text, id) => request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }, id).catch(() => {}),
-    steer: (sessionId, text, id) => request("_session/steering", {
-      sessionId, prompt: [{ type: "text", text }], _meta: { steering: { idleBehavior: "promptRequired" } },
+    prompt: (sessionId, text, id, prompt = [{ type: "text", text }]) => request("session/prompt", { sessionId, prompt }, id).catch(() => {}),
+    steer: (sessionId, text, id, prompt = [{ type: "text", text }]) => request("_session/steering", {
+      sessionId, prompt, _meta: { steering: { idleBehavior: "promptRequired" } },
     }, id).catch(() => {}),
     cancel: (sessionId) => write({ method: "session/cancel", params: { sessionId } }),
     // The runner's reply to a request from the agent, once a connection decided it.
     respond: (frame) => write(frame),
   };
+}
+
+function hasAttachment({ method, params }: AcpMessage): boolean {
+  if (method === "session/prompt" || method === "_session/steering") {
+    const blocks = (params as PromptParams | undefined)?.prompt;
+    return Array.isArray(blocks) && blocks.some((block) => block?.type !== "text");
+  }
+  if (method !== "session/update") return false;
+  const { content } = (params as SessionUpdate | undefined)?.update ?? {};
+  return content?.type !== undefined && content.type !== "text";
 }
 
 // ACP's resource-not-found code (unless it names another resource), or a message that the session itself is gone (unknown, missing,

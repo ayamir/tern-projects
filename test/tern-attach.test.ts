@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
+import { readEvents } from "../orchestrator/acp-client.ts";
 import * as interactions from "../orchestrator/interactions.ts";
 import { defaultConfigDir, endpointKey } from "../orchestrator/frontends/tern-host.ts";
 import { readJson, sha256, writeJson } from "../orchestrator/lib.ts";
@@ -21,7 +22,7 @@ import { mockHerdr } from "./fixtures/herdr.ts";
 import { fakeTern, openView } from "./fixtures/tern.ts";
 import { mockPaseo, terminalProcess } from "./fixtures/paseo.ts";
 import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { AcpMessage, SessionResult, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
+import type { AcpMessage, PromptBlock, PromptParams, SessionResult, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
 import type { ViewRef } from "../orchestrator/frontends/contract.ts";
 import type { ProjectState } from "../orchestrator/project.ts";
@@ -38,6 +39,8 @@ function setup(context: TestContext) {
   const tern = (...args: string[]) => assert.equal(spawnSync(join(env.tools, "tern"), args).status, 0, args.join(" "));
   return { ...env, ternd, tern, waiting, show };
 }
+
+const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=", _meta: { fixture: true } };
 
 test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or quitting Tern leaves the Worker to the CLI, and a new view continues the same launch", async (context) => {
   const { root, tp, json, fail, repo, runDirs, ternd, waiting, show } = setup(context);
@@ -67,6 +70,9 @@ test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or qui
   // The native view replays the launch and shows its pending approval.
   const view = openView(context, root, "chipos", launchId);
   assert.equal(((await view.load(session)).result as SessionResult).sessionId, session);
+  assert.deepEqual(view.initialized!.agentCapabilities?.promptCapabilities, {});
+  view.send({ id: 9, method: "session/prompt", params: { sessionId: session, prompt: [image] } });
+  assert.match((await view.reply(9)).error!.message!, /does not support ACP prompt blocks of type image/);
   assert.ok(view.text().some((line) => /^user_message_chunk:Read ".*brief\.md" and perform the task/.test(line)));
   const [asked] = await eventually(() => view.requests("session/request_permission").length && view.requests("session/request_permission")) as AcpMessage[];
   assert.match(asked.id as string, /^tp-interaction-/);
@@ -343,39 +349,149 @@ test("#7 M1: concurrent attaches of one launch to one Tern converge on a single 
   assert.equal(new Set(coordinatorBlocks).size, 1, `${coordinatorBlocks}`);
 });
 
+function userBlocks(view: ReturnType<typeof openView>) {
+  return view.requests("session/update").flatMap(({ params }) => {
+    const update = (params as SessionUpdate).update;
+    return update?.sessionUpdate === "user_message_chunk" && update.content ? [update.content] : [];
+  });
+}
+
+test("Tern forwards image-only and mixed ACP prompts and replays their original blocks once after reconnect", async (context) => {
+  const { root, tp, json, repo, show, adapter } = setup(context);
+  const source = repo("images-repo");
+  tp(["new", "images", "--repo", source]);
+  const capabilities = { image: true, audio: true, embeddedContext: true };
+  const thread = json([...startArgs("images", source, "images"), "--role", "triager", "--frontend", "tern"], {
+    input: "Fixture task.", env: adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: JSON.stringify(capabilities) }),
+  });
+  const { session } = await eventually(() => { const { live } = show("images", thread.id); return live.state === "idle" && live; });
+  const view = openView(context, root, "images", thread.launch.id);
+  await view.load(session);
+  const inputs: PromptBlock[][] = [
+    [image],
+    [{ type: "text", text: " Describe " }, { ...image, uri: "file:///fixture.png" }, { type: "text", text: " this " },
+      { type: "audio", data: "YXVkaW8=", mimeType: "audio/wav" },
+      { type: "resource_link", name: "Fixture", uri: "file:///fixture.txt" },
+      { type: "resource", resource: { text: "Reference", uri: "file:///fixture.txt" } }],
+  ];
+  const before = userBlocks(view);
+  for (const [index, prompt] of inputs.entries()) {
+    const id = index + 3;
+    view.send({ id, method: "session/prompt", params: { sessionId: session, prompt } });
+    assert.deepEqual((await view.reply(id)).result, { stopReason: "end_turn" });
+    await eventually(() => view.text().includes(`agent_message_chunk:Fixture received: ${prompt.map(({ type }) => type).join(", ")}`));
+  }
+  assert.deepEqual(view.initialized!.agentCapabilities?.promptCapabilities, capabilities);
+  assert.deepEqual(userBlocks(view), before, "the originating view already has this input");
+  const receipts = json<Delivery[]>(["thread", "delivery", "images", thread.id]).slice(1);
+  assert.deepEqual(receipts.map(({ text, state, completed }) => [text, state, completed?.stopReason]), [
+    ["", "accepted", "end_turn"], ["Describe \n this", "accepted", "end_turn"],
+  ]);
+  view.close();
+  const reattached = openView(context, root, "images", thread.launch.id);
+  await reattached.load(session);
+  assert.deepEqual(userBlocks(reattached), [...before, ...inputs.flat()], "all ACP fields and block order survive replay");
+});
+
+test("Tern also sends image-only prompts to the coordinator and dispatcher", async (context) => {
+  const { root, tp, json, adapter } = setup(context);
+  const slug = "image-owners";
+  tp(["new", slug, "--coordinator-profile", "claude"]);
+  const claudeCaps = { image: true, embeddedContext: true };
+  const agyCaps = { image: true, audio: true, embeddedContext: true };
+  const coordinator = json(["open", slug, "--frontend", "tern", "--no-ticker"], {
+    env: adapter("claude", { TP_FIXTURE_PROMPT_CAPABILITIES: JSON.stringify(claudeCaps) }),
+  });
+  const dispatcher = json(["dispatcher", "start", slug, "--profile", "antigravity"], {
+    env: adapter("antigravity", { TP_FIXTURE_PROMPT_CAPABILITIES: JSON.stringify(agyCaps) }),
+  });
+  tp(["dispatcher", "attach", slug, "--frontend", "tern"]);
+  for (const [launchId, capabilities] of [[coordinator.coordinator.launchId, claudeCaps], [dispatcher.launch.id, agyCaps]] as const) {
+    const location = join(root, slug, ".state", "runs", launchId);
+    const session = await eventually(() => readJson<{ session?: string }>(join(location, "runtime.json"))?.session);
+    const view = openView(context, root, slug, launchId);
+    await view.load(session);
+    assert.deepEqual(view.initialized!.agentCapabilities?.promptCapabilities, capabilities);
+    view.send({ id: 3, method: "session/prompt", params: { sessionId: session, prompt: [image] } });
+    assert.deepEqual((await view.reply(3)).result, { stopReason: "end_turn" });
+    await eventually(() => view.text().includes("agent_message_chunk:Fixture received: image"));
+  }
+});
+
+test("Tern retains a complete image event and its capability after transcript rotation", async (context) => {
+  const { root, tp, json, repo, show, adapter } = setup(context);
+  const source = repo("large-image-repo");
+  tp(["new", "large-image", "--repo", source]);
+  const limit = 4096;
+  const thread = json([...startArgs("large-image", source, "large-image"), "--frontend", "tern"], {
+    input: "Fixture task.", env: { ...adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: '{"image":true}' }), TP_EVENTS_LIMIT: String(limit) },
+  });
+  const { session } = await eventually(() => { const { live } = show("large-image", thread.id); return live.state === "idle" && live; });
+  const view = openView(context, root, "large-image", thread.launch.id);
+  await view.load(session);
+  const largeImage = { ...image, data: Buffer.alloc(192 * 1024).toString("base64") };
+  const transcript = join(root, "large-image", ".state", "runs", thread.launch.id, "events.jsonl");
+  for (const id of [3, 4]) {
+    view.send({ id, method: "session/prompt", params: { sessionId: session, prompt: [largeImage] } });
+    assert.deepEqual((await view.reply(id)).result, { stopReason: "end_turn" });
+  }
+  const events = readEvents(transcript);
+  assert.ok(events[0].seq > 1, "large frames rotate the history");
+  assert.equal(events.filter(({ message }) => message.method === "session/prompt").length, 1);
+  assert.ok(statSync(transcript).size < largeImage.data.length + 2 * limit);
+  const reattached = openView(context, root, "large-image", thread.launch.id);
+  await reattached.load(session);
+  assert.deepEqual(reattached.initialized!.agentCapabilities?.promptCapabilities, { image: true });
+  assert.deepEqual(userBlocks(reattached), [largeImage]);
+});
+
 test("#7 M2: native steering during an active turn reaches the same turn through the launch's queue", async (context) => {
-  const { root, tp, json, repo, show } = setup(context);
+  const { root, tp, json, repo, show, adapter } = setup(context);
   const source = repo("m2-repo");
   tp(["new", "m2", "--repo", source]);
-  const thread = json([...startArgs("m2", source, "m2"), "--frontend", "tern"], { input: "Fixture task." });
+  const thread = json([...startArgs("m2", source, "m2"), "--frontend", "tern"], {
+    input: "Fixture task.", env: adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: '{"image":true}' }),
+  });
   await eventually(() => show("m2", thread.id).live.state === "idle");
   const { session } = show("m2", thread.id).live;
   const view = openView(context, root, "m2", thread.launch.id);
   await view.load(session);
   // The view advertises steering because the runner can steer this agent.
   assert.deepEqual(view.initialized!._meta, { steering: { supported: true } });
-  const steering = (id: number, text: string) => view.send({ id, method: "_session/steering", params: { sessionId: session, prompt: [{ type: "text", text }], _meta: { steering: { idleBehavior: "promptRequired" } } } });
+  const steering = (id: number, prompt: PromptBlock[]) => view.send({ id, method: "_session/steering", params: { sessionId: session, prompt, _meta: { steering: { idleBehavior: "promptRequired" } } } });
   // Without an active turn the frontend is told to prompt instead; nothing is queued.
-  steering(10, "too early");
+  steering(10, [image]);
   assert.deepEqual((await view.reply(10)).result, { outcome: "promptRequired", reason: "noRunningTurn" });
   // A native prompt starts a turn that stays open.
   view.send({ id: 3, method: "session/prompt", params: { sessionId: session, prompt: [{ type: "text", text: "hold for steering" }] } });
   const { turn } = await eventually(() => { const live = show("m2", thread.id).live; return live.state === "working" && live.turn && live; });
   // A second native input while it runs is injected into that same turn.
-  steering(4, "steer me");
+  steering(4, [image]);
   assert.deepEqual((await view.reply(4)).result, { outcome: "injected" });
   assert.equal(view.frames.some((frame) => frame.id === 3), false, "the original turn is still active");
   assert.equal(show("m2", thread.id).live.turn, turn);
-  const steered = json<Delivery[]>(["thread", "delivery", "m2", thread.id]).find(({ text }) => text === "steer me")!;
+  const steered = json<Delivery[]>(["thread", "delivery", "m2", thread.id]).find(({ steer }) => steer)!;
+  assert.equal(steered.text, "");
   assert.equal(steered.state, "accepted");
-  assert.equal(steered.steer, true);
+  assert.equal(steered.completed, undefined);
   // A steer the agent declines because its turn just ended goes out as the next prompt; the
   // original turn completes normally.
-  steering(5, "steer as turn ends");
+  const fallback = [{ type: "text", text: "steer as turn ends" }, image];
+  steering(5, fallback);
   assert.equal(((await view.reply(3)).result as TurnResult).stopReason, "end_turn");
   assert.deepEqual((await view.reply(5)).result, { outcome: "startedNewTurn" });
   await eventually(() => show("m2", thread.id).live.state === "idle");
-  assert.equal(view.text().filter((line) => /^user_message_chunk:(steer me|steer as turn ends)$/.test(line)).length, 0, "native input is not echoed back");
+  assert.deepEqual(userBlocks(view).filter(({ type }) => type === "image"), [], "native input is not echoed back");
+  const records = json<Delivery[]>(["thread", "delivery", "m2", thread.id]);
+  assert.equal(records.find(({ key }) => key === steered.key)?.completed?.stopReason, "end_turn");
+  assert.equal(records.find(({ text }) => text === "steer as turn ends")?.completed?.stopReason, "end_turn");
+  const events = readEvents(join(root, "m2", ".state", "runs", thread.launch.id, "events.jsonl"));
+  const steers = events.filter(({ direction, message }) => direction === "out" && message.method === "_session/steering");
+  assert.deepEqual(steers.map(({ message }) => (message.params as PromptParams).prompt), [[image], fallback]);
+  assert.deepEqual((events.findLast(({ direction, message }) => direction === "out" && message.method === "session/prompt")!.message.params as PromptParams).prompt, fallback);
+  const reattached = openView(context, root, "m2", thread.launch.id);
+  await reattached.load(session);
+  assert.deepEqual(userBlocks(reattached).filter(({ type }) => type === "image"), [image, image], "one replay per delivery, even when a steer became a new prompt");
 });
 
 test("#7 M3: the view follows a transcript that retention replaced with a file of the same length, and reports dropped events", async (context) => {
@@ -393,7 +509,11 @@ test("#7 M3: the view follows a transcript that retention replaced with a file o
     writeFileSync(`${transcript}.tmp`, seqs.map(line).join(""));
     renameSync(`${transcript}.tmp`, transcript);
   };
-  rotate([1, 2, 3, 4]);
+  const initialize = `${JSON.stringify({ seq: 1, direction: "in", message: { id: "initialize",
+    result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } },
+  } })}\n`;
+  // An older runner logged initialize but only knows how to deliver text.
+  writeFileSync(transcript, initialize);
   const child = spawn(process.execPath, [ATTACH, join(location, "launch.json"), `tp-launch-${id}`], { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, TP_ATTACH_POLL_MS: "50" } });
   const frames: AcpMessage[] = [];
   createInterface({ input: child.stdout }).on("line", (text) => frames.push(JSON.parse(text)));
@@ -402,6 +522,9 @@ test("#7 M3: the view follows a transcript that retention replaced with a file o
   const send = (frame: AcpMessage) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
   const shown = () => frames.filter(({ method }) => method === "session/update").map(({ params }) => (params as SessionUpdate).update!.content!.text);
   send({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
+  assert.deepEqual((await eventually(() => frames.find(({ id }) => id === 1))).result, { protocolVersion: 1,
+    agentCapabilities: { loadSession: true, promptCapabilities: {} }, authMethods: [] });
+  rotate([1, 2, 3, 4]);
   send({ id: 2, method: "session/load", params: { sessionId: "s-m3", cwd: "/", mcpServers: [] } });
   await eventually(() => frames.some((frame) => frame.id === 2));
   assert.deepEqual(shown(), ["event 01", "event 02", "event 03", "event 04"]);

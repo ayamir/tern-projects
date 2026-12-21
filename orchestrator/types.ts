@@ -1,5 +1,6 @@
 // Records TP persists under a project's .state/ and threads/ and shares across modules.
 // Type-only: nothing here runs, and it imports no module that could reach Tern.
+import type { AgentCapabilities } from "./acp-client.ts";
 import type { ProfileSettings } from "./config.ts";
 import type { ConfigSelection } from "./session-config.ts";
 
@@ -210,6 +211,8 @@ export interface RuntimeRecord {
   session_config?: SessionConfig | null;
   turn?: string;
   steering?: boolean;
+  // The independent runner's ACP handshake, available after transcript rotation.
+  agent_capabilities?: AgentCapabilities;
   startup_mode?: string;
   ended?: boolean;
   error?: string;

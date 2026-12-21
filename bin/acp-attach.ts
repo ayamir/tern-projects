@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { appendFileSync, closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { readEvents, type AcpMessage, type InitializeResult, type PromptParams, type SessionResult, type SessionUpdate, type TranscriptEvent, type TurnResult } from "../orchestrator/acp-client.ts";
+import { isPrompt, promptText, readEvents, type AcpMessage, type InitializeResult, type PromptBlock, type PromptCapabilities, type PromptParams, type SessionResult, type SessionUpdate, type TranscriptEvent, type TurnResult } from "../orchestrator/acp-client.ts";
 import * as coordinator from "../orchestrator/coordinator.ts";
 import * as dispatcher from "../orchestrator/dispatcher.ts";
 import { nativeLaunch } from "../orchestrator/frontends/paseo-bindings.ts";
@@ -21,7 +21,10 @@ import type { LaunchConfig, LaunchRecord, RuntimeRecord } from "../orchestrator/
 
 // A transcript event, or a note that retention dropped events this view never saw.
 type Shown = Partial<TranscriptEvent> & { gap?: { from: number; to: number } | false };
-type PromptBlock = { type?: string; text?: string };
+type PromptInput = { text: string; prompt?: PromptBlock[] };
+const requiredCapability = new Map<string, keyof PromptCapabilities>([
+  ["image", "image"], ["audio", "audio"], ["resource", "embeddedContext"],
+]);
 
 const paseo = process.argv[2] === "--paseo";
 if (paseo && process.env.NO_BROWSER === "true" && process.env.PASEO_AGENT_ID === undefined) {
@@ -75,12 +78,12 @@ const write = (frame: AcpMessage) => {
 };
 
 let session: string | undefined, opening = false, offset = 0, seq = 0, file: string | undefined, timer: NodeJS.Timeout | undefined;
-// Prompts this view queued, by delivery file prefix: their text is already in the native view.
-const own = new Set<string>();
+// Submissions already in this view, including a steer retried as an ordinary prompt.
+const visiblePrompts = new Set<string>();
 // Requests shown natively, by interaction ID.
 const shown = new Set<string>();
 
-// New transcript events since the last one shown. Retention replaces the file with its newer half
+// New transcript events since the last one shown. Retention replaces the file with a newer suffix
 // (a new inode, possibly as long as the old file), so a replaced or shorter file is read again
 // from its start; sequence numbers keep an event from showing twice. Events retention dropped
 // before this view saw them are reported as a gap.
@@ -105,7 +108,6 @@ function newEvents(): Shown[] {
   return gap ? [{ gap }, ...events] : events;
 }
 
-const textOf = (prompt: PromptBlock[] = []) => prompt.filter(({ type }) => type === "text").map(({ text }) => text).join("\n");
 const update = (fields: unknown) => write({ method: "session/update", params: { sessionId: session, update: fields } });
 const optionUpdate = ({ direction, message }: Shown) => {
   const fields = (message?.params as SessionUpdate | undefined)?.update;
@@ -117,7 +119,7 @@ const latestOptions = () => {
 };
 
 // One transcript event as the native view shows it: agent updates as they came, and prompts that
-// reached the agent from another connection (the launch prompt, the CLI, the ticker) as user text.
+// reached the agent from another connection (the launch prompt, the CLI, the ticker) as user input.
 function show({ direction, message, gap }: Shown) {
   if (gap) return update({ sessionUpdate: "agent_message_chunk", content: { type: "text",
     text: `\n[tp] Events ${gap.from}-${gap.to} of launch ${launchId} are no longer retained; showing from event ${gap.to + 1}.\n` } });
@@ -131,9 +133,15 @@ function show({ direction, message, gap }: Shown) {
   }
   if (direction === "out" && ["session/prompt", "_session/steering"].includes(message!.method!)) {
     const key = /^tp-(?:prompt|steer)-([0-9a-f]{16})$/.exec((message!.id ?? "") as string)?.[1];
-    if (key && own.has(key)) return;
-    const text = textOf((message!.params as Partial<PromptParams> | undefined)?.prompt);
-    if (text) update({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+    if (key && visiblePrompts.has(key)) return;
+    if (key && !paseo) visiblePrompts.add(key);
+    const prompt = (message!.params as Partial<PromptParams> | undefined)?.prompt ?? [];
+    if (paseo) {
+      const text = promptText(prompt);
+      if (text) update({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+    } else {
+      for (const content of prompt) update({ sessionUpdate: "user_message_chunk", content });
+    }
   }
 }
 
@@ -172,9 +180,9 @@ function answer({ id, result, error }: AcpMessage & { result?: interactions.Repl
 }
 
 // Queues input through the launch owner's prompt command.
-function enqueue(text: string, key: string, steer: boolean) {
+function enqueue({ text, prompt }: PromptInput, key: string, steer: boolean) {
   const owner = config!.binding;
-  const options = { steer, expectedLaunchId: launchId };
+  const options = { steer, prompt, expectedLaunchId: launchId };
   locked(() => {
     if (owner?.thread) return threads.prompt(project!, owner.thread, text, key, options);
     if (owner?.dispatcher) dispatcher.prompt(project!, text, key, options);
@@ -194,25 +202,40 @@ function follow(id: AcpMessage["id"], key: string, settle: (record: Delivery) =>
   }, poll);
 }
 
-const promptText = (id: AcpMessage["id"], params: { prompt?: PromptBlock[] } | undefined) => {
-  if (paseo && (!Array.isArray(params?.prompt) || params.prompt.some((block) => block?.type !== "text" || typeof block.text !== "string"))) {
-    write({ id, error: { code: -32602, message: "only text input reaches an attached launch" } });
-    return;
+function promptInput(id: AcpMessage["id"], params: Partial<PromptParams> | undefined): PromptInput | undefined {
+  const blocks = params?.prompt;
+  const textOnly = "only text input reaches an attached launch";
+  const refuse = (message: string, code = -32602): undefined => {
+    write({ id, error: { code, message } });
+  };
+  if (!Array.isArray(blocks) || (paseo ? blocks.some((block) => block?.type !== "text" || typeof block.text !== "string") : !isPrompt(blocks))) {
+    return refuse(paseo ? textOnly : "prompt must contain valid ACP content blocks");
   }
-  const text = textOf(params?.prompt).trim();
-  if (runtime().ended) write({ id, error: { code: -32000, message: "this launch has ended; restart the thread with tp" } });
-  else if (!text) write({ id, error: { code: -32602, message: "only text input reaches an attached launch" } });
-  else return text;
-};
+  const state = runtime();
+  if (state.ended) return refuse("this launch has ended; restart the thread with tp", -32000);
+  const text = promptText(blocks).trim();
+  if (blocks.every(({ type }) => type === "text")) {
+    if (!text) return refuse(paseo ? textOnly : "prompt must be nonempty");
+  } else {
+    if (!state.agent_capabilities) return refuse("restart the launch with tp to enable attachments");
+    const unsupported = blocks.find(({ type }) => {
+      const flag = requiredCapability.get(type);
+      return flag && state.agent_capabilities?.promptCapabilities?.[flag] !== true;
+    });
+    if (unsupported) return refuse(`this agent does not support ACP prompt blocks of type ${unsupported.type}`);
+  }
+  return { text, prompt: !paseo && state.agent_capabilities ? blocks : undefined };
+}
 
-// Queues input under a new key this view remembers, so its own text is not echoed back.
-function submit(id: AcpMessage["id"], text: string, steer: boolean, requestKey?: string) {
+// Queues input under a new key this view remembers, so its own input is not echoed back.
+function submit(id: AcpMessage["id"], input: PromptInput, steer: boolean, requestKey?: string) {
   // Existing Tern delivery lookups use the tern- prefix.
   const prefix = paseo ? "tp-view-" : "tern-";
   const key = prefix + (requestKey === undefined ? randomUUID() : sha256(JSON.stringify([launchId, requestKey])));
-  own.add(sha256(key).slice(0, 16));
-  try { enqueue(text, key, steer); }
-  catch (failure) {
+  try {
+    enqueue(input, key, steer);
+    visiblePrompts.add(sha256(key).slice(0, 16));
+  } catch (failure) {
     write({ id, error: { code: -32000, message: (failure as Error).message } });
     return;
   }
@@ -222,9 +245,9 @@ function submit(id: AcpMessage["id"], text: string, steer: boolean, requestKey?:
 // Native input goes through the launch's queue; the prompt request is answered when the turn that
 // carried it ends.
 function prompt(id: AcpMessage["id"], params: Partial<PromptParams> | undefined) {
-  const text = promptText(id, params);
+  const input = promptInput(id, params);
   const requestKey = params?.requestKey ?? params?.messageId;
-  const key = text && submit(id, text, false, paseo && typeof requestKey === "string" && requestKey ? requestKey : undefined);
+  const key = input && submit(id, input, false, paseo && typeof requestKey === "string" && requestKey ? requestKey : undefined);
   if (!key) return;
   follow(id, key, (record) => {
     if (!record.completed) return false;
@@ -238,11 +261,11 @@ function prompt(id: AcpMessage["id"], params: Partial<PromptParams> | undefined)
 // frontend is told to send a prompt instead; otherwise it gets the agent's own outcome once the
 // runner delivered it (or startedNewTurn when the turn ended first and it went out as a prompt).
 function steer(id: AcpMessage["id"], params: Partial<PromptParams> | undefined) {
-  const text = promptText(id, params);
-  if (!text) return;
+  const input = promptInput(id, params);
+  if (!input) return;
   const { turn, state } = runtime();
   if (!turn || !["working", "blocked"].includes(state!)) return write({ id, result: { outcome: "promptRequired", reason: "noRunningTurn" } });
-  const key = submit(id, text, true);
+  const key = submit(id, input, true);
   if (!key) return;
   const rpc = `tp-steer-${sha256(key).slice(0, 16)}`;
   follow(id, key, (record) => {
@@ -321,9 +344,12 @@ async function initialize(id: AcpMessage["id"]) {
   // Paseo displays this view's capabilities rather than those of the underlying Worker.
   if (paseo) return write({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: {} }, authMethods: [] } });
   const state = await waitSession();
-  const agent = readEvents(transcript).find(({ direction, message }) => direction === "in" && (message.result as InitializeResult | undefined)?.protocolVersion !== undefined)?.message.result as InitializeResult | undefined;
-  const { _meta, ...capabilities } = agent?.agentCapabilities ?? {};
-  write({ id, result: { protocolVersion: 1, agentCapabilities: { ...capabilities, loadSession: true, promptCapabilities: {} }, authMethods: [],
+  const agent = state.agent_capabilities ?? (readEvents(transcript).find(({ direction, message }) =>
+    direction === "in" && (message.result as InitializeResult | undefined)?.protocolVersion !== undefined)?.message.result as InitializeResult | undefined)?.agentCapabilities;
+  const { _meta, promptCapabilities: _prompt, ...capabilities } = agent ?? {};
+  // Only runners that recorded their capabilities can deliver the complete prompt.
+  const { image, audio, embeddedContext } = state.agent_capabilities?.promptCapabilities ?? {};
+  write({ id, result: { protocolVersion: 1, agentCapabilities: { ...capabilities, loadSession: true, promptCapabilities: { image, audio, embeddedContext } }, authMethods: [],
     ...(state.steering === true && { _meta: { steering: { supported: true } } }) } });
 }
 
