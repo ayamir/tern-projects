@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { namedProfile, readProfiles } from "../orchestrator/config.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
+import type { InboxItem } from "../orchestrator/inbox.ts";
 import { writeJson } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
+import { boardGroup, type ThreadRow } from "../orchestrator/thread-records.ts";
 import { threadRole } from "../orchestrator/thread-role.ts";
 import { tick } from "../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
@@ -69,6 +70,39 @@ test("线程角色从 triage 或 triager 前缀推导，显式角色优先", () 
   assert.equal(threadRole({ profile: "triagerish" }), "worker");
   assert.equal(threadRole({ profile: "Triager", role: "researcher" }), "researcher");
   assert.equal(threadRole({ profile: "reviewer-gpt", role: "triager", reviews: reviewUrl }), "triager");
+});
+
+test("常驻 Triager 交付报告后归入 idle，只有开着自己的 PR 才进复审与合并分组", () => {
+  const thread = { id: "t-0001", title: "排查", status: "open", role: "triager", report_hash: "new", acked_report_hash: "old" } as ThreadRecord;
+  const group = (patch: Partial<ThreadRecord> = {}, state = "idle", activity = "Done") =>
+    boardGroup({ ...thread, ...patch }, { state }, { percent: 100, activity, at: "" });
+  for (const state of ["idle", "exited", "gone"]) assert.equal(group({}, state), "idle", state);
+  assert.equal(group({ role: undefined, profile: "Triager" }), "idle", "旧记录按档位推导角色");
+  assert.equal(group({ pr_state: "MERGED" }), "idle");
+  assert.equal(group({ pr_state: "OPEN" }), "ready-for-review");
+  assert.equal(group({ pr_state: "OPEN", acked_report_hash: "new" }), "ready-for-review");
+  assert.equal(group({ pr_state: "OPEN", pr_review: "APPROVED" }), "landing");
+  for (const state of ["starting", "working"]) assert.equal(group({}, state), "working", state);
+  for (const state of ["blocked", "error", "unknown", "uncertain"]) assert.equal(group({}, state), "waiting-on-you", state);
+  assert.equal(group({}, "idle", "Waiting for you"), "waiting-on-you");
+  assert.equal(group({ role: "worker" }), "ready-for-review", "其他角色仍待复审");
+});
+
+test("关闭静默的 Triager 归入 idle 后仍发完工提醒", async (context) => {
+  const run = fixture(context), slug = "triage";
+  run.tp(["new", slug]);
+  const { id } = run.json<ThreadRecord>(["thread", "start", slug, "--title", "诊断", "--task-file", "-", "--frontend", "cli",
+    "--role", "triager", "--no-quiet"], { input: "Fixture task." });
+  const show = () => run.json<ThreadRow & { report: string }>(["thread", "show", slug, id, "--frontend", "cli"]);
+  await eventually(() => {
+    const row = show();
+    return row.live.state === "idle" && /Approved in fixture/.test(row.report);
+  });
+  run.tp(["report", "--thread", `${slug}/${id}`, "--percent", "100", "--activity", "Done"]);
+  run.tp(["ticker", "tick", slug]);
+  assert.equal(show().group, "idle");
+  const completions = run.json<InboxItem[]>(["inbox", "list", slug]).filter(({ kind }) => kind === "thread-completion");
+  assert.deepEqual(completions.map(({ subject }) => subject), [id]);
 });
 
 for (const profile of ["triage", "Triager"]) {

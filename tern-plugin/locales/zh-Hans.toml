@@ -122,7 +122,7 @@ updated = "更新时间"
 [role]
 coordinator = "协调者"
 researcher = "研究者"
-triager = "Triager"
+triager = "排查员"
 reviewer = "复审者"
 worker = "执行者"
 
