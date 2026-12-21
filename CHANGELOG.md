@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- TP 看板插件不再固定 Tern 侧边栏宽度，移除命令面板中的 **TP 侧边栏宽度**。默认宽度回到 Tern 的默认值（侧边标签 236px，Rail 布局 212px），原先用该命令保存的宽度不再生效，Rail 布局下无法拖动侧边栏的问题随之解决。要调整宽度，在 Tern **设置 › 外观** 开启「可调整宽度的侧边标签栏」后拖动右边缘，双击复位。更新后重新加载 TP 看板插件生效，无需重建线程。
+
 - 开启 `release_packaging` 后，工作树属于发布输入仓库的线程可以在自己的工作树里 `git add`、`git commit`、推送自己的分支，不再报 `Operation not permitted`。主检出、兄弟工作树、其他分支引用和仓库 `config` 仍然只读：推送用 `git push origin <分支>`，不带 `-u`；`git fetch` 更新不了其他分支的跟踪引用，变基可用 `FETCH_HEAD`。更新 TP 后，空闲线程运行 `tp thread restart <slug> <id>` 加载新策略（`grant_status` 显示 `releasePackaging 1 -> 2`）。
 
 - 常驻 Triager 交付报告后在各看板（Tern、CLI、Herdr、Paseo）归入「空闲」，不再一直停在「待复审」；它开着自己的 PR 时仍按常规进入待复审或待合并，关闭静默的 Triager 照常发完工提醒。中文界面的角色徽章显示「排查员」。更新 TP 后重启 ticker 并重新加载 TP 看板插件生效，无需重建线程。
