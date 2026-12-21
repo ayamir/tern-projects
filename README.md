@@ -141,6 +141,8 @@ Ticker 每轮同步并整理普通报告。线程汇报 100% 且完工报告归�
 
 用 `tp dispatcher status <slug>` 看状态，`tp dispatcher prompt <slug> --text TEXT` 提交后台消息。空闲时运行 `tp dispatcher restart <slug>` 续接会话，加 `--fresh` 开新会话。调度员意外退出后，`tp recover <slug>` 恢复会话和待投递提醒。`tp dispatcher stop <slug>` 停用调度员，后续 Inbox 提醒回到协调者。
 
+项目出现新的待决策闸门时，TP 会提醒你。Tern 在后台时发系统通知，标题是项目名和「待派工」「待合并」或「待决策」，点击后打开该项目看板。Tern 在前台时改为窗内 Toast，聚焦在该项目看板上则不弹。闸门处理后，通知会自动撤回。插件启动或重载时已有的闸门不提醒，多个窗口只提醒一次。检测随看板数据每 30 秒一次。Tern 不提供"哪个窗口在前台"的信息，Toast 弹在主窗口，正在看快捷终端时可能看不到。
+
 打开后每 30 秒读取一次 TP 状态，也可点击 **刷新** 或按 `r`。查看 Inbox 不会将消息标为已读。用 `--root PATH` 安装可指定看板的数据目录。移动 TP 仓库或从旧版迁移时，重新运行安装命令更新看板的启动入口。
 
 **订阅额度**显示 Claude Code、Codex 和 Antigravity 当前登录账号的额度和重置时间。TP 分别读取 Anthropic 订阅用量、Codex `account/rateLimits/read` 和 `agy usage --json`。打开该页时读取额度，停留时约每两分钟更新一次。可点击 **刷新** 或运行 `tp quota --json`。

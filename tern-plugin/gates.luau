@@ -21,6 +21,7 @@ local function pending(project)
 	end
 	return rows
 end
+gates.pending = pending
 
 local function custom_options(gate)
 	local options = gate.options
