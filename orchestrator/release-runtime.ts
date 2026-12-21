@@ -29,6 +29,28 @@ const cacheKeys: Record<string, string> = {
 };
 
 const subpath = (path: string) => `(subpath ${JSON.stringify(path)})`;
+const literal = (path: string) => `(literal ${JSON.stringify(path)})`;
+
+// What the thread's own worktree writes to commit and push when its repository is also a read-only
+// input. Safehouse grants a worktree the whole common Git directory, and the input rule keeps only
+// these paths of it. They come from the host's record, not from files the worker can edit.
+function ownGitWrites({ cwd, workingCopy }: LaunchConfig, repos: string[]) {
+  if (workingCopy?.path !== cwd || !workingCopy.identity) return;
+  const gitDir = workingCopy.identity.git_dir;
+  const common = dirname(dirname(gitDir));
+  if (!repos.some(repo => pathsOverlap(repo, common))) return;
+  // git push also moves the branch's tracking ref on origin.
+  const refs = [`refs/heads/${workingCopy.branch}`, `refs/remotes/origin/${workingCopy.branch}`];
+  // A commit takes packed-refs.lock while dropping pseudo refs. packed-refs itself stays read-only.
+  const files = ["packed-refs.lock", ...refs.flatMap(ref => [ref, `${ref}.lock`, `logs/${ref}`])];
+  // Ref packing prunes empty directories; the next update has to create them again.
+  const directories = new Set<string>();
+  for (const file of files) for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) directories.add(dir);
+  return {
+    writable: [subpath(gitDir), subpath(join(common, "objects")), ...files.map(file => literal(join(common, file)))],
+    directories: [...directories].map(dir => literal(join(common, dir))),
+  };
+}
 
 export function validateReleaseColimaConfig(yaml: string, workspaceRoot: string, canonicalize: (path: string) => string = resolve, instance = "release"): void {
   const invalid = `${instance} colima.yaml must mount only ${workspaceRoot} with writable: true`;
@@ -123,10 +145,15 @@ export function prepareReleasePackaging(config: LaunchConfig, home: string, env:
   if (!canonicalDirectory(workDir) || (lstatSync(workDir).mode & 0o077)) {
     throw new Error(`expected a private release workspace at ${workDir}`);
   }
+  const own = ownGitWrites(config, repos);
+  const inputFilters = readonly.map(subpath).join(" ");
   return {
     workDir, workspaceRoot, nodeBin, readonly,
     policy: [
-      `(deny file-write* ${readonly.map(subpath).join(" ")})`,
+      ...(own ? [
+        `(deny file-write* (require-all (require-any ${inputFilters}) (require-not (require-any ${own.writable.join(" ")}))))`,
+        `(allow file-write-create (require-all (vnode-type DIRECTORY) (require-any ${own.directories.join(" ")})))`,
+      ] : [`(deny file-write* ${inputFilters})`]),
       `(deny file-write* (require-all ${subpath(workspaceRoot)} (require-not ${subpath(workDir)})))`,
     ],
     env: {
