@@ -9,6 +9,7 @@ import { now, readJson, sha256, writeJson } from "./lib.ts";
 import { holds, withLifecycleLock } from "./lifecycle-lock.ts";
 import { assertCurrent, owns, runPath } from "./runs.ts";
 import { load } from "./thread-records.ts";
+import { threadRole } from "./thread-role.ts";
 import type { AttachedView, CloseViewOptions, LaunchTarget, NativeChatBridge, ViewIssue, ViewObservation, ViewRef } from "./frontends/contract.ts";
 import type { TernEndpoint, TernPane, TernView } from "./frontends/tern-host.ts";
 import type * as LegacyPane from "./legacy/tern-pane.ts";
@@ -104,6 +105,15 @@ export function listViews(project: Project, targets: readonly LaunchTarget[], en
   return { views, ...(issues.length && { error: issues[0].message, issues }) };
 }
 
+export function tabTitle(project: Project, target: LaunchTarget, config: Pick<LaunchConfig, "title">): string {
+  if (target.owner.kind === "coordinator") return "Coordinator";
+  if (target.owner.kind === "dispatcher") return "Dispatcher";
+  try {
+    if (threadRole(load(project, target.owner.id)) === "triager") return "Triager";
+  } catch { /* fall back to launch title */ }
+  return (config.title ?? "Agent").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100);
+}
+
 function targetLaunch(project: Project, { owner }: LaunchTarget) {
   if (owner.kind === "thread") return load(project, owner.id).launch;
   return (owner.kind === "dispatcher" ? project.dispatcher() : project.coordinator())?.launch;
@@ -165,7 +175,7 @@ export function attach(project: Project, target: LaunchTarget, frontendId: strin
         tab = tabFor(view, block)?.id;
         if (paneWords(found).includes(attempt)) created = block;
       }
-      try { command(project, ["rename", String(block), (config.title ?? "Agent").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100)], endpoint); } catch {}
+      try { command(project, ["rename", String(block), tabTitle(project, target, config)], endpoint); } catch {}
     }
 
     const record: ViewRecord = { launchId, block: block!, ...(validBlock(tab) && { tab }), frontend: frontendId, endpoint, at: now() };

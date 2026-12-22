@@ -9,6 +9,7 @@ import { writeJson } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
 import { boardGroup, type ThreadRow } from "../orchestrator/thread-records.ts";
 import { threadRole } from "../orchestrator/thread-role.ts";
+import { tabTitle } from "../orchestrator/tern.ts";
 import { tick } from "../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
 import { checkGovernance } from "../orchestrator/watcher/governance.ts";
@@ -201,4 +202,18 @@ test("ticker 保留达到自动结案期限的 Triager，手动结案归入 Tria
   writeFileSync(join(triager.thread_dir, "library", "evidence.txt"), "排查证据\n");
   run.tp(["thread", "resolve", slug, triager.id, "--frontend", "cli"]);
   assert.equal(readFileSync(project.path("library", "Triage", triager.id, "evidence.txt"), "utf8"), "排查证据\n");
+});
+
+test("Tern 标签页名称：Coordinator/Dispatcher/Triager 使用简短角色名，普通线程保留线程号", (context) => {
+  const run = fixture(context), slug = "short-tabs";
+  run.tp(["new", slug, "--name", "Chipos Fullstack"]);
+  const project = Project.open(run.root, slug);
+  writeJson(project.path("threads", "t-0001.json"), { id: "t-0001", title: "常驻排查", role: "triager", status: "open" });
+  writeJson(project.path("threads", "t-0002.json"), { id: "t-0002", title: "普通实施", role: "worker", status: "open" });
+  const target = (owner: Parameters<typeof tabTitle>[1]["owner"]) => ({ root: run.root, project: slug, owner, launchId: "launch-1" });
+
+  assert.equal(tabTitle(project, target({ kind: "coordinator" }), { title: "Chipos Fullstack · coordinator" }), "Coordinator");
+  assert.equal(tabTitle(project, target({ kind: "dispatcher" }), { title: "Chipos Fullstack · dispatcher" }), "Dispatcher");
+  assert.equal(tabTitle(project, target({ kind: "thread", id: "t-0001" }), { title: "t-0001" }), "Triager");
+  assert.equal(tabTitle(project, target({ kind: "thread", id: "t-0002" }), { title: "t-0002" }), "t-0002");
 });
