@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -15,6 +15,7 @@ import * as threads from "../orchestrator/threads.ts";
 import type { CleanupOutcome, ThreadRecord } from "../orchestrator/types.ts";
 import { eventually, fixture } from "./fixtures/runs.ts";
 
+const git = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
 const id = "t-0001";
 const scratch = (project: Project, thread = id) => project.agentPath("scratch", "threads", thread);
 const put = (path: string, content = "test data") => {
@@ -405,4 +406,67 @@ test("orphan GC refuses a replaced thread index", (context) => {
   symlinkSync(elsewhere, project.path("threads"));
   assert.match(fail(["gc", "alpha"]).stderr, /directory is missing or replaced/);
   assert.equal(readFileSync(active, "utf8"), "test data");
+});
+
+test("gc removes resolved tp-* remote branches while protecting open PRs, open threads, retention and non-tp branches", (context) => {
+  const { project, json, temp } = projectFixture(context);
+  const origin = join(temp, "origin.git"), repo = join(temp, "repo");
+  mkdirSync(origin);
+  git(origin, ["init", "--bare", "--initial-branch=main"]);
+  mkdirSync(repo);
+  git(repo, ["init", "--initial-branch=main"]);
+  git(repo, ["config", "user.name", "Test"]);
+  git(repo, ["config", "user.email", "test@example.com"]);
+  git(repo, ["remote", "add", "origin", origin]);
+  put(join(repo, "README.md"), "base\n");
+  git(repo, ["add", "README.md"]);
+  git(repo, ["commit", "-m", "init"]);
+  git(repo, ["push", "-u", "origin", "main"]);
+
+  const branches = [
+    "tp-alpha-t-0011-merged",
+    "tp-alpha-t-0012-open-pr",
+    "tp-alpha-t-0013-retained",
+    "tp-alpha-t-0014-active",
+    "manual-feature",
+  ];
+  for (const name of branches) git(repo, ["push", "origin", `HEAD:refs/heads/${name}`]);
+
+  record(project, "t-0011", { status: "resolved", repo, branch: "tp-alpha-t-0011-merged", pr_state: "MERGED" });
+  record(project, "t-0012", { status: "resolved", repo, branch: "tp-alpha-t-0012-open-pr", pr_state: "OPEN" });
+  record(project, "t-0013", { status: "resolved", repo, branch: "tp-alpha-t-0013-retained", pr_state: "CLOSED" });
+  writeJson(put(join(project.path("agent", "threads", "t-0013", "cleanup.json"))), { keep: ["branch"] });
+  record(project, "t-0014", { status: "open", repo, branch: "tp-alpha-t-0014-active" });
+  record(project, "t-0015", { status: "resolved", repo, branch: "manual-feature", pr_state: "MERGED" });
+
+  type RemoteGcReport = GcReport & { categories: { remote_branches: GcReport["categories"]["views"] } };
+  const heads = () => new Set(
+    git(origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).split(/\r?\n/).filter(Boolean),
+  );
+  const item = (report: RemoteGcReport, branch: string) =>
+    report.categories.remote_branches.items.find((entry) => entry.path === `${repo}:${branch}`);
+
+  const preview = json<RemoteGcReport>(["gc", "alpha", "--dry-run"]);
+  assert.equal(item(preview, "tp-alpha-t-0011-merged")?.status, "would-remove");
+  assert.equal(item(preview, "tp-alpha-t-0012-open-pr")?.status, "blocked");
+  assert.equal(item(preview, "tp-alpha-t-0013-retained")?.status, "blocked");
+  assert.equal(item(preview, "tp-alpha-t-0014-active"), undefined);
+  assert.equal(item(preview, "manual-feature"), undefined);
+  assert.ok(heads().has("tp-alpha-t-0011-merged"));
+
+  const applied = json<RemoteGcReport>(["gc", "alpha"]);
+  assert.equal(item(applied, "tp-alpha-t-0011-merged")?.status, "removed");
+  assert.equal(item(applied, "tp-alpha-t-0012-open-pr")?.status, "blocked");
+  assert.equal(item(applied, "tp-alpha-t-0013-retained")?.status, "blocked");
+  assert.equal(heads().has("tp-alpha-t-0011-merged"), false);
+  for (const kept of ["main", "tp-alpha-t-0012-open-pr", "tp-alpha-t-0013-retained", "tp-alpha-t-0014-active", "manual-feature"]) {
+    assert.ok(heads().has(kept), kept);
+  }
+
+  const forced = json<RemoteGcReport>(["gc", "alpha", "--ignore-keep"]);
+  assert.equal(item(forced, "tp-alpha-t-0013-retained")?.status, "removed");
+  assert.equal(heads().has("tp-alpha-t-0013-retained"), false);
+  assert.ok(heads().has("tp-alpha-t-0012-open-pr"));
+  assert.ok(heads().has("tp-alpha-t-0014-active"));
+  assert.ok(heads().has("manual-feature"));
 });
