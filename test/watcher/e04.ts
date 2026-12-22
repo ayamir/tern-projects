@@ -759,8 +759,12 @@ test("archive directories, indexes and snapshots that are links or the wrong typ
   assert.deepEqual(shape(reportVersions(project, "t-1002")), { versions: 0, gaps: 1 });
 });
 
-test("familyOf maps antigravity/gemini-helium to gemini and returns null for unknown routes", () => {
+test("familyOf maps antigravity/gemini-helium and claude 5.6 routes to their families and returns null for unknown routes", () => {
   assert.equal(familyOf("antigravity", "gemini-helium"), "gemini");
+  assert.equal(familyOf("claude", "claude-opus-5-6"), "claude");
+  assert.equal(familyOf("claude", "claude-opus-5-6[1m]"), "claude");
+  assert.equal(familyOf("claude", "claude-sonnet-5-6"), "claude");
+  assert.equal(familyOf("claude", "claude-sonnet-5-6[1m]"), "claude");
   assert.equal(familyOf("antigravity", "gemini-unmapped"), null);
   assert.equal(familyOf("codex", "gemini-helium"), null);
 });

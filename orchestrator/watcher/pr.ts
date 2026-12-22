@@ -45,10 +45,13 @@ const CLIENTS: readonly string[] = ["codex", "claude", "antigravity"];
 // Versioned exact mapping from a verified route `(client, actual model)` to its family. A model
 // name prefix, the client or the profile name proves nothing: Antigravity also carries Claude.
 // A route missing from this table, such as an alias or an unverified model, has no family.
-export const FAMILY_MAP_VERSION = "2026-12-20.1";
+export const FAMILY_MAP_VERSION = "2026-12-22.1";
 const ROUTES: Readonly<Record<string, Family>> = {
-  "claude/claude-opus-5-5": "claude", "claude/claude-opus-5-5[1m]": "claude", "claude/claude-fable-5-2": "claude",
-  "claude/claude-fable-5-2[1m]": "claude", "claude/claude-sonnet-5-5": "claude", "claude/claude-sonnet-5-5[1m]": "claude",
+  "claude/claude-opus-5-5": "claude", "claude/claude-opus-5-5[1m]": "claude",
+  "claude/claude-opus-5-6": "claude", "claude/claude-opus-5-6[1m]": "claude",
+  "claude/claude-fable-5-2": "claude", "claude/claude-fable-5-2[1m]": "claude",
+  "claude/claude-sonnet-5-5": "claude", "claude/claude-sonnet-5-5[1m]": "claude",
+  "claude/claude-sonnet-5-6": "claude", "claude/claude-sonnet-5-6[1m]": "claude",
   "claude/claude-haiku-5-5": "claude", "antigravity/claude-opus-5-5": "claude",
   "antigravity/gemini-4-neon": "gemini", "antigravity/gemini-4-carbon": "gemini", "antigravity/gemini-4-hydrogen": "gemini",
   "antigravity/gemini-helium": "gemini",
