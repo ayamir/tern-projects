@@ -33,6 +33,7 @@ import { createRegistry, requireOperation, setEnabled } from "../orchestrator/fr
 import * as activity from "../orchestrator/activity.ts";
 import * as migrate from "../orchestrator/migrate.ts";
 import * as gc from "../orchestrator/gc.ts";
+import { sweepResolvedRemoteBranches } from "../orchestrator/gc-remote-branches.ts";
 import * as interactions from "../orchestrator/interactions.ts";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.ts";
 import { checkGovernance } from "../orchestrator/watcher/governance.ts";
@@ -899,7 +900,15 @@ async function main() {
     const project = openProject(rest[0]);
     const report = gc.collect(project, { preview: args["dry-run"], ignoreKeep: args["ignore-keep"] });
     const workspaces = await sweepResolvedThreadWorkspaces(project, { preview: report.dryRun });
-    const result = { ...report, categories: { ...report.categories, herdr_workspaces: gc.summarize(workspaces, report.dryRun) } };
+    const remoteBranches = sweepResolvedRemoteBranches(project, { preview: report.dryRun, ignoreKeep: args["ignore-keep"] });
+    const result = {
+      ...report,
+      categories: {
+        ...report.categories,
+        herdr_workspaces: gc.summarize(workspaces, report.dryRun),
+        remote_branches: gc.summarize(remoteBranches, report.dryRun),
+      },
+    };
     if (args.json) nice(result);
     else console.log(gc.render(result));
     if (Object.values(result.categories).some(({ counts }) => counts.error)) process.exitCode = 1;
