@@ -1816,6 +1816,294 @@ end), "fixed alerts disappear on refresh")
 `);
 });
 
+const gateQueueSetup = `
+reset_env()
+local slug = "gate-queue"
+local cwd = root .. "/" .. slug
+local renders, focus_url = 0, nil
+local cx = { pane = 7, cwd = cwd, render = function() renders += 1 end, save = function() end,
+  open = function(_, url) focus_url = url end }
+local vm = make_vm({ context = "host", host_panes = { { pane = cx.pane } } })
+vm.tern.i18n.t = function(key, args) return key .. (args and args.detail and (": " .. args.detail) or "") end
+vm.require("./host")
+local def = vm.block_defs.board
+local state = def.init(cx, {}, nil)
+local board = real_tern.json.decode(make_project_payload(slug, "Gate Queue", nil, nil))
+local a = { id = "g-0001", kind = "merge", title = "A", summary = "A summary", options = { "批准", "打回" }, status = "pending" }
+local b = { id = "g-0002", kind = "merge", title = "B", summary = "B summary", options = { "批准", "打回" }, status = "pending" }
+local c = { id = "g-0003", kind = "merge", title = "C", summary = "C summary", options = { "批准", "打回" }, status = "pending" }
+board.project.pendingGates = { a, b }
+board.project.dispatcher = { enabled = true, state = "idle" }
+local function reply(proc, value)
+  proc.cb({ status = 0, stdout = real_tern.json.encode(value), stderr = "", timed_out = false })
+end
+local function request(...)
+  local expected = { "/usr/local/bin/tp", "--root", root, ... }
+  local proc = assert(table.remove(vm.pending_procs, 1), "CLI command expected: " .. table.concat(expected, " "))
+  assert_eq(table.concat(proc.argv, " "), table.concat(expected, " "), "CLI command")
+  return proc
+end
+local function action(id, verb) return "gate:" .. slug .. ":" .. id .. ":" .. (verb or "approve") end
+local function find(node, predicate)
+  if predicate(node) then return node end
+  for _, child in node.c or {} do
+    local matched = find(child, predicate)
+    if matched then return matched end
+  end
+end
+local function button(id, verb)
+  local node = find(def.view(state).main, function(node)
+    return node.k == "button" and node.p.actions and node.p.actions.click == action(id, verb)
+  end)
+  return node and node.p
+end
+local function click(id, verb) def.event(state, { ev = "action", act = action(id, verb) }, cx) end
+local function deliver(gate, verb, backend)
+  backend = backend or "dispatcher"
+  if backend == "dispatcher" then
+    reply(request("dispatcher", "status", slug, "--json"), { enabled = true, state = "idle" })
+  else
+    reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "idle" })
+  end
+  if verb == "discuss" then
+    reply(request("coordinator", "prompt", slug, "--text-file", "-", "--json"), { state = "queued" })
+    reply(request("coordinator", "attach", slug, "--frontend", "tern", "--json"), { view = { block = 44 } })
+  else
+    reply(request(backend, "prompt", slug, "--text-file", "-", "--request-id", "gate:" .. gate.id .. ":" .. verb, "--json"), { state = "queued" })
+  end
+end
+local function complete(gate, verb, backend)
+  verb = verb or "approve"
+  if verb ~= "discuss" then
+    reply(request("gate", "resolve", slug, gate.id, "--action", verb, "--json"),
+      { id = gate.id, status = ({ approve = "approved", reject = "rejected", defer = "deferred" })[verb], title = gate.title })
+  end
+  if verb ~= "defer" then deliver(gate, verb, backend) end
+end
+local function refresh() reply(request("dashboard", slug, "--json"), board) end
+refresh()
+`;
+
+test("Tern 闸门连续点击：仅锁单卡，按 FIFO 完成并移除", { skip: !TERN_BIN }, async context => {
+  await runBoardLuau(context, `${gateQueueSetup}
+click(b.id, "alternatives")
+assert_ok(button(b.id, "reject"), "the alternatives menu opens")
+click(a.id)
+assert_eq(state.gate_menu, nil, "submission closes the open menu")
+assert_eq(button(a.id).disabled, true, "A is disabled while resolving")
+assert_ok(not button(b.id).disabled, "B must remain clickable while A resolve is pending")
+click(b.id)
+click(a.id)
+click(b.id)
+assert_eq(button(b.id).disabled, true, "B is locked while queued")
+assert_ok(find(def.view(state).main, function(node)
+  for _, span in node.p.spans or {} do if span.t == "gates.sending (2)" then return true end end
+  return false
+end), "the heading shows the number of in-flight and queued submissions")
+assert_eq(#vm.pending_procs, 1, "only A may start; duplicate clicks do not enqueue")
+for _, gate in { a, b } do
+  complete(gate)
+  assert_ok(not button(gate.id), "completed card disappears immediately")
+  assert_eq(#state.data.pendingGates, gate == a and 1 or 0, "completed card removed from state immediately")
+end
+board.project.pendingGates = {}
+refresh()
+assert_eq(state.error, nil, "the final snapshot is valid")
+assert_eq(#vm.pending_procs, 0, "exactly one final refresh after the queue drains")
+`);
+});
+
+test("Tern 闸门队列：单卡记录、投递、讨论失败均释放锁并继续，重试保持原动作", { skip: !TERN_BIN }, async context => {
+  await runBoardLuau(context, `
+local function scenario(failure)
+${gateQueueSetup}
+local backend = failure == "coordinator" and "coordinator" or "dispatcher"
+if backend == "coordinator" then state.data.dispatcher = nil board.project.dispatcher = nil end
+local verb = failure == "discuss" and "discuss" or "approve"
+click(a.id, verb)
+click(b.id)
+local failed
+if verb == "discuss" then
+  reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "idle" })
+  failed = request("coordinator", "prompt", slug, "--text-file", "-", "--json")
+else
+  local resolve = request("gate", "resolve", slug, a.id, "--action", "approve", "--json")
+  if failure == "resolve" then failed = resolve
+  else
+    reply(resolve, { id = a.id, status = "approved", title = a.title })
+    if backend == "coordinator" then
+      reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "idle" })
+    else
+      local status = request("dispatcher", "status", slug, "--json")
+      if failure == "status" then failed = status
+      elseif failure == "start" then
+        reply(status, { enabled = true, state = "gone" })
+        failed = request("dispatcher", "start", slug, "--if-enabled", "--json")
+      else reply(status, { enabled = true, state = "idle" }) end
+    end
+    if not failed then failed = request(backend, "prompt", slug, "--text-file", "-", "--request-id", "gate:" .. a.id .. ":approve", "--json") end
+  end
+end
+failed.cb({ status = 1, stdout = "", stderr = "fixture " .. failure .. " failed" })
+local activity = state.gate_activity[cwd]
+assert_ok(activity.retries[a.id].message:find("gates.", 1, true), "only A has a retry error")
+assert_ok(button(a.id, "retry") and not button(a.id, "retry").disabled, "A retry is available while B runs")
+assert_eq(activity.retries[b.id], nil, "B has no error")
+assert_eq(button(b.id).disabled, true, "B automatically advances and stays locked")
+complete(b, "approve", backend)
+board.project.pendingGates = (failure == "resolve" or failure == "discuss") and { a } or {}
+refresh()
+click(a.id, "retry")
+click(a.id, "retry")
+assert_eq(#vm.pending_procs, 1, "retry also prevents duplicate enqueue")
+complete(a, verb, verb == "discuss" and "coordinator" or backend)
+board.project.pendingGates = verb == "discuss" and { a } or {}
+refresh()
+assert_eq(activity.retries[a.id], nil, "successful retry clears the error")
+if verb == "discuss" then assert_ok(button(a.id) and not button(a.id).disabled, "discussion releases A and leaves it pending") end
+assert_eq(#vm.pending_procs, 0, "the queue drains after a failure and retry")
+end
+for _, failure in { "resolve", "status", "start", "prompt", "coordinator", "discuss" } do scenario(failure) end
+`);
+});
+
+test("Tern 闸门队列：外部快照不复活已完成卡片，不解锁或丢失排队卡片", { skip: !TERN_BIN }, async context => {
+  await runBoardLuau(context, `${gateQueueSetup}
+click(a.id)
+click(b.id)
+local resolving_a = request("gate", "resolve", slug, a.id, "--action", "approve", "--json")
+board.project.pendingGates = { a, c }
+def.event(state, { ev = "action", act = "refresh" }, cx)
+refresh()
+assert_eq(button(a.id).disabled, true, "A remains locked after an external snapshot")
+assert_eq(button(b.id).disabled, true, "a queued card absent from the snapshot stays visible and locked")
+reply(resolving_a, { id = a.id, status = "approved", title = a.title })
+deliver(a, "approve")
+assert_ok(not button(a.id), "A disappears before B finishes")
+board.project.pendingGates = { a, b, c }
+def.event(state, { ev = "action", act = "refresh" }, cx)
+local resolving_b = request("gate", "resolve", slug, b.id, "--action", "approve", "--json")
+refresh()
+assert_ok(not button(a.id), "stale snapshots cannot resurrect A")
+assert_eq(button(b.id).disabled, true, "B is still locked")
+click(a.id)
+click(b.id)
+assert_eq(#vm.pending_procs, 0, "stale and duplicate clicks are ignored")
+reply(resolving_b, { id = b.id, status = "approved", title = b.title })
+deliver(b, "approve")
+refresh()
+assert_ok(not button(a.id) and not button(b.id), "the final stale snapshot also cannot restore completed actions")
+assert_ok(button(c.id) and not button(c.id).disabled, "remaining cards are unlocked")
+click(c.id)
+complete(c)
+board.project.pendingGates = {}
+refresh()
+assert_eq(#vm.pending_procs, 0, "a new queue starts and drains normally")
+`);
+});
+
+test("Tern 闸门队列：切项目或关闭视图仍完成原队列，项目间互不加锁", { skip: !TERN_BIN }, async context => {
+  await runBoardLuau(context, `
+local function scenario(close)
+${gateQueueSetup}
+click(a.id)
+click(b.id)
+local old_resolve = request("gate", "resolve", slug, a.id, "--action", "approve", "--json")
+local old_slug = slug
+local other = real_tern.json.decode(make_project_payload("other", "Other", nil, nil)).project
+other.pendingGates = { a }
+other.dispatcher = { enabled = true, state = "idle" }
+state.cwd, state.slug, state.data = root .. "/other", "other", other
+if close then vm.tern.pane.list = function() return {} end
+else
+  def.event(state, { ev = "action", act = "gate:other:" .. a.id .. ":approve" }, cx)
+end
+local other_resolve = not close and request("gate", "resolve", "other", a.id, "--action", "approve", "--json")
+local before = renders
+reply(old_resolve, { id = a.id, status = "approved", title = a.title })
+deliver(a, "approve")
+complete(b)
+assert_eq(renders, before, "old callbacks do not render a switched or closed view")
+assert_eq(#vm.pending_procs, 0, "the inactive queue drains without refreshing another project")
+assert_eq(#other.pendingGates, 1, "old completion does not remove the other project's same-ID card")
+if not close then
+  reply(other_resolve, { id = a.id, status = "approved", title = a.title })
+  slug = "other"
+  deliver(a, "approve")
+  board.project = other
+  refresh()
+  assert_eq(#other.pendingGates, 0, "the second project independently completes")
+  slug = old_slug
+  state.cwd, state.slug = cwd, slug
+  state.data = real_tern.json.decode(make_project_payload(slug, "Gate Queue", nil, nil)).project
+  state.data.pendingGates = { a, b, c }
+  state.data.dispatcher = { enabled = true, state = "idle" }
+  assert_ok(not button(a.id) and not button(b.id), "returning to the project does not restore completed cards")
+  click(c.id, "alternatives")
+  click(c.id, "defer")
+  complete(c, "defer")
+  board.project = state.data
+  refresh()
+else
+  vm.tern.pane.list = function() return { { pane = cx.pane } } end
+  state = def.init(cx, {}, nil)
+  board.project.pendingGates = { c }
+  refresh()
+  click(c.id)
+  complete(c)
+  board.project.pendingGates = {}
+  refresh()
+end
+assert_eq(#vm.pending_procs, 0, "all locks release and subsequent decisions work")
+end
+scenario(false)
+scenario(true)
+`);
+});
+
+test("Tern 闸门引用与摘要中的每个链接均可点击且保留精确 URL", { skip: !TERN_BIN }, async context => {
+  await runBoardLuau(context, `
+reset_env()
+local vm = make_vm({ context = "host" })
+local gates = vm.require("./gates")
+local urls = {
+  "https://github.com/example/repo/pull/1",
+  "https://github.com/example/repo/pull/2#issuecomment-123",
+  "https://github.com/example/repo/issues/3?tab=comments&x=1#issuecomment-456",
+}
+local cases = {
+  { ref = urls[1], expected = { urls[1] } },
+  { ref = "repo · main · " .. urls[2] .. " · H=abcdef", expected = { urls[2] } },
+  { ref = "参见（" .. urls[1] .. "）、" .. urls[2] .. ", " .. urls[3] .. ".;。", expected = urls },
+  { summary = "问题：" .. urls[1] .. "; PR (" .. urls[2] .. ")，关联 " .. urls[3] .. "。", expected = urls },
+  { ref = urls[1] .. "," .. urls[2] .. ";" .. urls[3] .. ")", expected = urls },
+  { ref = "http://example.test/a_(b)?x=a,b;c&next=https://example.test/path#anchor.",
+    expected = { "http://example.test/a_(b)?x=a,b;c&next=https://example.test/path#anchor" } },
+  { summary = "无链接，仍保留普通文字。", expected = {} },
+}
+for index, case in cases do
+  local gate = { id = "g-" .. index, kind = "merge", title = "链接", options = {}, status = "pending", ref = case.ref, summary = case.summary or "摘要" }
+  local nodes = {}
+  gates.view({ cwd = root .. "/links", slug = "links", data = { slug = "links", pendingGates = { gate } } }, nodes)
+  local links, rendered = {}, {}
+  local function collect(node)
+    for _, span in node.p and node.p.spans or {} do
+      table.insert(rendered, span.t)
+      if span.href then table.insert(links, span) end
+    end
+    for _, child in node.c or {} do collect(child) end
+  end
+  collect({ c = nodes })
+  assert_eq(#links, #case.expected, "case " .. index .. ": all URLs are clickable")
+  for i, url in case.expected do
+    assert_eq(links[i].href, url, "case " .. index .. ": precise href")
+    assert_eq(links[i].t, url, "case " .. index .. ": link text is the URL")
+  end
+  assert_ok(table.concat(rendered):find(case.ref or case.summary, 1, true), "original text and punctuation retained")
+end
+`);
+});
+
 test("Tern 待我决策置顶，超阈值软提示，决策防重入并可重试发送和进聊天", { skip: !TERN_BIN }, async context => {
   const zh = Object.fromEntries(parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "zh-Hans.toml"), "utf8")));
   await runBoardLuau(context, `
@@ -1852,10 +2140,11 @@ end
 local function text(fragment)
   return find(def.view(state).main, function(node)
     if type(node.p.text) == "string" and node.p.text:find(fragment, 1, true) then return true end
+    local spans = {}
     for _, span in node.p.spans or {} do
-      if span.t:find(fragment, 1, true) then return true end
+      table.insert(spans, span.t)
     end
-    return false
+    return table.concat(spans):find(fragment, 1, true)
   end)
 end
 local function action(id, verb) return "gate:" .. slug .. ":" .. id .. ":" .. verb end
@@ -1986,6 +2275,7 @@ local inquiry = request("coordinator", "prompt", slug, "--text-file", "-", "--js
 assert_ok(inquiry.opts.stdin:find("[tp gate discuss g-0004]", 1, true), "discussion requests details")
 reply(inquiry, { state = "queued" })
 reply(request("coordinator", "attach", slug, "--frontend", "tern", "--json"), { view = { block = 44 } })
+refresh()
 assert_eq(focus_url, "tern://tp-dashboard/focus/44?project=" .. slug, "discussion focuses the coordinator")
 assert_ok(button(discuss.id, "approve"), "discussion leaves the gate pending")
 
@@ -2009,6 +2299,7 @@ assert_ok(not text("调度员"), "projects without a dispatcher take no space")
 
 local background_merge = gate("g-0005", "merge", "调度员合并")
 local background_dispatch = gate("g-0006", "dispatch", "后台派工")
+discuss = gate("g-0007", "decision", "讨论后续排期")
 board.project.pendingGates = { background_merge, background_dispatch, discuss }
 board.project.dispatcher = { enabled = true, profile = "ops", state = "gone" }
 click("refresh")
@@ -2059,6 +2350,7 @@ click(action(discuss.id, "discuss"))
 reply(request("view", "snapshot", slug, "coordinator", "--json"), { state = "idle" })
 reply(request("coordinator", "prompt", slug, "--text-file", "-", "--json"), { state = "queued" })
 reply(request("coordinator", "attach", slug, "--frontend", "tern", "--json"), { view = { block = 44 } })
+refresh()
 assert_eq(focus_url, "tern://tp-dashboard/focus/44?project=" .. slug, "discussion still focuses the coordinator")
 
 local attach = find(def.view(state).main, function(node)
