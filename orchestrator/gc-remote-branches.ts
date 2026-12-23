@@ -99,7 +99,7 @@ export function sweepResolvedRemoteBranches(
         results.push({ path, thread: thread.id, blocked: problem(error) });
         continue;
       }
-      if (thread.pr_state === "OPEN") {
+      if (!openPrs && thread.pr_state === "OPEN") {
         results.push({ path, thread: thread.id, blocked: "PR is still open" });
         continue;
       }
