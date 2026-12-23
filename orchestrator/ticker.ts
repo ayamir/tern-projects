@@ -401,15 +401,21 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
   const newLaunch = launchId !== undefined && launchId !== lastLaunchId
     && (lastLaunchId !== undefined || thread.last_state === undefined || thread.last_state === "unstarted");
   const stateChanged = thread.last_state !== state || thread.last_group !== row.group;
+  const idleGroup = state === "exited" ? boardGroup(thread, { state: "idle" }, row.progress) : row.group;
+  const completed = thread.status === "open" && ["idle", "exited"].includes(state)
+    && ["ready-for-review", "landing", "idle"].includes(row.group)
+    && Boolean(thread.report_hash && thread.activity_report_hash === thread.report_hash
+      && thread.acked_report_hash !== thread.report_hash && thread.quiet_report_hash !== thread.report_hash);
   if (stateChanged || newLaunch) {
     const change = (thread.state_sequence ?? 0) + 1;
-    // A clean exit without a report belongs in Waiting on you on the board. Check whether the
-    // exit itself put it there, so an explicit request for input still uses its usual notification.
-    const stopped = state === "idle" && row.group === "idle"
-      || state === "exited" && boardGroup(thread, { state: "idle" }, row.progress) === "idle";
-    const sameStop = state === "exited" && !newLaunch && thread.last_state === "idle" && thread.last_group === "idle";
-    if (thread.quiet !== true && thread.status === "open" && launchId && stopped && threadRole(thread) !== "triager"
-      && !(thread.report_hash && row.progress?.percent === 100)
+    // Any non-quiet worker/reviewer becoming idle or exiting without delivering a new report
+    // (including a resumed ready-for-review thread that stopped mid-rework) must wake the dispatcher.
+    const stopped = ["idle", "exited"].includes(state) && ["idle", "ready-for-review"].includes(idleGroup);
+    const sameStop = state === "exited" && !newLaunch && thread.last_state === "idle"
+      && ["idle", "ready-for-review"].includes(thread.last_group ?? "");
+    const quietCompleted = Boolean(thread.report_hash && thread.quiet_report_hash === thread.report_hash && row.progress?.percent === 100);
+    if (thread.quiet !== true && thread.status === "open" && launchId && stopped && !completed && !quietCompleted
+      && threadRole(thread) !== "triager"
       && (newLaunch || sameStop || thread.last_state === "working" || thread.last_state === "starting")) {
       const summary = `${thread.id} ${thread.title}: ${inbox.stoppedWithoutReport}`;
       const recent = row.progress?.activity || activity.detail(project, thread).latest?.text || "not reported";
@@ -431,9 +437,7 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
     thread = threads.save(project, thread, { last_state_launch: launchId });
   }
   // The idle group holds an unacked report only for a standing Triager, which still announces it.
-  if (thread.status === "open" && ["idle", "exited"].includes(state) && ["ready-for-review", "landing", "idle"].includes(row.group)
-      && row.progress?.percent === 100 && thread.report_hash && thread.activity_report_hash === thread.report_hash
-      && thread.acked_report_hash !== thread.report_hash && thread.quiet_report_hash !== thread.report_hash) {
+  if (completed && thread.report_hash) {
     // Keep the report available for review without replaying its reminder when quiet is disabled.
     if (thread.quiet === true) thread = threads.save(project, thread, { quiet_report_hash: thread.report_hash });
     else inbox.write(project, "thread-completion", thread.id, "completed",
