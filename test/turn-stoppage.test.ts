@@ -209,7 +209,7 @@ test("the first tick catches a launch already idle or exited without a report", 
   assert.deepEqual(p.items(stopped).map(({ subject }) => subject), [idle.id, exited.id, idle.id]);
 });
 
-test("completed, ready-for-review, quiet, Triager and blocked threads keep their respective notifications", async (context) => {
+test("completed, ready-for-review (<100%), quiet, Triager and blocked threads keep their respective notifications", async (context) => {
   const run = fixture(context), slug = "uninterrupted";
   const p = await project(run, slug);
   const replay = run.adapter("codex", { TP_FIXTURE_LAUNCH_TURN: JSON.stringify({ release: "finish", chunks: [reportText] }) });
@@ -233,7 +233,32 @@ test("completed, ready-for-review, quiet, Triager and blocked threads keep their
   }
   p.tick();
   assert.equal(p.items(stopped).length, 0);
-  assert.deepEqual(p.items("completed").map(({ kind, subject }) => [kind, subject]), [["thread-completion", completed.id]]);
+  assert.deepEqual(
+    p.items("completed").map(({ kind, subject }) => [kind, subject]),
+    [["thread-completion", completed.id], ["thread-completion", ready.id]],
+  );
   assert.deepEqual(p.items("waiting on you").map(({ subject }) => subject), [blocked.id]);
   assert.equal(thread(run, slug, ready).show().group, "ready-for-review");
+  await eventually(() => p.nudges().some(({ completed: done, text }) => done && text.includes(`${ready.id} completed`)));
+
+  // A resumed ready-for-review thread that goes idle without writing a new report also wakes the Dispatcher.
+  run.tp(["thread", "ack", slug, ready.id]);
+  const rt = thread(run, slug, ready);
+  rt.prompt("rework", { release: "rework" });
+  await rt.state("working");
+  p.tick();
+  rt.progress(85, "Rework stopped before updating report");
+  writeFileSync(join(ready.thread_dir, "rework"), "");
+  await rt.delivery("rework");
+  await rt.state("idle");
+  p.tick();
+  assert.deepEqual(p.items(stopped).map(({ subject }) => subject), [ready.id]);
+  await eventually(() => p.nudges().some(({ completed: done, text }) => done && text.includes(`${ready.id} ${stopped}`)));
+
+  // Subsequent idle -> exited stays deduped as the same stoppage.
+  const countBeforeExit = p.items(stopped).length;
+  rt.prompt("exit", { exit: true });
+  await rt.state("exited");
+  p.tick();
+  assert.equal(p.items(stopped).length, countBeforeExit);
 });
