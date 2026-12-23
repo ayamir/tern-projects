@@ -261,4 +261,20 @@ test("completed, ready-for-review (<100%), quiet, Triager and blocked threads ke
   await rt.state("exited");
   p.tick();
   assert.equal(p.items(stopped).length, countBeforeExit);
+
+  // Even WITHOUT `thread ack`, a thread whose previous report already notified `completed`
+  // must still wake the Dispatcher with `stopped without report` if resumed and stopped without a new report.
+  const [completedItem] = p.items("completed").filter(({ subject }) => subject === completed.id);
+  run.tp(["inbox", "done", slug, completedItem.id]);
+  const ct = thread(run, slug, completed);
+  ct.prompt("rework-unacked", { release: "rework-unacked" });
+  await ct.state("working");
+  p.tick();
+  ct.progress(80, "Waiting on CI retry without updating report");
+  writeFileSync(join(completed.thread_dir, "rework-unacked"), "");
+  await ct.delivery("rework-unacked");
+  await ct.state("idle");
+  p.tick();
+  assert.ok(p.items(stopped).some(({ subject }) => subject === completed.id));
+  await eventually(() => p.nudges().some(({ completed: done, text }) => done && text.includes(`${completed.id} ${stopped}`)));
 });

@@ -405,7 +405,8 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
   const completed = thread.status === "open" && ["idle", "exited"].includes(state)
     && ["ready-for-review", "landing", "idle"].includes(row.group)
     && Boolean(thread.report_hash && thread.activity_report_hash === thread.report_hash
-      && thread.acked_report_hash !== thread.report_hash && thread.quiet_report_hash !== thread.report_hash);
+      && thread.acked_report_hash !== thread.report_hash && thread.quiet_report_hash !== thread.report_hash
+      && !inbox.hasKey(project, "thread-completion", thread.id, `completed:${thread.report_hash}`));
   if (stateChanged || newLaunch) {
     const change = (thread.state_sequence ?? 0) + 1;
     // Any non-quiet worker/reviewer becoming idle or exiting without delivering a new report

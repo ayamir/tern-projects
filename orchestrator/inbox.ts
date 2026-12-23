@@ -38,6 +38,17 @@ export function safeSubject(subject: unknown): string {
   return s || "item";
 }
 
+export function hasKey(project: Project, kind: string, subject: string, key: string): boolean {
+  if (!key) return false;
+  const suffix = `-${kind}-${safeSubject(subject)}-${sha256(key)}.md`;
+  for (const folder of [dir(project), join(dir(project), "done")]) {
+    try {
+      if (readdirSync(folder).some((name) => name.endsWith(suffix))) return true;
+    } catch {}
+  }
+  return false;
+}
+
 /**
  * Writes one item: `<UTC stamp>-<n>-<kind>-<subject>`, `n` from a counter
  * under the project lock. `event` is a fixed phrase from this program (nudges
