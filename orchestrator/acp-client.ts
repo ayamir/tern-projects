@@ -196,6 +196,29 @@ function hasAttachment({ method, params }: AcpMessage): boolean {
   return content?.type !== undefined && content.type !== "text";
 }
 
+// Some adapters answer end_turn after streaming a short provider diagnostic. Recognize a
+// standalone failure clause and its usual recovery instructions, including across chunks.
+export const quotaNoticeLimit = 512;
+const limitName = String.raw`(?:(?:(?:third[- ]party|daily|weekly|monthly|token|request)\s+)?quota|usage limit|(?:api )?rate limit)`;
+const quotaClauses = [
+  `${limitName} (?:has been )?(?:reached|exceeded|exhausted)`,
+  `(?:you(?:['’]ve| have) )?(?:reached|exceeded|hit) (?:your |the )?${limitName}`,
+  String.raw`http(?: status)? 429(?: too many requests)?|(?:429[: -]+)?too many requests|resource[_ ]exhausted`,
+  String.raw`(?:the )?model (?:is at capacity|is overloaded|capacity (?:reached|exhausted|unavailable))`,
+];
+const quotaFailure = new RegExp(String.raw`^(?:⚠\uFE0F?\s*)?(?:(?:error|warning):\s*)?(?:${quotaClauses.join("|")})\b`, "iu");
+const quotaAdvice = /^(?:[.!…]+$|[.!:…\s]+(?:(?:please )?(?:try again|retry|switch to|upgrade|wait)|resets? (?:in|at|on))\b)/i;
+
+export function quotaTurnError(text: string | null): string | undefined {
+  const reason = text?.trim();
+  if (!reason || reason.length > quotaNoticeLimit) return;
+  const plain = reason.replace(/\s+/g, " ");
+  const failure = quotaFailure.exec(plain);
+  if (!failure) return;
+  const advice = plain.slice(failure[0].length);
+  if (advice === "" || quotaAdvice.test(advice)) return reason;
+}
+
 // ACP's resource-not-found code (unless it names another resource), or a message that the session itself is gone (unknown, missing,
 // expired, not found). Anything else (a service error, "an unknown error", an invalid session
 // configuration, a session "missing a required token", an "unknown session attribute", a

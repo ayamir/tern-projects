@@ -80,7 +80,7 @@ export function boardGroup(thread: ThreadRecord, live: LiveState, progress?: Pro
   if (isDeferred(thread)) return "deferred";
   if (!isOpen(thread)) return "resolved";
   const current = live.state;
-  if (thread.status === "failed" || thread.sync_error || ["unknown", "uncertain", "error", "blocked"].includes(current)
+  if (thread.status === "failed" || thread.sync_error || live.turn_error || ["unknown", "uncertain", "error", "blocked"].includes(current)
       || (!["starting", "working", "idle"].includes(current) && !thread.report_hash && thread.status !== "starting")
       || (progress?.activity === "Waiting for you" && current !== "working")) return "waiting-on-you";
   if (thread.pr_state === "OPEN" && thread.pr_review === "APPROVED") return "landing";

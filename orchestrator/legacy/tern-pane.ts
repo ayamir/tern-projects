@@ -9,6 +9,7 @@ import { readJson } from "../lib.ts";
 import {
   busyError, delivering, interruptTurn, promptFiles, queuePrompt, requestShutdown, shutdownAccepted, stoppingError, withdrawShutdown, type PromptOptions,
 } from "../prompt-queue.ts";
+import { runningState } from "../runs.ts";
 import type { ExecutionObservation, LegacyExecutor, LegacyObserver, LegacyProbe } from "../launches.ts";
 import type { TernView } from "../frontends/tern-host.ts";
 import type { Project } from "../project.ts";
@@ -33,8 +34,7 @@ export function live(project: Project, launch: LaunchRecord, view: TernView | un
     return { pane, live: { ...state, ended, state: state.state === "error" ? "error" : ended ? "exited" : "gone" } };
   }
   return { pane, live: {
-    ...state, queued, ...(shutdownAccepted(location) && { stopping: true }),
-    state: state.ended ? (state.state === "error" ? "error" : "exited") : state.state === "idle" && (queued || claimed) ? "working" : state.state ?? "starting",
+    ...runningState(state, queued > 0 || claimed), queued, ...(shutdownAccepted(location) && { stopping: true }),
   } };
 }
 

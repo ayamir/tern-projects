@@ -9,7 +9,7 @@ import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.ts
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
 import { now, readJson, readText, sh, writeJson } from "../orchestrator/lib.ts";
 import { withWorkerSandbox, type SandboxLaunch } from "../orchestrator/safehouse.ts";
-import { headlessClient, unknownSession, type AcpError, type AcpMessage, type AgentCapabilities, type ConfigSelect, type InitializeResult, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
+import { headlessClient, quotaNoticeLimit, quotaTurnError, unknownSession, type AcpError, type AcpMessage, type AgentCapabilities, type ConfigSelect, type InitializeResult, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
 import {
   acceptDelivery, acceptShutdown, beginDelivery, bootstrapFile, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles, type PromptRecord,
 } from "../orchestrator/prompt-queue.ts";
@@ -70,6 +70,7 @@ interface CancelParams { requestId?: Rpc; [key: string]: unknown }
 // A request sent to the agent, by its JSON-RPC ID, until the agent answers it.
 interface PromptEntry {
   turn: string; session?: string; replaces?: Rpc; replyTo?: Rpc;
+  output: { text: string | null };
   observation?: { sequence: number; start: number };
 }
 // A request for a person, by the agent's JSON-RPC ID.
@@ -213,6 +214,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   let cancelledTurn: string | undefined;
   const exited = Promise.withResolvers<void>();
   let session: string | undefined = config.resume, ready = false, ending = false, ended = false, error = "";
+  let turnError: string | undefined;
   // The session's model, mode and thinking setting as the client reported them. Until a resumed
   // session opens, the original session's are kept, as `session` keeps its ID.
   let startupMode: string | undefined, resumeFailed: boolean | undefined, sessionConfig: SessionConfig | null | undefined = original, pipeFailed = false;
@@ -224,14 +226,15 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   const currentTurn = () => prompts.values().next().value?.turn;
 
   function status(): void {
-    const state = ended ? (error ? "error" : "exited") : dialogs.size ? "blocked"
-      : prompts.size || delivery ? "working" : ready ? "idle" : "starting";
+    const failure = turnError || error;
+    const state = ended ? (failure ? "error" : "exited") : dialogs.size ? "blocked"
+      : prompts.size || delivery ? "working" : turnError ? "error" : ready ? "idle" : "starting";
     writeState({
       state, session, session_config: sessionConfig, turn: prompts.values().next().value?.turn, steering, startup_mode: startupMode,
       agent_capabilities: agentCapabilities,
       // The session opened with this launch's configuration confirmed.
       ...(ready && { opened: true }),
-      ended, error: error || deliveryError, resume_failed: resumeFailed,
+      ended, error: failure || deliveryError, resume_failed: resumeFailed,
     });
   }
 
@@ -255,18 +258,18 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     deliveryError = "";
   }
 
-  function completeTurn(turn: string, message: AcpMessage): void {
+  function completeTurn(turn: string, stopReason: string | undefined, error: string | undefined): void {
     const files = turnDeliveries.get(turn) ?? [];
     turnDeliveries.delete(turn);
     if (crashed) return;
-    for (const file of files) completeDelivery(location, file, { stopReason: (message.result as TurnResult | undefined)?.stopReason, error: message.error?.message });
+    for (const file of files) completeDelivery(location, file, { stopReason, error });
   }
 
-  function observeEnd({ turn, observation }: PromptEntry, message?: AcpMessage, finished?: number): void {
+  function observeEnd({ turn, observation }: PromptEntry, message?: AcpMessage, finished?: number, failure?: string): void {
     if (!observation) return;
     const stop = (message?.result as TurnResult | undefined)?.stopReason;
     const outcome = cancelledTurn === turn || stop === "cancelled" ? "cancelled"
-      : message?.error ? "failed" : stop === "end_turn" ? "ok" : "uncertain";
+      : failure ? "failed" : stop === "end_turn" ? "ok" : "uncertain";
     observe?.({ event: "coordinator.turn", project, launch_id: config.id!, turn_id: turn, stage: "end", outcome,
       at_ms: Date.now(), duration_ms: finished === undefined ? undefined : Math.round(finished - observation.start), sequence: observation.sequence });
   }
@@ -388,6 +391,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       startupMode = fullAccess ? antigravityFullAccess : options.find(({ id }) => id === "mode")?.currentValue as string | undefined;
       ready = true;
       error = "";
+      turnError = undefined;
     } else if (message.error) {
       error = message.error.message ?? "Could not open ACP session";
       if (!ready && config.resume && config.recheckCommit) {
@@ -637,7 +641,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     }
     if (message.method === "session/prompt") {
       const turn = randomUUID();
-      const entry: PromptEntry = { turn, session: (message.params as PromptParams).sessionId };
+      const entry: PromptEntry = { turn, session: (message.params as PromptParams).sessionId, output: { text: "" } };
+      turnError = undefined;
       if (observe && binding?.coordinator === project) {
         entry.observation = { sequence: ++turnSequence, start: performance.now() };
       }
@@ -646,6 +651,21 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       status();
       if (entry.observation) observe?.({ event: "coordinator.turn", project, launch_id: config.id!, turn_id: turn, stage: "begin",
         at_ms: Date.now(), sequence: entry.observation.sequence });
+    }
+  }
+
+  function trackTurnOutput(message: AcpMessage): void {
+    if (message.method !== "session/update" || !prompts.size) return;
+    const { sessionId, update } = (message.params as SessionUpdate | undefined) ?? {};
+    const turn = [...prompts.values()].find((entry) => entry.session === sessionId);
+    if (!turn || !update) return;
+    const { output } = turn;
+    // Start a fresh text segment after tool activity so detection uses the final assistant text.
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") output.text = "";
+    else if (update.sessionUpdate === "agent_message_chunk" && output.text !== null) {
+      const { content } = update;
+      output.text = content?.type === "text" && typeof content.text === "string" && output.text.length + content.text.length <= quotaNoticeLimit
+        ? output.text + content.text : null;
     }
   }
 
@@ -658,6 +678,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     }
     if (message.method) {
       trackConfig(message);
+      trackTurnOutput(message);
       // A new request reusing an ID: only replies to the earlier, resolved request are dropped.
       if (message.id !== undefined) settled.delete(message.id);
       if (interactions.methods.has(message.method) && message.id !== undefined) {
@@ -704,7 +725,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       status();
     }
     const prompt = prompts.get(message.id);
-    if (antigravity && prompt && (message.result as TurnResult | undefined)?.stopReason === "end_turn") {
+    const stopReason = (message.result as TurnResult | undefined)?.stopReason;
+    if (antigravity && prompt && stopReason === "end_turn") {
       const continuation = [...prompts].find(([, entry]) => entry.replaces === message.id);
       if (continuation) {
         const [id, entry] = continuation;
@@ -737,7 +759,13 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       prompts.delete(message.id);
       const last = ![...prompts.values()].some((entry) => entry.turn === prompt.turn);
       const finished = last && prompt.observation ? performance.now() : undefined;
-      if (last) completeTurn(prompt.turn, message);
+      if (last) {
+        const rpcError = message.error;
+        const cancelled = stopReason === "cancelled" || cancelledTurn === prompt.turn;
+        turnError = rpcError ? rpcError.message?.trim() || `ACP prompt failed (${rpcError.code ?? "unspecified code"})`
+          : stopReason && !cancelled ? quotaTurnError(prompt.output.text) : undefined;
+        completeTurn(prompt.turn, stopReason, turnError);
+      }
       if (![...prompts.values()].some((entry) => entry.session === prompt.session)) {
         for (const [id, { session: owner }] of dialogs) if (owner === prompt.session) endDialog(id, "expired", "its turn ended");
       }
@@ -746,7 +774,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         rewritten = true;
       }
       status();
-      if (finished !== undefined) observeEnd(prompt, message, finished);
+      if (finished !== undefined) observeEnd(prompt, message, finished, turnError);
     }
     if (rewritten) return JSON.stringify(message);
   }

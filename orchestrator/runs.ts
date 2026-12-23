@@ -156,6 +156,18 @@ export function ready(project: Project, launch: LaunchRecord, { fresh, check }: 
     : `launch ${launch.id} ended before its session opened: ${reason}`);
 }
 
+// A failed turn remains visible to the board, while a live session can still take another
+// prompt and can be restarted with the same idle-only handoff as a successful turn.
+export function runningState(runtime: RuntimeRecord, pending: boolean): LiveState {
+  const { state, ended, opened } = runtime;
+  if (ended) return { ...runtime, state: state === "error" ? "error" : "exited" };
+  const failedTurn = state === "error" && opened === true;
+  if (failedTurn || state === "idle") {
+    return { ...runtime, state: pending ? "working" : "idle", ...(failedTurn && !pending && { turn_error: true }) };
+  }
+  return { ...runtime, state: state ?? "starting" };
+}
+
 // `isReleased` is the liveness check; tests replace it to run a runner's start or exit in the
 // middle of an observation.
 export function live(project: Project, launch: LaunchRecord | null | undefined, isReleased: (location: string) => boolean = released): LiveState {
@@ -172,9 +184,7 @@ export function live(project: Project, launch: LaunchRecord | null | undefined, 
   try { running = !isReleased(location); }
   catch (error) { return { ...state, state: "uncertain", ended: false, reason: `runner liveness could not be checked: ${(error as Error).message}` }; }
   if (running) {
-    const current = state.ended ? (state.state === "error" ? "error" : "exited")
-      : state.state === "idle" && (queued || claimed) ? "working" : state.state ?? "starting";
-    return { ...state, pid, queued, state: current, ...(shutdownAccepted(location) && { stopping: true }) };
+    return { ...runningState(state, queued > 0 || claimed), pid, queued, ...(shutdownAccepted(location) && { stopping: true }) };
   }
   // The runner may have written its final state and exited after the reads above; once it
   // released its lock that state no longer changes, so read it again.
