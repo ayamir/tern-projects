@@ -9,7 +9,7 @@ import { LifecycleBusy, lifecycleStdio, released, withLifecycleLock } from "./li
 import { Project, SCHEMA_VERSION, listSlugs, prefix, type ProjectSettings } from "./project.ts";
 import { promptReceipt } from "./prompt-queue.ts";
 import { fault, owns } from "./runs.ts";
-import { row as threadRow } from "./thread-records.ts";
+import { boardGroup, row as threadRow } from "./thread-records.ts";
 import { threadRole } from "./thread-role.ts";
 import * as launches from "./launches.ts";
 import * as threads from "./threads.ts";
@@ -380,6 +380,8 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
       thread = threads.save(project, thread, { status: "open", error: "", launch: { ...thread.launch, confirmed: true, block: pane.block } });
     }
   }
+  // Observe the end of the turn before syncing a report that may have been written during it.
+  const { live, pane } = observer.observe(thread.launch);
   if (thread.status === "open") {
     try {
       thread = threads.sync(project, thread);
@@ -392,18 +394,41 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
     }
   }
   thread = threads.captureReport(project, thread);
-  const { live, pane } = observer.observe(thread.launch);
   const row = threadRow(project, thread, () => live);
-  const state = row.live.state;
-  if (thread.last_state !== state || thread.last_group !== row.group) {
+  const state = live.turn_error ? "error" : live.state;
+  const launchId = thread.launch?.id;
+  const lastLaunchId = thread.last_state_launch;
+  const newLaunch = launchId !== undefined && launchId !== lastLaunchId
+    && (lastLaunchId !== undefined || thread.last_state === undefined || thread.last_state === "unstarted");
+  const stateChanged = thread.last_state !== state || thread.last_group !== row.group;
+  if (stateChanged || newLaunch) {
     const change = (thread.state_sequence ?? 0) + 1;
-    // A launch that cannot be observed is not reported as waiting on the user.
-    if (thread.quiet !== true && ((state !== "unknown" && row.group === "waiting-on-you") || row.group === "landing")) {
+    // A clean exit without a report belongs in Waiting on you on the board. Check whether the
+    // exit itself put it there, so an explicit request for input still uses its usual notification.
+    const stopped = state === "idle" && row.group === "idle"
+      || state === "exited" && boardGroup(thread, { state: "idle" }, row.progress) === "idle";
+    const sameStop = state === "exited" && !newLaunch && thread.last_state === "idle" && thread.last_group === "idle";
+    if (thread.quiet !== true && thread.status === "open" && launchId && stopped && threadRole(thread) !== "triager"
+      && !(thread.report_hash && row.progress?.percent === 100)
+      && (newLaunch || sameStop || thread.last_state === "working" || thread.last_state === "starting")) {
+      const summary = `${thread.id} ${thread.title}: ${inbox.stoppedWithoutReport}`;
+      const recent = row.progress?.activity || activity.detail(project, thread).latest?.text || "not reported";
+      const body = [`State: ${state}`, `Progress: ${row.progress ? `${row.progress.percent}%` : "not reported"}`, `Last activity: ${recent}`,
+        live.error && `Error: ${live.error}`].filter(Boolean).join("\n");
+      const sequence = sameStop ? thread.state_sequence ?? 0 : change;
+      inbox.write(project, "thread-state", thread.id, inbox.stoppedWithoutReport, summary, body, `stopped:${sequence}`);
+    } else if (thread.quiet !== true && (stateChanged || live.turn_error)
+      && ((state !== "unknown" && row.group === "waiting-on-you") || row.group === "landing")) {
+      // A launch that cannot be observed is not reported as waiting on the user.
       const locator = pane ? ` · ${pane.label}` : "";
+      const reason = row.group === "waiting-on-you" && (live.error || thread.error);
       inbox.write(project, "thread-state", thread.id, row.group === "landing" ? "landing" : "waiting on you",
-        `${thread.id} ${thread.title}: ${state}${locator}`, "", `state:${change}`);
+        `${thread.id} ${thread.title}: ${state}${locator}${reason ? ` · ${reason}` : ""}`, "", `state:${change}`);
     }
-    thread = threads.save(project, thread, { last_state: state, last_group: row.group, state_sequence: change, last_state_change: now() });
+    thread = threads.save(project, thread, { last_state: state, last_group: row.group, last_state_launch: launchId, state_sequence: change, last_state_change: now() });
+  } else if (launchId !== thread.last_state_launch) {
+    // Seed older records without replaying the notification for their last observed state.
+    thread = threads.save(project, thread, { last_state_launch: launchId });
   }
   // The idle group holds an unacked report only for a standing Triager, which still announces it.
   if (thread.status === "open" && ["idle", "exited"].includes(state) && ["ready-for-review", "landing", "idle"].includes(row.group)

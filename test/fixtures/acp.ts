@@ -23,6 +23,14 @@ interface FixtureParams {
 }
 // A frontend's reply to a permission request or elicitation.
 interface FixtureReply { action?: string; content: { format?: string }; outcome?: { optionId?: string } }
+interface FixtureTurn {
+  chunks?: string[];
+  toolAfterText?: boolean;
+  stopReason?: string;
+  error?: string;
+  release?: string;
+  exit?: boolean;
+}
 
 const profile = process.argv[2];
 const antigravity = profile === "antigravity";
@@ -81,6 +89,24 @@ function complete(stopReason = "end_turn", message = stopReason === "cancelled" 
   reply(promptId, { stopReason });
   promptId = undefined;
   pending = undefined;
+}
+
+function scriptedTurn({ chunks = [], toolAfterText, stopReason = "end_turn", error, release, exit }: FixtureTurn): void {
+  for (const text of chunks) chunk(text);
+  if (toolAfterText) update({ sessionUpdate: "tool_call", toolCallId: `read-${++counter}`, title: "Read fixture", status: "completed" });
+  const finish = () => {
+    if (exit) process.exit(0);
+    if (error) emit({ id: promptId, error: { code: -32603, message: error } });
+    else reply(promptId, { stopReason });
+    promptId = undefined;
+  };
+  if (!release) return finish();
+  const id = promptId;
+  const gate = setInterval(() => {
+    if (promptId === id && !existsSync(join(detail, release))) return;
+    clearInterval(gate);
+    if (promptId === id) finish();
+  }, 25);
 }
 
 function askPermission(extendedOptions = false) {
@@ -212,7 +238,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (attachments.length) appendFileSync(join(state, "attachments.jsonl"), `${JSON.stringify(attachments.map(({ type, mimeType }: { type: string; mimeType?: string }) => ({ type, mimeType })))}\n`);
     const brief = /^Read ("(?:[^"\\]|\\.)+") and (perform|continue) the task/.exec(text);
     if (brief) detail = dirname(JSON.parse(brief[1]));
-    if (brief?.[2] === "perform" && autoComplete) {
+    if (brief?.[2] === "perform" && process.env.TP_FIXTURE_LAUNCH_TURN) {
+      scriptedTurn(JSON.parse(process.env.TP_FIXTURE_LAUNCH_TURN));
+    } else if (text.startsWith("play fixture turn ")) {
+      scriptedTurn(JSON.parse(text.slice("play fixture turn ".length)));
+    } else if (brief?.[2] === "perform" && autoComplete) {
       if (!process.env.TERN_CONFIG_DIR) {
         // Exercise the same progress entry point the generated brief gives a sandboxed worker.
         const projectDir = dirname(dirname(dirname(detail)));

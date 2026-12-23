@@ -94,10 +94,11 @@ export const seen = (project: Project): Set<string> => new Set(readJson<string[]
 
 // Reading full context cannot consume these reminders before the ticker delivers them.
 export const needsDeliveryReceipt = (kind: string): boolean => kind === "thread-completion" || kind === "external-pr";
+export const stoppedWithoutReport = "stopped without report";
 
 function needsNudge({ kind, event }: { kind: string; event: string }): boolean {
   if (kind === "routine") return ["due", "output", "uncertain", "config error"].includes(event);
-  if (kind === "thread-state") return ["waiting on you", "report sync blocked"].includes(event);
+  if (kind === "thread-state") return ["waiting on you", "report sync blocked", stoppedWithoutReport].includes(event);
   return needsDeliveryReceipt(kind) || kind === "routine-approval" || (kind === "cleanup" && event === "resource blocked");
 }
 
@@ -105,7 +106,8 @@ export function pendingNudges(project: Project, quietThreads?: ReadonlySet<strin
   const read = seen(project);
   return unhandled(project).filter((item) => {
     // Already recorded reminders stay readable after opting in, without waking the coordinator.
-    if (quietThreads?.has(item.subject) && (item.kind === "thread-completion" || item.kind === "thread-state" && item.event === "waiting on you")) return false;
+    if (quietThreads?.has(item.subject) && (item.kind === "thread-completion" || item.kind === "thread-state"
+      && ["waiting on you", stoppedWithoutReport].includes(item.event))) return false;
     return item.silent !== true && !read.has(item.id) && needsNudge(item);
   });
 }

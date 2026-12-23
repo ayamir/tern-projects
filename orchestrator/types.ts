@@ -134,6 +134,7 @@ export interface ThreadRecord {
   last_state?: string;
   last_state_change?: string;
   last_group?: string;
+  last_state_launch?: string;
   state_sequence?: number;
   [key: string]: unknown;
 }
@@ -228,6 +229,8 @@ export interface RuntimeRecord {
 // Execution state of a launch: its runtime record, queue, liveness and pending interactions.
 export interface LiveState extends Omit<RuntimeRecord, "state"> {
   state: string;
+  // A turn failed, but its session is still open for another prompt or idle-only restart.
+  turn_error?: boolean;
   reason?: string;
   queued?: number;
   pending?: boolean;
