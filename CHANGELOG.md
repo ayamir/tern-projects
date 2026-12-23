@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 清理 Inbox 噪音与自动归档机制：`followOwnPr` 不再为自身账号评论或纯 `PR opened`/`PR updated` 写入 Inbox；手动 `resolve` 不再写入静默 `resolved` 条目并自动归档该线程名下的非待办项；`ticker` 自动将静默项及已读的非唤醒信息项移入 `inbox/done/`，防止堆积占用调度员上下文。更新 TP 后重启 ticker 生效。
+
 - `ticker` 在非静默普通线程由 `working`/`starting` 进入 `idle`/`exited` 时统一唤醒调度员：已产出新 `report.md` 时不再卡死 `progress.percent === 100`，直接发完工提醒；未产出新报告（含已带旧报告/PR 处于 `ready-for-review` 且旧完工提醒已处理的返修线程中途停机）也发停机提醒并按状态序号去重。更新 TP 后重启 ticker 生效。
 
 - ACP 限额提示和回合报错会在 `tp thread show`、看板与 Inbox 显示原因。普通线程中途停止且未交付报告时，Inbox 提醒调度员。更新 TP 后重启 ticker，已运行的线程和调度员可在空闲时重启以加载新识别逻辑和处置指引。
