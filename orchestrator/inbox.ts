@@ -137,6 +137,15 @@ function validateId(id: string): void {
   if (!id || id.startsWith(".") || id.includes("..") || !/^[A-Za-z0-9._-]+$/.test(id)) throw new Error(`\`${id}\` is not an inbox item id`);
 }
 
+export function archivePassive(project: Project, subject?: string): number {
+  const read = seen(project);
+  const ids = unhandled(project)
+    .filter((item) => (!subject || item.subject === subject)
+      && (item.silent === true || (!needsNudge(item) && (Boolean(subject) || read.has(item.id)))))
+    .map((item) => item.id);
+  return ids.length ? done(project, ids) : 0;
+}
+
 /** Moves items to inbox/done/. Returns how many moved. */
 export function done(project: Project, ids: string[], all = false): number {
   const list = all ? unhandled(project).map((i) => i.id) : ids;

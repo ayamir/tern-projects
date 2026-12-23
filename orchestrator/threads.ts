@@ -983,9 +983,10 @@ export function markResolved(project: Project, id: string, reason = "manual", af
       // Explicit resolve can retry view cleanup after archival, including when an endpoint was offline.
       afterRunClose?.(project, thread.launch, { withAttachments: true });
     }
-    if (thread.quiet !== true) {
+    inbox.archivePassive(project, id);
+    if (thread.quiet !== true && thread.resolved_reason !== "manual") {
       inbox.write(project, "thread-state", id, "resolved", `${id} ${thread.title} was resolved (${thread.resolved_reason})`,
-        "", `resolved:${id}`, { silent: thread.resolved_reason === "manual" });
+        "", `resolved:${id}`);
     }
     return thread;
   });

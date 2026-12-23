@@ -338,7 +338,9 @@ function followOwnPr(project: Project, thread: ThreadRecord, settings: ProjectSe
       });
     }
   }
-  inbox.write(project, "pr", thread.id, pr.prEventPhrase(events, summary), `${url}: ${pr.describeChange(previous, summary)}`, "", `own:${sequence}`);
+  if (events.some((event) => event !== "opened") || summary.state === "CLOSED") {
+    inbox.write(project, "pr", thread.id, pr.prEventPhrase(events, summary), `${url}: ${pr.describeChange(previous, summary)}`, "", `own:${sequence}`);
+  }
   const saved = threads.save(project, thread, {
     pr: url, pr_state: summary.state, pr_review: summary.review_decision, pr_summary: summary,
     merged_at: summary.state === "MERGED" ? thread.merged_at || now() : "",
@@ -530,6 +532,7 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
     }
     const filedReports = activity.fileReports(project, inbox.unhandled(project));
     if (filedReports.length) inbox.done(project, filedReports);
+    inbox.archivePassive(project);
     const due = active ? runRoutines(project, state, at) : [];
     const dispatcher = project.dispatcher();
     const target = dispatcher?.enabled ? dispatcher.launch : project.coordinator()?.launch;
