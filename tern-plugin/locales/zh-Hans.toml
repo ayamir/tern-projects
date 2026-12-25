@@ -121,6 +121,7 @@ updated = "更新时间"
 
 [role]
 coordinator = "协调者"
+dispatcher = "调度员"
 researcher = "研究者"
 triager = "排查员"
 reviewer = "复审者"

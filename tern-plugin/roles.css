@@ -25,7 +25,11 @@
 		--tc: light-dark(#d99a00, #ffd60a);
 	}
 
-	&.sf-button:not(:hover, :active), &.sf-badge[data-tone="warning"] {
+	&[data-tone="info"] {
+		--tc: light-dark(#0097a7, #40c8e0);
+	}
+
+	&.sf-button:not(:hover, :active), &.sf-badge[data-tone="warning"], &.sf-badge[data-tone="info"] {
 		background: rgb(from var(--tc) r g b/10%);
 	}
 

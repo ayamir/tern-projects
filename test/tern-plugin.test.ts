@@ -954,6 +954,52 @@ assert_eq(tabs[2].color, "yellow")
 `);
 });
 
+test("Dispatcher 看板徽章标青，独立与共享执行者标签页标青，与协调者共享沿用红色", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+reset_env()
+local vm = make_vm({ context = "window" })
+local snapshot = vm.require("./snapshot")
+local badge = snapshot.role_badge("dispatcher")
+assert_eq(badge.text, "role.dispatcher")
+assert_eq(badge.tone, "info")
+
+local cx = make_window_cx({ window_key = "", panes = {} })
+local tabs = { { id = 1 }, { id = 2 }, { id = 3 }, { id = 4 } }
+local tabs_by_block = { [10] = 1, [11] = 1, [12] = 2, [13] = 3, [14] = 3, [15] = 4 }
+cx.session.tabs = function() return tabs end
+cx.session.tab_of = function(_, block) return tabs_by_block[block] end
+cx.layout.color_tab = function(_, id, color) tabs[id].color = color end
+vm.require("./window")
+vm.fire_timers(cx, 0)
+local request = table.remove(vm.pending_procs, 1)
+request.cb({ status = 0, stdout = real_tern.json.encode({ projects = {
+	{
+		coordinator = { block = 10 },
+		dispatcher = { enabled = true, block = 11 },
+		threads = {},
+	},
+	{
+		dispatcher = { enabled = true, block = 12 },
+		threads = {},
+	},
+	{
+		dispatcher = { enabled = true, block = 13 },
+		threads = {
+			{ id = "t-0001", role = "worker", block = 14 },
+		},
+	},
+	{
+		dispatcher = { enabled = false, block = 15 },
+		threads = {},
+	},
+} }) }, cx)
+assert_eq(tabs[1].color, "red")
+assert_eq(tabs[2].color, "teal")
+assert_eq(tabs[3].color, "teal")
+assert_eq(tabs[4].color, nil)
+`);
+});
+
 test("线程动态标题保留默认名称并尊重自定义标签名", { skip: !TERN_BIN }, async (context) => {
   await runBoardLuau(context, `
 reset_env()

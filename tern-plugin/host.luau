@@ -528,8 +528,11 @@ local function board_view(state, nodes)
 		local dispatcher = project.dispatcher
 		local status = state_label(dispatcher.state or "unknown")
 		if dispatcher.profile then status = dispatcher.profile .. " · " .. status end
+		local dispatcher_badge = snapshot.role_badge("dispatcher")
+		dispatcher_badge.key = "dispatcher-role"
 		table.insert(nodes, ui.node("row", { key = "dispatcher", align = "center", gap = "sm", wrap = true }, {
-			ui.text({ ui.span(translate("dispatcher.title"), "strong"), ui.span(" · " .. status, "muted") }),
+			ui.node("badge", dispatcher_badge),
+			ui.text({ ui.span(status, "muted") }),
 			ui.button(translate("dispatcher.attach"), {
 				variant = "quiet", size = "sm", disabled = not dispatcher_attachable[dispatcher.state] or state.dispatcher_attaching == state.cwd,
 				actions = { click = "dispatcher:attach:" .. slug },

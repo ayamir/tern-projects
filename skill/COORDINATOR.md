@@ -22,7 +22,7 @@ Choose a profile from `tp context`. Use the profile specified by the user or ass
 
 For ongoing bug triage, start a `--profile Triager --role triager` thread. New Triager threads are quiet by default. Add `--no-quiet` when the coordinator or dispatcher should get notifications. Migrate an idle thread with `tp thread restart <slug> <id> --role triager`, and add `--profile Triager` to switch the profile on the same client. Add `--quiet` if the existing thread should become quiet. Keep the Triager available across investigations and close it explicitly when its assignment ends. See [Triager](TRIAGER.md).
 
-Tern uses red for coordinators, blue for workers, green for reviewers, purple for researchers, and yellow for Triager. Red takes priority when the coordinator shares a tab.
+Tern uses red for coordinators, teal for dispatchers, blue for workers, green for reviewers, purple for researchers, and yellow for Triager. Red takes priority when the coordinator shares a tab.
 
 Use `tp thread list <slug>` and `tp thread show <slug> <id>` to check work. Send a follow-up with `tp thread prompt <slug> <id> --text-file -` or send an item from its Next list with `tp thread next <slug> <id> --line N`. The runner starts a turn when idle. During an active turn these commands require the client to support steering.
 
