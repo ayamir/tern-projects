@@ -121,6 +121,7 @@ updated = "Updated"
 
 [role]
 coordinator = "Coordinator"
+dispatcher = "Dispatcher"
 researcher = "Researcher"
 triager = "Triager"
 reviewer = "Reviewer"

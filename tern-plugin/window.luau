@@ -4,7 +4,7 @@ local alerts = require("./alerts")
 local block = "tp-dashboard.board"
 local quick_window = "quick"
 local open_prefix = tern.plugin.data .. "/open-board/"
-local color_priority = { red = 5, green = 4, purple = 3, yellow = 2, blue = 1 }
+local color_priority = { red = 6, teal = 5, green = 4, purple = 3, yellow = 2, blue = 1 }
 local thread_tabs = {}
 local opening_quick = false
 local tab_timer
@@ -26,6 +26,14 @@ local function update_tabs(data, cx)
 		local coordinator_tab = coordinator and cx.session:tab_of(coordinator)
 		if coordinator_tab then
 			colors[coordinator_tab] = snapshot.role_color("coordinator")
+		end
+		local dispatcher = snapshot.dispatcher_enabled(project) and snapshot.focus_block(project, project.dispatcher)
+		local dispatcher_tab = dispatcher and cx.session:tab_of(dispatcher)
+		if dispatcher_tab then
+			local color = snapshot.role_color("dispatcher")
+			if color_priority[color] > (color_priority[colors[dispatcher_tab]] or 0) then
+				colors[dispatcher_tab] = color
+			end
 		end
 		for _, thread in project.threads do
 			local block = snapshot.focus_block(project, thread)
