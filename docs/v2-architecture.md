@@ -141,7 +141,7 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 ```json
 {
   "profiles": {
-    "worker": { "provider": "claude/claude-opus-5-6", "thinking": "high", "description": "复杂任务" },
+    "worker": { "provider": "claude/claude-opus-5-6[1m]", "thinking": "high", "description": "复杂任务" },
     "reviewer": { "provider": "codex/gpt-6.3-astra", "thinking": "high" }
   },
   "defaults": { "frontend": "tern", "thread_profile": "worker" }
