@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { elapsed, ledgerEntry, record, turnUsage, type LedgerEntry } from "../src/core/ledger.ts";
 import { createTurns } from "../src/runtime/runner/turns.ts";
+import { readJson } from "../src/core/lib.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 const gate = { gateId: "g-0001", kind: "merge", decision: "批准", waitMs: 5 };
@@ -22,8 +24,8 @@ function temporary(context: TestContext): string {
 test("a ledger entry carries the envelope and only the context it was given", () => {
   assert.deepEqual(ledgerEntry("demo", "gate.resolved", gate, {}, "2026-01-01T00:00:00.000Z"),
     { v: 1, ts: "2026-01-01T00:00:00.000Z", project: "demo", event: "gate.resolved", data: gate });
-  assert.deepEqual(ledgerEntry("demo", "gate.resolved", gate, { threadId: "t-0001", policyId: "p1", meta: { arm: "b" } }, "t"),
-    { v: 1, ts: "t", project: "demo", event: "gate.resolved", threadId: "t-0001", policyId: "p1", data: gate, meta: { arm: "b" } });
+  assert.deepEqual(ledgerEntry("demo", "gate.resolved", gate, { threadId: "t-0001", launchId: "l1", policyId: "p1", meta: { arm: "b" } }, "t"),
+    { v: 1, ts: "t", project: "demo", event: "gate.resolved", threadId: "t-0001", launchId: "l1", policyId: "p1", data: gate, meta: { arm: "b" } });
 });
 
 test("usage keeps what the agent reported and null for the rest", () => {
@@ -82,6 +84,7 @@ test("a thread's life and a gate decision leave their five kinds of events", asy
   run.tp(["init", slug, "--repo", source]);
   const env = { TP_POLICY_ID: "policy-7" };
   const { id } = run.json<{ id: string }>(startArgs(slug, source, "first", "Ledger work"), { input: "Fixture task.", env });
+  const launch = () => readJson<ThreadRecord>(join(dir, "threads", `${id}.json`))!.launch!.id, first = launch();
   // A replayed request starts nothing, so it is not entered again.
   run.json(startArgs(slug, source, "first", "Ledger work"), { input: "Fixture task.", env });
   await eventually(() => only(dir, "turn.completed").length === 1);
@@ -93,9 +96,19 @@ test("a thread's life and a gate decision leave their five kinds of events", asy
   run.tp(["gate", "add", slug, "--kind", "merge", "--title", "合并", "--summary", "S"]);
   run.tp(["gate", "resolve", slug, "g-0001", "--action", "approve", "--choice", "批准"], { env });
   run.tp(["gate", "resolve", slug, "g-0001", "--action", "close"], { env });
+  const second = launch(), pr = "https://github.com/demo/app/pull/7";
+  // The ticker has not followed the PR yet, so the report is what names it.
+  writeFileSync(join(dir, "threads", id, "report.md"), `PR: ${pr}\n\n## Report\nDone.\n`);
   run.tp(["thread", "resolve", slug, id], { env });
 
-  assert.deepEqual(only(dir, "thread.started"), [{ role: "worker", profile: "codex", agent: "codex", model: null, repo: source, title: "Ledger work" }]);
+  const { base, ...started } = only(dir, "thread.started")[0];
+  assert.deepEqual(started, { role: "worker", profile: "codex", agent: "codex", model: null, repo: source, title: "Ledger work", reviews: null });
+  assert.match(base, /^[0-9a-f]{40}$/);
+  // Every event names the launch whose transcript it belongs to.
+  assert.notEqual(first, second);
+  const launches = (event: string) => read(dir).filter((entry) => entry.event === event).map(({ launchId }) => launchId);
+  assert.deepEqual([launches("thread.started"), launches("thread.reworked"), launches("turn.completed"), launches("thread.resolved")],
+    [[first], [first, second], [first, first, second], [second]]);
   assert.deepEqual(only(dir, "thread.reworked").map(({ round, reason }) => [round, reason]), [[1, "prompt"], [2, "restart"]]);
   const turn = only(dir, "turn.completed")[0];
   assert.deepEqual([turn.profile, turn.agent, turn.model, turn.stopReason, turn.error], ["codex", "codex", "fixture-model", "end_turn", false]);
@@ -107,8 +120,21 @@ test("a thread's life and a gate decision leave their five kinds of events", asy
   assert.deepEqual([resolved.gateId, resolved.kind, resolved.decision, others.length], ["g-0001", "merge", "批准", 0]);
   assert.ok(resolved.waitMs >= 0);
   const [done] = only(dir, "thread.resolved");
-  assert.deepEqual([done.role, done.reworkCount, done.prMerged], ["worker", 2, null]);
+  assert.deepEqual([done.role, done.reworkCount, done.prMerged, done.pr, done.reviews], ["worker", 2, null, pr, null]);
   assert.ok(done.totalDurationMs > 0);
   assert.ok(read(dir).every(({ v, project, policyId }) => v === 1 && project === slug && policyId === "policy-7"));
   assert.ok(read(dir).filter(({ event }) => event !== "gate.resolved").every(({ threadId }) => threadId === id));
+});
+
+test("a reviewer's events name the pull request it reviews, given at dispatch or in its report", async (context) => {
+  const run = fixture(context), slug = "alpha", dir = join(run.root, slug), pr = "https://github.com/demo/app/pull/7";
+  run.tp(["init", slug]);
+  const start = (title: string, ...extra: string[]) => run.json<{ id: string }>(
+    ["thread", "start", slug, "--title", title, "--role", "reviewer", "--task-file", "-", "--request-id", title, ...extra], { input: "Fixture task." }).id;
+  const given = start("given", "--reviews", pr), declared = start("declared");
+  await eventually(() => only(dir, "turn.completed").length === 2);
+  writeFileSync(join(dir, "threads", declared, "report.md"), `Reviewed-PR: ${pr}\n\n## Report\nDone.\n`);
+  for (const id of [given, declared]) run.tp(["thread", "resolve", slug, id]);
+  assert.deepEqual(only(dir, "thread.started").map(({ role, base, reviews }) => [role, base, reviews]), [["reviewer", null, pr], ["reviewer", null, null]]);
+  assert.deepEqual(only(dir, "thread.resolved").map(({ pr, reviews }) => [pr, reviews]), [[null, pr], [null, pr]]);
 });

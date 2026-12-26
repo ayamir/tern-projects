@@ -137,7 +137,7 @@ export async function relay(config: LaunchConfig, location: string, env: NodeJS.
     if (config.binding) account({ dir, slug: basename(dir) }, "turn.completed", {
       profile: config.profile_name ?? config.profile ?? "", agent: config.profile ?? "", model: session.config?.model ?? config.model ?? null,
       durationMs, stopReason: stopReason ?? null, error: error !== undefined, usage,
-    }, { threadId: config.binding.thread });
+    }, { threadId: config.binding.thread, launchId: config.id });
   }
 
   // The frame that goes on to the agent, or undefined for none.

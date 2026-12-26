@@ -13,15 +13,17 @@ export interface TurnUsage {
 }
 
 export interface LedgerEvents {
-  "thread.started": { role: string; profile: string; agent: string; model: string | null; repo: string | null; title: string };
+  "thread.started": { role: string; profile: string; agent: string; model: string | null; repo: string | null; title: string; base: string | null; reviews: string | null };
   "turn.completed": { profile: string; agent: string; model: string | null; durationMs: number; stopReason: string | null; error: boolean; usage: TurnUsage };
   "thread.reworked": { round: number; profile: string; model: string | null; reason: "prompt" | "restart" | "recheck" };
   "gate.resolved": { gateId: string; kind: string; decision: string; waitMs: number | null };
-  "thread.resolved": { role: string; profile: string; model: string | null; totalDurationMs: number | null; reworkCount: number; prMerged: boolean | null };
+  "thread.resolved": { role: string; profile: string; model: string | null; totalDurationMs: number | null; reworkCount: number; prMerged: boolean | null; pr: string | null; reviews: string | null };
 }
 
 export interface LedgerContext {
   threadId?: string;
+  // Names .state/runs/<launchId>/, whose events.jsonl is the full transcript while it is retained.
+  launchId?: string;
   policyId?: string;
   meta?: Readonly<Record<string, unknown>>;
 }
@@ -31,8 +33,8 @@ export type LedgerEntry<E extends keyof LedgerEvents = keyof LedgerEvents> = Rea
 }> & Readonly<LedgerContext>;
 
 export function ledgerEntry<E extends keyof LedgerEvents>(project: string, event: E, data: LedgerEvents[E],
-  { threadId, policyId, meta }: LedgerContext = {}, ts = new Date().toISOString()): LedgerEntry<E> {
-  return { v: 1, ts, project, event, ...(threadId && { threadId }), ...(policyId && { policyId }), data, ...(meta && { meta }) };
+  { threadId, launchId, policyId, meta }: LedgerContext = {}, ts = new Date().toISOString()): LedgerEntry<E> {
+  return { v: 1, ts, project, event, ...(threadId && { threadId }), ...(launchId && { launchId }), ...(policyId && { policyId }), data, ...(meta && { meta }) };
 }
 
 const count = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;

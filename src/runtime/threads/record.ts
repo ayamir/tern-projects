@@ -45,6 +45,6 @@ export function idleFor(thread: ThreadRecord, at?: number): number {
 // Counts one more round of work on a thread that already ran, and enters it in the ledger.
 export function rework(project: Project, thread: ThreadRecord, reason: "prompt" | "restart" | "recheck"): ThreadRecord {
   const round = (thread.rework_count ?? 0) + 1;
-  account(project, "thread.reworked", { round, profile: thread.profile ?? "codex", model: thread.agent_settings?.model ?? null, reason }, { threadId: thread.id });
+  account(project, "thread.reworked", { round, profile: thread.profile ?? "codex", model: thread.agent_settings?.model ?? null, reason }, { threadId: thread.id, launchId: thread.launch?.id });
   return save(project, thread, { rework_count: round });
 }

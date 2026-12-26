@@ -1,8 +1,9 @@
 // tp thread resolve and cleanup: archives a thread and reclaims its resources.
-import { now } from "../../core/lib.ts";
+import { now, readText } from "../../core/lib.ts";
 import { Project } from "../../core/project.ts";
 import * as launches from "../launches.ts";
-import { isOpen, load } from "../../core/thread.ts";
+import { homeReportPath, isOpen, load } from "../../core/thread.ts";
+import { prLine, reviewedPrLine } from "../../core/pr.ts";
 import * as inbox from "../../core/inbox.ts";
 import { worktreeDisposal } from "../../core/worktree/disposal.ts";
 import { lifecycleStdio } from "../../core/lock.ts";
@@ -94,11 +95,14 @@ export function markResolved(project: Project, id: string, reason = "manual", af
       if (thread.directory) thread = sync(project, thread, true, true);
       thread = captureReport(project, thread);
       thread = save(project, thread, { status: "resolved", archived_at: now(), resolved_reason: reason });
+      // A PR the ticker has not followed yet is known only from the report.
+      const report = readText(homeReportPath(project, id));
       record(project, "thread.resolved", {
         role: threadRole(thread), profile: thread.profile ?? "codex", model: thread.agent_settings?.model ?? null,
         totalDurationMs: elapsed(thread.created, thread.archived_at), reworkCount: thread.rework_count ?? 0,
         prMerged: thread.pr ? thread.pr_state === "MERGED" : null,
-      }, { threadId: id });
+        pr: thread.pr || prLine(report).url, reviews: thread.reviews || thread.reviewed_pr?.url || reviewedPrLine(report).url,
+      }, { threadId: id, launchId: thread.launch?.id });
     } else if (thread.launch) {
       // Explicit resolve can retry view cleanup after archival, including when an endpoint was offline.
       afterRunClose?.(project, thread.launch, { withAttachments: true });

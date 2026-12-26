@@ -169,16 +169,24 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 内核把客观事实追加到 `<project>/ledger.jsonl`，每行一条：
 
 ```json
-{ "v": 1, "ts": "…", "project": "demo", "event": "turn.completed", "threadId": "t-0001", "policyId": "…", "data": {} }
+{ "v": 1, "ts": "…", "project": "demo", "event": "turn.completed", "threadId": "t-0001", "launchId": "…", "policyId": "…", "data": {} }
 ```
 
 | 事件 | `data` |
 | --- | --- |
-| `thread.started` | `role`、`profile`、`agent`、`model`、`repo`、`title` |
+| `thread.started` | `role`、`profile`、`agent`、`model`、`repo`、`title`、`base`、`reviews` |
 | `turn.completed` | `profile`、`agent`、`model`、`durationMs`、`stopReason`、`error`、`usage`（`inputTokens`、`outputTokens`、`cachedTokens`、`costUsd`） |
 | `thread.reworked` | `round`、`profile`、`model`、`reason` |
 | `gate.resolved` | `gateId`、`kind`、`decision`、`waitMs` |
-| `thread.resolved` | `role`、`profile`、`model`、`totalDurationMs`、`reworkCount`、`prMerged` |
+| `thread.resolved` | `role`、`profile`、`model`、`totalDurationMs`、`reworkCount`、`prMerged`、`pr`、`reviews` |
+
+线程事件和协调者、调度员的 `turn.completed` 带 `launchId`，对应的完整记录是 `.state/runs/<launchId>/events.jsonl`。它至少保留 14 天，之后 `tp gc` 可能清理已结案线程的旧记录。
+
+- `base` 是 worktree 起点的提交。
+- `pr` 是线程自己的 PR，节拍器还没跟进时取自报告首行。`prMerged` 是结案时已知的合并状态。
+- `reviews` 是线程复审的 PR。派工时没给 `--reviews` 的，在 `thread.resolved` 里取自报告的 `Reviewed-PR:` 行。Worker 的 `pr` 等于 Reviewer 的 `reviews`，两者由此配对。
+
+这些字段是后来增加的，仍是 `v: 1`。较早的记录没有它们，读取时按缺省处理。
 
 上游没有提供的数值记为 `null`，例如 Codex 不上报费用。会话费用是累计值，某一轮没有上报时，它的费用计入下一次上报的那一轮。`meta` 是可选的附加字段。
 
@@ -189,6 +197,23 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 3. **策略经闸门回流。** 观察者用 `tp gate add` 提出选档、派工或规则调整，由用户决定。采纳后通过 `tp set`、`config.json` 或 `INSTRUCTIONS.md` 生效。
 
 实验某个策略时，用环境变量 `TP_POLICY_ID` 启动 `tp`，由此写入的记录会带上 `policyId`，供事后比较不同策略。
+
+### 汇总脚本
+
+`scripts/ledger-summary.ts` 是一个现成的带外观察者。它只读项目目录，不写任何文件：
+
+```sh
+node scripts/ledger-summary.ts <slug> [--root DIR] [--policy ID] [--since ISO] [--json]
+```
+
+`<slug>` 也可以换成项目目录的路径。默认输出 Markdown，`--json` 供 Agent 和脚本使用。内容包括：
+
+- 执行者的合并率、首次复审通过率、返工、平均 token 和耗时，按策略、档位和仓库分组。
+- 各角色、档位和模型的 token、缓存命中率和费用，没有上报的单独计数。
+- 闸门的决定和等待时长。
+- 返工、报错、token 或耗时偏高的线程，以及它们的任务书、报告和仍保留的 `events.jsonl`。
+
+账本不记录复审结论，首次复审通过率由事实推算：PR 已合并，且第一个复审线程启动后没有再续派执行者。`--policy` 和 `--since` 按派工时的策略和时间选取整个线程。
 
 ## 前端
 
