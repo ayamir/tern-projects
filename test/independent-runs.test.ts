@@ -4,12 +4,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { withLifecycleLock } from "../src/core/lock.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { RecoverResult } from "../orchestrator/coordinator.ts";
-import type { FrontendListing } from "../orchestrator/frontends.ts";
-import type { RuntimeRecord, ThreadRecord } from "../orchestrator/types.ts";
+import type { RecoverResult } from "../src/runtime/coordinator.ts";
+import type { FrontendListing } from "../src/frontends/registry.ts";
+import type { RuntimeRecord, ThreadRecord } from "../src/core/types.ts";
 
 test("CLI opens a coordinator and dispatches a worker without Tern; a new CLI finds the same launch and report", async (context) => {
   const { root, tp, json, fail, repo, runDirs } = fixture(context);

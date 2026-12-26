@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ViewRef } from "../orchestrator/frontends/contract.ts";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import { Project } from "../orchestrator/project.ts";
-import * as runs from "../orchestrator/runs.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
+import type { ViewRef } from "../src/frontends/types.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { Project } from "../src/core/project.ts";
+import * as runs from "../src/runtime/runs.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture } from "./fixtures/runs.ts";
 import { fakeTern } from "./fixtures/tern.ts";
 

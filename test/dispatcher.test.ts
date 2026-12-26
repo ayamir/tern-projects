@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import { deliveries } from "../orchestrator/prompt-queue.ts";
-import type { LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { deliveries } from "../src/runtime/prompt-queue.ts";
+import type { LaunchRecord, LiveState, ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 type Status = LiveState & { enabled: boolean; profile: string; launch: LaunchRecord | null };

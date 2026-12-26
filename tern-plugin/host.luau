@@ -658,13 +658,8 @@ local function board_view(state, nodes)
 		if type(endpoint) == "table" and type(endpoint.id) == "string" then
 			count += 1
 			local status = endpoint.available and labels(endpoint.operations) or tostring(endpoint.reason or "")
-			local native = labels(endpoint.nativeChat)
-			if native ~= "" then status = status == "" and native or status .. " · " .. native end
 			local name = endpoint.id .. (type(endpoint.version) == "string" and " · " .. endpoint.version or "")
 			table.insert(endpoint_rows, ui.text({ ui.span(name, "strong"), ui.span(status == "" and "" or " · " .. status, "muted") }))
-			if type(endpoint.nativeChatError) == "string" then
-				table.insert(endpoint_rows, ui.text({ ui.span(endpoint.nativeChatError, "warning") }))
-			end
 		end
 	end
 	if count > 0 then table.insert(nodes, section(translate("board.frontends"), count)) end

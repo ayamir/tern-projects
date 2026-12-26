@@ -9,17 +9,17 @@ import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { host, quote, readJson, writeJson } from "../orchestrator/lib.ts";
-import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
-import { Project, SCHEMA_VERSION, set } from "../orchestrator/project.ts";
-import * as runs from "../orchestrator/runs.ts";
-import * as threads from "../orchestrator/threads.ts";
-import * as worktree from "../orchestrator/working-copy.ts";
-import { prefillSubmodules } from "../orchestrator/working-copy/submodules.ts";
+import { host, quote, readJson, writeJson } from "../src/core/lib.ts";
+import { lifecycleStdio, withLifecycleLock } from "../src/core/lock.ts";
+import { Project, SCHEMA_VERSION, set } from "../src/core/project.ts";
+import * as runs from "../src/runtime/runs.ts";
+import * as threads from "../src/runtime/threads.ts";
+import * as worktree from "../src/core/worktree.ts";
+import { prefillSubmodules } from "../src/core/worktree/submodules.ts";
 import { commitGitlinks, fixtureGit, moduleContents, moduleFile, modulePath, moduleURL, submoduleRepo } from "./fixtures/submodules.ts";
 import type { ChildProcess } from "node:child_process";
 import type { TestContext } from "node:test";
-import type { CleanupOutcome, LaunchRecord, ThreadRecord, WorkingCopyRecord } from "../orchestrator/types.ts";
+import type { CleanupOutcome, LaunchRecord, ThreadRecord, WorkingCopyRecord } from "../src/core/types.ts";
 
 interface CliExtra { cli?: string; env?: Record<string, string | undefined>; input?: string }
 interface CliResult { status: number | null; stdout: string; stderr: string; finished: number }
@@ -27,7 +27,7 @@ interface CliResult { status: number | null; stdout: string; stderr: string; fin
 type Started = ThreadRecord & { working_copy: WorkingCopyRecord & { identity: NonNullable<WorkingCopyRecord["identity"]> }; launch: LaunchRecord };
 
 const base = fileURLToPath(new URL("..", import.meta.url));
-const command = join(base, "bin", "tp.ts");
+const command = join(base, "src", "cli", "tp.ts");
 const holder = fileURLToPath(new URL("fixtures/hold-lock.ts", import.meta.url));
 const hostPath = process.env.PATH!.split(delimiter).filter((dir) => dir && !existsSync(join(dir, "tern"))).join(delimiter);
 

@@ -7,12 +7,12 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import { Project } from "../orchestrator/project.ts";
-import * as runs from "../orchestrator/runs.ts";
-import * as threads from "../orchestrator/threads.ts";
-import * as worktree from "../orchestrator/working-copy.ts";
-import type { CleanupOutcome, LaunchConfig, ThreadRecord } from "../orchestrator/types.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { Project } from "../src/core/project.ts";
+import * as runs from "../src/runtime/runs.ts";
+import * as threads from "../src/runtime/threads.ts";
+import * as worktree from "../src/core/worktree.ts";
+import type { CleanupOutcome, LaunchConfig, ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture } from "./fixtures/runs.ts";
 import { fakeTern } from "./fixtures/tern.ts";
 

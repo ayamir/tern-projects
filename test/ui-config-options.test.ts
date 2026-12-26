@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readEvents, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import { acceptsConfigValue, configOption } from "../orchestrator/session-config.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { RuntimeRecord, ThreadRecord } from "../orchestrator/types.ts";
+import { readEvents } from "../src/runtime/acp-client.ts";
+import { type SessionResult, type SessionUpdate, type TurnResult } from "../src/core/acp.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { acceptsConfigValue, configOption } from "../src/core/session-config.ts";
+import type { ThreadRow } from "../src/core/thread.ts";
+import type { RuntimeRecord, ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import { fakeTern, openView } from "./fixtures/tern.ts";
 

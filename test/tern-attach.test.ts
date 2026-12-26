@@ -1,5 +1,5 @@
 // #7: a Tern frontend attaches a native view to an independent launch instead of owning it.
-// The Tern daemon is a stand-in that records panes; the view's ACP agent (bin/acp-attach.ts) is
+// The Tern daemon is a stand-in that records panes; the view's ACP agent (src/cli/acp-attach.ts) is
 // started from the settings Tern would use and driven as Tern's ACP client. Closing the view or
 // quitting Tern never ends the Worker: the CLI observes and answers it, and a new view continues
 // the same launch. The real Tern run of this flow is test/real-tern-attach.test.ts.
@@ -12,19 +12,19 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import { readEvents } from "../orchestrator/acp-client.ts";
-import * as interactions from "../orchestrator/interactions.ts";
-import { defaultConfigDir } from "../orchestrator/frontends/tern-host.ts";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
+import { readEvents } from "../src/runtime/acp-client.ts";
+import * as interactions from "../src/runtime/interactions.ts";
+import { defaultConfigDir } from "../src/frontends/tern-host.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
 import { fakeTern, openView } from "./fixtures/tern.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { AcpMessage, PromptBlock, PromptParams, SessionResult, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
-import type { FrontendListing } from "../orchestrator/frontends.ts";
-import type { ViewRef } from "../orchestrator/frontends/contract.ts";
-import type { ProjectState } from "../orchestrator/project.ts";
-import type { Delivery } from "../orchestrator/prompt-queue.ts";
-import type { ViewRecord } from "../orchestrator/tern.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
+import type { AcpMessage, PromptBlock, PromptParams, SessionResult, SessionUpdate, TurnResult } from "../src/core/acp.ts";
+import type { FrontendListing } from "../src/frontends/registry.ts";
+import type { ViewRef } from "../src/frontends/types.ts";
+import type { ProjectState } from "../src/core/project.ts";
+import type { Delivery } from "../src/runtime/prompt-queue.ts";
+import type { ViewRecord } from "../src/frontends/tern-views.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
 
 function setup(context: TestContext) {
   const env = fixture(context);
@@ -199,7 +199,7 @@ test("#7 A4: focus is a Tern display operation; the CLI refuses it clearly, and 
   assert.equal(ternd.read().panes.some(({ pane }) => pane === thread.view.block), false);
 });
 
-const ATTACH = join(import.meta.dirname, "..", "bin", "acp-attach.ts");
+const ATTACH = join(import.meta.dirname, "..", "src", "cli", "acp-attach.ts");
 
 test("#7 M1: concurrent attaches of one launch to one Tern converge on a single pane", async (context) => {
   const { tp, json, background, repo, ternd, show } = setup(context);

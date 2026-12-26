@@ -587,6 +587,28 @@ local function node_executable(node)
 	return node
 end
 
+-- TP sends its role table (src/core/roles.ts) with every dashboard snapshot. These values serve
+-- until the first one arrives, or when a snapshot carries none.
+local roles = {
+	coordinator = { color = "red", priority = 6, tone = "error" },
+	dispatcher = { color = "teal", priority = 5, tone = "info" },
+	reviewer = { color = "green", priority = 4, tone = "success" },
+	researcher = { color = "purple", priority = 3, tone = "pending" },
+	triager = { color = "yellow", priority = 2, tone = "warning" },
+	worker = { color = "blue", priority = 1, tone = "accent" },
+}
+
+local function use_roles(list)
+	if type(list) ~= "table" then return end
+	for _, role in list do
+		if type(role) == "table" and type(role.id) == "string" and type(role.color) == "string"
+			and type(role.priority) == "number" and type(role.tone) == "string" then
+			local label = type(role.label) == "table" and type(role.label.en) == "string" and role.label.en or nil
+			roles[role.id] = { color = role.color, priority = role.priority, tone = role.tone, label = label }
+		end
+	end
+end
+
 local function request(build_args, done, stdin)
 	local ok, err = pcall(function()
 		local config = snapshot.config()
@@ -662,6 +684,7 @@ function snapshot.load_all(done)
 		if data and (not version_supported(data) or type(data.projects) ~= "table") then
 			done(nil, translate("error.invalid_board"))
 		else
+			use_roles(data and data.roles)
 			done(data, err, cx)
 		end
 	end)
@@ -675,6 +698,7 @@ function snapshot.load_project(cwd, done)
 		if data and not project then
 			done(nil, translate("error.invalid_board"))
 		else
+			use_roles(data and data.roles)
 			done(project, err, data and data.updated)
 		end
 	end)
@@ -695,16 +719,7 @@ end
 function snapshot.coordinator_status(cwd, done)
 	request(function(config)
 		return { "view", "snapshot", require_project(config, cwd), "coordinator", "--json" }
-	end, function(data, err)
-		if data and data.state == "legacy" then
-			snapshot.load_project(cwd, function(project, board_error)
-				local coordinator = project and project.coordinator
-				done(coordinator, board_error or (project and project.error))
-			end)
-		else
-			done(data, err)
-		end
-	end)
+	end, done)
 end
 
 function snapshot.open_coordinator(cwd, done)
@@ -811,18 +826,20 @@ function snapshot.update_repos(cwd, action, paths, done)
 	end, done)
 end
 
-local role_colors = { coordinator = "red", dispatcher = "teal", reviewer = "green", researcher = "purple", triager = "yellow", worker = "blue" }
-local badge_tones = { red = "error", teal = "info", green = "success", purple = "pending", yellow = "warning", blue = "accent" }
-
 function snapshot.role_color(role)
-	return role_colors[role] or role_colors.worker
+	return (roles[role] or roles.worker).color
+end
+
+-- Which role names a tab that several share; the highest wins.
+function snapshot.role_priority(role)
+	return (roles[role] or roles.worker).priority
 end
 
 function snapshot.role_badge(role)
-	role = role_colors[role] and role or "worker"
+	role = roles[role] and role or "worker"
 	return {
-		text = translate("role." .. role),
-		tone = badge_tones[snapshot.role_color(role)],
+		text = translate("role." .. role, { default = roles[role].label or role }),
+		tone = roles[role].tone,
 		role = "tp.thread.role",
 	}
 end

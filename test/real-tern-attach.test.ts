@@ -13,12 +13,12 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import { quote } from "../orchestrator/lib.ts";
+import { quote } from "../src/core/lib.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { AcpMessage, InitializeResult, PromptParams, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
-import type { Delivery } from "../orchestrator/prompt-queue.ts";
-import type { TernPane } from "../orchestrator/frontends/tern-host.ts";
-import type { DisplayedLive } from "../orchestrator/frontends/presentation.ts";
+import type { AcpMessage, InitializeResult, PromptParams, SessionUpdate, TurnResult } from "../src/core/acp.ts";
+import type { Delivery } from "../src/runtime/prompt-queue.ts";
+import type { TernPane } from "../src/frontends/tern-host.ts";
+import type { DisplayedLive } from "../src/frontends/presentation.ts";
 
 // One line of the attach trace (TP_ATTACH_TRACE): a frame the view sent or received.
 interface TraceEntry {

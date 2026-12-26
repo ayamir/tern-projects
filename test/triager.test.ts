@@ -2,17 +2,17 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { namedProfile, readProfiles } from "../orchestrator/config.ts";
-import type { DashboardProject } from "../orchestrator/dashboard.ts";
-import type { InboxItem } from "../orchestrator/inbox.ts";
-import { writeJson } from "../orchestrator/lib.ts";
-import { Project } from "../orchestrator/project.ts";
-import { boardGroup, type ThreadRow } from "../orchestrator/thread-records.ts";
-import { threadRole } from "../orchestrator/thread-role.ts";
-import { tabTitle } from "../orchestrator/tern.ts";
-import { tick } from "../orchestrator/ticker.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
-import { checkGovernance } from "../orchestrator/doctor.ts";
+import { namedProfile, readProfiles } from "../src/core/config.ts";
+import type { DashboardProject } from "../src/frontends/dashboard.ts";
+import type { InboxItem } from "../src/core/inbox.ts";
+import { writeJson } from "../src/core/lib.ts";
+import { Project } from "../src/core/project.ts";
+import { boardGroup, type ThreadRow } from "../src/core/thread.ts";
+import { threadRole } from "../src/core/roles.ts";
+import { tabTitle } from "../src/frontends/tern-views.ts";
+import { tick } from "../src/runtime/ticker.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
+import { checkGovernance } from "../src/core/doctor.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 const reviewUrl = "https://github.com/example/product/pull/7";
@@ -39,7 +39,7 @@ test("Triager 继承数据根的默认档位，支持同名覆写", (context) =>
   } } });
   const overridden = triager();
   assert.deepEqual([overridden.provider, overridden.thinking, overridden.description, overridden.mode, overridden.quota_provider],
-    ["claude/claude-sonnet-5-5", "low", "快速排查", undefined, "claude"]);
+    ["claude/claude-sonnet-5-5", "low", "快速排查", "bypassPermissions", "claude"]);
 
   writeJson(config, { defaults: { thread_profile: "Triager" } });
   assert.equal(triager().provider, "codex");
@@ -143,7 +143,7 @@ test("新建 Triager 默认静默，可以显式关闭并正确识别派工重�
   assert.deepEqual([explicit.role, explicit.quiet], ["triager", true]);
   assert.equal(start("--role", "triager", "--request-id", "silent").id, explicit.id);
   assert.match(run.fail([...args, "--role", "triager", "--request-id", "silent", "--no-quiet"], input).stderr, /different inputs/);
-  assert.match(readFileSync(join(explicit.thread_dir, "brief.md"), "utf8"), /skill\/TRIAGER\.md/);
+  assert.match(readFileSync(join(explicit.thread_dir, "brief.md"), "utf8"), /prompts\/TRIAGER\.md/);
 
   const loud = start("--role", "triager", "--no-quiet");
   assert.deepEqual([loud.role, loud.quiet], ["triager", false]);
@@ -168,7 +168,7 @@ test("thread restart --role 可将旧排查线程迁移到 Triager，保留会�
   assert.ok(original.live.session);
   assert.deepEqual([migrated.role, migrated.profile, migrated.quiet], ["triager", "Triager", false]);
   assert.deepEqual([migrated.id, migrated.cwd, migrated.branch, migrated.live.session], [original.id, original.cwd, original.branch, original.live.session]);
-  assert.match(readFileSync(join(migrated.thread_dir, "brief.md"), "utf8"), /skill\/TRIAGER\.md/);
+  assert.match(readFileSync(join(migrated.thread_dir, "brief.md"), "utf8"), /prompts\/TRIAGER\.md/);
 
   run.tp([...restart, "worker"]);
   const worker = await idle();

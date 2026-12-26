@@ -4,12 +4,12 @@ import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { PromptParams, SessionUpdate, TranscriptEvent } from "../orchestrator/acp-client.ts";
-import type { Delivery } from "../orchestrator/prompt-queue.ts";
-import type { EventPage } from "../orchestrator/snapshot.ts";
-import type { LaunchRecord, LiveState, RuntimeRecord, ThreadRecord } from "../orchestrator/types.ts";
+import type { PromptParams, SessionUpdate, TranscriptEvent } from "../src/core/acp.ts";
+import type { Delivery } from "../src/runtime/prompt-queue.ts";
+import type { EventPage } from "../src/frontends/snapshot.ts";
+import type { LaunchRecord, LiveState, RuntimeRecord, ThreadRecord } from "../src/core/types.ts";
 
 // What these tests read once a launch runs: tp thread show --json, delivery records whose turn
 // completion they assert, and event pages with the snapshot of a reset cursor.

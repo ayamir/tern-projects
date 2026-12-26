@@ -5,11 +5,11 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import * as inbox from "../orchestrator/inbox.ts";
-import { writeJson } from "../orchestrator/lib.ts";
-import { create } from "../orchestrator/project.ts";
-import * as runs from "../orchestrator/runs.ts";
-import type { LaunchRecord } from "../orchestrator/types.ts";
+import * as inbox from "../src/core/inbox.ts";
+import { writeJson } from "../src/core/lib.ts";
+import { create } from "../src/core/project.ts";
+import * as runs from "../src/runtime/runs.ts";
+import type { LaunchRecord } from "../src/core/types.ts";
 
 function project(context: TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tp-boundary-")));

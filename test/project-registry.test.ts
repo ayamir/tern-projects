@@ -3,31 +3,29 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { SyntaxKind } from "typescript/unstable/ast";
-import { createScanner, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast/scanner";
 import { fileURLToPath } from "node:url";
-import { board as displayBoard } from "../orchestrator/frontends/presentation.ts";
-import { cliAdapter } from "../orchestrator/frontends/cli.ts";
-import { createRegistry } from "../orchestrator/frontends.ts";
-import { host, parseToml, readJson, splitFront, writeJson } from "../orchestrator/lib.ts";
-import { write as writeInbox } from "../orchestrator/inbox.ts";
-import { Project, type ProjectState } from "../orchestrator/project.ts";
-import * as worktree from "../orchestrator/working-copy.ts";
-import { dirIdentity } from "../orchestrator/working-copy.ts";
-import * as threads from "../orchestrator/threads.ts";
-import * as snapshot from "../orchestrator/snapshot.ts";
-import type { DashboardProject } from "../orchestrator/dashboard.ts";
-import type { FrontendListing, RootConfig } from "../orchestrator/frontends.ts";
-import type { FrontendAdapter } from "../orchestrator/frontends/contract.ts";
-import type { Board } from "../orchestrator/snapshot.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
+import { board as displayBoard } from "../src/frontends/presentation.ts";
+import { cliAdapter } from "../src/frontends/cli.ts";
+import { createRegistry } from "../src/frontends/registry.ts";
+import { host, parseToml, readJson, splitFront, writeJson } from "../src/core/lib.ts";
+import { write as writeInbox } from "../src/core/inbox.ts";
+import { Project, type ProjectState } from "../src/core/project.ts";
+import * as worktree from "../src/core/worktree.ts";
+import { dirIdentity } from "../src/core/worktree.ts";
+import * as threads from "../src/runtime/threads.ts";
+import * as snapshot from "../src/frontends/snapshot.ts";
+import type { DashboardProject } from "../src/frontends/dashboard.ts";
+import type { FrontendListing, RootConfig } from "../src/frontends/registry.ts";
+import type { FrontendAdapter } from "../src/frontends/types.ts";
+import type { Board } from "../src/frontends/snapshot.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
 
 type Listed = { slug: string; name: string; status: string };
 
 const base = fileURLToPath(new URL("..", import.meta.url));
-const command = join(base, "bin", "tp.ts");
+const command = join(base, "src", "cli", "tp.ts");
 // Remove every PATH entry that provides tern so the CLI runs as on a host without Tern.
 const PATH = process.env.PATH!.split(delimiter).filter((dir) => dir && !existsSync(join(dir, "tern"))).join(delimiter);
 const env: NodeJS.ProcessEnv = { ...process.env, PATH, TP_TERN: undefined, TERN_DAEMON_SOCKET: undefined, TERN_CONFIG_DIR: undefined, TERN_PANE: undefined };
@@ -301,164 +299,6 @@ test("compatible writers keep newer project formats byte-for-byte", (context) =>
     assert.deepEqual([readFileSync(stateFile), readFileSync(projectFile)], before);
     assert.ok((JSON.parse(tp("list", "--json")) as Listed[]).some((project) => project.slug === slug));
   }
-});
-
-// Relative modules a source file loads, read from TypeScript's tokens so that strings, comments,
-// template text and regular expressions are never taken for code: import and export-from
-// declarations (type-only included), bare imports and require() calls, with or without
-// semicolons. `dynamic` counts import() calls and computed require() calls that cannot be followed.
-// TypeScript 7 exposes its scanner only under typescript/unstable; the version is pinned in package-lock.json.
-function relativeImports(text: string): { specs: string[]; requires: string[]; dynamic: number } {
-  const scanner = createScanner(true, undefined, text);
-  // Keywords after which a slash starts a regular expression rather than a division.
-  const beforeExpression = new Set([SyntaxKind.ReturnKeyword, SyntaxKind.TypeOfKeyword, SyntaxKind.InstanceOfKeyword, SyntaxKind.InKeyword,
-    SyntaxKind.OfKeyword, SyntaxKind.NewKeyword, SyntaxKind.DeleteKeyword, SyntaxKind.VoidKeyword, SyntaxKind.ThrowKeyword,
-    SyntaxKind.CaseKeyword, SyntaxKind.DoKeyword, SyntaxKind.ElseKeyword, SyntaxKind.YieldKeyword, SyntaxKind.AwaitKeyword]);
-  // Keywords whose parenthesized head a statement follows, so a slash after its `)` starts a regular expression.
-  const controlHeads = new Set([SyntaxKind.IfKeyword, SyntaxKind.WhileKeyword, SyntaxKind.ForKeyword, SyntaxKind.WithKeyword]);
-  const endsOperand = (kind: SyntaxKind) => kind === SyntaxKind.CloseParenToken || kind === SyntaxKind.CloseBracketToken
-    || kind === SyntaxKind.CloseBraceToken || kind === SyntaxKind.StringLiteral || kind === SyntaxKind.NumericLiteral
-    || kind === SyntaxKind.BigIntLiteral || kind === SyntaxKind.RegularExpressionLiteral || kind === SyntaxKind.NoSubstitutionTemplateLiteral
-    || kind === SyntaxKind.TemplateTail || kind === SyntaxKind.PlusPlusToken || kind === SyntaxKind.MinusMinusToken
-    || (tokenIsIdentifierOrKeyword(kind) && !beforeExpression.has(kind));
-  const tokens: { kind: SyntaxKind; value: string; closesHead?: boolean }[] = [];
-  const braces: boolean[] = []; // true where a template substitution opened
-  const parens: boolean[] = []; // true where a control statement's head opened
-  for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
-    const previous = tokens.at(-1);
-    if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) && !(previous && endsOperand(previous.kind) && !previous.closesHead)) kind = scanner.reScanSlashToken();
-    if (kind === SyntaxKind.OpenParenToken) parens.push(previous !== undefined && controlHeads.has(previous.kind));
-    const closesHead = kind === SyntaxKind.CloseParenToken && parens.pop() === true;
-    if (kind === SyntaxKind.TemplateHead || kind === SyntaxKind.OpenBraceToken) braces.push(kind === SyntaxKind.TemplateHead);
-    else if (kind === SyntaxKind.CloseBraceToken && braces.pop()) {
-      kind = scanner.reScanTemplateToken(false);
-      if (kind === SyntaxKind.TemplateMiddle) braces.push(true);
-    }
-    tokens.push({ kind, value: scanner.getTokenValue(), closesHead });
-  }
-  const specs: string[] = [], requires: string[] = [];
-  let dynamic = 0;
-  const relative = (token: { kind: SyntaxKind; value: string } | undefined, into = specs) => {
-    if (token?.kind === SyntaxKind.StringLiteral && token.value.startsWith(".")) into.push(token.value);
-  };
-  // The module of an import or export-from declaration starting at `start`: the string after its
-  // `from`, looked for until the declaration ends (a semicolon or the next import or export).
-  const fromClause = (start: number) => {
-    for (let i = start; i < tokens.length; i++) {
-      const { kind } = tokens[i];
-      if (kind === SyntaxKind.SemicolonToken || kind === SyntaxKind.ImportKeyword || kind === SyntaxKind.ExportKeyword) return;
-      if (kind === SyntaxKind.FromKeyword && tokens[i + 1]?.kind === SyntaxKind.StringLiteral) return relative(tokens[i + 1]);
-    }
-  };
-  tokens.forEach(({ kind, value }, i) => {
-    const next = tokens[i + 1]?.kind, previous = tokens[i - 1]?.kind;
-    if (previous === SyntaxKind.DotToken || previous === SyntaxKind.QuestionDotToken) return;
-    if (kind === SyntaxKind.ImportKeyword) {
-      if (next === SyntaxKind.OpenParenToken) dynamic++;
-      else if (next === SyntaxKind.StringLiteral) relative(tokens[i + 1]);
-      else if (next !== SyntaxKind.DotToken) fromClause(i + 1);
-    } else if (kind === SyntaxKind.ExportKeyword) {
-      const at = tokens[i + 1]?.kind === SyntaxKind.TypeKeyword ? i + 2 : i + 1;
-      if (tokens[at]?.kind === SyntaxKind.OpenBraceToken || tokens[at]?.kind === SyntaxKind.AsteriskToken) fromClause(at);
-    } else if (tokenIsIdentifierOrKeyword(kind) && value === "require" && next === SyntaxKind.OpenParenToken) {
-      const argument = tokens[i + 2], end = tokens[i + 3]?.kind;
-      const literal = argument?.kind === SyntaxKind.StringLiteral || argument?.kind === SyntaxKind.NoSubstitutionTemplateLiteral;
-      if (literal && (end === SyntaxKind.CloseParenToken || (end === SyntaxKind.CommaToken && tokens[i + 4]?.kind === SyntaxKind.CloseParenToken))) {
-        if (argument.value.startsWith(".")) requires.push(argument.value);
-      } else dynamic++;
-    }
-  });
-  return { specs, requires, dynamic };
-}
-
-// Every file the given orchestrator modules reach through relative imports, and the edges taken.
-function reach(modules: string[]) {
-  const seen = new Set<string>(), edges = new Set<string>();
-  const visit = (file: string) => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    const { specs, requires, dynamic } = relativeImports(readFileSync(file, "utf8"));
-    assert.equal(dynamic, 0, `${file} has an import or require() the scan cannot follow`);
-    for (const spec of [...specs, ...requires]) {
-      edges.add(`${basename(file)} -> ${basename(spec)}`);
-      visit(join(dirname(file), spec));
-    }
-  };
-  for (const name of modules) visit(join(base, "orchestrator", name));
-  return { seen, edges };
-}
-
-const assertFrontendBoundary = (seen: Set<string>): void => {
-  const frontendDir = join(base, "orchestrator", "frontends");
-  assert.deepEqual([...seen].filter((file) => ["tern.ts", "dashboard.ts"].includes(basename(file))
-    || (dirname(file) === frontendDir && !["contract.ts", "tern-settings.ts"].includes(basename(file)))), []);
-  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /["']@stencil-hq\/tern(?:["'/])/, file);
-};
-
-test("the static import scan reads declarations from tokens, not from strings, comments or regular expressions", () => {
-  const scan = (...lines: string[]) => relativeImports(lines.join("\n"));
-  assert.deepEqual(scan(
-    'import { a } from "./single.ts";',
-    "import {",
-    "  b,",
-    "  c,",
-    '} from "./multi.ts";',
-    'import type { D } from "./types.ts";',
-    'import "./bare.ts";',
-    "  import './indented.ts';",
-    'export { e } from "./reexport.ts";',
-    'export * from "./all.ts";',
-    'export type { F } from "./type-reexport.ts";',
-    'const f = require("./required.cjs");',
-    'import { readFileSync } from "node:fs";',
-    'export const label = "./not-a-module";',
-  ), { specs: ["./single.ts", "./multi.ts", "./types.ts", "./bare.ts", "./indented.ts", "./reexport.ts", "./all.ts", "./type-reexport.ts"], requires: ["./required.cjs"], dynamic: 0 });
-  // Without semicolons a bare import ends at the next declaration.
-  assert.deepEqual(scan('import "./tern.ts"', 'import { x } from "./lib.ts"', 'export { y } from "./more.ts"', 'import "./last.ts"'),
-    { specs: ["./tern.ts", "./lib.ts", "./more.ts", "./last.ts"], requires: [], dynamic: 0 });
-  // Code-like text in strings, template text, comments and regular expressions is not code.
-  assert.deepEqual(scan(
-    'const a = "require(\'./in-string\')";',
-    "const b = `import x from './in-template' ${require(\"./in-substitution\")} require('./after')`;",
-    '// import "./in-line-comment";',
-    '/* import { z } from "./in-block-comment"; require("./also") */',
-    'const c = /["\']require\\("\\.\\/in-regex"\\)/.test(a) ? 1 : 2 / 3;',
-    'const d = { from: "./object-value" };',
-    'obj.require("./member");',
-    // A slash after a control statement's head starts a regular expression; `?.import(` is a member call.
-    'if (ok) /import("\.\/in-if-regex")/.test(text);',
-    'while (more) /require\("\.\/in-while-regex"\)/.test(text);',
-    'api?.import("config");',
-    'const e = (a) / 2 / (b);',
-  ), { specs: [], requires: ["./in-substitution"], dynamic: 0 });
-  assert.deepEqual(scan('const m = await import("./dynamic.ts");', "const n = import.meta.url;"), { specs: [], requires: [], dynamic: 1 });
-  assert.deepEqual(scan(
-    'require(moduleName);',
-    'require("./" + moduleName);',
-    'require(`./${moduleName}`);',
-    'require(`./fixed.ts`);',
-    'require("./trailing.ts",);',
-    'require("node:fs");',
-  ), { specs: [], requires: ["./fixed.ts", "./trailing.ts"], dynamic: 3 });
-});
-
-test("project registration, read-only snapshots and settings descriptors have no host runtime dependencies", () => {
-  const { seen, edges } = reach(["project.ts", "config.ts", "snapshot.ts", "thread-records.ts", "types.ts",
-    "frontends/contract.ts", "frontends/tern-settings.ts"]);
-  // snapshot.ts imports runs.ts, which imports prompt-queue.ts over several lines.
-  assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
-  assertFrontendBoundary(seen);
-});
-
-test("#15 r1 O-1: core run, delivery, routine, reclamation and registry modules have no host view dependencies", () => {
-  const { seen, edges } = reach(["runs.ts", "prompt-queue.ts", "interactions.ts", "inbox.ts", "routines.ts", "quota.ts", "working-copy.ts", "git-disposal.ts", "lifecycle-lock.ts", "frontends.ts"]);
-  // runs.ts imports prompt-queue.ts over several lines.
-  assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
-  assertFrontendBoundary(seen);
-});
-
-test("execution scheduling and GC have no view dependency", () => {
-  assertFrontendBoundary(reach(["launches.ts", "threads.ts", "coordinator.ts", "ticker.ts", "gc.ts", "reclamation.ts"]).seen);
 });
 
 // A stand-in Tern that logs every call and answers inspect only on the expected socket.

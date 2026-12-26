@@ -10,16 +10,16 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as interactions from "../orchestrator/interactions.ts";
-import { readJson } from "../orchestrator/lib.ts";
-import { interruptTurn, queuePrompt } from "../orchestrator/prompt-queue.ts";
-import { dirIdentity } from "../orchestrator/working-copy.ts";
+import * as interactions from "../src/runtime/interactions.ts";
+import { readJson } from "../src/core/lib.ts";
+import { interruptTurn, queuePrompt } from "../src/runtime/prompt-queue.ts";
+import { dirIdentity } from "../src/core/worktree.ts";
 import { eventually } from "./fixtures/runs.ts";
-import type { AcpMessage } from "../orchestrator/acp-client.ts";
-import type { FieldSchema, Interaction } from "../orchestrator/interactions.ts";
-import type { RuntimeRecord } from "../orchestrator/types.ts";
+import type { AcpMessage } from "../src/core/acp.ts";
+import type { FieldSchema, Interaction } from "../src/runtime/interactions.ts";
+import type { RuntimeRecord } from "../src/core/types.ts";
 
-const runner = fileURLToPath(new URL("../bin/acp-agent.ts", import.meta.url));
+const runner = fileURLToPath(new URL("../src/cli/acp-agent.ts", import.meta.url));
 const agent = fileURLToPath(new URL("fixtures/recording-acp.ts", import.meta.url));
 
 // The headless runner takes prompts from the queue and decisions from the interaction store.

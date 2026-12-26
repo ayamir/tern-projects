@@ -6,21 +6,22 @@ import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { agentAdapter, profileSettings } from "../orchestrator/config.ts";
-import { chooseProfile, claudeUsageWindows, codexUsageWindows } from "../orchestrator/quota.ts";
-import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.ts";
-import { hashIds, pendingNudges, write as writeInbox } from "../orchestrator/inbox.ts";
-import { promptReceipt, queuePrompt } from "../orchestrator/prompt-queue.ts";
-import { dirIdentity } from "../orchestrator/working-copy.ts";
-import { Project } from "../orchestrator/project.ts";
-import type { QuotaCandidate, QuotaSource, QuotaWindow } from "../orchestrator/quota.ts";
-import type { ActivityCard } from "../orchestrator/activity.ts";
-import type { DashboardProject } from "../orchestrator/dashboard.ts";
-import type { RuntimeRecord } from "../orchestrator/types.ts";
+import { profileSettings } from "../src/core/config.ts";
+import { agentAdapter } from "../src/runtime/adapters/index.ts";
+import { chooseProfile, claudeUsageWindows, codexUsageWindows } from "../src/core/quota.ts";
+import { quote, readJson, sha256, writeJson } from "../src/core/lib.ts";
+import { hashIds, pendingNudges, write as writeInbox } from "../src/core/inbox.ts";
+import { promptReceipt, queuePrompt } from "../src/runtime/prompt-queue.ts";
+import { dirIdentity } from "../src/core/worktree.ts";
+import { Project } from "../src/core/project.ts";
+import type { QuotaCandidate, QuotaSource, QuotaWindow } from "../src/core/quota.ts";
+import type { ActivityCard } from "../src/core/activity.ts";
+import type { DashboardProject } from "../src/frontends/dashboard.ts";
+import type { RuntimeRecord } from "../src/core/types.ts";
 
 
 const base = fileURLToPath(new URL("..", import.meta.url));
-const command = join(base, "bin", "tp.ts");
+const command = join(base, "src", "cli", "tp.ts");
 const acpFixture = fileURLToPath(new URL("fixtures/acp.ts", import.meta.url));
 
 interface RunOptions { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; fail?: boolean }
@@ -47,7 +48,7 @@ function acpRunner(context: TestContext, launch: Record<string, unknown>) {
   const cwd = realpathSync(mkdtempSync("/tmp/tp-acp-")), config = join(cwd, "launch.json");
   for (const directory of ["queue", "sent"]) mkdirSync(join(cwd, directory));
   writeJson(config, { id: "fixture", cwd, identity: dirIdentity(cwd), ...launch });
-  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.ts"), config, "tp-launch-fixture"], {
+  const runner = spawn(process.execPath, [join(base, "src", "cli", "acp-agent.ts"), config, "tp-launch-fixture"], {
     cwd, env: { ...process.env, TP_FIXTURE_STATE: cwd }, stdio: ["ignore", "ignore", "inherit"],
   });
   const exited = once(runner, "exit");

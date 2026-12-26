@@ -1,12 +1,12 @@
-// Stands in for bin/acp-agent.ts (TP_RUNNER) where a test sets launch states by hand: it holds the
+// Stands in for src/cli/acp-agent.ts (TP_RUNNER) where a test sets launch states by hand: it holds the
 // launch's agent lock and writes its start marker like the runner, then exits on shutdown.json,
 // except while a `stuck` file is in the launch directory. It also exits once the directory is gone.
 // Like the runner, it reports an open (idle) session before its start marker, so runs.ready() returns.
 import { closeSync, existsSync, openSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { readJson, writeJson } from "../../orchestrator/lib.ts";
-import { withLifecycleLock } from "../../orchestrator/lifecycle-lock.ts";
+import { readJson, writeJson } from "../../src/core/lib.ts";
+import { withLifecycleLock } from "../../src/core/lock.ts";
 
 const location = dirname(process.argv[2]);
 await withLifecycleLock({ root: location }, async () => {

@@ -5,7 +5,7 @@
 // arrives).
 import { appendFileSync, closeSync, existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import type { AcpMessage, PromptParams } from "../../orchestrator/acp-client.ts";
+import type { AcpMessage, PromptParams } from "../../src/core/acp.ts";
 
 const emit = (message: AcpMessage): void => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 const schema = { type: "object", required: ["rows"], properties: { rows: { type: "integer", minimum: 1, maximum: 5 } } };

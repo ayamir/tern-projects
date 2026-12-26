@@ -1,1 +1,1 @@
-import "./acp-agent.ts";
+import "../src/cli/acp-agent.ts";

@@ -1,25 +1,25 @@
 // #12: with no frontend running, the ticker advances completion reminders, PR follow-up,
 // routines, reports and the Library from run records and receipts alone.
-import { endpointKey } from "../orchestrator/frontends/tern-host.ts";
+import { endpointKey } from "../src/frontends/tern-host.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.ts";
-import { Project, type ProjectState } from "../orchestrator/project.ts";
-import type { ActivityRecord } from "../orchestrator/activity.ts";
-import type { FrontendListing } from "../orchestrator/frontends.ts";
-import type { TernView } from "../orchestrator/frontends/tern-host.ts";
-import type { InboxItem } from "../orchestrator/inbox.ts";
-import type { Interaction } from "../orchestrator/interactions.ts";
-import type { Delivery, PromptRecord } from "../orchestrator/prompt-queue.ts";
-import type { QuotaSnapshot } from "../orchestrator/quota.ts";
-import type { Board } from "../orchestrator/snapshot.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { PendingRoutine, TickerState } from "../orchestrator/ticker.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
-import { approveRoutine } from "../orchestrator/ticker.ts";
+import { quote, readJson, sha256, writeJson } from "../src/core/lib.ts";
+import { Project, type ProjectState } from "../src/core/project.ts";
+import type { ActivityRecord } from "../src/core/activity.ts";
+import type { FrontendListing } from "../src/frontends/registry.ts";
+import type { TernView } from "../src/frontends/tern-host.ts";
+import type { InboxItem } from "../src/core/inbox.ts";
+import type { Interaction } from "../src/runtime/interactions.ts";
+import type { Delivery, PromptRecord } from "../src/runtime/prompt-queue.ts";
+import type { QuotaSnapshot } from "../src/core/quota.ts";
+import type { Board } from "../src/frontends/snapshot.ts";
+import type { ThreadRow } from "../src/core/thread.ts";
+import type { PendingRoutine, TickerState } from "../src/runtime/ticker/routine-runs.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
+import { approveRoutine } from "../src/runtime/ticker/routine-runs.ts";
 import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 type Run = ReturnType<typeof fixture>;
@@ -439,7 +439,7 @@ test("M3: a background child of a recorded command does not hold back the next r
   const slow = join(temp, "slow.txt");
   add("slow", `printf x >> ${quote(slow)}; sleep 3`);
   due("slow");
-  const ticker = spawn(process.execPath, [join(base, "bin", "tp.ts"), "--root", root, "ticker", "tick", "eta"], { env, stdio: "ignore" });
+  const ticker = spawn(process.execPath, [join(base, "src", "cli", "tp.ts"), "--root", root, "ticker", "tick", "eta"], { env, stdio: "ignore" });
   await eventually(() => existsSync(slow));
   ticker.kill("SIGKILL");
   due("slow");

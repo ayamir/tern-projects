@@ -7,11 +7,11 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
-import { Project } from "../orchestrator/project.ts";
-import * as threads from "../orchestrator/threads.ts";
-import type { CleanupOutcome, ThreadRecord } from "../orchestrator/types.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { withLifecycleLock } from "../src/core/lock.ts";
+import { Project } from "../src/core/project.ts";
+import * as threads from "../src/runtime/threads.ts";
+import type { CleanupOutcome, ThreadRecord } from "../src/core/types.ts";
 import { fixture } from "./fixtures/runs.ts";
 
 const git = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });

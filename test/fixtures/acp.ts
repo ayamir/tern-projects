@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } 
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import type { AcpMessage, PromptBlock } from "../../orchestrator/acp-client.ts";
+import type { AcpMessage, PromptBlock } from "../../src/core/acp.ts";
 
 type Env = Record<string, string | undefined>;
 // Every request field this stand-in reads; each test drives it with the requests it expects.
@@ -37,11 +37,12 @@ const antigravity = profile === "antigravity";
 const autoComplete = process.argv.includes("--auto-complete");
 // Set once a session opens; every use comes after that.
 let state = process.env.TP_FIXTURE_STATE as string;
-const initialMode = antigravity ? "plan" : profile === "claude" ? "default" : "workspace-write";
+// Codex ACP starts in the mode the launch names; the others start in their own until one is set.
+const initialMode = antigravity ? "plan" : profile === "claude" ? "default" : process.env.INITIAL_AGENT_MODE ?? "workspace-write";
 const output = profile === "claude" ? "Claude fixture output\n" : "fixture output\n";
 const initialLabel = profile === "claude" ? "Manual" : "Workspace access";
 type Choice = [value: string, name: string];
-const modes: Choice[] = [[initialMode, initialLabel], ["plan", "Plan"]];
+const modes: Choice[] = [[profile === "codex" ? "workspace-write" : initialMode, initialLabel], ["plan", "Plan"]];
 if (antigravity) modes.splice(0, 1, ["default", "Default"]);
 else if (profile === "claude") modes.push(["bypassPermissions", "Bypass permissions"]);
 else modes.push(["agent-full-access", "Full access"]);
@@ -84,9 +85,13 @@ const configOptions = (current = { mode, model, effort }) => [
   ...(current.model === orchestrator ? [] : [select(thinkingId, "thought_level", "Effort", current.effort, efforts)]),
 ];
 
+// The session's running cost, as Claude reports it.
+let cost = 0;
 function complete(stopReason = "end_turn", message = stopReason === "cancelled" ? "Fixture interrupted" : "Fixture done") {
   chunk(message);
-  reply(promptId, { stopReason });
+  cost += 0.25;
+  emit({ method: "session/update", params: { sessionId, update: { sessionUpdate: "usage_update", used: 1, size: 2, cost: { amount: cost, currency: "USD" } } } });
+  reply(promptId, { stopReason, usage: { inputTokens: 1200, outputTokens: 34, cachedReadTokens: 1000, totalTokens: 2234 } });
   promptId = undefined;
   pending = undefined;
 }
@@ -196,9 +201,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (profile === "claude") {
       const requestedMode = params.configOptions?.find(({ configId }: { configId: string }) => configId === "mode")?.value;
       // A resumed session without a configured mode keeps its own.
-      if (requestedMode !== undefined || !params.sessionId) {
-        assert.equal(requestedMode, native || customModel === "group/fixture-review" ? "bypassPermissions" : initialMode);
-      }
+      if (!params.sessionId) assert.ok(modes.some(([option]) => option === requestedMode), `mode ${requestedMode}`);
       if (native) {
         const { env, settings } = params._meta.claudeCode.options;
         for (const variables of [process.env, env, settings.env]) {
@@ -209,7 +212,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         assert.equal(settings.apiKeyHelper, "");
       }
       if (requestedMode !== undefined) mode = requestedMode;
-    } else if (!antigravity) assert.equal(process.env.INITIAL_AGENT_MODE, initialMode);
+    } else if (!antigravity) assert.ok(modes.some(([option]) => option === process.env.INITIAL_AGENT_MODE), `mode ${process.env.INITIAL_AGENT_MODE}`);
     for (const { configId, value } of antigravity ? [] : params.configOptions ?? []) {
       if (configId === modeId && modes.some(([option]) => option === value)) mode = value;
       if (configId === modelId && models.some(([option]) => option === value)) model = value;

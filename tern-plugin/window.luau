@@ -4,7 +4,6 @@ local alerts = require("./alerts")
 local block = "tp-dashboard.board"
 local quick_window = "quick"
 local open_prefix = tern.plugin.data .. "/open-board/"
-local color_priority = { red = 6, teal = 5, green = 4, purple = 3, yellow = 2, blue = 1 }
 local thread_tabs = {}
 local opening_quick = false
 local tab_timer
@@ -20,21 +19,17 @@ local pane_instances = {}
 local pending_quick_targets = {}
 
 local function update_tabs(data, cx)
-	local titles, colors = {}, {}
+	local titles, roles = {}, {}
+	local function claim(tab, role)
+		if tab and snapshot.role_priority(role) > (roles[tab] and snapshot.role_priority(roles[tab]) or 0) then
+			roles[tab] = role
+		end
+	end
 	for _, project in data.projects do
 		local coordinator = snapshot.focus_block(project, project.coordinator)
-		local coordinator_tab = coordinator and cx.session:tab_of(coordinator)
-		if coordinator_tab then
-			colors[coordinator_tab] = snapshot.role_color("coordinator")
-		end
+		claim(coordinator and cx.session:tab_of(coordinator), "coordinator")
 		local dispatcher = snapshot.dispatcher_enabled(project) and snapshot.focus_block(project, project.dispatcher)
-		local dispatcher_tab = dispatcher and cx.session:tab_of(dispatcher)
-		if dispatcher_tab then
-			local color = snapshot.role_color("dispatcher")
-			if color_priority[color] > (color_priority[colors[dispatcher_tab]] or 0) then
-				colors[dispatcher_tab] = color
-			end
-		end
+		claim(dispatcher and cx.session:tab_of(dispatcher), "dispatcher")
 		for _, thread in project.threads do
 			local block = snapshot.focus_block(project, thread)
 			if block then
@@ -48,18 +43,12 @@ local function update_tabs(data, cx)
 					table.insert(parts, snapshot.pr_label(pr, "en"))
 				end
 				titles[block] = { id = thread.id, title = table.concat(parts, " ") }
-				local tab = cx.session:tab_of(block)
-				if tab then
-					local color = snapshot.role_color(thread.role)
-					if color_priority[color] > (color_priority[colors[tab]] or 0) then
-						colors[tab] = color
-					end
-				end
+				claim(cx.session:tab_of(block), thread.role)
 			end
 		end
 	end
 	for _, tab in cx.session:tabs() do
-		local color = colors[tab.id]
+		local color = roles[tab.id] and snapshot.role_color(roles[tab.id])
 		if color and tab.color ~= color then
 			cx.layout:color_tab(tab.id, color)
 		end

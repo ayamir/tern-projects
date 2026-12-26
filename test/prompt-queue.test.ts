@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { sha256 } from "../orchestrator/lib.ts";
-import { acceptDelivery, beginDelivery, delivery, nextPrompt, queuePrompt, validatePrompt } from "../orchestrator/prompt-queue.ts";
+import { sha256 } from "../src/core/lib.ts";
+import { acceptDelivery, beginDelivery, delivery, nextPrompt, queuePrompt, validatePrompt } from "../src/runtime/prompt-queue.ts";
 
 test("delivery keeps an ACP payload while pending and a content fingerprint in its receipt", (context) => {
   const location = mkdtempSync(join(tmpdir(), "tp-prompt-"));

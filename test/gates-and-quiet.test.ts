@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import type { DashboardProject } from "../orchestrator/dashboard.ts";
-import type { Gate } from "../orchestrator/gates.ts";
-import type { InboxItem } from "../orchestrator/inbox.ts";
-import type { Interaction } from "../orchestrator/interactions.ts";
-import type { PromptRecord } from "../orchestrator/prompt-queue.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import type { DashboardProject } from "../src/frontends/dashboard.ts";
+import type { Gate } from "../src/core/gate.ts";
+import type { InboxItem } from "../src/core/inbox.ts";
+import type { Interaction } from "../src/runtime/interactions.ts";
+import type { PromptRecord } from "../src/runtime/prompt-queue.ts";
+import type { ThreadRow } from "../src/core/thread.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 test("静默线程保留互动、报告和动态，只有普通线程写入收件箱并唤醒协调者", async (context) => {

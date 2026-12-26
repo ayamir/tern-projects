@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
-import { quote, writeJson } from "../orchestrator/lib.ts";
+import { SNAPSHOT_VERSION } from "../src/frontends/snapshot.ts";
+import { quote, writeJson } from "../src/core/lib.ts";
 import { fixture, eventually, startArgs } from "./fixtures/runs.ts";
-import type { DashboardProject } from "../orchestrator/dashboard.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
+import type { DashboardProject } from "../src/frontends/dashboard.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
 
 test("board, context, thread show, attach and dashboard keep their CLI JSON paths", async (context) => {
   const s = fixture(context), slug = "billing", repo = s.repo("billing");

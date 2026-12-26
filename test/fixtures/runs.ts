@@ -9,11 +9,11 @@ import { delimiter, join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { quote, readJson, readText } from "../../orchestrator/lib.ts";
-import { released } from "../../orchestrator/lifecycle-lock.ts";
+import { quote, readJson, readText } from "../../src/core/lib.ts";
+import { released } from "../../src/core/lock.ts";
 
 export const base = fileURLToPath(new URL("../..", import.meta.url));
-const command = join(base, "bin", "tp.ts");
+const command = join(base, "src", "cli", "tp.ts");
 const acpFixture = fileURLToPath(new URL("acp.ts", import.meta.url));
 // A host without Tern: no PATH entry provides it and no Tern endpoint is configured.
 const hostPath = process.env.PATH!.split(delimiter).filter((dir) => dir && !existsSync(join(dir, "tern"))).join(delimiter);

@@ -1,1 +1,1 @@
-import "./acp-attach.ts";
+import "../src/cli/acp-attach.ts";

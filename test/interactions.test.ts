@@ -7,13 +7,13 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { Interaction } from "../orchestrator/interactions.ts";
-import type { Delivery } from "../orchestrator/prompt-queue.ts";
-import type { EventPage } from "../orchestrator/snapshot.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
-import type { SessionUpdate, TranscriptEvent } from "../orchestrator/acp-client.ts";
-import type { ReplyResult } from "../orchestrator/interactions.ts";
+import type { Interaction } from "../src/runtime/interactions.ts";
+import type { Delivery } from "../src/runtime/prompt-queue.ts";
+import type { EventPage } from "../src/frontends/snapshot.ts";
+import type { ThreadRow } from "../src/core/thread.ts";
+import type { LaunchRecord, LiveState, ThreadRecord } from "../src/core/types.ts";
+import type { SessionUpdate, TranscriptEvent } from "../src/core/acp.ts";
+import type { ReplyResult } from "../src/runtime/interactions.ts";
 
 // A thread row as tp prints it with --json, with the pending requests its launch lists. The
 // tests read the launch, its pid and turn only once a launch runs.
