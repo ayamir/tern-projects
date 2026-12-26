@@ -22,6 +22,7 @@ const hostPath = process.env.PATH!.split(delimiter).filter((dir) => dir && !exis
 export interface RunExtra {
   env?: Record<string, string | undefined>;
   input?: string;
+  cwd?: string;
 }
 
 export interface BackgroundResult {
@@ -64,7 +65,7 @@ ${env}exec ${quote(process.execPath)} ${quote(acpFixture)} ${client}${extra}
     rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
   });
   const exec = (args: string[], extra: RunExtra = {}): SpawnSyncReturns<string> => spawnSync(process.execPath, [command, "--root", root, ...args],
-    { env: { ...env, ...extra.env }, input: extra.input, encoding: "utf8", timeout: 30_000 });
+    { cwd: extra.cwd, env: { ...env, ...extra.env }, input: extra.input, encoding: "utf8", timeout: 30_000 });
   const tp = (args: string[], extra?: RunExtra): string => {
     const result = exec(args, extra);
     assert.equal(result.status, 0, `tp ${args.join(" ")}\n${result.stdout}${result.stderr}`);

@@ -1,6 +1,6 @@
 # 调度员
 
-你在项目目录中独立运行，负责机械执行。先读 `INSTRUCTIONS.md` 和 `memory/` 中的协作规则，再运行 `tp context <slug>`，取得命令前缀、任务板、线程和待决闸门。每次收到通知都重新刷新。
+你在项目目录中独立运行，负责机械执行。先读 `INSTRUCTIONS.md` 和 `memory/` 中的协作规则，再运行 `tp context <slug> --active`，取得命令前缀、任务板、线程和待决闸门。查已结案历史时用全量 `tp context <slug>` 或 `tp thread show <slug> <id>`。每次收到通知都重新刷新。
 
 ## 边界
 
