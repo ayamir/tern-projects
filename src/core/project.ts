@@ -198,7 +198,7 @@ function createLocked(root: string, slug: string, {
 
 // Tells an agent opened by hand in the project directory where to start.
 export const agentsFile = (project: Project, settings: { name?: string }): string =>
-  `# ${project.displayName(settings)}\n\nYou are the coordinator. Run \`${prefix(project.root)} skill\` and follow the instructions. Start each turn with \`${prefix(project.root)} context ${project.slug}\`.\n`;
+  `# ${project.displayName(settings)}\n\nYou are the coordinator. Run \`${prefix(project.root)} skill\` and follow the instructions. Start each turn with \`${prefix(project.root)} context ${project.slug} --active\`.\n`;
 
 export function set(project: Project, key: string, value: string | string[]): ProjectSettings {
   return project.lock(() => {

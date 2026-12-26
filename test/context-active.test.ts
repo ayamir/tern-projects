@@ -1,11 +1,12 @@
 // tp context --active: the standing roles' refresh view folds the resolved history and nothing else.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as activity from "../src/core/activity.ts";
 import { write as writeInbox } from "../src/core/inbox.ts";
-import { writeJson } from "../src/core/lib.ts";
+import { quote, writeJson } from "../src/core/lib.ts";
 import { Project, prefix } from "../src/core/project.ts";
 import { load } from "../src/core/thread.ts";
 import { readEvents } from "../src/runtime/acp-client.ts";
@@ -78,6 +79,17 @@ test("协调者和调度员的提示词用 --active 刷新，并说明如何查�
   const line = (name: string, number: number) => readFileSync(join(base, "prompts", name), "utf8").split("\n")[number - 1];
   assert.match(line("COORDINATOR.md", 5), /`tp context --active`.*`tp context <slug>`.*`tp thread show <slug> <id>`/);
   assert.match(line("DISPATCHER.md", 3), /`tp context <slug> --active`.*`tp context <slug>`.*`tp thread show <slug> <id>`/);
+});
+
+test("tp init 生成的 AGENTS.md 用 --active 刷新，命令在项目目录内可直接执行", (context) => {
+  const { run, project } = demo(context, 2);
+  const [, refresh] = readFileSync(project.path("AGENTS.md"), "utf8").match(/Start each turn with `([^`]+)`/)!;
+  assert.equal(refresh, `${prefix(run.root)} context ${slug} --active`);
+  // The launcher asks mise for Node; answer with the Node running this test.
+  writeFileSync(join(run.tools, "mise"), `#!/bin/sh\nprintf '%s\\n' ${quote(process.execPath)}\n`, { mode: 0o755 });
+  const result = spawnSync("/bin/sh", ["-c", refresh], { cwd: project.dir, env: run.env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /\n## Resolved\n- 已结案 2 条，已折叠。/);
 });
 
 test("协调者和调度员启动时收到的首条提示用 --active 刷新", async (context) => {
