@@ -22,7 +22,7 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 - `ledger.jsonl`：追加记录派工、轮次用量、返工、闸门决定和结案，供外部工具分析。
 - 账本的线程事件带 `launchId`，可以找到对应的 `events.jsonl`；派工和结案事件带 `reviews`，结案事件带 `pr`，用来配对同一 PR 的执行者和复审者。旧记录不受影响。更新 TP 后，已在运行的线程重启后才会在轮次记录里带上 `launchId`。
 - `node scripts/ledger-summary.ts <slug>`：只读汇总账本，按策略、档位和仓库比较合并率、首次复审通过率、返工、token、费用和闸门等待，并列出值得查看的线程。`--json` 供脚本使用。
-- `tp context [<slug>] --active`：把已结案线程折叠为一行数量和查询命令，其余栏目与全量输出一致，供协调者和调度员每轮刷新，两者的启动提示和节拍器的唤醒消息也改用它。默认输出、`--brief` 和 `--json` 不变，`--active` 不能与后两者同用。更新 TP 后，重启 ticker、协调者和调度员以加载新的刷新命令。
+- `tp context [<slug>] --active`：把已结案线程折叠为一行数量和查询命令，其余栏目与全量输出一致，供协调者和调度员每轮刷新，两者的启动提示和节拍器的唤醒消息也改用它。新项目生成的 `AGENTS.md` 同样用它刷新；已有项目的 `AGENTS.md` 不会被改写，需要时在其中的 `context` 命令后加 `--active`。默认输出、`--brief` 和 `--json` 不变，`--active` 不能与后两者同用。更新 TP 后，重启 ticker、协调者和调度员以加载新的刷新命令。
 - `worktree_root` 指定 worktree 的父目录，`[[repos]] default_branch` 指定新 worktree 的起点。
 - 看板快照下发 `roles` 角色表，Tern 插件据此着色。更新后重新加载看板插件生效。
 - 六个角色的通用提示词位于 `prompts/`。
