@@ -22,7 +22,7 @@ const put = (path: string, content = "test data"): string => {
   return path;
 };
 
-const scratchDir = (project: Project, id: string): string => project.agentPath("scratch", "threads", id);
+const scratchDir = (project: Project, id: string): string => project.path(".state", "scratch", id);
 
 const driftDev = (id: string, delta = 2n): string => {
   const parts = id.split(":");
@@ -41,7 +41,7 @@ function editThread(project: Project, id: string, change: Partial<ThreadRecord>)
 async function startedWorktreeThread(context: TestContext) {
   const f = fixture(context);
   const source = f.repo("source");
-  f.tp(["new", "alpha", "--repo", source]);
+  f.tp(["init", "alpha", "--repo", source]);
   const project = Project.open(f.root, "alpha");
   const started = f.json<ThreadRecord>(["thread", "start", "alpha", "--repo", source, "--title", "Recovery", "--task-file", "-"], { input: "task" });
   await eventually(() => runs.live(project, started.launch).state === "idle");
@@ -114,7 +114,7 @@ test("Probe A: APFS reboot dev drift on thread.directory, working_copy.identity 
   assert.equal(readFileSync(report, "utf8"), "## Report\n\nSurvived reboot.\n");
   assert.equal(readFileSync(project.path("threads", `${id}.md`), "utf8"), "## Report\n\nSurvived reboot.\n");
   assert.equal(readFileSync(library, "utf8"), "reboot-evidence\n");
-  assert.equal(readFileSync(project.path("library", "Work", id, "evidence.txt"), "utf8"), "reboot-evidence\n");
+  assert.equal(readFileSync(project.path("threads", id, "library", "evidence.txt"), "utf8"), "reboot-evidence\n");
 });
 
 test("Probe B: replaced or recreated directories (changed ino or birthtimeNs, or symlink replacement) are rejected across same or different dev", async (context) => {
@@ -178,7 +178,7 @@ test("Probe C: orphaned worktree (missing .git/worktrees registration or reiniti
   assert.equal(resolved.status, "resolved");
   assert.ok(resolved.archived_at);
   assert.equal(readFileSync(project.path("threads", `${id}.md`), "utf8"), "## Report\n\nOrphaned worktree report.\n");
-  assert.equal(readFileSync(project.path("library", "Work", id, "finding.md"), "utf8"), "important finding\n");
+  assert.equal(readFileSync(project.path("threads", id, "library", "finding.md"), "utf8"), "important finding\n");
   assert.equal(resolved.cleanup?.scratch?.gone, true, JSON.stringify(resolved.cleanup));
   assert.equal(existsSync(scratchDir(project, id)), false);
   assert.notEqual(resolved.cleanup?.gone, true);
@@ -202,7 +202,7 @@ test("Probe C: orphaned worktree (missing .git/worktrees registration or reiniti
   assert.equal(resolvedSecond.status, "resolved");
   assert.ok(resolvedSecond.archived_at);
   assert.equal(readFileSync(project.path("threads", `${second.id}.md`), "utf8"), "## Report\n\nRepo reinitialized.\n");
-  assert.equal(readFileSync(project.path("library", "Work", second.id, "trace.txt"), "utf8"), "trace-data\n");
+  assert.equal(readFileSync(project.path("threads", second.id, "library", "trace.txt"), "utf8"), "trace-data\n");
   assert.equal(resolvedSecond.cleanup?.scratch?.gone, true, JSON.stringify(resolvedSecond.cleanup));
   assert.equal(existsSync(scratchDir(project, second.id)), false);
   assert.notEqual(resolvedSecond.cleanup?.gone, true);
@@ -242,7 +242,6 @@ test("Probe D: orphaned worktree never bypasses launch close ordering or assertA
   const afterBlockedResolve = threads.load(project, id);
   assert.equal(afterBlockedResolve.status, "open");
   assert.equal(afterBlockedResolve.archived_at, undefined);
-  assert.equal(existsSync(project.path("library", "Work", id)), false);
   assert.equal(readFileSync(scratchFile, "utf8"), "active-data");
 
   // D2: Active runner that writes its final report & library on shutdown before releasing .agent.lock is closed BEFORE final archival & cleanup.
@@ -276,7 +275,7 @@ test("Probe D: orphaned worktree never bypasses launch close ordering or assertA
   await holderExited;
   assert.equal(resolved.status, "resolved");
   assert.equal(readFileSync(project.path("threads", `${id}.md`), "utf8"), "## Report\n\nFlushed on shutdown.\n");
-  assert.equal(readFileSync(project.path("library", "Work", id, "flushed.txt"), "utf8"), "flushed-before-exit\n");
+  assert.equal(readFileSync(project.path("threads", id, "library", "flushed.txt"), "utf8"), "flushed-before-exit\n");
   assert.equal(resolved.cleanup?.scratch?.gone, true);
   assert.match(resolved.cleanup?.blocked ?? "", /worktree identity could not be verified/);
   assert.equal(existsSync(started.cwd), true);

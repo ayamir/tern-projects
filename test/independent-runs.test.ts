@@ -14,7 +14,7 @@ import type { RuntimeRecord, ThreadRecord } from "../src/core/types.ts";
 test("CLI opens a coordinator and dispatches a worker without Tern; a new CLI finds the same launch and report", async (context) => {
   const { root, tp, json, fail, repo, runDirs } = fixture(context);
   const source = repo("alpha-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const frontends = json<FrontendListing[]>(["frontend", "list"]);
   assert.equal(frontends.find(({ id }) => id === "tern")!.available, false);
   assert.equal(frontends.find(({ id }) => id === "cli")!.default, true);
@@ -90,7 +90,7 @@ test("CLI opens a coordinator and dispatches a worker without Tern; a new CLI fi
 test("concurrent dispatches with one request ID share one thread, launch and slot; the cap counts unknown launches", async (context) => {
   const { root, tp, json, fail, background, repo, runDirs, threadFiles, tools } = fixture(context);
   const source = repo("beta-repo");
-  tp(["new", "beta", "--repo", source]);
+  tp(["init", "beta", "--repo", source]);
   const results = await Promise.all([1, 2].map(() => background(startArgs("beta", source, "same"), { input: "Shared task." })));
   for (const { status, stdout, stderr } of results) assert.equal(status, 0, stdout + stderr);
   const [first, second] = results.map(({ stdout }) => JSON.parse(stdout));
@@ -128,7 +128,7 @@ for (const point of ["before-intent", "after-intent", "before-ack", "after-ack"]
   test(`a caller interrupted ${point} is re-entrant and never starts a second worker`, async (context) => {
     const { root, tp, json, fail, repo, runDirs, threadFiles } = fixture(context);
     const source = repo("gamma-repo");
-    tp(["new", "gamma", "--repo", source]);
+    tp(["init", "gamma", "--repo", source]);
     const crashed = fail(startArgs("gamma", source, "crash"), { input: "Task.", env: { TP_FAULT_POINT: point } });
     assert.equal(crashed.status, 86, crashed.stderr);
     const before = runDirs("gamma");
@@ -166,7 +166,7 @@ for (const point of ["before-intent", "after-intent", "before-ack", "after-ack"]
 test("a runner that vanished before its launch was confirmed needs reconciliation and keeps its slot", async (context) => {
   const { root, tp, json, fail, repo, runDirs } = fixture(context);
   const source = repo("delta-repo");
-  tp(["new", "delta", "--repo", source]);
+  tp(["init", "delta", "--repo", source]);
   tp(["set", "delta", "max_parallel_threads", "1"]);
   assert.equal(fail(startArgs("delta", source, "lost"), { input: "Task.", env: { TP_FAULT_POINT: "before-ack" } }).status, 86);
   const [launchId] = runDirs("delta");
@@ -186,7 +186,7 @@ test("a runner that vanished before its launch was confirmed needs reconciliatio
 test("running workers hold no data-root lock, so two projects read and write in parallel", async (context) => {
   const { root, json, tp, background, repo, tools } = fixture(context);
   const sources: Record<string, string> = { one: repo("one-repo"), two: repo("two-repo") };
-  for (const [slug, path] of Object.entries(sources)) tp(["new", slug, "--repo", path]);
+  for (const [slug, path] of Object.entries(sources)) tp(["init", slug, "--repo", path]);
   const waiting = { env: { TP_CODEX_ACP: join(tools, "acp-wait") } };
   const started = Object.keys(sources).map((slug) => json(startArgs(slug, sources[slug], "work"), { input: "Wait.", ...waiting }));
   for (const [index, slug] of Object.keys(sources).entries()) {
@@ -209,7 +209,7 @@ test("running workers hold no data-root lock, so two projects read and write in 
 test("#15 S1: thread restart with an unavailable --frontend fails before any new launch exists", async (context) => {
   const { tp, json, fail, repo, runDirs } = fixture(context);
   const source = repo("restart-frontend-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const thread = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
   const idle = await eventually(() => { const row = json(["thread", "show", "alpha", thread.id]); return row.live.state === "idle" && row; });
   const before = runDirs("alpha");

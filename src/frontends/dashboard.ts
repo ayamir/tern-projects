@@ -1,5 +1,5 @@
 import { board } from "./presentation.ts";
-import { DEFAULT_WIP_LIMIT, list as listGates, summaryDerived, type Gate } from "../core/gate.ts";
+import { list as listGates, summaryDerived, type Gate } from "../core/gate.ts";
 import { now } from "../core/lib.ts";
 import { listSlugs, Project } from "../core/project.ts";
 import { validPrUrl } from "../core/pr.ts";
@@ -14,7 +14,7 @@ import type { DisplayedLive, ViewError } from "./presentation.ts";
 import type { Interaction } from "../runtime/interactions.ts";
 import type { BoardGroup, Progress } from "../core/thread.ts";
 import type { ClaimRecord } from "../core/claims.ts";
-import type { RepoEntry } from "../core/project.ts";
+import type { RepoEntry } from "../core/settings.ts";
 import type { ThreadRole } from "../core/types.ts";
 
 interface PullRequest { url: string; state?: string; review?: string }
@@ -81,7 +81,6 @@ function launch({ state, block, error, views = [], interactions = [] }: Displaye
 async function projectSnapshot(project: Project, display: BoardSource, probe: FrontendsSource): Promise<DashboardProject> {
   const [data, hosts] = await Promise.all([display(project), probe(project)]);
   const { dispatcher } = data;
-  const limit = data.settings.governance_max_pending_gates;
   const threads: DashboardThread[] = [], resolvedThreads: DashboardThread[] = [];
   for (const thread of data.threads) {
     const rows = isOpen(thread) ? threads : resolvedThreads;
@@ -108,7 +107,7 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
     activity: data.activity,
     pendingGates: listGates(project).map((gate) => summaryDerived(gate) ? { ...gate, summaryDerived: true } : gate),
     ...(data.claims?.length && { claims: data.claims }),
-    wipLimit: typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0 ? limit : DEFAULT_WIP_LIMIT,
+    wipLimit: data.settings.max_pending_gates,
   };
 }
 

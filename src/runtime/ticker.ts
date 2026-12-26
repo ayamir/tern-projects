@@ -13,6 +13,7 @@ import { live as liveOf, runPath } from "./runs.ts";
 import * as launches from "./launches.ts";
 import * as threads from "./threads.ts";
 import * as inbox from "../core/inbox.ts";
+import { notify } from "./notify.ts";
 import * as activity from "../core/activity.ts";
 import { type CompletionNudge, type TickerState, runCommand, runRoutines, tickerState } from "./ticker/routine-runs.ts";
 import { updateThread } from "./ticker/thread-update.ts";
@@ -148,6 +149,10 @@ export function tick(project: Project, options: TickOptions = {}): void {
   for (const name of commands) {
     try { runCommand(project, name, at); }
     catch (error) { console.error(`${now()} ${project.slug}/routine ${name}: ${(error as Error).message}`); }
+  }
+  if (project.status === "active") {
+    try { notify(project, at); }
+    catch (error) { console.error(`${now()} ${project.slug}: ${(error as Error).message}`); }
   }
 }
 

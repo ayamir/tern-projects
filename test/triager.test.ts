@@ -51,7 +51,7 @@ test("Triager 继承数据根的默认档位，支持同名覆写", (context) =>
 
 test("B2 接受 Triager 客户端默认模型，仍检查显式模型路由", (context) => {
   const run = fixture(context), slug = "triage";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   run.tp(["set", slug, "thread_profiles", "Triager"]);
   const project = Project.open(run.root, slug);
   const alerts = () => checkGovernance(project).filter(({ rule, detail }) => rule === "B2" && detail.includes("Triager"));
@@ -91,7 +91,7 @@ test("常驻 Triager 交付报告后归入 idle，只有开着自己的 PR 才�
 
 test("关闭静默的 Triager 归入 idle 后仍发完工提醒", async (context) => {
   const run = fixture(context), slug = "triage";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const { id } = run.json<ThreadRecord>(["thread", "start", slug, "--title", "诊断", "--task-file", "-", "--frontend", "cli",
     "--role", "triager", "--no-quiet"], { input: "Fixture task." });
   const show = () => run.json<ThreadRow & { report: string }>(["thread", "show", slug, id, "--frontend", "cli"]);
@@ -109,7 +109,7 @@ test("关闭静默的 Triager 归入 idle 后仍发完工提醒", async (context
 for (const profile of ["triage", "Triager"]) {
   test(`PR 复审使用 ${profile} 档位时保持 Reviewer 和默认通知`, (context) => {
     const run = fixture(context), slug = "triager-review";
-    run.tp(["new", slug]);
+    run.tp(["init", slug]);
     writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex" } } });
     const started = run.json<ThreadRecord>([
       "thread", "start", slug, "--title", "复审", "--task-file", "-", "--frontend", "cli",
@@ -121,11 +121,11 @@ for (const profile of ["triage", "Triager"]) {
 
 test("PR 复审的旧线程记录没有显式角色时在看板仍显示为 Reviewer", (context) => {
   const run = fixture(context), slug = "triager-review", id = "t-0001";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const project = Project.open(run.root, slug);
   writeJson(project.path("threads", `${id}.json`), {
     id, title: "旧复审", status: "open", kind: "tab", profile: "triage", launch: null,
-    cwd: project.dir, thread_dir: project.agentPath("threads", id),
+    cwd: project.dir, thread_dir: project.path("threads", id),
     reviewed_pr: { url: reviewUrl, state: "OPEN", merged_at: "" },
   } satisfies Partial<ThreadRecord>);
 
@@ -135,7 +135,7 @@ test("PR 复审的旧线程记录没有显式角色时在看板仍显示为 Revi
 
 test("新建 Triager 默认静默，可以显式关闭并正确识别派工重试", (context) => {
   const run = fixture(context), slug = "triage";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const args = ["thread", "start", slug, "--title", "诊断", "--task-file", "-", "--frontend", "cli"];
   const input = { input: "Fixture task." };
   const start = (...flags: string[]) => run.json<ThreadRecord>([...args, ...flags], input);
@@ -153,7 +153,7 @@ test("新建 Triager 默认静默，可以显式关闭并正确识别派工重�
 
 test("thread restart --role 可将旧排查线程迁移到 Triager，保留会话与工作树", async (context) => {
   const run = fixture(context), slug = "triage", repo = run.repo("source");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex" } } });
   const started = run.json<ThreadRecord>([...startArgs(slug, repo, "legacy"), "--profile", "triage", "--role", "researcher"], { input: "Fixture task." });
   const show = () => run.json<ThreadRow>(["thread", "show", slug, started.id, "--frontend", "cli"]);
@@ -177,7 +177,7 @@ test("thread restart --role 可将旧排查线程迁移到 Triager，保留会�
 
 test("ticker 保留达到自动结案期限的 Triager，手动结案归入 Triage", async (context) => {
   const run = fixture(context), slug = "triage";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   run.tp(["set", slug, "auto_resolve_days", "1"]);
   writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex" } } });
   const project = Project.open(run.root, slug);
@@ -201,12 +201,12 @@ test("ticker 保留达到自动结案期限的 Triager，手动结案归入 Tria
 
   writeFileSync(join(triager.thread_dir, "library", "evidence.txt"), "排查证据\n");
   run.tp(["thread", "resolve", slug, triager.id, "--frontend", "cli"]);
-  assert.equal(readFileSync(project.path("library", "Triage", triager.id, "evidence.txt"), "utf8"), "排查证据\n");
+  assert.equal(readFileSync(project.path("threads", triager.id, "library", "evidence.txt"), "utf8"), "排查证据\n");
 });
 
 test("Tern 标签页名称：Coordinator/Dispatcher/Triager 使用简短角色名，普通线程保留线程号", (context) => {
   const run = fixture(context), slug = "short-tabs";
-  run.tp(["new", slug, "--name", "Chipos Fullstack"]);
+  run.tp(["init", slug, "--name", "Chipos Fullstack"]);
   const project = Project.open(run.root, slug);
   writeJson(project.path("threads", "t-0001.json"), { id: "t-0001", title: "常驻排查", role: "triager", status: "open" });
   writeJson(project.path("threads", "t-0002.json"), { id: "t-0002", title: "普通实施", role: "worker", status: "open" });

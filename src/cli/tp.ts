@@ -12,7 +12,7 @@ import { archive, coordinatorCommand, dispatcherCommand, openCommand, recoverCom
 import { help } from "./help.ts";
 import { nice, options, requireOne, type Command, type Invocation } from "./options.ts";
 import { claimCommand, claimsCommand, gateCommand, gcCommand, inboxCommand, routineCommand, setCommand, submitPrCommand, unclaimCommand } from "./project.ts";
-import { dashboardCommand, doctorCommand, frontendCommand, listCommand, newCommand, profileCommand, quotaCommand, tickerCommand, viewCommand } from "./system.ts";
+import { dashboardCommand, doctorCommand, frontendCommand, initCommand, listCommand, profileCommand, quotaCommand, tickerCommand, viewCommand } from "./system.ts";
 import { activityCommand, chatCommand, interactionCommand, threadCommand } from "./thread.ts";
 import { board } from "./views.ts";
 
@@ -43,7 +43,7 @@ const projectCommands: Readonly<Record<string, ProjectCommand>> = {
 const commands: Readonly<Record<string, Command>> = {
   help: () => console.log(help),
   skill: () => console.log(readText(promptFile("coordinator"))),
-  new: newCommand,
+  init: initCommand,
   list: listCommand,
   frontend: frontendCommand,
   dashboard: dashboardCommand,
@@ -60,10 +60,6 @@ const commands: Readonly<Record<string, Command>> = {
   interaction: interactionCommand,
   thread: ({ args, rest, openProject }) => threadCommand(openProject(rest[1]), rest[0], rest[2], args),
   gc: gcCommand,
-  library({ rest, openProject }) {
-    if (rest[0] !== "organize") throw new Error("use tp library organize <slug>");
-    nice(threads.organizeLibrary(openProject(rest[1])));
-  },
   activity: ({ args, rest, openProject }) => activityCommand(openProject(rest[1]), rest[0], rest[2], args),
   dispatcher({ args, rest, openProject }) {
     if (rest.length !== 2 || !["start", "stop", "restart", "status", "prompt", "attach"].includes(rest[0])) {

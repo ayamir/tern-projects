@@ -135,7 +135,7 @@ test("thread start checks out a registered submodule's exact pin offline and res
   const source = repo("superproject"), registered = join(temp, "submodule-source");
   const pin = submoduleRepo(registered, "ssh://git@EXAMPLE.INVALID/org/sub/");
   commitGitlinks(source, pin);
-  tp(["new", "alpha", "--repo", source, "--repo", registered]);
+  tp(["init", "alpha", "--repo", source, "--repo", registered]);
   const { id } = JSON.parse(tp(["thread", "start", "alpha", "--title", "Submodule", "--repo", source, "--task-file", "-", "--json"], { input: "Task." }));
   const { working_copy: copy } = threads.load(Project.open(root, "alpha"), id) as Started;
   const checkout = join(copy.path, modulePath);
@@ -170,7 +170,7 @@ test("submodule prefilling skips unregistered, missing, ambiguous and unsafe ent
   const unregisteredURL = "https://example.invalid/org/other.git";
   cpSync(available, otherProject, { recursive: true });
   fixtureGit(otherProject, "remote", "set-url", "origin", unregisteredURL);
-  tp(["new", "beta", "--repo", otherProject]);
+  tp(["init", "beta", "--repo", otherProject]);
 
   const absolute = join(temp, "local-submodule"), absoluteURL = join(temp, "declared origin.git");
   cpSync(available, absolute, { recursive: true });
@@ -193,7 +193,7 @@ test("submodule prefilling skips unregistered, missing, ambiguous and unsafe ent
     { name: "absolute-path", path: join(outside, "empty"), gitlink: null, url: absoluteURL },
     { name: "symlink", path: "redirect/empty", gitlink: null, url: absoluteURL },
   ]);
-  tp(["new", "alpha", ...[source, available, duplicate, behind, absolute, ssh].flatMap(path => ["--repo", path])]);
+  tp(["init", "alpha", ...[source, available, duplicate, behind, absolute, ssh].flatMap(path => ["--repo", path])]);
   const { id } = JSON.parse(tp(["thread", "start", "alpha", "--title", "Submodule boundaries", "--repo", source, "--task-file", "-", "--json"], { input: "Task." }));
   const { cwd } = threads.load(Project.open(root, "alpha"), id);
   for (const path of ["other", "behind", "ambiguous", "different"]) {
@@ -214,7 +214,7 @@ test("submodule prefilling does not follow a symlinked .gitmodules file or gitli
   const { temp, tp, repo, managed } = fixture(context);
   const source = repo("superproject"), registered = join(temp, "submodule-source");
   commitGitlinks(source, submoduleRepo(registered));
-  tp(["new", "alpha", "--repo", source, "--repo", registered]);
+  tp(["init", "alpha", "--repo", source, "--repo", registered]);
   const { copy } = managed("alpha", "t-0001", source);
   const modules = join(copy.path, ".gitmodules");
   const config = join(temp, "submodule-settings");
@@ -240,7 +240,7 @@ test("thread cleanup respects a Git worktree lock and reclaims a previously init
   const source = repo("superproject"), registered = join(temp, "submodule-source");
   const pin = submoduleRepo(registered);
   commitGitlinks(source, pin);
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const { copy } = managed("alpha", "t-0001", source);
   const checkout = join(copy.path, modulePath);
   cpSync(registered, checkout, { recursive: true });
@@ -266,7 +266,7 @@ test("thread cleanup respects a Git worktree lock and reclaims a previously init
 
 test("A8: an unrelated project writes ordinary records while another project holds its lock", async (context) => {
   const { tp, background, hold } = fixture(context);
-  for (const slug of ["alpha", "beta"]) tp(["new", slug]);
+  for (const slug of ["alpha", "beta"]) tp(["init", slug]);
   const alpha = await hold("project", "alpha", 6000);
   // Several real processes write beta while alpha is locked, and one more waits for alpha.
   const [waiting, ...unrelated] = await Promise.all([
@@ -289,7 +289,7 @@ test("A8: an unrelated project writes ordinary records while another project hol
 
 test("A8: an in-flight root operation blocks cross-project references but not ordinary writes", async (context) => {
   const { tp, background, hold, repo } = fixture(context);
-  for (const slug of ["alpha", "beta"]) tp(["new", slug]);
+  for (const slug of ["alpha", "beta"]) tp(["init", slug]);
   const source = repo("shared");
   const cleanupInFlight = await hold("root", undefined, 4000);
   const [ordinary, reference] = await Promise.all([
@@ -306,7 +306,7 @@ test("A8: an in-flight root operation blocks cross-project references but not or
 
 test("locks are taken root before project; the reverse order is refused instead of risking a deadlock", (context) => {
   const { root, tp } = fixture(context);
-  for (const slug of ["alpha", "beta"]) tp(["new", slug]);
+  for (const slug of ["alpha", "beta"]) tp(["init", slug]);
   const alpha = Project.open(root, "alpha"), beta = Project.open(root, "beta");
   assert.equal(alpha.lock(() => alpha.lock(() => alpha.lock(() => "nested", { root: true })), { root: true }), "nested");
   assert.throws(() => alpha.lock(() => alpha.lock(() => {}, { root: true })), /lock order/);
@@ -317,7 +317,7 @@ test("locks are taken root before project; the reverse order is refused instead 
   assert.equal(alpha.lock(() => lifecycleStdio()!.length), 4);
 
   // A newer project format is refused before any lock file is created.
-  tp(["new", "future"]);
+  tp(["init", "future"]);
   const future = Project.open(root, "future");
   writeJson(future.path(".state", "project.json"), { ...readJson<object>(future.path(".state", "project.json")), schemaVersion: SCHEMA_VERSION + 1 });
   assert.throws(() => set(future, "goal", "overwrite"), /upgrade TP/);
@@ -327,7 +327,7 @@ test("locks are taken root before project; the reverse order is refused instead 
 test("A8: preview and cleanup keep the worktree with an accurate reason until every condition is cleared", (context) => {
   const { root, tp, repo, managed } = fixture(context);
   const source = repo("alpha-repo");
-  for (const slug of ["alpha", "beta", "gamma"]) tp(["new", slug]);
+  for (const slug of ["alpha", "beta", "gamma"]) tp(["init", slug]);
   const { project: alpha, copy, threadDir } = managed("alpha", "t-0001", source);
   const beta = Project.open(root, "beta"), gamma = Project.open(root, "gamma");
   const attempt = () => {
@@ -359,12 +359,12 @@ test("A8: preview and cleanup keep the worktree with an accurate reason until ev
   writeFileSync(gamma.path(".state", "project.json"), "{");
   retained(/gamma.*project\.json/);
   writeFileSync(gamma.path(".state", "project.json"), state);
-  // A registered project whose PROJECT.md went missing still has an open thread in the worktree.
+  // A registered project whose project.toml went missing still has an open thread in the worktree.
   writeJson(beta.path("threads", "t-0002.json"), { id: "t-0002", title: "Beta", status: "open", kind: "checkout", cwd: copy.path, launch: null });
-  const settings = readFileSync(beta.path("PROJECT.md"));
-  rmSync(beta.path("PROJECT.md"));
-  retained(/^project beta is registered but its PROJECT\.md is missing/);
-  writeFileSync(beta.path("PROJECT.md"), settings);
+  const settings = readFileSync(beta.path("project.toml"));
+  rmSync(beta.path("project.toml"));
+  retained(/^project beta is registered but its project\.toml is missing/);
+  writeFileSync(beta.path("project.toml"), settings);
   retained(/dependency uses this worktree/);
   rmSync(beta.path("threads", "t-0002.json"));
   writeFileSync(beta.path("threads", "t-0009.json"), "{");
@@ -402,7 +402,7 @@ test("A8: preview and cleanup keep the worktree with an accurate reason until ev
 test("A8: registering a reference and the final removal race to one consistent result", async (context) => {
   const { tp, background, repo, managed } = fixture(context);
   const source = repo("alpha-repo");
-  for (const slug of ["alpha", "beta"]) tp(["new", slug]);
+  for (const slug of ["alpha", "beta"]) tp(["init", slug]);
   for (const [index, cleanupFirst] of [true, false, true, false].entries()) {
     const id = `t-000${index + 1}`;
     const { copy } = managed("alpha", id, source);
@@ -435,7 +435,7 @@ test("A8: registering a reference and the final removal race to one consistent r
 test("A8: a failed attempt and its retry keep the worktree identity and retention list", (context) => {
   const { tp, repo, managed } = fixture(context);
   const source = repo("alpha-repo");
-  tp(["new", "alpha"]);
+  tp(["init", "alpha"]);
   const { project: alpha, copy, threadDir } = managed("alpha", "t-0001", source);
   const keep = join(threadDir, "cleanup.json");
   writeFileSync(keep, '{"keep":[{"path":".","why":"review"}]}\n');
@@ -454,7 +454,7 @@ test("A8: a failed attempt and its retry keep the worktree identity and retentio
 test("#4 S-1: an intent that never started is reclaimed after resolve and is never started later", (context) => {
   const { root, tp, exec, repo } = fixture(context);
   const source = repo("gamma-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const startArgs = ["thread", "start", "gamma", "--title", "Crash", "--repo", source, "--task-file", "-", "--request-id", "crash", "--json"];
   const crashed = exec(startArgs, { input: "Task.", env: { TP_FAULT_POINT: "after-intent" } });
   assert.equal(crashed.status, 86, crashed.stderr);
@@ -481,7 +481,7 @@ test("#4 S-1: an intent that never started is reclaimed after resolve and is nev
 test("resolve archives a thread whose managed worktree is gone but whose thread_dir is intact, and nothing looser", (context) => {
   const { tp, exec, repo, managed } = fixture(context);
   const source = repo("alpha-repo");
-  tp(["new", "alpha"]);
+  tp(["init", "alpha"]);
   const prune = (path: string) => {
     rmSync(path, { recursive: true });
     assert.equal(spawnSync("git", ["-C", source, "worktree", "prune"]).status, 0);
@@ -500,7 +500,7 @@ test("resolve archives a thread whose managed worktree is gone but whose thread_
     assert.deepEqual([record.status, record.archived_at], ["deferred", undefined]);
   };
 
-  const { project: alpha, copy } = deferred("t-0001");
+  const { project: alpha, copy, threadDir } = deferred("t-0001");
   prune(copy.path);
   tp(["thread", "resolve", "alpha", "t-0001"]);
   const record = threads.load(alpha, "t-0001");
@@ -508,7 +508,7 @@ test("resolve archives a thread whose managed worktree is gone but whose thread_
   assert.ok(record.archived_at);
   assert.equal(record.cleanup!.gone, true);
   assert.equal(readFileSync(alpha.path("threads", "t-0001.md"), "utf8"), "## Report\n\nKept.\n");
-  assert.equal(readFileSync(alpha.path("library", "Work", "t-0001", "note.md"), "utf8"), "note\n");
+  assert.equal(readFileSync(join(threadDir, "library", "note.md"), "utf8"), "note\n");
 
   // Something else now sits at the worktree path.
   const replaced = deferred("t-0002");
@@ -522,11 +522,9 @@ test("resolve archives a thread whose managed worktree is gone but whose thread_
   symlinkSync(join(replaced.threadDir, "nowhere"), replaced.copy.path);
   refused(alpha, "t-0002", /worktree/);
 
-  // The worktree is gone and thread_dir or its content is unsafe.
+  // The worktree is gone and thread_dir is unsafe.
   const unsafe = deferred("t-0003");
   prune(unsafe.copy.path);
-  symlinkSync(join(unsafe.threadDir, "report.md"), join(unsafe.threadDir, "library", "link"));
-  refused(alpha, "t-0003", /symlink/);
   const moved = `${unsafe.threadDir}-moved`;
   renameSync(unsafe.threadDir, moved);
   refused(alpha, "t-0003", /missing or replaced/);
@@ -543,7 +541,7 @@ test("resolve archives a thread whose managed worktree is gone but whose thread_
 test("resolve closes the launch of an open thread whose worktree is already gone", (context) => {
   const { root, tp, exec, repo } = fixture(context);
   const source = repo("gamma-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const crashed = exec(["thread", "start", "gamma", "--title", "Gone", "--repo", source, "--task-file", "-"], { input: "Task.", env: { TP_FAULT_POINT: "after-intent" } });
   assert.equal(crashed.status, 86, crashed.stderr);
   const gamma = Project.open(root, "gamma");

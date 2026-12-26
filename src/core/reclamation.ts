@@ -2,9 +2,10 @@ import { lstatSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { canonicalPrefix } from "./worktree/disposal.ts";
 import { readJson } from "./lib.ts";
-import { Project, registrations, type ProjectSettings } from "./project.ts";
+import { Project, registrations } from "./project.ts";
 import { problem, reclaimDirectory } from "./reclamation/directory.ts";
 import { idPattern, isOpen, list, metadata, pathExists } from "./thread.ts";
+import type { ProjectSettings } from "./settings.ts";
 import type { DirectoryCleanup, ThreadRecord } from "./types.ts";
 
 export interface Registration {
@@ -16,7 +17,7 @@ export interface Registration {
 function readRegistry(project: Project): Registration[] {
   return registrations(project.root).map(({ slug, status, settings }) => {
     if (status === "unreadable") throw new Error(`project ${slug} has an unreadable .state/project.json; its worktree references cannot be verified`);
-    if (!settings) throw new Error(`project ${slug} is registered but its PROJECT.md is missing; its worktree references cannot be verified`);
+    if (!settings) throw new Error(`project ${slug} is registered but its project.toml is missing; its worktree references cannot be verified`);
     const current = slug === project.slug ? project : new Project(project.root, slug);
     try { return { project: current, settings: current.read().settings, threads: list(current) }; }
     catch (error) {
@@ -25,7 +26,7 @@ function readRegistry(project: Project): Registration[] {
   });
 }
 
-export const scratchRoot = (project: Project) => project.agentPath("scratch", "threads");
+export const scratchRoot = (project: Project) => project.path(".state", "scratch");
 export const scratchPath = (project: Project, id: string) => join(scratchRoot(project), id);
 
 export function checkRetention(thread: ThreadRecord, ignoreKeep?: boolean): void {
@@ -82,7 +83,7 @@ export function reclamation(project: Project) {
   function worktreeDependencies(id: string): string[] {
     return [project.root, ...registry().flatMap(({ project: current, settings, threads }) => [
       ...settings.repos.map(({ path }) => path),
-      ...threads.map(({ id }) => current.agentPath("threads", id)),
+      ...threads.map(({ id }) => current.path("threads", id)),
       ...threads.filter((other) => !(current.slug === project.slug && other.id === id) && !other.cleanup?.gone && (other.working_copy || isOpen(other)))
         .flatMap(threadDependencies),
     ])];

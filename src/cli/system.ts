@@ -1,9 +1,12 @@
-// Commands about a root rather than one project: tp new, list, dashboard, frontend, ticker, doctor, quota and profile.
+// Commands about a root rather than one project: tp init, list, dashboard, frontend, ticker, doctor, quota and profile.
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { executable, namedProfile, readProfiles, requireAllowedProfile } from "../core/config.ts";
+import { existsSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { autoModes, executable, namedProfile, readProfiles, requireAllowedProfile } from "../core/config.ts";
 import { agentAdapter, agentExecutable } from "../runtime/adapters/index.ts";
-import { Project, create, listSlugs } from "../core/project.ts";
+import { INSTRUCTIONS_FILE, Project, create, listSlugs } from "../core/project.ts";
+import { SETTINGS_FILE } from "../core/settings.ts";
+import { writeJson } from "../core/lib.ts";
 import { rememberConnection, ternAdapter } from "../frontends/tern.ts";
 import { connection, endpointKey } from "../frontends/tern-host.ts";
 import * as presentation from "../frontends/presentation.ts";
@@ -20,12 +23,19 @@ import { nice, requireOne, type Invocation } from "./options.ts";
 import { adapters, frontends, frontendLine, recordedViewSources, dashboardEndpoint } from "./views.ts";
 import { viewCommand as projectViewCommand } from "./views.ts";
 
-export function newCommand({ root, args, rest }: Invocation) {
+// The first project of a root also gets the root's config.json, for the user to add profiles to.
+export function initCommand({ root, args, rest }: Invocation) {
   const created = create(root, requireOne(rest[0], "project slug"), {
     name: args.name, goal: args.goal, repos: args.repo, coordinatorProfile: args["coordinator-profile"], threadProfile: args["thread-profile"],
   });
+  const config = join(root, "config.json");
+  if (!existsSync(config)) {
+    const frontend = ternAdapter.probe({ root, frontendId: ternAdapter.id, settings: {} }).available ? ternAdapter.id : "cli";
+    writeJson(config, { profiles: {}, defaults: { frontend, modes: autoModes } });
+  }
   rememberConnection(created);
   console.log(realpathSync(created.dir));
+  console.error(`编辑 ${SETTINGS_FILE} 和 ${INSTRUCTIONS_FILE}，然后运行 tp open ${created.slug}`);
 }
 
 export function listCommand({ root, args, openProject }: Invocation) {
@@ -33,7 +43,9 @@ export function listCommand({ root, args, openProject }: Invocation) {
   for (const slug of listSlugs(root)) {
     const project = openProject(slug);
     if (project.status === "archived" && !args.all) continue;
-    projects.push({ slug, name: project.displayName(), status: project.status });
+    let name = slug;
+    try { name = project.displayName(); } catch {} // One unreadable project.toml leaves the rest listed.
+    projects.push({ slug, name, status: project.status });
   }
   if (args.json) nice(projects);
   else for (const project of projects) console.log(`${project.slug} · ${project.name} · ${project.status}`);
@@ -138,7 +150,7 @@ export async function doctorCommand({ root, args, rest, openProject }: Invocatio
     }
   };
   console.log("## Core");
-  for (const program of ["git", "perl", "rsync", "gh"]) check(program, () => executable(program));
+  for (const program of ["git", "perl", "gh"]) check(program, () => executable(program));
   console.log("\n## Worker");
   for (const name of new Set(names)) {
     check(name, () => {

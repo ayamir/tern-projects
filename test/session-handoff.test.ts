@@ -22,7 +22,7 @@ test("#8 S-2: recover observes each restarted session; an expired session or a c
   const run = fixture(context);
   const { temp, root, tp, json, fail, repo, tools } = run;
   const source = repo("recover-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const coordinator = json(["open", "alpha", "--frontend", "cli", "--no-ticker"]).coordinator.launchId;
   const thread = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "alpha", thread.id);
@@ -116,7 +116,7 @@ test("#8 M-1: an idle-only close is refused while a prompt is queued, claimed or
   const run = fixture(context);
   const { root, tp, json, fail, repo, runDirs } = run;
   const source = repo("idle-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   // A slow poll keeps a queued prompt unclaimed until the runner's next poll.
   const started = json(startArgs("alpha", source, "first"), { input: "Fixture task.", env: { TP_RUNNER_POLL_MS: "1000" } });
   const t = threadTools(run, "alpha", started.id);
@@ -159,7 +159,7 @@ test("#8 M-2: a session that is still opening when open, restart or recover stop
   const run = fixture(context);
   const { root, tp, json, fail, repo, tools, runDirs } = run;
   const source = repo("slow-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   // An adapter that takes two seconds before it answers, against a half-second wait.
   writeFileSync(join(tools, "acp-slow"), `#!/bin/sh\nsleep 2\nexec ${join(tools, "acp-complete")}\n`, { mode: 0o755 });
   const slow = { TP_CODEX_ACP: join(tools, "acp-slow"), TP_READY_TIMEOUT_MS: "500" };
@@ -196,7 +196,7 @@ test("#8 M-1 r4: a caller withdrawing an idle-only close and the runner taking i
   const run = fixture(context);
   const { root, tp, json, repo, temp } = run;
   const source = repo("withdraw-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   // The runner stops, while this file exists, right after finding itself idle for a request.
   const hold = join(temp, "shutdown-hold");
   const started = json(startArgs("alpha", source, "first"), { input: "Fixture task.", env: { TP_RUNNER_SHUTDOWN_HOLD: hold } });
@@ -242,7 +242,7 @@ test("#8 M-2 r4: running tp recover again while a session is still opening waits
   const run = fixture(context);
   const { tp, json, fail, repo, tools, runDirs } = run;
   const source = repo("slow-again-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   writeFileSync(join(tools, "acp-slower"), `#!/bin/sh\nsleep 4\nexec ${join(tools, "acp-complete")}\n`, { mode: 0o755 });
   const slow = { TP_CODEX_ACP: join(tools, "acp-slower"), TP_READY_TIMEOUT_MS: "300" };
   const row = (results: RecoverResult[], id: string) => results.find((result) => result.id === id)!;
@@ -288,7 +288,7 @@ test("#8 M-1 r5: once the runner accepted a close, nothing more is queued for it
   const run = fixture(context);
   const { root, tp, json, fail, repo, temp } = run;
   const source = repo("accepted-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const hold = join(temp, "shutdown-hold");
   const started = json(startArgs("alpha", source, "first"), { input: "Fixture task.", env: { TP_RUNNER_SHUTDOWN_HOLD: hold } });
   const t = threadTools(run, "alpha", started.id);
@@ -336,7 +336,7 @@ test("#8 S-3 r5: an idle-only request that reaches a freshly resumed runner is a
   const run = fixture(context);
   const { root, tp, json, repo } = run;
   const source = repo("early-request-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const started = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "alpha", started.id);
   const { launch } = await t.state("idle");

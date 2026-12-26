@@ -3,7 +3,8 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { host, readText, writeAtomic } from "../../core/lib.ts";
 import { type ProfileSettings } from "../../core/config.ts";
-import { prefix, Project, type RepoEntry } from "../../core/project.ts";
+import { INSTRUCTIONS_FILE, prefix, Project } from "../../core/project.ts";
+import type { RepoEntry } from "../../core/settings.ts";
 import * as launches from "../launches.ts";
 import * as runs from "../runs.ts";
 import * as worktree from "../../core/worktree.ts";
@@ -56,7 +57,7 @@ export function writeBrief(project: Project, thread: ThreadRecord, restart = fal
   const metadataRoot = dirname(thread.thread_dir);
   const scratch = scratchPath(project, thread.id);
   const library = join(thread.thread_dir, "library");
-  for (const directory of [project.agentPath(), project.agentPath("scratch"), dirname(scratch), scratch, metadataRoot, thread.thread_dir, library]) {
+  for (const directory of [dirname(scratch), scratch, metadataRoot, thread.thread_dir, library]) {
     if (!pathExists(directory)) mkdirSync(directory);
     assertDirectory(directory);
   }
@@ -86,8 +87,8 @@ export function writeBrief(project: Project, thread: ThreadRecord, restart = fal
       `- Project uploads (read-only input) \`${project.path("uploads")}\``,
       `- Progress \`${prefix(project.root)} report --thread ${project.slug}/${thread.id} --percent N --activity '…'\`. After writing the final report, run this command with \`--percent 100\`.`,
     ].join("\n"),
-    `Your role is ${threadRole(thread)}. Follow \`${promptFile(threadRole(thread))}\` and the project instructions in \`${project.path("PROJECT.md")}\`.`,
-    `Look up task-relevant facts through \`${project.recordPath("MEMORY.md")}\`.`,
+    `Your role is ${threadRole(thread)}. Follow \`${promptFile(threadRole(thread))}\` and the project instructions in \`${project.path(INSTRUCTIONS_FILE)}\`.`,
+    `Look up task-relevant facts through \`${project.path("memory", "MEMORY.md")}\`.`,
   ].join("\n\n") + "\n", true);
   return brief;
 }

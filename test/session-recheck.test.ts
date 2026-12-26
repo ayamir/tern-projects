@@ -13,7 +13,7 @@ test("#8: a research recheck whose session cannot be resumed keeps its controlle
   const run = fixture(context);
   const { temp, tp, json, repo } = run;
   const source = repo("recheck-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; }) as ShownThread).live.session;
@@ -35,7 +35,7 @@ test("#8 O-1: a recheck whose resume fails for another reason than an unknown se
   const run = fixture(context);
   const { tp, json, fail, repo, runDirs } = run;
   const source = repo("recheck-fail-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; });
@@ -50,7 +50,7 @@ test("#8 M-3 r4: a recheck whose resume hits a temporary service error fails vis
   const run = fixture(context);
   const { temp, tp, json, fail, repo, runDirs } = run;
   const source = repo("recheck-transient-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; }) as ShownThread).live.session;
@@ -77,7 +77,7 @@ test("#8 S-1 r4: a recheck whose session is still opening when the wait ends fai
   const run = fixture(context);
   const { tp, json, fail, repo, tools, runDirs } = run;
   const source = repo("recheck-stall-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; });
@@ -108,7 +108,7 @@ test("#8 M-3 r5: a recheck whose load fails with \"an unknown error\" from the s
   const run = fixture(context);
   const { tp, json, fail, repo, runDirs } = run;
   const source = repo("recheck-unknown-error-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; }) as ShownThread).live.session;
@@ -128,7 +128,7 @@ test("#8 S-2 r5: retrying a recheck whose fallback session failed to open keeps 
   const run = fixture(context);
   const { temp, tp, json, fail, repo, runDirs } = run;
   const source = repo("recheck-retry-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; }) as ShownThread).live.session;
@@ -167,7 +167,7 @@ test("#8 M-3 r6: a recheck whose load fails with an invalid session configuratio
   const run = fixture(context);
   const { tp, json, fail, repo, runDirs } = run;
   const source = repo("recheck-invalid-config-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; }) as ShownThread).live.session;
@@ -205,7 +205,7 @@ test("#15 M-3: a recheck whose load fails with \"Session is missing a required t
   const run = fixture(context);
   const { tp, json, fail, repo, runDirs } = run;
   const source = repo("recheck-missing-token-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; }) as ShownThread).live.session;
@@ -252,7 +252,7 @@ test("#15 r2 S-1: a recheck whose load reports a missing file (-32002 with data.
   const run = fixture(context);
   const { tp, json, fail, repo, runDirs } = run;
   const source = repo("recheck-missing-file-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "gamma", thread.id);
   const original = (await eventually(() => { const row = t.show(); return row.live.state === "idle" && /Approved/.test(row.report ?? "") && row; }) as ShownThread).live.session;

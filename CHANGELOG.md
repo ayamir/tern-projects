@@ -2,6 +2,30 @@
 
 ## 未发布
 
+### v2：通用编排层（不兼容 v1）
+
+TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-v1.ts <旧根>/<slug>` 复制到新数据根，源目录不变。说明见 [docs/v2-architecture.md](docs/v2-architecture.md)。
+
+**行为变化**
+
+- Agent 直接以各客户端的 Auto Mode 运行，不再经过沙箱。`--unsandboxed`、`--sandboxed`、`--docker`、`--lark`、`--browser` 和对应的项目授权已移除。
+- 默认数据根从仓库内的 `projects/` 改为 `~/tp-projects`，仍可用 `--root` 或 `TP_ROOT` 指定。
+- 项目配置从 `PROJECT.md` 拆为 `project.toml` 和 `INSTRUCTIONS.md`。`tp new` 改为 `tp init`，首次使用数据根时还会创建 `config.json`。
+- 记忆移到 `memory/`，线程任务书、报告和证据移到 `threads/<id>/`，scratch 移到 `.state/scratch/`。线程的 `library/` 直接永久保留，不再复制到项目 `library/`，`tp library organize` 已移除。
+- 复审者和排查员只给 `--repo` 时使用独立空目录。需要 worktree 时加 `--base` 或 `--kind worktree`。
+- 前端保留 CLI 和 Tern，其他终端前端、内置 TUI 和对应插件已移除。
+- `tp watcher`、telemetry 和 `tp migrate` 已移除。自检保留在 `tp doctor` 和看板中，不再为未指定模型的档位告警。
+
+**新增**
+
+- `[notify] command`：出现新闸门或新自检告警时运行本地命令，从标准输入传入 JSON。
+- `ledger.jsonl`：追加记录派工、轮次用量、返工、闸门决定和结案，供外部工具分析。
+- `worktree_root` 指定 worktree 的父目录，`[[repos]] default_branch` 指定新 worktree 的起点。
+- 看板快照下发 `roles` 角色表，Tern 插件据此着色。更新后重新加载看板插件生效。
+- 六个角色的通用提示词位于 `prompts/`。
+
+### 其他
+
 - 清理 Inbox 噪音与自动归档机制：`followOwnPr` 不再为自身账号评论或纯 `PR opened`/`PR updated` 写入 Inbox；手动 `resolve` 不再写入静默 `resolved` 条目并自动归档该线程名下的非待办项；`ticker` 自动将静默项及已读的非唤醒信息项移入 `inbox/done/`，防止堆积占用调度员上下文。更新 TP 后重启 ticker 生效。
 
 - `ticker` 在非静默普通线程由 `working`/`starting` 进入 `idle`/`exited` 时统一唤醒调度员：已产出新 `report.md` 时不再卡死 `progress.percent === 100`，直接发完工提醒；未产出新报告（含已带旧报告/PR 处于 `ready-for-review` 且旧完工提醒已处理的返修线程中途停机）也发停机提醒并按状态序号去重。更新 TP 后重启 ticker 生效。
@@ -12,9 +36,7 @@
 
 - TP 看板插件不再固定 Tern 侧边栏宽度，移除命令面板中的 **TP 侧边栏宽度**。默认宽度回到 Tern 的默认值（侧边标签 236px，Rail 布局 212px），原先用该命令保存的宽度不再生效，Rail 布局下无法拖动侧边栏的问题随之解决。要调整宽度，在 Tern **设置 › 外观** 开启「可调整宽度的侧边标签栏」后拖动右边缘，双击复位。更新后重新加载 TP 看板插件生效，无需重建线程。
 
-- 开启 `release_packaging` 后，工作树属于发布输入仓库的线程可以在自己的工作树里 `git add`、`git commit`、推送自己的分支，不再报 `Operation not permitted`。主检出、兄弟工作树、其他分支引用和仓库 `config` 仍然只读：推送用 `git push origin <分支>`，不带 `-u`；`git fetch` 更新不了其他分支的跟踪引用，变基可用 `FETCH_HEAD`。更新 TP 后，空闲线程运行 `tp thread restart <slug> <id>` 加载新策略（`grant_status` 显示 `releasePackaging 1 -> 2`）。
-
-- 常驻 Triager 交付报告后在各看板（Tern、CLI、Herdr、Paseo）归入「空闲」，不再一直停在「待复审」；它开着自己的 PR 时仍按常规进入待复审或待合并，关闭静默的 Triager 照常发完工提醒。中文界面的角色徽章显示「排查员」。更新 TP 后重启 ticker 并重新加载 TP 看板插件生效，无需重建线程。
+- 常驻 Triager 交付报告后在各看板（Tern、CLI）归入「空闲」，不再一直停在「待复审」；它开着自己的 PR 时仍按常规进入待复审或待合并，关闭静默的 Triager 照常发完工提醒。中文界面的角色徽章显示「排查员」。更新 TP 后重启 ticker 并重新加载 TP 看板插件生效，无需重建线程。
 
 - Tern 中通过 TP 挂载的协调者、Triager 和线程会话支持粘贴图片。支持图片的 Agent 可接收纯图片、图文混排和带图插话，重连时可查看保留的图片消息。更新 TP 后，已运行的会话可在空闲时通过对应的 TP 重启命令续接原会话并启用图片。
 
@@ -22,4 +44,4 @@
 
 - Tern 线程标签页保留用户自定义名称及共享标签页的已有名称（如 `Triager`、`Coordinator`）；空名称和默认线程编号仍显示进度与 PR 动态标题。更新后重新加载 TP 看板插件生效，无需重建线程。
 
-- CLI 支持常驻 `Triager` 档位与角色，新线程默认静默，Tern 看板与标签页用黄色标识，手动结案时归档到 `Triage`。可用 `tp thread restart <slug> <id> --role triager` 续接旧线程的原会话。
+- CLI 支持常驻 `Triager` 档位与角色，新线程默认静默，Tern 看板与标签页用黄色标识，可用 `tp thread restart <slug> <id> --role triager` 续接旧线程的原会话。

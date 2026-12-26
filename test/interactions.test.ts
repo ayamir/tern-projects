@@ -40,8 +40,8 @@ test("#6: an approval waits with nobody attached, a new connection answers it on
   const run = fixture(context);
   const { tp, repo, tools } = run;
   const source = repo("alpha-repo");
-  tp(["new", "alpha", "--repo", source]);
-  tp(["new", "beta", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
+  tp(["init", "beta", "--repo", source]);
   // The dispatching CLI exits right away: no frontend is attached while the Worker asks.
   const thread = run.json<ThreadRecord>(startArgs("alpha", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, attach, pending, answer, refuse, state, events } = threadTools(run, "alpha");
@@ -104,7 +104,7 @@ test("#6: a structured question is answered from another connection with input c
   const run = fixture(context);
   const { tp, repo } = run;
   const source = repo("gamma-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   run.json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const { pending, answer, refuse, state, prompt, events } = threadTools(run, "gamma");
   await state("idle");
@@ -130,7 +130,7 @@ test("#6: thread stop interrupts only the matching turn, cancels its pending req
   const run = fixture(context);
   const { tp, repo, tools } = run;
   const source = repo("delta-repo");
-  tp(["new", "delta", "--repo", source]);
+  tp(["init", "delta", "--repo", source]);
   run.json(startArgs("delta", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, pending, answer, refuse, state, prompt, stop } = threadTools(run, "delta");
   await state("blocked");
@@ -185,7 +185,7 @@ test("#6 M2/S1: an accepted stop wins over an answer submitted after it, and an 
   const run = fixture(context);
   const { tp, repo, tools } = run;
   const source = repo("eta-repo");
-  tp(["new", "eta", "--repo", source]);
+  tp(["init", "eta", "--repo", source]);
   run.json(startArgs("eta", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, pending, answer, refuse, state, prompt, stop, events } = threadTools(run, "eta");
   await state("blocked");
@@ -229,7 +229,7 @@ test("#6 M5/S1: when the runner dies after an answer was recorded but before it 
   const run = fixture(context);
   const { tp, repo, tools, root } = run;
   const source = repo("iota-repo");
-  tp(["new", "iota", "--repo", source]);
+  tp(["init", "iota", "--repo", source]);
   const thread = run.json(startArgs("iota", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, pending, answer, refuse, state, events } = threadTools(run, "iota");
   await state("blocked");

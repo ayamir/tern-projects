@@ -40,8 +40,8 @@ const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=", _meta: {
 test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or quitting Tern leaves the Worker to the CLI, and a new view continues the same launch", async (context) => {
   const { root, tp, json, fail, repo, runDirs, ternd, waiting, show } = setup(context);
   const chipos = repo("chipos-repo"), other = repo("other-repo");
-  tp(["new", "chipos", "--repo", chipos]);
-  tp(["new", "other", "--repo", other]);
+  tp(["init", "chipos", "--repo", chipos]);
+  tp(["init", "other", "--repo", other]);
   const frontends = json<FrontendListing[]>(["frontend", "list"]);
   assert.equal(frontends.find(({ id }) => id === "tern")!.available, true);
 
@@ -139,7 +139,7 @@ test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or qui
 test("#7 A3: a native approval and a CLI answer race to one decision; the late native reply is dropped and the view withdraws the request", async (context) => {
   const { root, tp, json, background, repo, waiting, show } = setup(context);
   const source = repo("race-repo");
-  tp(["new", "race", "--repo", source]);
+  tp(["init", "race", "--repo", source]);
   const thread = json([...startArgs("race", source, "race"), "--frontend", "tern"], { input: "Fixture task.", ...waiting });
   await eventually(() => show("race", thread.id).live.state === "blocked");
   const { session } = show("race", thread.id).live;
@@ -174,7 +174,7 @@ test("#7 A3: a native approval and a CLI answer race to one decision; the late n
 test("#7 A4: focus is a Tern display operation; the CLI refuses it clearly, and the dashboard installs into the registered Tern", async (context) => {
   const { root, temp, tp, json, fail, repo, ternd, show } = setup(context);
   const source = repo("display-repo");
-  tp(["new", "display", "--repo", source]);
+  tp(["init", "display", "--repo", source]);
   const thread = json([...startArgs("display", source, "shown"), "--frontend", "tern"], { input: "Fixture task." });
   await eventually(() => show("display", thread.id).live.state === "idle");
   assert.match(fail(["thread", "focus", "display", thread.id, "--frontend", "cli"]).stderr,
@@ -204,7 +204,7 @@ const ATTACH = join(import.meta.dirname, "..", "src", "cli", "acp-attach.ts");
 test("#7 M1: concurrent attaches of one launch to one Tern converge on a single pane", async (context) => {
   const { tp, json, background, repo, ternd, show } = setup(context);
   const source = repo("m1-repo");
-  tp(["new", "m1", "--repo", source]);
+  tp(["init", "m1", "--repo", source]);
   const thread = json([...startArgs("m1", source, "m1"), "--frontend", "cli"], { input: "Fixture task." });
   await eventually(() => show("m1", thread.id).live.state === "idle");
   const attaches = await Promise.all(Array.from({ length: 4 }, () => background(["thread", "attach", "m1", thread.id, "--frontend", "tern", "--json"])));
@@ -234,7 +234,7 @@ function userBlocks(view: ReturnType<typeof openView>) {
 test("Tern forwards image-only and mixed ACP prompts and replays their original blocks once after reconnect", async (context) => {
   const { root, tp, json, repo, show, adapter } = setup(context);
   const source = repo("images-repo");
-  tp(["new", "images", "--repo", source]);
+  tp(["init", "images", "--repo", source]);
   const capabilities = { image: true, audio: true, embeddedContext: true };
   const thread = json([...startArgs("images", source, "images"), "--role", "triager", "--frontend", "tern"], {
     input: "Fixture task.", env: adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: JSON.stringify(capabilities) }),
@@ -271,7 +271,7 @@ test("Tern forwards image-only and mixed ACP prompts and replays their original 
 test("Tern also sends image-only prompts to the coordinator and dispatcher", async (context) => {
   const { root, tp, json, adapter } = setup(context);
   const slug = "image-owners";
-  tp(["new", slug, "--coordinator-profile", "claude"]);
+  tp(["init", slug, "--coordinator-profile", "claude"]);
   const claudeCaps = { image: true, embeddedContext: true };
   const agyCaps = { image: true, audio: true, embeddedContext: true };
   const coordinator = json(["open", slug, "--frontend", "tern", "--no-ticker"], {
@@ -296,7 +296,7 @@ test("Tern also sends image-only prompts to the coordinator and dispatcher", asy
 test("Tern retains a complete image event and its capability after transcript rotation", async (context) => {
   const { root, tp, json, repo, show, adapter } = setup(context);
   const source = repo("large-image-repo");
-  tp(["new", "large-image", "--repo", source]);
+  tp(["init", "large-image", "--repo", source]);
   const limit = 4096;
   const thread = json([...startArgs("large-image", source, "large-image"), "--frontend", "tern"], {
     input: "Fixture task.", env: { ...adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: '{"image":true}' }), TP_EVENTS_LIMIT: String(limit) },
@@ -323,7 +323,7 @@ test("Tern retains a complete image event and its capability after transcript ro
 test("#7 M2: native steering during an active turn reaches the same turn through the launch's queue", async (context) => {
   const { root, tp, json, repo, show, adapter } = setup(context);
   const source = repo("m2-repo");
-  tp(["new", "m2", "--repo", source]);
+  tp(["init", "m2", "--repo", source]);
   const thread = json([...startArgs("m2", source, "m2"), "--frontend", "tern"], {
     input: "Fixture task.", env: adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: '{"image":true}' }),
   });
@@ -418,7 +418,7 @@ test("#7 M3: the view follows a transcript that retention replaced with a file o
 test("#7 M4: attach and native input write through the project contract: a newer project format or a replaced launch refuses them", async (context) => {
   const { root, tp, json, exec, repo, waiting, show, runDirs } = setup(context);
   const source = repo("m4-repo");
-  tp(["new", "m4", "--repo", source]);
+  tp(["init", "m4", "--repo", source]);
   const projectFile = join(root, "m4", ".state", "project.json");
   const upgrade = (version: number) => writeJson(projectFile, { ...readJson<ProjectState>(projectFile), schemaVersion: version });
   const views = join(root, "m4", ".state", "views");
@@ -472,7 +472,7 @@ test("#7 M4: attach and native input write through the project contract: a newer
 test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, focus and restart, with one view record per endpoint", async (context) => {
   const { root, temp, tp, json, repo, ternd, show } = setup(context);
   const source = repo("m5-repo");
-  tp(["new", "m5", "--repo", source]);
+  tp(["init", "m5", "--repo", source]);
   const aa = join(temp, "tern-aa"), bb = join(temp, "tern-bb");
   mkdirSync(aa);
   mkdirSync(bb);
@@ -543,7 +543,7 @@ test("Tern resolves Linux XDG defaults", () => {
 test("#7 S1: a view that cannot be opened reports the full command that retries it", async (context) => {
   const { root, tp, json, exec, repo, runDirs, ternd, show } = setup(context);
   const source = repo("s1-repo");
-  tp(["new", "s1", "--repo", source]);
+  tp(["init", "s1", "--repo", source]);
   ternd.failNew(true);
   const start = exec([...startArgs("s1", source, "s1"), "--frontend", "tern", "--json"], { input: "Fixture task." });
   assert.equal(start.status, 1, start.stderr);
@@ -572,7 +572,7 @@ test("#7 S1: a view that cannot be opened reports the full command that retries 
 test("#7 S2: a lost pane reply still records the one view; a split that stays open fails resolve, which a retry completes", async (context) => {
   const { tp, json, fail, repo, ternd, show, tern } = setup(context);
   const source = repo("s2-repo");
-  tp(["new", "s2", "--repo", source]);
+  tp(["init", "s2", "--repo", source]);
   ternd.dropReply();
   const thread = json([...startArgs("s2", source, "s2"), "--frontend", "tern"], { input: "Fixture task." });
   const marker = `tp-launch-${thread.launch.id}`;
@@ -596,7 +596,7 @@ test("#7 S2: a lost pane reply still records the one view; a split that stays op
 test("attach rechecks a replaced launch and rolls back only its own confirmed creation", async (context) => {
   const { root, tp, json, background, repo, ternd, show } = setup(context);
   const source = repo("stale-attach-repo");
-  tp(["new", "stale-attach", "--repo", source]);
+  tp(["init", "stale-attach", "--repo", source]);
   for (const other of [false, true]) {
     const thread = json([...startArgs("stale-attach", source, other ? "other" : "own"), "--frontend", "cli"], { input: "Fixture task." });
     await eventually(() => show("stale-attach", thread.id).live.state === "idle");
@@ -625,7 +625,7 @@ test("attach rechecks a replaced launch and rolls back only its own confirmed cr
 test("manual resolve retries a view left at an offline endpoint after the thread was archived", async (context) => {
   const { tp, json, repo, ternd, show } = setup(context);
   const source = repo("offline-resolve-repo");
-  tp(["new", "offline-resolve", "--repo", source]);
+  tp(["init", "offline-resolve", "--repo", source]);
   const thread = json<ThreadRecord & { view: ViewRecord }>([...startArgs("offline-resolve", source, "resolve"), "--frontend", "tern"], { input: "Fixture task." });
   await eventually(() => show("offline-resolve", thread.id).live.state === "idle");
   const resolve = ["thread", "resolve", "offline-resolve", thread.id];

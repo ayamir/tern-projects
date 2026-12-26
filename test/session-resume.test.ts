@@ -26,7 +26,7 @@ for (const { client, profile, expect } of clients) {
     const run = fixture(context);
     const { tp, json, fail, repo, runDirs } = run;
     const source = repo(`${client}-repo`);
-    tp(["new", "alpha", "--repo", source]);
+    tp(["init", "alpha", "--repo", source]);
     configure(run.root);
     const started = json([...startArgs("alpha", source, "first"), "--profile", profile], { input: "Fixture task." });
     const t = threadTools(run, "alpha", started.id);
@@ -112,7 +112,7 @@ for (const { client, profile, expect } of clients) {
 test("coordinator restart refuses active rounds and preserves an idle session unless fresh or switching profile", async (context) => {
   const run = fixture(context), slug = "alpha";
   const { tp, json, fail, root, runDirs } = run;
-  tp(["new", slug]);
+  tp(["init", slug]);
   configure(root);
   const project = Project.open(root, slug);
   const launch = () => project.coordinator()!.launch!;
@@ -174,7 +174,7 @@ test("#8: Codex and Claude without declared steering refuse a follow-up during a
   const { tp, json, fail, repo } = run;
   const source = repo("nosteer-repo");
   for (const { client, profile } of clients.filter(({ client }) => client !== "antigravity")) {
-    tp(["new", client, "--repo", source]);
+    tp(["init", client, "--repo", source]);
     configure(run.root);
     const started = json([...startArgs(client, source, "first"), "--profile", profile], { input: "Fixture task.", env: run.adapter(client, { TP_FIXTURE_NO_STEERING: "1" }) });
     const t = threadTools(run, client, started.id);
@@ -197,7 +197,7 @@ test("#8 M-1: --fresh on a live thread replaces its session; during a turn it is
   const run = fixture(context);
   const { tp, json, fail, repo, runDirs } = run;
   const source = repo("fresh-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const started = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
   const t = threadTools(run, "alpha", started.id);
   const idle = await t.state("idle");
@@ -227,7 +227,7 @@ test("#8 M-1: --fresh on a live thread replaces its session; during a turn it is
 test("#8 S-2: tp open does not quietly open a new coordinator session when the previous one ended before opening any", async (context) => {
   const run = fixture(context);
   const { root, tp, json, fail, tools, runDirs } = run;
-  tp(["new", "alpha"]);
+  tp(["init", "alpha"]);
   const crashed = fail(["open", "alpha", "--frontend", "cli", "--no-ticker"], { env: { TP_CODEX_ACP: join(tools, "acp-crash") } });
   assert.match(crashed.stderr, /ended before its session opened: ACP adapter exited \(3\)/);
   const [first] = runDirs("alpha");
@@ -293,7 +293,7 @@ test("#8 S-3: a resumed launch that fails before its session opens keeps the ori
 test("#8 S-1: after a coordinator launch ended without a session, tp open needs --fresh even when the default profile changed", async (context) => {
   const run = fixture(context);
   const { tp, json, fail, tools, runDirs } = run;
-  tp(["new", "alpha"]);
+  tp(["init", "alpha"]);
   fail(["open", "alpha", "--frontend", "cli", "--no-ticker"], { env: { TP_CODEX_ACP: join(tools, "acp-crash") } });
   const [first] = runDirs("alpha");
   // The previous profile is no longer allowed, so open would pick the new default.

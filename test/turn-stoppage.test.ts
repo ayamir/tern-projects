@@ -20,7 +20,7 @@ type Fixture = ReturnType<typeof fixture>;
 async function project(run: Fixture, slug: string) {
   const { json, tp, root } = run;
   const source = run.repo("worker");
-  tp(["new", slug, "--repo", source]);
+  tp(["init", slug, "--repo", source]);
   tp(["open", slug, "--frontend", "cli", "--no-ticker"]);
   const { launch } = json<Status>(["dispatcher", "start", slug]);
   await eventually(() => json<Status>(["dispatcher", "status", slug]).state === "idle");

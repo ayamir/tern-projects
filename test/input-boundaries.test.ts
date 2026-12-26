@@ -1,4 +1,4 @@
-// Values TP reads from outside its own control: hand-edited PROJECT.md and inbox files, adapter
+// Values TP reads from outside its own control: hand-edited project.toml and inbox files, adapter
 // notifications, and a runner whose state cannot be verified. Each is checked where it is read.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -17,18 +17,18 @@ function project(context: TestContext) {
   return create(root, "alpha");
 }
 
-test("a hand-edited PROJECT.md setting of the wrong type is refused when the project is read", (context) => {
+test("a hand-edited project.toml setting of the wrong type is refused when the project is read", (context) => {
   const alpha = project(context);
   assert.equal(alpha.displayName(), "Alpha");
-  const file = alpha.path("PROJECT.md");
+  const file = alpha.path("project.toml");
   const original = readFileSync(file, "utf8");
-  const set = (key: string, value: string) => original.replace(new RegExp(`^${key} = .*$`, "m"), `${key} = ${value}`);
-  for (const [key, value, type] of [["name", "7", "string"], ["nudge", '"yes"', "boolean"], ["max_parallel_threads", '"10"', "number"]]) {
+  const set = (key: string, value: string) => original.replace(new RegExp(`^${key.split(".").at(-1)} = .*$`, "m"), `${key.split(".").at(-1)} = ${value}`);
+  for (const [key, value, type] of [["name", "7", "string"], ["workflow.nudge", '"yes"', "boolean"], ["workflow.max_parallel_threads", '"10"', "number"]]) {
     writeFileSync(file, set(key, value));
-    assert.throws(() => alpha.read(), new RegExp(`^Error: alpha: ${key} must be a ${type}$`));
+    assert.throws(() => alpha.read(), new RegExp(`^Error: alpha: project\\.toml: ${key.replace(".", "\\.")} must be a ${type}$`));
   }
-  writeFileSync(file, original.replace(/^\+\+\+\n/, '+++\nrepos = "not a table"\n'));
-  assert.throws(() => alpha.read(), /alpha: repos must be \[\[repos\]\] tables with a path/);
+  writeFileSync(file, `repos = "not a table"\n${original}`);
+  assert.throws(() => alpha.read(), /repos must be \[\[repos\]\] tables with a path/);
   writeFileSync(file, set("name", '"Named"'));
   assert.equal(alpha.displayName(), "Named");
 });

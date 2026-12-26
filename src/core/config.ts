@@ -1,7 +1,8 @@
 import { join } from "node:path";
-import { REPO, readJson, sh } from "./lib.ts";
+import { homedir } from "node:os";
+import { readJson, sh } from "./lib.ts";
 
-export const defaultRoot = () => process.env.TP_ROOT || join(REPO, "projects");
+export const defaultRoot = () => process.env.TP_ROOT || join(homedir(), "tp-projects");
 export type AgentName = "codex" | "claude" | "antigravity";
 export const agentNames: Record<AgentName, string> = { codex: "Codex", claude: "Claude Code", antigravity: "Google Antigravity" };
 export const agentProfiles = Object.keys(agentNames) as AgentName[];

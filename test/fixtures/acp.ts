@@ -248,7 +248,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     } else if (brief?.[2] === "perform" && autoComplete) {
       if (!process.env.TP_FIXTURE_STATE) {
         // Exercise the same progress entry point the generated brief gives a sandboxed worker.
-        const projectDir = dirname(dirname(dirname(detail)));
+        const projectDir = dirname(dirname(detail));
         const tp = process.env.TP_FIXTURE_CLI as string;
         execFileSync(process.execPath, [tp, "--root", dirname(projectDir), "report", "--thread",
           `${basename(projectDir)}/${basename(detail)}`, "--percent", "90", "--activity", "Checking"]);

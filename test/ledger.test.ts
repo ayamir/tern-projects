@@ -58,7 +58,7 @@ test("records append private JSON lines, and a ledger that cannot be written cha
 
 test("a thread's life and a gate decision leave their five kinds of events", async (context) => {
   const run = fixture(context), slug = "alpha", source = run.repo("source"), dir = join(run.root, slug);
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   const env = { TP_POLICY_ID: "policy-7" };
   const { id } = run.json<{ id: string }>(startArgs(slug, source, "first", "Ledger work"), { input: "Fixture task.", env });
   // A replayed request starts nothing, so it is not entered again.

@@ -76,7 +76,7 @@ test("a CLI-only project runs the full lifecycle with zero calls to a present Te
   writeJson(join(root, "config.json"), { defaults: { frontend: "cli" }, frontends: { cli: { adapter: "cli" } } });
 
   const source = repo("cli-repo");
-  tp(["new", "cli-only", "--repo", source]);
+  tp(["init", "cli-only", "--repo", source]);
   assert.deepEqual(json<FrontendListing[]>(["frontend", "list"]).map(({ id }) => id), ["cli"]);
   const opened = json<{ coordinator: { launchId: string } }>(["open", "cli-only", "--no-ticker"]);
   await eventually(() => json<Board>(["board", "cli-only"]).coordinator.state === "idle");
@@ -124,7 +124,7 @@ test("a CLI-only project runs the full lifecycle with zero calls to a present Te
   rmSync(retention);
   assert.equal(json<ThreadRecord["cleanup"]>(commands("cleanup"))?.gone, true);
   assert.equal(existsSync(thread.cwd), false);
-  assert.equal(readFileSync(join(root, "cli-only", "library", "Work", thread.id, "result.txt"), "utf8"), "fixture output\n");
+  assert.equal(readFileSync(join(root, "cli-only", "threads", thread.id, "library", "result.txt"), "utf8"), "fixture output\n");
   tp(["archive", "cli-only"]);
   assert.deepEqual(calls(), [], "the Tern executable was never invoked");
 });
@@ -133,7 +133,7 @@ test("#12: offline, progress 100 and a report give one confirmed reminder; refre
   const run = fixture(context);
   const { root, tp, json, repo } = run;
   const source = repo("alpha-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const opened = json(["open", "alpha", "--frontend", "cli", "--no-ticker"]);
   await eventually(() => json(["board", "alpha"]).coordinator.state === "idle");
   const thread = await idleThread(run, "alpha", source);
@@ -168,7 +168,7 @@ test("#12: offline, progress 100 and a report give one confirmed reminder; refre
   assert.equal(json(["thread", "show", "alpha", thread.id]).group, "idle");
   const resolved = json(["thread", "resolve", "alpha", thread.id]);
   assert.equal(resolved.status, "resolved");
-  assert.equal(readFileSync(join(root, "alpha", "library", "Work", thread.id, "result.txt"), "utf8"), "fixture output\n");
+  assert.equal(readFileSync(join(root, "alpha", "threads", thread.id, "library", "result.txt"), "utf8"), "fixture output\n");
   assert.match(readFileSync(join(root, "alpha", "threads", `${thread.id}.md`), "utf8"), /Approved in fixture/);
   tp(["ticker", "tick", "alpha"]);
   // Later reminders (such as a blocked worktree cleanup) are new events, never the completion again.
@@ -190,8 +190,8 @@ case "$*" in
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });
-  tp(["new", "alpha", "--repo", source]);
-  tp(["new", "beta", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
+  tp(["init", "beta", "--repo", source]);
   const thread = await idleThread(run, "alpha", source);
   const other = await idleThread(run, "beta", source, "other");
   const url = "https://github.com/fixtures/example/pull/1";
@@ -239,7 +239,7 @@ esac
   };
   tern.setInventory(inventory);
   tern.offline(true);
-  const scratch = project.agentPath("scratch", "threads", thread.id);
+  const scratch = project.path(".state", "scratch", thread.id);
   assert.ok(existsSync(thread.cwd) && existsSync(scratch));
   writeJson(state, { ...pull, state: "MERGED", statusCheckRollup: [] });
   tp(["report", "--thread", `alpha/${thread.id}`, "--percent", "100", "--activity", "Done"]);
@@ -262,7 +262,7 @@ esac
   assert.match(readFileSync(join(root, "alpha", "threads", `${thread.id}.md`), "utf8"), /Approved in fixture/);
   assert.deepEqual(tern.calls(), []);
   assert.deepEqual(tern.inventory(), inventory);
-  assert.equal(readFileSync(join(root, "alpha", "library", "Work", thread.id, "result.txt"), "utf8"), "fixture output\n");
+  assert.equal(readFileSync(join(root, "alpha", "threads", thread.id, "library", "result.txt"), "utf8"), "fixture output\n");
 
   const resolve = ["thread", "resolve", "alpha", thread.id];
   tern.offline(false);
@@ -280,7 +280,7 @@ test("#12: offline defer, recheck and resolving again keep one reminder per repo
   const run = fixture(context);
   const { root, tp, json, repo } = run;
   const source = repo("gamma-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   const thread = await idleThread(run, "gamma", source);
   const completions = () => json<Inbox>(["inbox", "list", "gamma"]).filter(({ kind }) => kind === "thread-completion");
   tp(["thread", "defer", "gamma", thread.id, "--github", "https://github.com/fixtures/example/issues/1", "--base", thread.base, "--text", "Run the fixture"]);
@@ -308,7 +308,7 @@ test("#12: offline defer, recheck and resolving again keep one reminder per repo
 test("#12/#13 S2: routine commands run outside the project lock; an unrecorded result needs reconciliation and is never rerun", async (context) => {
   const run = fixture(context);
   const { root, tp, json, fail, background, temp } = run;
-  tp(["new", "delta"]);
+  tp(["init", "delta"]);
   const counter = join(temp, "runs.txt");
   const command = `printf x >> ${quote(counter)}; sleep 1; ${quote(join(base, "bin", "tp"))} --root ${quote(root)} set delta goal routine-ran`;
   writeFileSync(join(root, "delta", "routines", "sync.md"), `+++\nschedule = "every 1m"\ncommand = ${JSON.stringify(command)}\n+++\n\nCheck the sync.\n`);
@@ -346,7 +346,7 @@ test("#5 S1: delivery queries leave a newer-format project unchanged and project
   const run = fixture(context);
   const { root, tp, json, fail, repo } = run;
   const source = repo("epsilon-repo");
-  tp(["new", "epsilon", "--repo", source]);
+  tp(["init", "epsilon", "--repo", source]);
   const thread = await idleThread(run, "epsilon", source);
   process.kill(thread.live.pid!, "SIGTERM");
   await eventually(() => json(["thread", "show", "epsilon", thread.id]).live.state === "exited");
@@ -398,7 +398,7 @@ for (const change of ["disabled", "removed"]) {
   test(`M1: a claim left by a crash is reported once after its routine is ${change}; routine list shows it`, async (context) => {
     const run = fixture(context);
     const { root, tp, json, fail, temp } = run;
-    tp(["new", "zeta"]);
+    tp(["init", "zeta"]);
     const { add, due, items } = routineTools(run, "zeta");
     const counter = join(temp, "runs.txt");
     const command = `printf x >> ${quote(counter)}`;
@@ -422,7 +422,7 @@ for (const change of ["disabled", "removed"]) {
 test("M3: a background child of a recorded command does not hold back the next run; a command outliving its ticker is neither uncertain nor rerun", async (context) => {
   const run = fixture(context);
   const { root, tp, env, temp } = run;
-  tp(["new", "eta"]);
+  tp(["init", "eta"]);
   const { add, due, notDue, items, locks } = routineTools(run, "eta");
   const counter = join(temp, "bg.txt"), pidFile = join(temp, "bg.pid");
   context.after(() => { try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch {} });
@@ -455,7 +455,7 @@ test("M3: a background child of a recorded command does not hold back the next r
 test("S1: a project that turns to a newer format mid-tick gets no routine lock file and runs nothing more", (context) => {
   const run = fixture(context);
   const { root, tp, exec, temp } = run;
-  tp(["new", "theta"]);
+  tp(["init", "theta"]);
   const { add, due, locks } = routineTools(run, "theta");
   const file = join(root, "theta", ".state", "project.json");
   add("a-bump", `${quote(process.execPath)} -e 'const f=process.argv[1],fs=require("fs");fs.writeFileSync(f,JSON.stringify({...JSON.parse(fs.readFileSync(f)),schemaVersion:3}))' ${quote(file)}`);
@@ -472,7 +472,7 @@ test("M2: with both sent/ and claimed/ on disk the delivery is accepted, in sche
   const run = fixture(context);
   const { root, tp, json, repo } = run;
   const source = repo("iota-repo");
-  tp(["new", "iota", "--repo", source]);
+  tp(["init", "iota", "--repo", source]);
   const thread = await idleThread(run, "iota", source);
   process.kill(thread.live.pid!, "SIGTERM");
   await eventually(() => json(["thread", "show", "iota", thread.id]).live.state === "exited");
@@ -504,7 +504,7 @@ test("M2: with both sent/ and claimed/ on disk the delivery is accepted, in sche
 test("#15 S2: routine list shows each unhandled uncertain claim of a routine; handling one removes only that one", async (context) => {
   const run = fixture(context);
   const { tp, json, fail, temp } = run;
-  tp(["new", "theta"]);
+  tp(["init", "theta"]);
   const { add, due, notDue, items } = routineTools(run, "theta");
   add("sync", `printf x >> ${quote(join(temp, "sync.txt"))}`);
   for (let crash = 0; crash < 2; crash++) {

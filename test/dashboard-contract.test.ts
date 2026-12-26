@@ -10,7 +10,7 @@ import type { ThreadRecord } from "../src/core/types.ts";
 
 test("board, context, thread show, attach and dashboard keep their CLI JSON paths", async (context) => {
   const s = fixture(context), slug = "billing", repo = s.repo("billing");
-  s.tp(["new", slug, "--repo", repo]);
+  s.tp(["init", slug, "--repo", repo]);
   const thread = s.json<ThreadRecord>([...startArgs(slug, repo, "contract"), "--role", "reviewer"], { input: "Fixture task." });
   const show = () => s.json(["thread", "show", slug, thread.id, "--frontend", "cli"]);
   await eventually(() => show().live.state === "idle");
@@ -39,7 +39,7 @@ test("board, context, thread show, attach and dashboard keep their CLI JSON path
 
 test("dashboard v1 projects the ordered pending gates and project WIP limit", (context) => {
   const run = fixture(context), slug = "gate-contract";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const show = () => run.json<{ project: DashboardProject }>(["dashboard", slug]).project;
   const empty = show();
   assert.deepEqual(empty.pendingGates, []);
@@ -47,7 +47,7 @@ test("dashboard v1 projects the ordered pending gates and project WIP limit", (c
   const add = (title: string) => run.json(["gate", "add", slug, "--kind", "dispatch", "--title", title, "--summary", "本轮工作范围。"]);
   const first = add("核对工作项"), next = add("确认派工"), last = add("安排验收");
   run.tp(["gate", "resolve", slug, next.id, "--action", "defer"]);
-  run.tp(["set", slug, "governance_max_pending_gates", "1"]);
+  run.tp(["set", slug, "max_pending_gates", "1"]);
   const project = show();
   assert.deepEqual(project.pendingGates, [first, last]);
   assert.equal(project.wipLimit, 1);
@@ -56,7 +56,7 @@ test("dashboard v1 projects the ordered pending gates and project WIP limit", (c
 
 test("dashboard v1 keeps dispatcher status optional and preserves it", async (context) => {
   const run = fixture(context), slug = "dispatcher-contract";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const snapshot = () => run.json<{ project: DashboardProject }>(["dashboard", slug]);
   assert.equal(snapshot().project.dispatcher, undefined);
   run.tp(["dispatcher", "start", slug]);
@@ -71,7 +71,7 @@ test("dashboard v1 keeps dispatcher status optional and preserves it", async (co
 
 test("dashboard v1 carries optional claims and structured Gate data", (context) => {
   const run = fixture(context), slug = "claims-contract", repo = run.repo("source");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   const snapshot = () => run.json<{ project: DashboardProject }>(["dashboard", slug]);
   assert.equal(snapshot().project.claims, undefined);
   const claim = run.json(["claim", slug, "--repo", "source", "--branch", "manual/test", "--note", "手工验收"]);
@@ -97,11 +97,12 @@ case "$1" in
   *) exit 1;;
 esac
 `, { mode: 0o755 });
-  for (const slug of ["alpha", "beta", "gamma", "delta"]) s.tp(["new", slug]);
+  for (const slug of ["alpha", "beta", "gamma", "delta"]) s.tp(["init", slug]);
   s.tp(["frontend", "add", "tern", "--adapter", "tern", "--update", "--settings", JSON.stringify({ socket: shared })]);
   writeJson(join(s.root, "gamma", ".state", "tern.json"), { socket: alias });
   writeJson(join(s.root, "delta", ".state", "tern.json"), { socket: dedicated });
 
+  writeFileSync(log, "");
   const { projects } = s.json<{ projects: DashboardProject[] }>(["dashboard"]);
   const statuses = new Map(projects.map(({ slug, frontends }) => [slug, frontends.find(({ id }) => id === "tern")!]));
   assert.deepEqual(statuses.get("alpha"), statuses.get("beta"));

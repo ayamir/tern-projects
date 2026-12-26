@@ -1,6 +1,7 @@
 // The pull requests a thread opened or reviews, and the follow-ups they trigger.
 import { now, readText } from "../../core/lib.ts";
-import { Project, type ProjectSettings } from "../../core/project.ts";
+import type { Project } from "../../core/project.ts";
+import type { ProjectSettings } from "../../core/settings.ts";
 import { live as liveOf } from "../runs.ts";
 import * as threads from "../threads.ts";
 import * as inbox from "../../core/inbox.ts";

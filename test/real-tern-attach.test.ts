@@ -87,8 +87,9 @@ exec ${quote(ternBin)} "$@"
   const show = (slug: string, id: string) => json(["thread", "show", slug, id]);
   const state = (slug: string, id: string, wanted: string) => eventually(() => show(slug, id).live.state === wanted, 30_000);
   // Submits text from a pane's native composer, as a person would.
-  const submit = (block: number, text: string) => tern("send", String(block), "text", `\x1b_tsp;e;${JSON.stringify({ ev: "send", sf: "acp", id: "dock.composer.line.input", text })}\x1b\\`);
-  const project = (slug: string, source: string) => tp(["new", slug, "--repo", source], { env: endpoint });
+  // Types into the pane's composer as a user does.
+  const submit = (block: number, text: string) => { tern("send", String(block), "text", text); tern("send", String(block), "keys", "Enter"); };
+  const project = (slug: string, source: string) => tp(["init", slug, "--repo", source], { env: endpoint });
   return {
     ...run, fixtureEnv: run.env, temp, socket, config, ternEnv, env, tp, project, json, fail, background, tern, startTern, quitTern, frames, shown, panes, panesOf, show, state, submit,
     dropReply: () => writeFileSync(drop, ""), keepBlock: (block?: number) => block ? writeFileSync(keep, String(block)) : rmSync(keep, { force: true }),

@@ -1,6 +1,7 @@
 // One thread per tick: syncs its report, reports state changes, and resolves merged or idle work.
 import { now, secondsSince } from "../../core/lib.ts";
-import { Project, type ProjectSettings } from "../../core/project.ts";
+import type { Project } from "../../core/project.ts";
+import type { ProjectSettings } from "../../core/settings.ts";
 import { live as liveOf } from "../runs.ts";
 import { boardGroup, row as threadRow } from "../../core/thread.ts";
 import { threadRole } from "../../core/roles.ts";

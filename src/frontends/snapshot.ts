@@ -10,7 +10,8 @@ import * as routines from "../runtime/routines.ts";
 import * as activity from "../core/activity.ts";
 import { list as listClaims, type ClaimRecord } from "../core/claims.ts";
 import { list as listGates, type Gate } from "../core/gate.ts";
-import type { Project, ProjectSettings } from "../core/project.ts";
+import type { Project } from "../core/project.ts";
+import type { ProjectSettings } from "../core/settings.ts";
 import type { Profile } from "../core/config.ts";
 import type { InboxItem } from "../core/inbox.ts";
 import type { ActivityCard } from "../core/activity.ts";
@@ -69,10 +70,10 @@ export function board(project: Project, { seen = false, observe = records.unobse
   const threads = records.list(project);
   const assignable = [...profiles.values()].filter(({ name }) => !settings.thread_profiles.length || settings.thread_profiles.includes(name));
   const paths = {
-    coordinatorScratch: project.agentPath("scratch", "coordinator"),
-    tasks: project.recordPath("TASKS.md"),
-    memory: project.recordPath("MEMORY.md"),
-    memoryDirectory: project.recordPath("memory"),
+    coordinatorScratch: project.path(".state", "scratch", "coordinator"),
+    tasks: project.path("TASKS.md"),
+    memory: project.path("memory", "MEMORY.md"),
+    memoryDirectory: project.path("memory"),
   };
   return {
     snapshotVersion: SNAPSHOT_VERSION, slug: project.slug, settings, instructions, profiles: assignable, status: project.status, command: prefix(project.root),

@@ -1,5 +1,6 @@
 // tp thread start and tp chat: a new thread.
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { basename } from "node:path";
 import { host, now, readText, slugify, writeAtomic, sha256 } from "../../core/lib.ts";
 import { profileSettings, requireAllowedProfile } from "../../core/config.ts";
@@ -60,7 +61,7 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
     if (options.role !== undefined && !isThreadRole(options.role)) throw new Error(`--role takes ${THREAD_ROLES.join(", ")}`);
     let requested: string | null | undefined = options.profile;
     if (options.fromTask) {
-      const taskList = readText(project.recordPath("TASKS.md"));
+      const taskList = readText(project.path("TASKS.md"));
       const entry = tasks.find(taskList, options.fromTask);
       if (entry.owner.machine || tasks.isPerson(entry.owner, (name) => profiles.has(name))) throw new Error("the task owner is not a local agent profile");
       requested = tasks.launchFor(entry, requested).profile;
@@ -76,7 +77,8 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
     if (kind !== "tab" && !options.repo) throw new Error(`${kind} requires --repo`);
     if (options.base && kind !== "worktree") throw new Error("--base requires a Git worktree");
     const repo = options.repo ? repoPath(options.repo) : "";
-    if (repo && !settings.repos.some((entry) => entry.path === repo)) {
+    const registered = settings.repos.find((entry) => entry.path === repo);
+    if (repo && !registered) {
       throw new Error(`add the repository to the project first with ${prefix(project.root)} set ${project.slug} repos.add PATH`);
     }
     const quiet = options.quiet ?? quietRole;
@@ -108,12 +110,12 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
       const id = `t-${String(sequence).padStart(4, "0")}`;
       const branch = `tp-${project.slug}-${id}${slugify(title) ? `-${slugify(title)}` : ""}`;
       const origin = repo ? host.shell("git remote get-url origin", repo, undefined, 5000).stdout.trim() : "";
-      const base = kind === "worktree" ? worktree.gitBaseline(host, repo, options.base ?? "HEAD") : "";
-      const workingCopy = kind === "worktree" ? worktree.plan({ id, repo, branch }, base) : null;
+      const base = kind === "worktree" ? worktree.gitBaseline(host, repo, options.base ?? registered?.default_branch ?? "HEAD") : "";
+      const workingCopy = kind === "worktree" ? worktree.plan({ id, repo, branch, root: settings.worktree_root && realpathSync(resolveRepoPath(settings.worktree_root)) }, base) : null;
       const cwd = workingCopy?.path ?? (kind === "checkout" ? repo : scratchPath(project, id));
       thread = {
         id, title, repo, origin, branch: workingCopy ? branch : "", base, status: "starting", kind: kind as ThreadKind,
-        role, profile, agent_settings: agentSettings, cwd, thread_dir: project.agentPath("threads", id),
+        role, profile, agent_settings: agentSettings, cwd, thread_dir: project.path("threads", id),
         quiet,
         ...(options.interactive && { interactive: true }),
         directory: kind === "checkout" ? worktree.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,

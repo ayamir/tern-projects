@@ -1,7 +1,8 @@
 // Inbox items: events the ticker leaves for the coordinator, one file each.
 import { readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { readText, readJson, writeJson, writeAtomic, splitFront, parseToml, tomlLine, now, sha256 } from "./lib.ts";
+import { readText, readJson, writeJson, writeAtomic, splitFront, now, sha256 } from "./lib.ts";
+import { parseToml, tomlLine } from "./toml.ts";
 import { validPrUrl } from "./pr.ts";
 import type { Project } from "./project.ts";
 

@@ -56,7 +56,7 @@ function tools(run: Run, slug: string, id: string) {
 
 async function begin(run: Run, slug: string, profile: string, env?: Record<string, string>) {
   const source = run.repo(`${slug}-repo`);
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   configure(run, slug);
   const started = run.json([...startArgs(slug, source, "first"), "--profile", profile, "--role", "reviewer"], { input: "Fixture task.", env });
   return { id: started.id as string, t: tools(run, slug, started.id) };
@@ -257,7 +257,7 @@ test("#43 r1 P2-1: a record without agent_settings is checked against the client
 test("#43 r1 P2-2: recovering a planned worktree saves only the worktree; the switch is recorded with the new launch", async (context) => {
   const run = fixture(context);
   const source = run.repo("planned-repo");
-  run.tp(["new", "alpha", "--repo", source]);
+  run.tp(["init", "alpha", "--repo", source]);
   configure(run, "alpha");
   // A start interrupted before its launch intent leaves a ready worktree and no launch.
   assert.equal(run.fail([...startArgs("alpha", source, "first"), "--profile", "l1-codex"], { input: "Fixture task.", env: { TP_FAULT_POINT: "before-intent" } }).status, 86);

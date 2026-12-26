@@ -6,7 +6,6 @@ import type { Project } from "./project.ts";
 const idPattern = /^g-[0-9]{4,}$/;
 const kinds = ["dispatch", "merge", "decision"] as const;
 const actions = { approve: "approved", reject: "rejected", defer: "deferred", close: "closed" } as const;
-export const DEFAULT_WIP_LIMIT = 3;
 
 export interface Gate {
   id: string;

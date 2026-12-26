@@ -16,7 +16,7 @@ import { fixture } from "./fixtures/runs.ts";
 
 const git = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
 const id = "t-0001";
-const scratch = (project: Project, thread = id) => project.agentPath("scratch", "threads", thread);
+const scratch = (project: Project, thread = id) => project.path(".state", "scratch", thread);
 const put = (path: string, content = "test data") => {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content);
@@ -26,13 +26,13 @@ const put = (path: string, content = "test data") => {
 function projectFixture(context: TestContext, withRepo = false) {
   const f = fixture(context);
   const source = withRepo ? f.repo("source") : undefined;
-  f.tp(["new", "alpha", ...(source ? ["--repo", source] : [])]);
+  f.tp(["init", "alpha", ...(source ? ["--repo", source] : [])]);
   return { ...f, source, project: Project.open(f.root, "alpha") };
 }
 
 function record(project: Project, thread: string, change: Partial<ThreadRecord> = {}) {
   const path = project.path("threads", `${thread}.json`);
-  const metadata = project.agentPath("threads", thread);
+  const metadata = project.path("threads", thread);
   mkdirSync(metadata, { recursive: true });
   writeJson(path, {
     id: thread, title: thread, status: "resolved", kind: "tab", cwd: scratch(project, thread), thread_dir: metadata,
@@ -53,7 +53,7 @@ test("resolve reclaims both the managed worktree and scratch, and preserves repo
   assert.equal(existsSync(started.cwd), false);
   assert.equal(existsSync(scratch(project)), false);
   for (const path of [report, project.path("threads", `${id}.md`)]) assert.equal(readFileSync(path, "utf8"), "Shipped");
-  for (const path of [library, project.path("library", "Work", id, "evidence.txt")]) assert.equal(readFileSync(path, "utf8"), "Evidence");
+  for (const path of [library, project.path("threads", id, "library", "evidence.txt")]) assert.equal(readFileSync(path, "utf8"), "Evidence");
 });
 
 test("resolve reclaims a tab's read-only scratch without changing outside symlinks or hard links", (context) => {
@@ -123,7 +123,7 @@ test("archival, exit proof and active path references protect scratch", (context
   record(project, id, { archived_at: "2020-01-01T00:00:00Z", launch: { id: randomUUID(), confirmed: true } });
   attempt(/Agent may still be running.*uncertain/);
   record(project, id, { launch: null });
-  tp(["new", "beta"]);
+  tp(["init", "beta"]);
   const beta = Project.open(root, "beta");
   const reference = join(scratch(project), "private");
   record(beta, "t-0002", { status: "deferred", dependencies: [reference] });
@@ -139,7 +139,7 @@ test("archival, exit proof and active path references protect scratch", (context
 test("scratch cleanup refuses a symlinked scratch root and leaves formal archives", (context) => {
   const { project, json, temp } = projectFixture(context);
   const outside = join(temp, "outside");
-  const keep = [put(join(outside, "proof")), put(join(project.agentPath("threads", id), "library", "proof"))];
+  const keep = [put(join(outside, "proof")), put(join(project.path("threads", id), "library", "proof"))];
   mkdirSync(dirname(scratch(project)), { recursive: true });
   symlinkSync(outside, scratch(project));
   record(project, id);
@@ -328,7 +328,7 @@ test("gc removes resolved tp-* remote branches while protecting open PRs, open t
   record(project, "t-0011", { status: "resolved", repo, branch: "tp-alpha-t-0011-merged", pr_state: "MERGED" });
   record(project, "t-0012", { status: "resolved", repo, branch: "tp-alpha-t-0012-open-pr", pr_state: "OPEN" });
   record(project, "t-0013", { status: "resolved", repo, branch: "tp-alpha-t-0013-retained", pr_state: "CLOSED" });
-  writeJson(put(join(project.path("agent", "threads", "t-0013", "cleanup.json"))), { keep: ["branch"] });
+  writeJson(put(join(project.path("threads", "t-0013", "cleanup.json"))), { keep: ["branch"] });
   record(project, "t-0014", { status: "open", repo, branch: "tp-alpha-t-0014-active" });
   record(project, "t-0015", { status: "resolved", repo, branch: "manual-feature", pr_state: "MERGED" });
 

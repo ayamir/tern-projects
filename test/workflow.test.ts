@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -121,79 +121,31 @@ test("project layout and canonical entry point have no daemon dependency", (cont
   context.after(() => rmSync(temp, { recursive: true, force: true }));
   const root = join(temp, "workspace");
   const tp = (...args: string[]) => run(process.execPath, [command, "--root", root, ...args]);
-  assert.match(tp("help"), /^TP \(Tern Project\)\n\ntp new /);
-  assert.equal(tp("new", "sample", "--goal", "A goal containing # and ["), join(root, "sample"));
+  assert.match(tp("help"), /^TP \(Tern Project\)\n\ntp init /);
+  assert.equal(tp("init", "sample", "--goal", "A goal containing # and ["), join(root, "sample"));
   const listing = tp("list", "--json");
   assert.deepEqual(JSON.parse(listing), [{ slug: "sample", name: "Sample", status: "active" }]);
   assert.ok(readFileSync(join(root, "sample", "AGENTS.md"), "utf8").includes(quote(join(base, "bin", "tp"))));
   assert.deepEqual(Object.keys(readJson<object>(join(root, "sample", ".state", "project.json"))!), ["owner", "schemaVersion", "status", "created"]);
-  assert.match(readFileSync(join(root, "sample", "PROJECT.md"), "utf8"), /^goal = "A goal containing # and \["$/m);
+  assert.match(readFileSync(join(root, "sample", "project.toml"), "utf8"), /^goal = "A goal containing # and \["$/m);
   const sample = Project.open(root, "sample");
   const { paths } = JSON.parse(tp("context", "sample", "--json"));
   assert.deepEqual(paths, {
-    coordinatorScratch: sample.path("agent", "scratch", "coordinator"),
-    tasks: sample.path("agent", "records", "TASKS.md"),
-    memory: sample.path("agent", "records", "MEMORY.md"),
-    memoryDirectory: sample.path("agent", "records", "memory"),
+    coordinatorScratch: sample.path(".state", "scratch", "coordinator"),
+    tasks: sample.path("TASKS.md"),
+    memory: sample.path("memory", "MEMORY.md"),
+    memoryDirectory: sample.path("memory"),
   });
   for (const path of Object.values(paths)) assert.ok(existsSync(path));
-  for (const file of ["TASKS.md", "MEMORY.md", "memory"]) renameSync(sample.recordPath(file), sample.path(file));
-  rmSync(sample.agentPath("records"), { recursive: true });
-  writeFileSync(sample.path("TASKS.md"), "# Tasks\n\n## Backlog\n\n- [ ] Legacy task\n");
-  const legacy = JSON.parse(tp("context", "sample", "--json"));
-  assert.equal(legacy.paths.tasks, sample.path("TASKS.md"));
-  assert.equal(legacy.paths.memory, sample.path("MEMORY.md"));
-  assert.match(legacy.tasks, /Legacy task/);
-  assert.match(run(process.execPath, [command, "--root", root, "new", "sample"], { fail: true }), /exists/i);
-  assert.equal(tp("new", "claude-only", "--coordinator-profile", "claude", "--thread-profile", "claude"), join(root, "claude-only"));
+  assert.match(readFileSync(sample.path("INSTRUCTIONS.md"), "utf8"), /^# 项目规则/);
+  assert.match(run(process.execPath, [command, "--root", root, "init", "sample"], { fail: true }), /exists/i);
+  assert.equal(tp("init", "claude-only", "--coordinator-profile", "claude", "--thread-profile", "claude"), join(root, "claude-only"));
   const project = Project.open(root, "claude-only");
   assert.equal(project.read().settings.coordinator_profile, "claude");
   assert.equal(project.read().settings.thread_profile, "claude");
   tp("set", "claude-only", "thread_profile", "codex");
   assert.equal(project.read().settings.thread_profile, "codex");
   assert.match(run(process.execPath, [command, "--root", root, "set", "claude-only", "thread_profile", "unknown"], { fail: true }), /unknown local profile/);
-});
-
-test("Library groups resolved threads and preserves historical artifact paths", (context) => {
-  const root = realpathSync(mkdtempSync("/tmp/tp-library-"));
-  context.after(() => rmSync(root, { recursive: true, force: true }));
-  const tp = (...args: string[]) => run(process.execPath, [command, "--root", root, ...args]);
-  tp("new", "demo");
-  const project = Project.open(root, "demo");
-  const pr = "https://github.com/fixtures/example/pull/1";
-  const archives = [
-    ["t-0001", "worker-gpt", `PR: ${pr}`, "Work"],
-    ["t-0002", "reviewer-claude", "", "Review"],
-    ["t-0003", "research-gpt", "", "Research"],
-    ["t-0004", "research-claude", `Reviewed-PR: ${pr}`, "Review"],
-  ];
-  for (const [id, profile, report, category] of archives) {
-    const cwd = project.path("threads", id);
-    const threadDir = join(cwd, ".paseo-project", `demo-${id}`);
-    const library = join(threadDir, "library");
-    mkdirSync(library, { recursive: true });
-    writeFileSync(join(threadDir, "report.md"), `${report}\n\n## Report\n\nCompleted.\n`);
-    writeFileSync(join(library, "result.txt"), id);
-    writeJson(project.path("threads", `${id}.json`), {
-      id, title: id, profile, status: "open", cwd, thread_dir: threadDir, directory: dirIdentity(cwd),
-    });
-    tp("thread", "resolve", "demo", id);
-    assert.equal(readFileSync(project.path("library", category, id, "result.txt"), "utf8"), id);
-    assert.equal(existsSync(project.path("library", id)), false);
-  }
-
-  const interrupted = "t-0004";
-  for (const [id, , , category] of archives) {
-    if (id === interrupted) symlinkSync(join(category, id), project.path("library", `.${id}.archive-link`), "dir");
-    else renameSync(project.path("library", category, id), project.path("library", id));
-  }
-  assert.deepEqual(JSON.parse(tp("library", "organize", "demo")),
-    archives.map(([id, , , category]) => join("library", category, id)));
-  for (const [id, , , category] of archives) {
-    assert.equal(readlinkSync(project.path("library", id)), join(category, id));
-    assert.equal(readFileSync(project.path("library", id, "result.txt"), "utf8"), id);
-  }
-  assert.deepEqual(JSON.parse(tp("library", "organize", "demo")), []);
 });
 
 test("dashboard and ticker use the project launcher with mise", async (context) => {
@@ -226,7 +178,7 @@ esac
   const tp = (...args: string[]) => run(linked, ["--root", root, ...args], { env, cwd: temp });
   assert.equal(run(linked, ["--node", "-p", "process.cwd()"], { env, cwd: temp }), temp);
 
-  tp("new", "demo");
+  tp("init", "demo");
   tp("dashboard", "install", "demo");
   const config = readJson<{ tp: string; node?: string }>(join(temp, "plugin-data", "tp-dashboard", "tp.json"))!;
   assert.equal(config.tp, launcher);
@@ -261,10 +213,10 @@ test("dashboard scopes threads, activity and Inbox to one project and leaves Inb
   const env = { ...process.env, TP_TERN: "/usr/bin/false" };
   const tp = (...args: string[]) => run(process.execPath, [command, "--root", root, ...args], { env });
   assert.deepEqual(JSON.parse(tp("dashboard", "--json")).projects, []);
-  for (const slug of ["sample", "paused", "archived", "broken"]) tp("new", slug);
+  for (const slug of ["sample", "paused", "archived", "broken"]) tp("init", slug);
   tp("pause", "paused");
   tp("archive", "archived");
-  writeFileSync(join(root, "broken", "PROJECT.md"), "# Missing front matter\n");
+  writeFileSync(join(root, "broken", "project.toml"), "name = \"Broken\"\n");
 
   const project = Project.open(root, "sample");
   const pr = "https://github.com/fixtures/example/pull/1";
@@ -279,7 +231,7 @@ test("dashboard scopes threads, activity and Inbox to one project and leaves Inb
   tp("activity", "note", "paused", "t-0001", "--text", "Other conclusion");
   const { projects }: { projects: DashboardProject[] } = JSON.parse(tp("dashboard", "--json"));
   assert.deepEqual(projects.map(({ slug }) => slug), ["broken", "paused", "sample"]);
-  assert.match(projects[0].error!, /no front matter/);
+  assert.match(projects[0].error!, /schema_version must be 2/);
   assert.equal(projects[1].status, "paused");
   assert.deepEqual(projects[2].threads, [
     { id: "t-0001", title: "Open", profile: "research-gpt", role: "researcher", group: "waiting-on-you", state: "unstarted",
@@ -314,8 +266,8 @@ test("dashboard repository edits stay within the project and validate before wri
     run("git", ["init", "-q", path]);
     return path;
   });
-  tp("new", "demo", "--repo", first);
-  tp("new", "other", "--repo", first);
+  tp("init", "demo", "--repo", first);
+  tp("init", "other", "--repo", first);
   const repos = (slug = "demo"): string[] => JSON.parse(tp("dashboard", slug, "--json")).project.repos.map(({ path }: { path: string }) => path);
   const changeArgs = (action: string, ...paths: string[]) => ["set", "demo", `repos.${action}`, "--json", "--", ...paths];
   const change = (action: string, ...paths: string[]): string[] => JSON.parse(tp(...changeArgs(action, ...paths))).repos.map(({ path }: { path: string }) => path);
@@ -323,7 +275,7 @@ test("dashboard repository edits stay within the project and validate before wri
   assert.deepEqual(repos(), [first]);
   assert.deepEqual(change("add", second), [first, second]);
   assert.deepEqual(change("add", second), [first, second]);
-  const config = join(root, "demo", "PROJECT.md");
+  const config = join(root, "demo", "project.toml");
   const before = readFileSync(config, "utf8");
   for (const target of [second, join(temp, "missing")]) {
     run(process.execPath, [command, ...args, ...changeArgs("replace", first, target)], { env, fail: true });
@@ -341,7 +293,7 @@ test("project activity files report versions and keeps questions and decisions a
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const env = { ...process.env, TP_TERN: "/usr/bin/false" };
   const tp = (...args: string[]) => run(process.execPath, [command, "--root", root, ...args], { env });
-  tp("new", "demo");
+  tp("init", "demo");
   const project = Project.open(root, "demo");
   const setReport = (id: string, title: string, report: string, date: string) => {
     const path = project.path("threads", `${id}.json`);
@@ -410,7 +362,7 @@ test("native profiles restrict dispatch and migrate saved agent settings", (cont
     },
     defaults: { thread_profile: "worker-gpt", modes: { codex: "agent", claude: "auto", antigravity: "auto" } },
   });
-  tp("new", "demo");
+  tp("init", "demo");
   const project = Project.open(root, "demo");
   const { profiles, settings } = project.read();
   assert.equal(settings.thread_profile, "worker-gpt");
@@ -499,7 +451,7 @@ exec /bin/cat ${quote(antigravity)}
     carbon: { provider: "antigravity/gemini-4-carbon" },
     "native-claude": { provider: "antigravity/claude-sonnet" },
   } });
-  tp("new", "demo");
+  tp("init", "demo");
   const reset = new Date(Math.floor(Date.now() / 1000) * 1000 + 604_800_000).toISOString();
   writeJson(codexQuota, { rateLimits: {
     limitId: "codex", planType: "pro", primary: { usedPercent: 65, windowDurationMins: 10080, resetsAt: Date.parse(reset) / 1000 },

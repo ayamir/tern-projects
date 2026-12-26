@@ -20,7 +20,7 @@ interface Opened {
 
 test("open attaches current open threads, reports individual failures and returns focus to the coordinator", async (context) => {
   const s = fixture(context), tern = fakeTern(s);
-  s.tp(["new", slug]);
+  s.tp(["init", slug]);
   const start = (title: string) => s.json<ThreadRecord>([
     "thread", "start", slug, "--kind", "tab", "--title", title, "--task-file", "-", "--frontend", "cli",
   ], { input: "Fixture task." });

@@ -5,7 +5,7 @@ const ADAPTERS = adapters.map(({ id }) => id).join("|");
 
 export const help = `TP (Tern Project)
 
-tp new <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
+tp init <slug> [--name NAME] [--goal GOAL] [--repo PATH ...]
     [--coordinator-profile NAME] [--thread-profile NAME]
 tp help
 tp skill
@@ -62,7 +62,6 @@ tp thread prompt <slug> <id> (--text TEXT | --text-file FILE) [--launch-id ID] [
 tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--launch-id ID] [--json]
 tp interaction show <slug> <interaction-id> [--json]
 tp thread next <slug> <id> [--add TEXT] [--line N [--launch-id ID] [--request-id ID]]
-tp library organize <slug>
 tp report --thread <slug>/<id> --percent N --activity TEXT
 tp activity list <slug>
 tp activity show <slug> <id>

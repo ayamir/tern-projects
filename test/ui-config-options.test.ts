@@ -21,7 +21,7 @@ test("a Tern thread switches its model and thinking on the live session and shar
   const run = fixture(context);
   fakeTern(run);
   const source = run.repo("config-repo");
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   const thread = run.json<ThreadRecord>([...startArgs(slug, source, "worker"), "--frontend", "tern"], {
     input: "Fixture task.", env: { TP_EVENTS_LIMIT: "4500" },
   });
@@ -83,7 +83,7 @@ test("an Antigravity restart keeps a Tern-selected model that has no thinking op
   const run = fixture(context);
   fakeTern(run);
   const source = run.repo("antigravity-repo");
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   writeJson(join(run.root, "config.json"), { profiles: {
     "ui-antigravity": { provider: "antigravity/fixture-model", thinking: "high", mode: "default" },
   } });
@@ -114,7 +114,7 @@ test("a native thread restart keeps the Tern selections until a profile or fresh
   const run = fixture(context);
   fakeTern(run);
   const source = run.repo("config-repo");
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   writeJson(join(run.root, "config.json"), { native: true, profiles: {
     "ui-default": { provider: "codex/fixture-model", thinking: "default", mode: "workspace-write" },
     "ui-profile": { provider: "codex/fixture-model", thinking: "default", mode: "plan" },
@@ -161,7 +161,7 @@ test("a native thread restart keeps the Tern selections until a profile or fresh
 test("a Tern coordinator uses the agent's declared model and thinking categories", async (context) => {
   const run = fixture(context);
   fakeTern(run);
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const { coordinator: { launchId } } = run.json<{ coordinator: { launchId: string } }>(["open", slug, "--frontend", "tern", "--no-ticker"], {
     env: run.adapter("codex", { TP_FIXTURE_CUSTOM_CONFIG_IDS: "1" }),
   });
@@ -181,7 +181,7 @@ test("an ACP refusal or timeout during a turn leaves the turn and its permission
   const run = fixture(context);
   fakeTern(run);
   const source = run.repo("busy-repo");
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   const { id, launch } = run.json<ThreadRecord>([...startArgs(slug, source, "busy"), "--frontend", "tern"], {
     input: "Fixture task.", env: run.adapter("codex", { TP_FIXTURE_BUSY_CONFIG: "1" }),
   });

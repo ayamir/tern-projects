@@ -165,10 +165,11 @@ export function requireCleanCheckout(h: GitHost, repo: string, oid: string): voi
   if (entries.some((_, i) => drivers.has(groups[3 * i + 2]))) throw new Error("a configured Git checkout filter may read undeclared local inputs");
 }
 
-export function plan(t: { id: string; repo: string; branch: string; machine?: string }, baseline: string): WorkingCopyRecord {
+// The worktree goes beside its repository unless `root` names another parent directory.
+export function plan(t: { id: string; repo: string; branch: string; root?: string; machine?: string }, baseline: string): WorkingCopyRecord {
   const nonce = randomUUID();
   return { owner: t.id, backend: "git-worktree", phase: "planned", baseline, source: t.repo, machine: t.machine,
-    branch: t.branch, path: join(dirname(t.repo), `tp-${t.id}-${nonce}`), nonce, identity: null, blocker: "" };
+    branch: t.branch, path: join(t.root || dirname(t.repo), `tp-${t.id}-${nonce}`), nonce, identity: null, blocker: "" };
 }
 
 const lockReason = (w: WorkingCopyRecord): string => `pp creation ${w.nonce}`;

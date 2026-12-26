@@ -1,7 +1,8 @@
 import { basename } from "node:path";
 import { list as listClaims } from "./claims.ts";
 import { host, readText } from "./lib.ts";
-import { prefix, repoIds, type Project } from "./project.ts";
+import { INSTRUCTIONS_FILE, prefix, type Project } from "./project.ts";
+import { repoIds } from "./settings.ts";
 import { isDeferred, isOpen, list as listThreads } from "./thread.ts";
 
 const BRIEF_BYTES = 4095; // The same text is embedded in tp chat and printed with its final newline.
@@ -55,14 +56,14 @@ function localRefs(path: string, deadline: number) {
 
 export function brief(project: Project): string {
   const { settings } = project.readSettings();
-  const slug = project.slug, memory = project.recordPath("MEMORY.md");
+  const slug = project.slug, memory = project.path("memory", "MEMORY.md");
   const names = new Map(repoIds(settings.repos).map((id, i) => [settings.repos[i].path, id]));
   const nameOf = (repo: string): string => names.get(repo) ?? (names.has(repo) ? repo : basename(repo));
   const header = [
     `# ${clip(oneLine(project.displayName(settings)), 160)} · ${slug}`,
     `目标 · ${clip(oneLine(settings.goal), 220) || "未填写"}`,
     `TP 命令前缀 · ${clip(prefix(project.root), 512)}`,
-    `项目规则 · ${clip(project.path("PROJECT.md"), 512)}`,
+    `项目规则 · ${clip(project.path(INSTRUCTIONS_FILE), 512)}`,
     `永久记忆 · ${clip(memory, 1024)}`,
     "临时文件 · 使用简报给出的工作目录和短 $TMPDIR",
   ].join("\n") + "\n";
@@ -92,7 +93,7 @@ export function brief(project: Project): string {
   const quarter = Math.floor(budget / 4);
   const occupancy = section("活跃线程", threads, quarter, "… 已省略部分线程，见完整上下文")
     + section("外部手工声明", claims, quarter, `… 已省略部分声明，运行 tp claims ${slug}`)
-    + section("仓库与分支指针", repos, quarter, "… 已省略部分仓库，见项目规则");
+    + section("仓库与分支指针", repos, quarter, "… 已省略部分仓库，见项目配置");
   const memoryExcerpt = section("记忆摘要", readText(memory).trim().split(/\r?\n/).filter(Boolean), budget - bytes(occupancy), "… 已省略后续记忆，见上方文件");
   return header + occupancy + memoryExcerpt + footer;
 }

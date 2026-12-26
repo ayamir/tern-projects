@@ -15,7 +15,7 @@ import { fakeTern, openView } from "./fixtures/tern.ts";
 
 test("闸门可省略摘要并保留行为变化、架构影响和风险，旧闸门照常可读", (context) => {
   const run = fixture(context), slug = "gate-details";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const add = (title: string, ...fields: string[]) =>
     run.json(["gate", "add", slug, "--kind", "merge", "--title", title, ...fields]);
   const legacy = add("查看旧记录", "--summary", "等候确认。");
@@ -46,8 +46,8 @@ test("闸门可省略摘要并保留行为变化、架构影响和风险，旧�
 
 test("外部声明按登记仓库 ID、目录名或路径认领，并发写入后可分别释放", async (context) => {
   const run = fixture(context), slug = "external-claims", repo = run.repo("fixture-repo");
-  run.tp(["new", slug, "--repo", repo]);
-  const project = join(run.root, slug, "PROJECT.md");
+  run.tp(["init", slug, "--repo", repo]);
+  const project = join(run.root, slug, "project.toml");
   writeFileSync(project, readFileSync(project, "utf8").replace("[[repos]]\n", '[[repos]]\nid = "source-id"\n'));
   const list = () => run.json(["claims", slug]);
   assert.deepEqual(list(), []);
@@ -88,9 +88,9 @@ test("外部声明按登记仓库 ID、目录名或路径认领，并发写入�
 test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针和占用信息", (context) => {
   const run = fixture(context), slug = "brief-demo", repo = run.repo("workspace-repo"), missing = run.repo("missing-repo");
   assert.equal(spawnSync("git", ["-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"]).status, 0);
-  run.tp(["new", slug, "--name", "交接项目", "--goal", "按分支安排复审", "--repo", repo, "--repo", missing]);
+  run.tp(["init", slug, "--name", "交接项目", "--goal", "按分支安排复审", "--repo", repo, "--repo", missing]);
   renameSync(missing, `${missing}-offline`);
-  const memory = join(run.root, slug, "agent", "records", "MEMORY.md");
+  const memory = join(run.root, slug, "memory", "MEMORY.md");
   writeFileSync(memory, "永久约定：先在隔离工作树验证。\n" + `${"继续核对🧪".repeat(48)}\n`.repeat(80));
   const thread = run.json(startArgs(slug, repo, "brief-worker"), { input: "Fixture task." });
   const claim = run.json(["claim", slug, "--repo", repo, "--branch", "external/check", "--note", "终端验收"]);
@@ -99,7 +99,7 @@ test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针�
   const brief = result.stdout;
   assert.ok(Buffer.byteLength(brief, "utf8") <= 4096);
   assert.doesNotMatch(brief, /\ufffd/);
-  for (const text of ["交接项目", "按分支安排复审", "--root", "永久约定", memory, "PROJECT.md",
+  for (const text of ["交接项目", "按分支安排复审", "--root", "永久约定", memory, "INSTRUCTIONS.md",
     "tp claim", "tp unclaim", "tp submit-pr", thread.id, thread.branch, "workspace-repo", claim.id, "external/check", "missing-repo"]) {
     assert.ok(brief.includes(text), `精简上下文包含 ${text}`);
   }
@@ -111,10 +111,10 @@ test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针�
 test("手工会话复用工作树和 Tern 配置选项，默认静默完成", async (context) => {
   const run = fixture(context), slug = "manual-chat", repo = run.repo("fixture-source");
   fakeTern(run);
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex/fixture-model" } } });
   run.tp(["set", slug, "thread_profiles", "codex,triage"]);
-  writeFileSync(join(run.root, slug, "agent", "records", "MEMORY.md"), "每次复审先核对提交。\n");
+  writeFileSync(join(run.root, slug, "memory", "MEMORY.md"), "每次复审先核对提交。\n");
   run.tp(["claim", slug, "--repo", repo, "--branch", "external/check", "--note", "终端验收"]);
   const { coordinator } = run.json(["open", slug, "--frontend", "cli", "--no-ticker"]);
   run.tp(["dispatcher", "start", slug]);
@@ -178,7 +178,7 @@ test("手工会话复用工作树和 Tern 配置选项，默认静默完成", as
 
 test("没有指定仓库时手工会话使用独立目录，允许使用默认档位和显式关闭静默", (context) => {
   const run = fixture(context), slug = "standalone-chat";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex/fixture-model" } } });
   run.tp(["set", slug, "thread_profiles", "codex"]);
   const chat = run.json(["chat", slug, "--no-quiet"]);
@@ -196,7 +196,7 @@ test("没有指定仓库时手工会话使用独立目录，允许使用默认�
 
 test("外部 PR 校验交接，优先唤醒后台调度员，停用时由前台协调者接收", async (context) => {
   const run = fixture(context), slug = "external-pr";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const url = "https://github.com/Example/repo-name/pull/17";
   for (const bad of ["http://github.com/Example/repo-name/pull/17", url + "?a=1", url.replace("/pull/", "/issues/"),
     url.replace("github.com", "github.com.invalid"), url.replace("/17", "/0")]) {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { eventually, fixture } from "./fixtures/runs.ts";
@@ -12,15 +12,12 @@ function projectFixture(t: Parameters<typeof fixture>[0]) {
   const s = fixture(t);
   writeFileSync(join(s.tools, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   const repo = s.repo("app"), dependency = s.repo("dependency");
-  s.tp(["new", slug]);
-  const dir = join(s.root, slug), records = join("agent", "records");
+  s.tp(["init", slug]);
+  const dir = join(s.root, slug);
   const files = {
-    project: "PROJECT.md", tasks: join(records, "TASKS.md"), memory: join(records, "MEMORY.md"),
-    rules: join(records, "memory", "rules.md"), archive: join(records, "memory", "archive-2025.md"),
-    brief: "scratch/briefs/current.md", common: "scratch/arch-rootcause/common-rules.md",
+    project: "project.toml", instructions: "INSTRUCTIONS.md", tasks: "TASKS.md",
+    memory: "memory/MEMORY.md", rules: "memory/rules.md", archive: "memory/archive-2025.md",
   };
-  mkdirSync(join(dir, "scratch", "briefs"), { recursive: true });
-  mkdirSync(join(dir, "scratch", "arch-rootcause"), { recursive: true });
   const write = (file: string, data: string) => writeFileSync(join(dir, file), data);
   const configure = () => writeFileSync(join(s.root, "config.json"), JSON.stringify({
     profiles: {
@@ -34,24 +31,26 @@ function projectFixture(t: Parameters<typeof fixture>[0]) {
     defaults: { coordinator_profile: "coord-steady", thread_profile: "worker-steady" },
   }));
   configure();
-  const settings = (broken = false, thresholds = "") => write(files.project, `+++
+  const settings = (broken = false, thresholds = "") => write(files.project, `schema_version = 2
 name = "治理验收"
-coordinator_profile = "coord-steady"
-thread_profile = "${broken ? "missing-default" : "worker-steady"}"
-coordinator_profiles = ["coord-steady", "third-party"${broken ? ', "route-missing"' : ""}]
-thread_profiles = ["worker-steady", "gemini-profile"${broken ? ', "pool-missing", "missing-enabled"' : ""}]
+
+[profiles]
+coordinator = "coord-steady"
+default_thread = "${broken ? "missing-default" : "worker-steady"}"
+allowed_coordinators = ["coord-steady", "third-party"${broken ? ', "route-missing"' : ""}]
+allowed_threads = ["worker-steady", "gemini-profile"${broken ? ', "pool-missing", "missing-enabled"' : ""}]
+
+[doctor]
 ${thresholds}
+
 [[repos]]
 id = "app"
 path = ${JSON.stringify(repo)}
 [[repos]]
 id = "dependency"
 path = ${JSON.stringify(broken ? join(s.temp, "missing-repository") : dependency)}
-+++
-# 项目说明
-
-[规则](agent/records/memory/rules.md)
 `);
+  write(files.instructions, "# 项目说明\n\n[规则](memory/rules.md)\n");
   const alertList = () => s.json<{ project: { governanceAlerts: Alert[] } }>(["dashboard", slug]).project.governanceAlerts;
   return { ...s, dir, files, write, configure, settings, alertList };
 }
@@ -77,8 +76,6 @@ test("B1–B5 由 dashboard 和 doctor 检出，修复后清零", t => {
     "历史归档", "--------", "### 2025", "Profile `retired-history` 与 [旧规则](history.md)",
   ].join("\n"));
   write(files.archive, "[忽略](missing.md) Profile `retired-archive`\n" + "x".repeat(10241));
-  write(files.brief, "[现行](../../agent/records/memory/rules.md)");
-  write(files.common, "x".repeat(10240));
 
   const alerts = s.alertList();
   assert.ok(Array.isArray(alerts));
@@ -118,22 +115,20 @@ test("B1–B5 由 dashboard 和 doctor 检出，修复后清零", t => {
 
 test("B5 按 UTF-8 字节应用三个项目阈值，略过 archive 文件", t => {
   const s = projectFixture(t), { files, write } = s;
-  s.settings(false, "governance_memory_bytes = 6\ngovernance_tasks_bytes = 9\ngovernance_rules_bytes = 12");
+  s.settings(false, "memory_max_bytes = 6\ntasks_max_bytes = 9\nrules_max_bytes = 12");
   write(files.memory, "中文！");
   write(files.tasks, "x".repeat(10));
-  write(files.common, "x".repeat(13));
-  write(files.brief, "x".repeat(13));
+  write(files.instructions, "x".repeat(13));
   write(files.rules, "x".repeat(12));
   write(files.archive, "x".repeat(10241));
   const sizeAlerts = () => s.alertList().filter(({ rule }) => rule === "B5");
-  assert.deepEqual(sizeAlerts().map(({ path }) => path).sort(), [files.memory, files.tasks, files.common, files.brief].sort());
+  assert.deepEqual(sizeAlerts().map(({ path }) => path).sort(), [files.memory, files.tasks, files.instructions].sort());
   const ids = Object.fromEntries(sizeAlerts().map(({ path, id }) => [path, id]));
   write(files.memory, "中文字！");
   assert.equal(sizeAlerts().find(({ path }) => path === files.memory)?.id, ids[files.memory]);
   write(files.memory, "中文");
   write(files.tasks, "x".repeat(9));
-  write(files.common, "x".repeat(12));
-  write(files.brief, "x".repeat(12));
+  write(files.instructions, "x".repeat(12));
   assert.deepEqual(sizeAlerts(), []);
 });
 

@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import { board as displayBoard } from "../src/frontends/presentation.ts";
 import { cliAdapter } from "../src/frontends/cli.ts";
 import { createRegistry } from "../src/frontends/registry.ts";
-import { host, parseToml, readJson, splitFront, writeJson } from "../src/core/lib.ts";
+import { host, readJson, writeJson } from "../src/core/lib.ts";
+import { parseToml } from "../src/core/toml.ts";
 import { write as writeInbox } from "../src/core/inbox.ts";
 import { Project, type ProjectState } from "../src/core/project.ts";
 import * as worktree from "../src/core/worktree.ts";
@@ -55,13 +56,13 @@ function fixture(context: TestContext) {
   return { temp, root, tp, fail, repo, exec };
 }
 
-const front = (file: string): Record<string, unknown> => JSON.parse(JSON.stringify(parseToml(splitFront(readFileSync(file, "utf8"))!.front)));
+const settingsOf = (file: string): Record<string, unknown> => JSON.parse(JSON.stringify(parseToml(readFileSync(file, "utf8"))));
 const snapshotDir = (dir: string) => Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true })
   .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name)).sort()
   .map((file) => [file, readFileSync(file, "utf8")]));
 
 function addThread(project: Project, { title, repo, percent, next }: { title: string; repo?: string; percent: number; next: string }) {
-  const cwd = project.agentPath("scratch", "threads", "t-0001");
+  const cwd = project.path(".state", "scratch", "t-0001");
   const threadDir = join(cwd, ".paseo-project", `${project.slug}-t-0001`);
   mkdirSync(threadDir, { recursive: true });
   writeJson(join(threadDir, "progress.json"), { percent, activity: `${title} progress`, at: new Date().toISOString() });
@@ -74,7 +75,7 @@ function addThread(project: Project, { title, repo, percent, next }: { title: st
 test("two projects with the same t-0001 stay isolated and need no Tern", (context) => {
   const { root, tp, repo } = fixture(context);
   const repos: Record<string, string> = { alpha: repo("repo-alpha"), beta: repo("repo-beta") };
-  for (const [slug, path] of Object.entries(repos)) tp("new", slug, "--repo", path);
+  for (const [slug, path] of Object.entries(repos)) tp("init", slug, "--repo", path);
   for (const slug of Object.keys(repos)) {
     const state = readJson<ProjectState>(join(root, slug, ".state", "project.json"))!;
     assert.equal(state.owner, "tern-projects");
@@ -89,8 +90,6 @@ test("two projects with the same t-0001 stay isolated and need no Tern", (contex
   tp("set", "beta", "max_parallel_threads", "3");
 
   const alpha = Project.open(root, "alpha"), beta = Project.open(root, "beta");
-  const file = alpha.path("PROJECT.md");
-  writeFileSync(file, readFileSync(file, "utf8").replace("\n+++\n", '\n\n[[workflows]]\nid = "alpha-check"\nrepo = "alpha"\n+++\n'));
   tp("set", "alpha", "name", "Alpha");
   addThread(alpha, { title: "Alpha task", repo: repos.alpha, percent: 40, next: "alpha next" });
   addThread(beta, { title: "Beta task", repo: repos.beta, percent: 70, next: "beta next" });
@@ -105,7 +104,6 @@ test("two projects with the same t-0001 stay isolated and need no Tern", (contex
     assert.deepEqual(board.threads.map(({ id, title, progress, next }) => [id, title, progress!.percent, next]),
       [["t-0001", `${slug[0].toUpperCase()}${slug.slice(1)} task`, slug === "alpha" ? 40 : 70, [`${slug} next`]]]);
     assert.deepEqual(board.inbox.map(({ summary }) => summary), [`${slug} inbox item`]);
-    assert.deepEqual(board.settings.workflows ?? [], slug === "alpha" ? [{ id: "alpha-check", repo: "alpha" }] : []);
     const shown = JSON.parse(tp("thread", "show", slug, "t-0001", "--json")) as ThreadRecord;
     assert.equal(shown.title, board.threads[0].title);
     assert.equal(shown.repo, repos[slug]);
@@ -125,7 +123,7 @@ test("two projects with the same t-0001 stay isolated and need no Tern", (contex
 
 test("frontends register, enable and report availability independently of Tern", (context) => {
   const { root, tp, fail } = fixture(context);
-  tp("new", "sample");
+  tp("init", "sample");
   const listed = () => Object.fromEntries((JSON.parse(tp("frontend", "list", "--json")) as FrontendListing[]).map((entry) => [entry.id, entry]));
   let frontends = listed();
   assert.deepEqual(Object.keys(frontends), ["cli", "tern"]);
@@ -212,47 +210,40 @@ test("hand-written settings round-trip without losing data", (context) => {
   const first = repo("ide"), second = repo("ide-moved");
   const dir = join(root, "legacy");
   mkdirSync(join(dir, ".state"), { recursive: true });
-  for (const sub of ["threads", "inbox/done", "library"]) mkdirSync(join(dir, sub), { recursive: true });
-  const body = "\n# Instructions\n\n  Keep   this  spacing.\n\n\n";
-  writeFileSync(join(dir, "PROJECT.md"), `+++
+  for (const sub of ["threads", "inbox/done", "memory"]) mkdirSync(join(dir, sub), { recursive: true });
+  writeFileSync(join(dir, "project.toml"), `schema_version = 2
 name = "Legacy"
 goal = "Old goal"
-coordinator_profile = "codex"
-thread_profile = "codex"
 custom_flag = true
 future_list = ["a", "b"]
+
+[profiles]
+coordinator = "codex"
+default_thread = "codex"
 
 [[repos]]
 id = "ide"
 path = "${first}"
 binding = "gateway"
 
-[[resources]]
-id = "gateway-objects"
-kind = "git-objects-read"
-repo = "gateway"
-
-[[workflows]]
+[[extensions]]
 id = "ide-check"
 repo = "ide"
-inputs = ["gateway-objects"]
-+++
-${body}`);
+inputs = ["gateway"]
+`);
   const state = `${JSON.stringify({ owner: "tern-projects", schemaVersion: 2, status: "active", created: "2025-01-01T00:00:00.000Z", socket: "/tmp/old.sock", tern_config: "/tmp/old-config", extra: { keep: true } }, null, 2)}\n`;
   writeFileSync(join(dir, ".state", "project.json"), state);
   assert.deepEqual(JSON.parse(tp("list", "--json")), [{ slug: "legacy", name: "Legacy", status: "active" }]);
-  const original = front(join(dir, "PROJECT.md"));
+  const original = settingsOf(join(dir, "project.toml"));
 
   tp("set", "legacy", "goal", "New goal");
   tp("set", "legacy", "repos.replace", first, second);
-  const saved = front(join(dir, "PROJECT.md"));
+  const saved = settingsOf(join(dir, "project.toml"));
   assert.equal(saved.goal, "New goal");
   assert.equal(saved.custom_flag, true);
   assert.deepEqual(saved.future_list, ["a", "b"]);
   assert.deepEqual(saved.repos, [{ id: "ide", path: second, binding: "gateway" }]);
-  assert.deepEqual(saved.resources, original.resources);
-  assert.deepEqual(saved.workflows, original.workflows);
-  assert.equal(splitFront(readFileSync(join(dir, "PROJECT.md"), "utf8"))!.body, body);
+  assert.deepEqual(saved.extensions, original.extensions);
   assert.equal(readFileSync(join(dir, ".state", "project.json"), "utf8"), state);
 
   tp("pause", "legacy");
@@ -261,17 +252,17 @@ ${body}`);
 
 test("foreign directories are never adopted as projects", (context) => {
   const { root, tp, fail } = fixture(context);
-  tp("new", "mine");
+  tp("init", "mine");
   const foreign = join(root, "foreign");
   mkdirSync(foreign);
-  writeFileSync(join(foreign, "PROJECT.md"), '+++\nname = "Lookalike"\n+++\n\nNot a TP project.\n');
+  writeFileSync(join(foreign, "project.toml"), 'schema_version = 2\nname = "Lookalike"\n');
   const other = join(root, "other");
   mkdirSync(join(other, ".state"), { recursive: true });
-  writeFileSync(join(other, "PROJECT.md"), '+++\nname = "Other tool"\n+++\n');
+  writeFileSync(join(other, "project.toml"), 'schema_version = 2\nname = "Other tool"\n');
   writeJson(join(other, ".state", "project.json"), { owner: "another-tool", schemaVersion: 2 });
   const broken = join(root, "broken");
   mkdirSync(join(broken, ".state"), { recursive: true });
-  writeFileSync(join(broken, "PROJECT.md"), '+++\nname = "Broken"\n+++\n');
+  writeFileSync(join(broken, "project.toml"), 'schema_version = 2\nname = "Broken"\n');
   writeFileSync(join(broken, ".state", "project.json"), "{not json");
 
   assert.deepEqual((JSON.parse(tp("list", "--json")) as Listed[]).map(({ slug }) => slug), ["mine"]);
@@ -280,7 +271,7 @@ test("foreign directories are never adopted as projects", (context) => {
     assert.match(fail("board", slug, "--json"), /not a registered TP project/);
     assert.match(fail("set", slug, "goal", "adopt"), /not a registered TP project/);
   }
-  assert.equal(readFileSync(join(foreign, "PROJECT.md"), "utf8"), '+++\nname = "Lookalike"\n+++\n\nNot a TP project.\n');
+  assert.equal(readFileSync(join(foreign, "project.toml"), "utf8"), 'schema_version = 2\nname = "Lookalike"\n');
   assert.equal(existsSync(join(foreign, ".state")), false);
 });
 
@@ -288,10 +279,10 @@ test("compatible writers keep newer project formats byte-for-byte", (context) =>
   const { root, tp, fail } = fixture(context);
   for (const version of [3, 99]) {
     const slug = `future-${version}`;
-    tp("new", slug);
-    const stateFile = join(root, slug, ".state", "project.json"), projectFile = join(root, slug, "PROJECT.md");
+    tp("init", slug);
+    const stateFile = join(root, slug, ".state", "project.json"), projectFile = join(root, slug, "project.toml");
     writeFileSync(stateFile, `${JSON.stringify({ ...readJson<ProjectState>(stateFile), schemaVersion: version, layout: { next: true } }, null, 2)}\n`);
-    writeFileSync(projectFile, readFileSync(projectFile, "utf8").replace("+++\n", '+++\nnew_setting = "v"\n'));
+    writeFileSync(projectFile, readFileSync(projectFile, "utf8").replace("schema_version = 2\n", 'schema_version = 3\nnew_setting = "v"\n'));
     const before = [readFileSync(stateFile), readFileSync(projectFile)];
     for (const args of [["set", slug, "goal", "overwrite"], ["pause", slug], ["archive", slug]]) {
       assert.match(fail(...args), new RegExp(`schemaVersion ${version}.*upgrade`));
@@ -318,14 +309,14 @@ esac
 test("M1: tp report refuses newer project formats and still works for current ones", (context) => {
   const { root, tp, fail } = fixture(context);
   for (const slug of ["current", "future"]) {
-    tp("new", slug);
+    tp("init", slug);
     addThread(Project.open(root, slug), { title: `${slug} task`, percent: 10, next: "next" });
   }
   tp("report", "--thread", "current/t-0001", "--percent", "50", "--activity", "Halfway");
-  assert.equal(readJson<{ percent: number }>(join(Project.open(root, "current").agentPath("scratch", "threads", "t-0001"), ".paseo-project", "current-t-0001", "progress.json"))!.percent, 50);
+  assert.equal(readJson<{ percent: number }>(join(Project.open(root, "current").path(".state", "scratch", "t-0001"), ".paseo-project", "current-t-0001", "progress.json"))!.percent, 50);
 
   const future = Project.open(root, "future");
-  const progressFile = join(future.agentPath("scratch", "threads", "t-0001"), ".paseo-project", "future-t-0001", "progress.json");
+  const progressFile = join(future.path(".state", "scratch", "t-0001"), ".paseo-project", "future-t-0001", "progress.json");
   writeFileSync(progressFile, `${JSON.stringify({ percent: 10, activity: "v3", at: "2026-01-01T00:00:00.000Z", phase: { next: true } })}\n`);
   const stateFile = future.path(".state", "project.json");
   writeJson(stateFile, { ...readJson<ProjectState>(stateFile), schemaVersion: 3 });
@@ -339,8 +330,8 @@ test("M2: worktree cleanup keeps references from registered projects whose recor
   const source = repo("source");
   const git = (...args: string[]) => assert.equal(spawnSync("git", ["-C", source, ...args], { encoding: "utf8" }).status, 0, args.join(" "));
   git("-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "base");
-  tp("new", "alpha", "--repo", source);
-  tp("new", "beta");
+  tp("init", "alpha", "--repo", source);
+  tp("init", "beta");
   const alpha = Project.open(root, "alpha"), beta = Project.open(root, "beta");
   const planned = worktree.plan({ id: "t-0001", repo: source, branch: "tp-alpha-t-0001" }, worktree.gitBaseline(host, source, "HEAD"));
   assert.ok(worktree.create(host, planned).ok);
@@ -373,7 +364,7 @@ test("M3: board, dashboard and doctor use the registered Tern adapter and its co
   const { temp, root, tp, exec } = fixture(context);
   const socket = join(temp, "frontend.sock");
   const stub = ternStub(temp, socket);
-  tp("new", "alpha");
+  tp("init", "alpha");
   writeJson(join(root, "config.json"), { frontends: { tern: { adapter: "tern", enabled: true, socket } } });
   const run = (...args: string[]) => {
     const result = spawnSync(process.execPath, [command, "--root", root, ...args], { env: { ...env, TP_TERN: stub.program }, encoding: "utf8", timeout: 30_000 });
@@ -410,27 +401,28 @@ test("M3: board, dashboard and doctor use the registered Tern adapter and its co
 test("S1: setting writes keep comments, layout and multi-line arrays with comments", (context) => {
   const { root, tp, repo } = fixture(context);
   const first = repo("one"), second = repo("two"), third = repo("three");
-  tp("new", "notes", "--repo", first);
-  const file = join(root, "notes", "PROJECT.md");
-  const original = `+++
-# Project settings, edited by hand.
+  tp("init", "notes", "--repo", first);
+  const file = join(root, "notes", "project.toml");
+  const original = `# Project settings, edited by hand.
+schema_version = 2
 name = "Notes"
 goal = "Old goal" # keep this note
 
-thread_profiles = [ # allowed workers
+[profiles]
+allowed_threads = [ # allowed workers
   "codex", # main
   "claude",
 ]
 custom = 'literal' # extension
+
+[workflow]
+nudge = false
 
 [[repos]]
 id = "main" # stable ID
 path = "${first}" # checkout
 
 # Trailing comment block.
-+++
-
-Body text.
 `;
   writeFileSync(file, original);
   tp("set", "notes", "goal", "New goal");
@@ -440,20 +432,20 @@ Body text.
   expected = expected.replace(`path = "${first}" # checkout`, `path = "${second}" # checkout`);
   assert.equal(readFileSync(file, "utf8"), expected);
   tp("set", "notes", "repos.add", third);
-  const added = front(file);
+  const added = settingsOf(file);
   assert.deepEqual(added.repos, [{ id: "main", path: second }, { path: third }]);
-  assert.deepEqual(added.thread_profiles, ["codex", "claude"]);
+  assert.deepEqual((added.profiles as Record<string, unknown>).allowed_threads, ["codex", "claude"]);
   assert.ok(readFileSync(file, "utf8").includes("# Trailing comment block."));
   tp("set", "notes", "repos.remove", third);
   assert.equal(readFileSync(file, "utf8"), expected);
   tp("set", "notes", "max_parallel_threads", "4");
-  assert.equal(readFileSync(file, "utf8"), expected.replace("custom = 'literal' # extension\n", "custom = 'literal' # extension\nmax_parallel_threads = 4\n"));
+  assert.equal(readFileSync(file, "utf8"), expected.replace("nudge = false\n", "nudge = false\nmax_parallel_threads = 4\n"));
 });
 
 test("S2: read-only board observation creates no files", (context) => {
   const { temp, root, tp } = fixture(context);
   const stub = ternStub(temp, ""); // Tern's default endpoint
-  tp("new", "alpha");
+  tp("init", "alpha");
   const alpha = Project.open(root, "alpha");
   addThread(alpha, { title: "Gone pane", percent: 30, next: "next" });
   writeJson(alpha.path("threads", "t-0001.json"), { ...readJson<ThreadRecord>(alpha.path("threads", "t-0001.json")), launch: { id: "l1", confirmed: true, block: 7 } });
@@ -470,7 +462,7 @@ test("S2: read-only board observation creates no files", (context) => {
 
 test("S3: the public snapshot carries its format version and keeps legacy fields", (context) => {
   const { root, tp } = fixture(context);
-  tp("new", "alpha");
+  tp("init", "alpha");
   const board = JSON.parse(tp("board", "alpha", "--json")) as Board;
   assert.equal(board.snapshotVersion, 1);
   for (const key of ["slug", "settings", "instructions", "profiles", "status", "command", "coordinator", "threads", "activity", "paths", "tasks", "memory", "inbox", "routines"]) {

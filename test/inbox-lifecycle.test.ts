@@ -6,7 +6,7 @@ import { fixture } from "./fixtures/runs.ts";
 
 test("archivePassive moves silent and seen passive inbox items to done while keeping actionable nudges", (context) => {
   const run = fixture(context), slug = "inbox-lifecycle";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const project = Project.open(run.root, slug);
 
   const silentId = inbox.write(project, "thread-state", "t-0001", "resolved", "manual resolve", "", "resolved:t-0001", { silent: true });

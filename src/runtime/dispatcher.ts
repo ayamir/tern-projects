@@ -4,10 +4,11 @@ import { agentAdapter, agentExecutable } from "./adapters/index.ts";
 import { quote } from "../core/lib.ts";
 import { promptFile } from "../core/roles.ts";
 import * as launches from "./launches.ts";
-import { prefix } from "../core/project.ts";
+import { INSTRUCTIONS_FILE, prefix } from "../core/project.ts";
 import * as runs from "./runs.ts";
 import type { AfterRunClose, LaunchPromptOptions } from "./launches.ts";
-import type { Project, ProjectSettings } from "../core/project.ts";
+import type { Project } from "../core/project.ts";
+import type { ProjectSettings } from "../core/settings.ts";
 import type { DispatcherRecord, LaunchRecord, LiveState } from "../core/types.ts";
 
 const active = new Set(["starting", "idle", "working", "blocked"]);
@@ -22,7 +23,7 @@ interface StartOptions {
   afterRunClose?: AfterRunClose;
 }
 
-const defaultProfile = (settings: ProjectSettings): string => settings.dispatcher_profile ?? settings.coordinator_profile;
+const defaultProfile = (settings: ProjectSettings): string => settings.dispatcher_profile || settings.coordinator_profile;
 
 function describe(project: Project, record: DispatcherRecord | null, live = launches.live(project, record?.launch)): Status {
   return {
@@ -81,7 +82,7 @@ export function startIntent(project: Project, { fresh, profile: requested, resta
     previousLocation: resume && previous ? launches.location(project, previous) : undefined,
     // A stop hands undelivered Inbox items back to the ticker, which may already have rerouted them.
     keepQueuedPrompt: record?.enabled === false ? ({ key }) => !key?.startsWith("inbox:") : undefined,
-    prompt: `You are the project dispatcher. Read ${quote(promptFile("dispatcher"))}, ${quote(project.path("PROJECT.md"))}, and the project coordinator-rules.md (if present, see ${quote(project.recordPath("memory", "coordinator-rules.md"))}). Run ${command} context ${project.slug} and follow the dispatcher role.`,
+    prompt: `You are the project dispatcher. Read ${quote(promptFile("dispatcher"))} and ${quote(project.path(INSTRUCTIONS_FILE))}. Run ${command} context ${project.slug} and follow the dispatcher role.`,
   });
 }
 
