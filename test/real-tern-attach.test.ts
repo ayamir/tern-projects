@@ -49,7 +49,7 @@ fi
 if [ "$1" = close ] && [ -f ${quote(keep)} ] && [ "$2" = "$(cat ${quote(keep)})" ]; then exit 0; fi
 exec ${quote(ternBin)} "$@"
 `, { mode: 0o755 });
-  // Only `tp new` gets the endpoint, which the project then keeps (.state/tern.json); launches
+  // Only `tp init` gets the endpoint, which the project then keeps (.state/tern.json); launches
   // started by tp do not inherit it.
   const endpoint = { TERN_DAEMON_SOCKET: socket, TERN_CONFIG_DIR: config };
   const ternEnv = { TP_TERN: shim, STENCIL_LOG_DIR: join(temp, "logs"), TP_ATTACH_TRACE: trace };
