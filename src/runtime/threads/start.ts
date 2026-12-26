@@ -126,7 +126,10 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
     }
     try {
       thread = startLaunch(project, prepare(project, thread, settings.repos), { program, agentSettings });
-      record(project, "thread.started", { role, profile, agent: agentSettings.agent, model: agentSettings.model ?? null, repo: repo || null, title }, { threadId: thread.id });
+      record(project, "thread.started", {
+        role, profile, agent: agentSettings.agent, model: agentSettings.model ?? null, repo: repo || null, title,
+        base: thread.base || null, reviews: thread.reviews || null,
+      }, { threadId: thread.id, launchId: thread.launch?.id });
       return thread;
     }
     catch (error) {
