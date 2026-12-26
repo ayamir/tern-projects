@@ -23,6 +23,7 @@ const projectCommands: Readonly<Record<string, ProjectCommand>> = {
   open: openCommand,
   recover: recoverCommand,
   async context(project, { args }) {
+    if (args.active && (args.brief || args.json)) throw new Error("--active 不能与 --brief 或 --json 同时使用");
     if (!args.brief) return showBoard(project, args, true);
     if (args.json) throw new Error("--brief 输出纯文本，请单独使用");
     process.stdout.write(contextBrief(project));
@@ -76,7 +77,7 @@ const commands: Readonly<Record<string, Command>> = {
 async function showBoard(project: Project, args: Invocation["args"], seen: boolean): Promise<void> {
   const data = await board(project, seen, args.frontend);
   if (args.json) nice(data);
-  else console.log(renderBoard(data, seen));
+  else console.log(renderBoard(data, seen, seen && args.active));
 }
 
 async function main(): Promise<void> {

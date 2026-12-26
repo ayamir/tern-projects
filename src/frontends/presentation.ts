@@ -141,7 +141,8 @@ const otherViews = (live: DisplayedLive) => (live.views ?? []).filter((view) => 
 
 export const claimLine = ({ id, repo, branch, owner, note }: ClaimRecord): string => [id, repo, branch, owner, note].filter(Boolean).join(" · ");
 
-export function renderBoard(data: DisplayedBoard, details = false): string {
+// `active` folds the resolved threads into one line; every other section stays as it is.
+export function renderBoard(data: DisplayedBoard, details = false, active = false): string {
   const lines = [
     `# ${data.settings.name || data.slug} · ${data.status}`,
     ...(data.settings.goal ? [`Goal: ${data.settings.goal}`] : []),
@@ -172,8 +173,15 @@ export function renderBoard(data: DisplayedBoard, details = false): string {
   );
   for (const [key, label] of Object.entries(records.GROUPS)) {
     const rows = data.threads.filter((thread) => thread.group === (key as BoardGroup));
-    if (!rows.length) continue;
+    const folded = active && key === "resolved";
+    if (!rows.length && !folded) continue;
     lines.push("", `## ${label}`);
+    if (folded) {
+      lines.push(rows.length
+        ? `- 已结案 ${rows.length} 条，已折叠。全量：\`${data.command} context ${data.slug}\`；单条：\`${data.command} thread show ${data.slug} <id>\``
+        : "- 无已结案历史");
+      continue;
+    }
     for (const thread of rows) {
       const locator = (thread.live.block ? ` · block ${thread.live.block}` : "") + otherViews(thread.live);
       const progress = thread.progress ? ` · ${thread.progress.percent}% ${thread.progress.activity}` : "";

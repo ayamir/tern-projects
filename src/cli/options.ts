@@ -5,7 +5,7 @@ import type { Project } from "../core/project.ts";
 
 const text = { type: "string" } as const, flag = { type: "boolean" } as const;
 export const options = {
-  root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag, brief: flag,
+  root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag, brief: flag, active: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
   github: text, ref: text, revoke: flag,
   quiet: flag, "no-quiet": flag, "if-enabled": flag,

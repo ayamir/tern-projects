@@ -13,6 +13,7 @@ tp open <slug> [--frontend ID] [--profile NAME] [--fresh] [--coordinator-only] [
 tp recover <slug> [--json]
 tp list [--all] [--json]
 tp context [<slug>] [--frontend ID] [--json]
+tp context [<slug>] --active [--frontend ID]
 tp context <slug> --brief
 tp chat <slug> [--title TITLE] [--repo PATH] [--profile NAME] [--no-quiet] [--frontend tern] [--json]
 tp claim <slug> --repo PATH_OR_ID [--branch NAME] --note TEXT [--owner NAME] [--json]
@@ -83,7 +84,8 @@ tp frontend add <id> --adapter ${ADAPTERS} [--settings JSON] [--update]
 tp frontend enable|disable <id>
 tp doctor [slug] [--profile NAME]
 
-Run tp context from a project directory to omit the slug. list --all includes
+Run tp context from a project directory to omit the slug. context --active folds
+resolved threads into a count and keeps every other section. list --all includes
 archived projects. Use --root PATH to select a TP root.
 Use --task-file - or --text-file - to read multiline text from standard input.
 gate add takes --summary or at least one of --behavior, --architecture and --risks.
