@@ -1,17 +1,16 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { closeSync, existsSync, openSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { antigravityFullAccess, nativeCodexEnv } from "../orchestrator/config.ts";
 import { lifecycleStdio, withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
-import { now, readJson, readText, sh, writeJson } from "../orchestrator/lib.ts";
-import { withWorkerSandbox, type SandboxLaunch } from "../orchestrator/safehouse.ts";
+import { now, readJson, readText, writeJson } from "../orchestrator/lib.ts";
 import { headlessClient, quotaNoticeLimit, quotaTurnError, unknownSession, type AcpError, type AcpMessage, type AgentCapabilities, type ConfigSelect, type InitializeResult, type PromptParams, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
 import {
-  acceptDelivery, acceptShutdown, beginDelivery, bootstrapFile, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles, type PromptRecord,
+  acceptDelivery, acceptShutdown, beginDelivery, completeDelivery, delivering, deliveryRpc, endDelivery, nextPrompt, promptFiles, type PromptRecord,
 } from "../orchestrator/prompt-queue.ts";
 import { verifyLaunch, type LaunchPlacement } from "../orchestrator/working-copy.ts";
 import * as interactions from "../orchestrator/interactions.ts";
@@ -20,14 +19,6 @@ import { acceptsConfigValue, configChanges, configChangeTimeout, configKind, con
   type ConfigChange, type ConfigChangeReply, type ConfigSnapshot } from "../orchestrator/session-config.ts";
 import type { Decision, InteractionParams } from "../orchestrator/interactions.ts";
 import type { LaunchConfig, RuntimeRecord, SessionConfig } from "../orchestrator/types.ts";
-import { hostEmitter } from "../orchestrator/telemetry/emit.ts";
-import { setWorkerObserver } from "../orchestrator/worker-services.ts";
-import { hintLaunch } from "../orchestrator/watcher/launch.ts";
-
-// The host emitter has captured its endpoint. Even helper processes started during
-// sandbox preparation must not inherit it.
-const sendFailure = hostEmitter();
-delete process.env.TP_WATCHER_SOCKET;
 
 type Rpc = AcpMessage["id"];
 type Env = Record<string, string | undefined>;
@@ -65,13 +56,11 @@ function invalidSessionParams(method: string, params: unknown): string {
   }
   return "";
 }
-interface InitializeParams { clientCapabilities?: Record<string, unknown>; [key: string]: unknown }
 interface CancelParams { requestId?: Rpc; [key: string]: unknown }
 // A request sent to the agent, by its JSON-RPC ID, until the agent answers it.
 interface PromptEntry {
   turn: string; session?: string; replaces?: Rpc; replyTo?: Rpc;
   output: { text: string | null };
-  observation?: { sequence: number; start: number };
 }
 // A request for a person, by the agent's JSON-RPC ID.
 interface Dialog {
@@ -90,21 +79,9 @@ interface ShutdownRequest { id?: string; ifIdle?: boolean }
 
 // The runner starts only for a launch record; without one it fails at once, as before.
 const config = readJson<LaunchConfig>(process.argv[2])!;
-// Older thread launch records carry the brief but predate the sandbox field.
-const sandboxed = config.sandbox !== "none" && (config.sandbox === "safehouse" || Boolean(config.brief));
 const location = dirname(process.argv[2]);
-const binding = config.binding as { coordinator?: string; thread?: string } | undefined;
-const project = basename(resolve(location, "../../.."));
-const observe = config.executor === "run" && config.id && (binding?.thread || binding?.coordinator === project) ? hintLaunch : undefined;
-if (observe && sendFailure && binding?.thread) {
-  setWorkerObserver(({ reason, ...fields }) => sendFailure({
-    event: "agent.error", project, thread_id: binding.thread!, launch_id: config.id!,
-    ...fields, ...(reason && { failure: reason }),
-  }));
-}
-// An independent launch has no frontend on stdin/stdout; its runner is the ACP client.
-const client = config.executor === "run"
-  ? headlessClient({ cwd: config.cwd, resume: config.resume, transcript: join(location, "events.jsonl") }) : undefined;
+// The runner is the ACP client; frontends attach to its records and never to its streams.
+const client = headlessClient({ cwd: config.cwd, resume: config.resume, transcript: join(location, "events.jsonl") });
 const runtime = join(location, "runtime.json");
 // A resumed launch keeps the original session's configuration until its session opens.
 const original = config.resume ? config.original : undefined;
@@ -116,8 +93,8 @@ const sessionMethods = new Set(["session/new", "session/load", "session/resume",
 const steeringMethod = "_session/steering";
 const inputTimeout = 15_000;
 // `done(error)` runs once the frame is written to the stream, or with the error if it could not be.
-const writeFrame = (stream: Writable | NodeJS.WritableStream, frame: unknown, done?: Written): boolean => stream.write(`${JSON.stringify(frame)}\n`, done);
-const toClient = client?.output ?? process.stdout;
+const writeFrame = (stream: Writable, frame: unknown, done?: Written): boolean => stream.write(`${JSON.stringify(frame)}\n`, done);
+const toClient = client.output;
 
 const nativeClaudeEnv: Record<string, string> = {
   ANTHROPIC_BASE_URL: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "",
@@ -137,32 +114,14 @@ function useNativeClaude(params: SessionParams, env: Env): void {
   };
 }
 
-// close_if_idle: this runner refuses an idle-only shutdown request while busy. Runners released
-// before it (c4df246) stop on any request, so TP never sends them one it means to be conditional.
-let opened = false;
 function writeState(state: RuntimeRecord): void {
-  writeJson(runtime, { ...state, ui: "acp", pid: process.pid, close_if_idle: true, at: now() }, true);
-  if (observe && (state.ended || (state.opened && !opened))) {
-    opened = true;
-    observe({ event: "launch.observed", project, thread_id: binding?.thread, launch_id: config.id!,
-      stage: state.ended ? "exited" : "opened", at_ms: Date.now() });
-  }
-}
-
-function send(...input: string[]): void {
-  const { command, socket, configDir } = config.tern!;
-  const result = sh([command, "send", process.env.TERN_PANE as string, ...input], undefined, undefined, {
-    timeout: 4000,
-    env: { TERN_DAEMON_SOCKET: socket || process.env.TERN_DAEMON_SOCKET, TERN_CONFIG_DIR: configDir || undefined },
-  });
-  if (!result.ok) throw new Error(`Tern ACP input: ${result.out}`);
+  writeJson(runtime, { ...state, pid: process.pid, at: now() }, true);
 }
 
 async function startAgent(): Promise<void> {
   const { env } = config.adapter;
   const claude = config.profile === "claude";
   const inheritedEnv: Env = { ...process.env, ...env };
-  delete inheritedEnv.TP_WATCHER_SOCKET;
   const localBin = join(homedir(), ".local", "bin");
   const searchPath = (inheritedEnv.PATH ?? "/usr/bin:/bin").split(delimiter);
   if (!searchPath.includes(localBin)) inheritedEnv.PATH = [...searchPath, localBin].join(delimiter);
@@ -174,12 +133,13 @@ async function startAgent(): Promise<void> {
     if (claudeEnv) Object.assign(agentEnv, claudeEnv);
     else if (launchModel?.includes("/")) agentEnv.ANTHROPIC_CUSTOM_MODEL_OPTION = launchModel;
   }
-  const run = (launch: SandboxLaunch) => relay(launch, claudeEnv);
-  if (sandboxed) return withWorkerSandbox(config, location, agentEnv, run);
-  return run({ ...config.adapter, env: agentEnv });
+  // Each launch gets its own temporary directory. Unix socket paths have a short limit, so it
+  // sits directly under /tmp rather than in the long per-user directory macOS assigns.
+  const tmp = mkdtempSync(join(realpathSync("/tmp"), "tp-"));
+  try { await relay({ ...agentEnv, TMPDIR: tmp }, claudeEnv); } finally { rmSync(tmp, { recursive: true, force: true }); }
 }
 
-async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
+async function relay(env: Env, claudeEnv?: Env): Promise<void> {
   const claude = config.profile === "claude";
   const antigravity = config.profile === "antigravity";
   const fullAccess = antigravity && config.mode === antigravityFullAccess;
@@ -196,14 +156,13 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   const resumedOptions = viewConfig ? [...viewConfig, ...modeOptions]
     : config.native || config.reconfigure || antigravity ? initialOptions : modeOptions;
   // stdin, stdout and stderr are always pipes; lifecycleStdio() only adds lock descriptors after them.
-  const child = spawn(launch.command, launch.args, { cwd: config.cwd, env: launch.env, stdio: lifecycleStdio() }) as ChildProcessWithoutNullStreams;
+  const child = spawn(config.adapter.command, config.adapter.args, { cwd: config.cwd, env, stdio: lifecycleStdio() }) as ChildProcessWithoutNullStreams;
   const optionRequests = new Map<Rpc, { timer: NodeJS.Timeout; resolve: (result: SessionResult) => void; reject: (error: Error) => void }>();
   let currentOptions: ConfigSelect[] = [], changingConfig = false, viewEdited = Boolean(viewConfig), lastViewConfig: string | undefined;
   // The client answers session/options: the options a new session would start with.
   let startOptions = false;
   const setups = new Map<Rpc, Setup>();
   const prompts = new Map<Rpc, PromptEntry>();
-  let turnSequence = 0;
   // Pending requests for a person, by the agent's JSON-RPC ID: { session, id (interaction ID), record }.
   const dialogs = new Map<Rpc, Dialog>();
   // Requests already resolved: a late reply from a frontend to one of these never reaches the agent.
@@ -250,8 +209,6 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   function confirmDelivery(turn: string | undefined): void {
     if (!crashAfterSend()) {
       acceptDelivery(location, delivery!.file);
-      if (binding?.thread && delivery!.file !== bootstrapFile) observe?.({ event: "thread.prompted", project, thread_id: binding.thread,
-        launch_id: config.id!, at_ms: delivery!.at });
       if (turn) turnDeliveries.set(turn, [...turnDeliveries.get(turn) ?? [], delivery!.file]);
     }
     delivery = undefined;
@@ -263,15 +220,6 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     turnDeliveries.delete(turn);
     if (crashed) return;
     for (const file of files) completeDelivery(location, file, { stopReason, error });
-  }
-
-  function observeEnd({ turn, observation }: PromptEntry, message?: AcpMessage, finished?: number, failure?: string): void {
-    if (!observation) return;
-    const stop = (message?.result as TurnResult | undefined)?.stopReason;
-    const outcome = cancelledTurn === turn || stop === "cancelled" ? "cancelled"
-      : failure ? "failed" : stop === "end_turn" ? "ok" : "uncertain";
-    observe?.({ event: "coordinator.turn", project, launch_id: config.id!, turn_id: turn, stage: "end", outcome,
-      at_ms: Date.now(), duration_ms: finished === undefined ? undefined : Math.round(finished - observation.start), sequence: observation.sequence });
   }
 
   function recordSteeringDelivery(message: AcpMessage): void {
@@ -289,11 +237,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
 
   // Writes a reply to the agent; `done(error)` runs when the write completed or failed.
   function reply(rpc: Rpc, result: unknown, done: Written): void {
-    const frame = { jsonrpc: "2.0", id: rpc, result };
-    if (client) {
-      ownReplies.set(rpc, done);
-      client.respond(frame);
-    } else writeFrame(child.stdin, frame, done);
+    ownReplies.set(rpc, done);
+    client.respond({ jsonrpc: "2.0", id: rpc, result });
   }
 
   // Applies an accepted interrupt of the current turn before anything else reaches that turn: the
@@ -304,13 +249,11 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     rmSync(interrupt, { force: true });
     if (request.turn === undefined || request.turn !== currentTurn() || request.turn === cancelledTurn) return;
     cancelledTurn = request.turn;
-    if (client) {
-      // ACP: after session/cancel the client answers the turn's pending requests as cancelled.
-      client.cancel(session as string);
-      for (const [rpc, dialog] of dialogs) {
-        if (dialog.session === session) settleDialog(rpc, { outcome: "cancelled", reason: "its turn was interrupted" });
-      }
-    } else send("keys", "Escape");
+    // ACP: after session/cancel the client answers the turn's pending requests as cancelled.
+    client.cancel(session as string);
+    for (const [rpc, dialog] of dialogs) {
+      if (dialog.session === session) settleDialog(rpc, { outcome: "cancelled", reason: "its turn was interrupted" });
+    }
   }
 
   // Sends the decision in force (this one unless another came first) to the agent, once. A request
@@ -408,7 +351,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     currentOptions = options;
     sessionConfig = sessionConfigOf(options, thinkingOption);
     viewEdited ||= edited;
-    if (client && session) writeJson(configSnapshot(location), { sessionId: session, configOptions: options, edited: viewEdited } satisfies ConfigSnapshot, true);
+    if (session) writeJson(configSnapshot(location), { sessionId: session, configOptions: options, edited: viewEdited } satisfies ConfigSnapshot, true);
   }
 
   // Keeps the recorded configuration current when a frontend changes it during the session.
@@ -470,7 +413,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   }
 
   function pollConfig(): void {
-    if (!client || !ready || changingConfig) return;
+    if (!ready || changingConfig) return;
     const root = configChanges(location);
     if (!existsSync(root)) return;
     for (const name of readdirSync(root).sort()) {
@@ -539,7 +482,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   }
 
   // What goes on to the agent: false drops the frame, a string replaces it, undefined forwards it.
-  function fromTern(message: AcpMessage): string | false | undefined {
+  function fromClient(message: AcpMessage): string | false | undefined {
     let accepted: RunnerDelivery | undefined;
     if (!message.method) {
       const sent = ownReplies.get(message.id);
@@ -559,13 +502,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       settleDialog(message.id, decision);
       return false;
     }
-    if (message.method === "initialize") {
-      initializeId = message.id;
-      if (sandboxed) {
-        (message.params as InitializeParams).clientCapabilities = { ...(message.params as InitializeParams).clientCapabilities, fs: {}, terminal: false };
-        return JSON.stringify(message);
-      }
-    }
+    if (message.method === "initialize") initializeId = message.id;
     if (message.method === "$/cancel_request") {
       const requestId = (message.params as CancelParams | undefined)?.requestId;
       if (setups.delete(requestId)) status();
@@ -585,10 +522,10 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       if (!ready && config.resume && message.method === "session/new") {
         if (config.recheckCommit) {
           resumeFailed = true;
-          writeFrame(toClient, refuseSetup(message.id, "Tern ACP could not resume the original session"));
+          writeFrame(toClient, refuseSetup(message.id, "ACP could not resume the original session"));
           return false;
         }
-        throw new Error("Tern ACP could not resume the original session");
+        throw new Error("ACP could not resume the original session");
       }
       if (config.additionalDirectories?.length) {
         params.additionalDirectories = [...new Set([
@@ -615,11 +552,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     if ((message.method === "session/prompt" || message.method === steeringMethod) && delivery && delivery.steerId === undefined) {
       const kind = message.method === steeringMethod ? "steer" : "prompt";
       const params = message.params as Partial<PromptParams> | undefined;
-      // Independent launches assign the RPC ID when sending; legacy panes still submit text
-      // through Tern's composer, which assigns its own ID.
-      const matches = client ? delivery.attempt === kind && message.id === deliveryRpc(delivery.file, kind)
-        : Array.isArray(params?.prompt) && params.prompt.some(({ type, text }) => type === "text" && text === delivery!.text);
-      if (matches && params?.sessionId === session) {
+      if (delivery.attempt === kind && message.id === deliveryRpc(delivery.file, kind) && params?.sessionId === session) {
         if (kind === "steer") delivery.steerId = message.id;
         else accepted = delivery;
       }
@@ -643,14 +576,9 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       const turn = randomUUID();
       const entry: PromptEntry = { turn, session: (message.params as PromptParams).sessionId, output: { text: "" } };
       turnError = undefined;
-      if (observe && binding?.coordinator === project) {
-        entry.observation = { sequence: ++turnSequence, start: performance.now() };
-      }
       prompts.set(message.id, entry);
       if (accepted) confirmDelivery(turn);
       status();
-      if (entry.observation) observe?.({ event: "coordinator.turn", project, launch_id: config.id!, turn_id: turn, stage: "begin",
-        at_ms: Date.now(), sequence: entry.observation.sequence });
     }
   }
 
@@ -671,11 +599,6 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
 
   // What goes on to the client: false drops the frame, a string replaces it, undefined forwards it.
   function fromAgent(message: AcpMessage): string | false | undefined {
-    if (sandboxed && /^(fs|terminal)\//.test(message.method as string)) {
-      if (message.id !== undefined) writeFrame(child.stdin, { jsonrpc: "2.0", id: message.id,
-        error: { code: -32601, message: "Worker filesystem and terminal tools must run inside Safehouse" } });
-      return false;
-    }
     if (message.method) {
       trackConfig(message);
       trackTurnOutput(message);
@@ -688,7 +611,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         // A request of a turn already interrupted is answered as cancelled at once, never left pending.
         if (record.turn !== undefined && record.turn === cancelledTurn) {
           settleDialog(message.id, { outcome: "cancelled", reason: "its turn was interrupted" });
-          return client ? undefined : false;
+          return;
         }
         status();
       } else if (message.method === "$/cancel_request" && dialogs.has((message.params as CancelParams | undefined)?.requestId)) {
@@ -704,7 +627,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       else optionRequest.reject(Object.assign(new Error(message.error?.message ?? "Could not set ACP configuration"), { rpcError: message.error }));
       return false;
     }
-    if (client && typeof message.id === "string" && message.id.startsWith("tp-view-config-")) {
+    if (typeof message.id === "string" && message.id.startsWith("tp-view-config-")) {
       // A timed-out caller may be gone when its agent finally applies the change. A response to
       // a superseded request cannot replace the current options.
       const options = (message.result as SessionResult | undefined)?.configOptions;
@@ -715,7 +638,7 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     let rewritten = false;
     if (initializeId !== undefined && message.id === initializeId) {
       initializeId = undefined;
-      if (client && message.result) agentCapabilities = (message.result as InitializeResult).agentCapabilities ?? {};
+      if (message.result) agentCapabilities = (message.result as InitializeResult).agentCapabilities ?? {};
       if (antigravity && message.result) {
         (message.result as SessionResult)._meta = { ...(message.result as SessionResult)._meta, steering: { supported: true } };
         rewritten = true;
@@ -758,7 +681,6 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     if (prompt) {
       prompts.delete(message.id);
       const last = ![...prompts.values()].some((entry) => entry.turn === prompt.turn);
-      const finished = last && prompt.observation ? performance.now() : undefined;
       if (last) {
         const rpcError = message.error;
         const cancelled = stopReason === "cancelled" || cancelledTurn === prompt.turn;
@@ -774,12 +696,11 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
         rewritten = true;
       }
       status();
-      if (finished !== undefined) observeEnd(prompt, message, finished, turnError);
     }
     if (rewritten) return JSON.stringify(message);
   }
 
-  function connect(input: Readable | NodeJS.ReadableStream, output: Writable | NodeJS.WritableStream, observe: (message: AcpMessage) => string | false | undefined) {
+  function connect(input: Readable, output: Writable, observe: (message: AcpMessage) => string | false | undefined) {
     const reader = createInterface({ input, crlfDelay: Infinity });
     reader.on("line", (line) => {
       if (ending || !line.trim()) return;
@@ -791,10 +712,10 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     return reader;
   }
 
-  // Headless: steer into the active turn, otherwise send an ordinary prompt.
+  // Steer into the active turn, otherwise send an ordinary prompt.
   function handOver(): void {
     delivery!.attempt = prompts.size ? "steer" : "prompt";
-    client![delivery!.attempt](session as string, delivery!.text, deliveryRpc(delivery!.file, delivery!.attempt), delivery!.prompt);
+    client[delivery!.attempt](session as string, delivery!.text, deliveryRpc(delivery!.file, delivery!.attempt), delivery!.prompt);
   }
 
   // What keeps an idle-only shutdown from being accepted, or "" when idle.
@@ -849,9 +770,9 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     pollConfig();
     if (delivery) {
       // The headless client may confirm synchronously, clearing `delivery`.
-      if (client && !delivery.attempt && !prompts.size) return handOver();
+      if (!delivery.attempt && !prompts.size) return handOver();
       if (prompts.size) delivery.deadline = Date.now() + inputTimeout;
-      else if (Date.now() >= delivery.deadline) throw new Error("Tern ACP did not accept the queued prompt");
+      else if (Date.now() >= delivery.deadline) throw new Error("ACP did not accept the queued prompt");
       return;
     }
     if (crashed || !ready || setups.size || (prompts.size ? !steering : dialogs.size)) return;
@@ -859,16 +780,11 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
     if (!queued || !beginDelivery(location, queued.file)) return;
     delivery = { ...queued, deadline: Date.now() + inputTimeout };
     status();
-    if (client) {
-      handOver();
-      return;
-    }
-    const event = { ev: "send", sf: "acp", id: "dock.composer.line.input", text: queued.text };
-    send("text", `\x1b_tsp;e;${JSON.stringify(event)}\x1b\\`);
+    handOver();
   }
 
   status();
-  const clientInput = connect(client?.input ?? process.stdin, child.stdin, fromTern);
+  const clientInput = connect(client.input, child.stdin, fromClient);
   const agentInput = connect(child.stdout, toClient, fromAgent);
   child.stderr.pipe(process.stderr, { end: false });
   clientInput.on("close", () => stop());
@@ -890,10 +806,8 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
       endDelivery(location, delivery.file, delivery.steerId === undefined ? "failed" : "uncertain", error || "the runner stopped");
     }
     for (const id of dialogs.keys()) endDialog(id, "expired", "the runner stopped");
-    const unfinished = observe && new Map([...prompts.values()].map(entry => [entry.turn, entry]));
     prompts.clear();
     status();
-    unfinished?.forEach(entry => observeEnd(entry));
     exited.resolve();
   });
   const signals = ["SIGHUP", "SIGTERM", "SIGINT"];
@@ -903,11 +817,10 @@ async function relay(launch: SandboxLaunch, claudeEnv?: Env): Promise<void> {
   interval = setInterval(() => {
     try { poll(); } catch (failure) { stop((failure as Error).message); }
   }, Number(process.env.TP_RUNNER_POLL_MS) || 250);
-  client?.open().catch((failure) => stop(`ACP session: ${failure.message}`));
+  client.open().catch((failure) => stop(`ACP session: ${failure.message}`));
   await exited.promise;
   clientInput.close();
   agentInput.close();
-  if (!client) process.stdin.pause();
   for (const signal of signals) process.off(signal, handleSignal);
   if (error) throw new Error(error);
 }
@@ -920,7 +833,6 @@ try {
     try {
       // Every recorded launch carries the identity of its working directory.
       verifyLaunch(config as LaunchPlacement);
-      if (!client && !/^[1-9]\d*$/.test(process.env.TERN_PANE ?? "")) throw new Error("Tern pane ID is missing");
       // An idle-only request is answered once the session is open (poll()).
       const pendingShutdown = readJson<ShutdownRequest>(shutdown);
       if (pendingShutdown && !pendingShutdown.ifIdle) writeState({ state: "exited", session: config.resume, session_config: original, ended: true });
@@ -931,7 +843,7 @@ try {
       }
       throw failure;
     }
-  }, ".agent.lock", { wait: client ? 2000 : 0 });
+  }, ".agent.lock", { wait: 2000 });
 } catch (failure) {
   console.error((failure as Error).message);
   process.exitCode = 1;

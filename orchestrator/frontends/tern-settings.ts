@@ -3,10 +3,9 @@ import type { FrontendDescriptor, FrontendSettings } from "./contract.ts";
 
 export type TernSettings = { socket?: string; config_dir?: string };
 
-// Offline validation also used by migration and the legacy pane executor.
 export const ternDescriptor = {
   id: "tern",
-  operations: ["board", "snapshot", "dashboard", "focus", "native-chat", "attach-view", "list-views", "close-view", "install-plugin"],
+  operations: ["board", "snapshot", "dashboard", "focus", "attach-view", "list-views", "close-view", "install-plugin"],
   settings(raw: FrontendSettings): TernSettings {
     const settings: TernSettings = {};
     for (const [key, value] of Object.entries(raw)) {

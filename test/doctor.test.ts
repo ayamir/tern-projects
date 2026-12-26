@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Project } from "../orchestrator/project.ts";
-import { runDaemon } from "../orchestrator/watcher/daemon.ts";
-import { diagnoseNotifications } from "../orchestrator/watcher/notify/index.ts";
 import { eventually, fixture } from "./fixtures/runs.ts";
 
 type Alert = { id: string; rule: string; severity: string; title: string; detail: string; path: string; prompt: string };
@@ -44,7 +40,6 @@ coordinator_profile = "coord-steady"
 thread_profile = "${broken ? "missing-default" : "worker-steady"}"
 coordinator_profiles = ["coord-steady", "third-party"${broken ? ', "route-missing"' : ""}]
 thread_profiles = ["worker-steady", "gemini-profile"${broken ? ', "pool-missing", "missing-enabled"' : ""}]
-ide_test_runtime = true
 ${thresholds}
 [[repos]]
 id = "app"
@@ -52,16 +47,6 @@ path = ${JSON.stringify(repo)}
 [[repos]]
 id = "dependency"
 path = ${JSON.stringify(broken ? join(s.temp, "missing-repository") : dependency)}
-[[resources]]
-id = "source"
-kind = "git-objects-read"
-repo = "dependency"
-${broken ? '[[resources]]\nid = "orphan"\nkind = "git-checkout-read"\nrepo = "missing-id"\n' : ""}
-[[workflows]]
-id = "bound"
-capability = "ide-test"
-repo = "app"
-inputs = ["${broken ? "missing-input" : "source"}"]
 +++
 # 项目说明
 
@@ -71,7 +56,7 @@ inputs = ["${broken ? "missing-input" : "source"}"]
   return { ...s, dir, files, write, configure, settings, alertList };
 }
 
-test("B1–B5 在 Watcher 停机时仍由 dashboard 和 doctor 检出，修复后清零", t => {
+test("B1–B5 由 dashboard 和 doctor 检出，修复后清零", t => {
   const s = projectFixture(t), { files, write } = s;
   s.settings(true);
   for (const [id, status] of [["t-0001", "resolved"], ["t-0002", "open"]]) {
@@ -95,16 +80,15 @@ test("B1–B5 在 Watcher 停机时仍由 dashboard 和 doctor 检出，修复�
   write(files.brief, "[现行](../../agent/records/memory/rules.md)");
   write(files.common, "x".repeat(10240));
 
-  assert.equal(s.json(["watcher", "status"]).status, "not_running");
   const alerts = s.alertList();
-  assert.ok(Array.isArray(alerts), "dashboard should expose the governance alerts without a watcher");
+  assert.ok(Array.isArray(alerts));
   assert.deepEqual([...new Set(alerts.map(alert => alert.rule))].sort(), rules);
   assert.equal(new Set(alerts.map(alert => alert.id)).size, alerts.length);
   assert.deepEqual(s.alertList(), alerts);
   const index = s.json<{ projects: { governanceAlerts: Alert[] }[] }>(["dashboard"]);
   assert.deepEqual(index.projects[0].governanceAlerts, alerts);
   for (const [rule, expected] of [
-    ["B1", ["missing-repository", "missing-id", "missing-input"]],
+    ["B1", ["missing-repository"]],
     ["B2", ["route-missing", "pool-missing", "missing-default", "missing-enabled"]],
     ["B3", ["t-0001", "t-9999"]],
     ["B4", ["missing rule.md", "missing absolute.md", "gone.md", "retired-agent", "worker-retired", "retired-cli", "retired-list"]],
@@ -122,7 +106,6 @@ test("B1–B5 在 Watcher 停机时仍由 dashboard 和 doctor 检出，修复�
   // every drift even when another doctor check returns a nonzero status.
   const doctor = s.exec(["doctor", slug]).stdout;
   for (const { rule, title, path } of alerts) assert.ok(doctor.includes(rule) && doctor.includes(title) && doctor.includes(path), title);
-  assert.equal(existsSync(join(s.root, ".watcher")), false);
   assert.equal(existsSync(join(s.dir, ".state", "coordinator.json")), false);
 
   s.settings();
@@ -154,77 +137,16 @@ test("B5 按 UTF-8 字节应用三个项目阈值，略过 archive 文件", t =>
   assert.deepEqual(sizeAlerts(), []);
 });
 
-test("B1 复用启动授权预检，档位配置损坏时仍检查项目与文档", t => {
+test("档位配置损坏时仍检查项目与文档", t => {
   const s = projectFixture(t), { files, write } = s;
   s.settings();
   write(files.rules, "# Rules");
-  const registration = readFileSync(join(s.dir, files.project), "utf8");
-  write(files.project, registration.replace("\n+++\n", [
-    "", '[[workflows]]', 'id = "competing"', 'capability = "ide-test"', 'repo = "app"', 'inputs = ["source"]', "+++", "",
-  ].join("\n")));
-  assert.deepEqual(s.alertList().map(({ rule, detail }) => [rule, detail]), [
-    ["B1", "ide_test_runtime: workflows bound, competing all apply to " + join(s.temp, "app")],
-  ]);
-
   writeFileSync(join(s.root, "config.json"), '{"defaults":{"thread_profile":"unregistered-default"}}');
   write(files.rules, "[Missing](missing.md)");
-  assert.deepEqual([...new Set(s.alertList().map(({ rule }) => rule))], ["B1", "B2", "B4"]);
+  assert.deepEqual([...new Set(s.alertList().map(({ rule }) => rule))], ["B2", "B4"]);
   const doctor = s.exec(["doctor", slug]);
-  assert.match(doctor.stdout, /治理告警 · 3 条/);
+  assert.match(doctor.stdout, /治理告警 · 2 条/);
   assert.match(doctor.stdout, /B2.*unregistered-default/);
-});
-
-test("Watcher 周期同步 B1–B5，Inbox、飞书队列和协调者均零打扰", async t => {
-  const s = projectFixture(t), { files, write } = s;
-  write(files.rules, "# Rules");
-  const opened = s.json(["open", slug, "--frontend", "cli", "--coordinator-only", "--no-ticker"]);
-  const transcript = () => s.json(["view", "snapshot", slug, "coordinator"]);
-  const input = s.exec(["coordinator", "prompt", slug, "--text", "fixture before audit"]);
-  assert.equal(input.status, 0, input.stderr);
-  const runDir = join(s.dir, ".state", "runs", opened.coordinator.launchId);
-  const sent = await eventually(() => {
-    if (transcript().state !== "idle") return;
-    const files = readdirSync(join(runDir, "sent")).sort();
-    if (files.some(file => readFileSync(join(runDir, "sent", file), "utf8").includes("fixture before audit"))) return files;
-  });
-
-  let cards = 0;
-  const receiver = createServer((_request, response) => { cards++; response.end('{"code":0}'); });
-  await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve));
-  t.after(() => receiver.close());
-  const address = receiver.address();
-  assert.ok(address && typeof address !== "string");
-  const watcher = join(s.root, ".watcher"), webhook = join(watcher, "fixture-webhook");
-  mkdirSync(watcher, { mode: 0o700 });
-  writeFileSync(webhook, `http://127.0.0.1:${address.port}/fixture`, { mode: 0o600 });
-  writeFileSync(join(watcher, "config.json"), JSON.stringify({
-    version: 1, projects: { [slug]: { inbox: true, lark: { group: "fixture", file: webhook } } },
-  }), { mode: 0o600 });
-  s.settings(true);
-  write(files.tasks, "- [ ] 缺失 · t-9999\n" + "x".repeat(8192));
-  write(files.rules, "[失效](missing.md)");
-  const result = () => JSON.parse(readFileSync(join(watcher, slug, "governance.json"), "utf8"));
-  const project = Project.open(s.root, slug);
-  const before = diagnoseNotifications(project);
-
-  assert.equal(await runDaemon({ root: s.root, projects: [slug], once: true, expectTicker: false }), 0);
-  const alerts = s.alertList();
-  assert.deepEqual([...new Set(alerts.map(alert => alert.rule))].sort(), rules);
-  assert.deepEqual(result().alerts, alerts);
-  assert.deepEqual(diagnoseNotifications(project), before);
-  assert.equal(cards, 0);
-  assert.deepEqual(readdirSync(join(s.dir, "inbox")), ["done"]);
-  assert.deepEqual(readdirSync(join(runDir, "sent")).sort(), sent);
-  for (const folder of ["queue", "claimed"]) assert.deepEqual(readdirSync(join(runDir, folder)), []);
-  assert.equal(transcript().launchId, opened.coordinator.launchId);
-  assert.doesNotMatch(s.tp(["watcher", "status", "--project", slug]), /治理告警|B[1-5]/);
-
-  s.settings();
-  write(files.tasks, "# Tasks");
-  write(files.rules, "# Rules");
-  assert.equal(await runDaemon({ root: s.root, projects: [slug], once: true, expectTicker: false }), 0);
-  assert.deepEqual(result().alerts, []);
-  assert.deepEqual(s.alertList(), []);
 });
 
 test("CLI 仅拉起协调者，等待就绪后可接收单条和批量治理提示", async t => {

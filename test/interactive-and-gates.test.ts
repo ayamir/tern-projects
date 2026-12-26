@@ -90,7 +90,6 @@ test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针�
   assert.equal(spawnSync("git", ["-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"]).status, 0);
   run.tp(["new", slug, "--name", "交接项目", "--goal", "按分支安排复审", "--repo", repo, "--repo", missing]);
   renameSync(missing, `${missing}-offline`);
-  run.tp(["set", slug, "local_test_runtime", "true"]);
   const memory = join(run.root, slug, "agent", "records", "MEMORY.md");
   writeFileSync(memory, "永久约定：先在隔离工作树验证。\n" + `${"继续核对🧪".repeat(48)}\n`.repeat(80));
   const thread = run.json(startArgs(slug, repo, "brief-worker"), { input: "Fixture task." });
@@ -100,7 +99,7 @@ test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针�
   const brief = result.stdout;
   assert.ok(Buffer.byteLength(brief, "utf8") <= 4096);
   assert.doesNotMatch(brief, /\ufffd/);
-  for (const text of ["交接项目", "按分支安排复审", "--root", "永久约定", memory, "PROJECT.md", "tp-host-test",
+  for (const text of ["交接项目", "按分支安排复审", "--root", "永久约定", memory, "PROJECT.md",
     "tp claim", "tp unclaim", "tp submit-pr", thread.id, thread.branch, "workspace-repo", claim.id, "external/check", "missing-repo"]) {
     assert.ok(brief.includes(text), `精简上下文包含 ${text}`);
   }
@@ -109,13 +108,12 @@ test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针�
   assert.match(brief, /已省略.*记忆/);
 });
 
-test("手工会话复用工作树、测试授权和 Tern 配置选项，默认静默完成", async (context) => {
+test("手工会话复用工作树和 Tern 配置选项，默认静默完成", async (context) => {
   const run = fixture(context), slug = "manual-chat", repo = run.repo("fixture-source");
   fakeTern(run);
   run.tp(["new", slug, "--repo", repo]);
   writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex/fixture-model" } } });
   run.tp(["set", slug, "thread_profiles", "codex,triage"]);
-  run.tp(["set", slug, "local_test_runtime", "true"]);
   writeFileSync(join(run.root, slug, "agent", "records", "MEMORY.md"), "每次复审先核对提交。\n");
   run.tp(["claim", slug, "--repo", repo, "--branch", "external/check", "--note", "终端验收"]);
   const { coordinator } = run.json(["open", slug, "--frontend", "cli", "--no-ticker"]);
@@ -131,12 +129,11 @@ test("手工会话复用工作树、测试授权和 Tern 配置选项，默认�
   assert.equal(chat.role, "researcher");
   assert.equal(chat.profile, "triage");
   assert.equal(chat.kind, "worktree");
-  assert.equal(chat.sandbox, "safehouse");
   assert.notEqual(chat.cwd, repo);
   assert.equal(spawnSync("git", ["-C", chat.cwd, "branch", "--show-current"], { encoding: "utf8" }).stdout.trim(), chat.branch);
   assert.ok(chat.view?.block);
   const brief = readFileSync(join(chat.thread_dir, "brief.md"), "utf8");
-  for (const text of ["由用户手工驱动", "每次复审先核对提交", "MEMORY.md", "external/check", "tp submit-pr", "tp-host-test"]) assert.ok(brief.includes(text), text);
+  for (const text of ["由用户手工驱动", "每次复审先核对提交", "MEMORY.md", "external/check", "tp submit-pr"]) assert.ok(brief.includes(text), text);
   const show = () => run.json(["thread", "show", slug, chat.id, "--frontend", "cli"]);
   const ready = await eventually(() => {
     const row = show();
@@ -184,8 +181,8 @@ test("没有指定仓库时手工会话使用独立目录，允许使用默认�
   run.tp(["new", slug]);
   writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex/fixture-model" } } });
   run.tp(["set", slug, "thread_profiles", "codex"]);
-  const chat = run.json(["chat", slug, "--no-quiet", "--unsandboxed"]);
-  assert.deepEqual([chat.title, chat.kind, chat.profile, chat.quiet, chat.unsandboxed], ["手工会话", "tab", "codex", false, true]);
+  const chat = run.json(["chat", slug, "--no-quiet"]);
+  assert.deepEqual([chat.title, chat.kind, chat.profile, chat.quiet], ["手工会话", "tab", "codex", false]);
   assert.equal(chat.repo, "");
   assert.equal(chat.branch, "");
   assert.equal(chat.interactive, true);

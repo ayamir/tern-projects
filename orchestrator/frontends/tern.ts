@@ -6,7 +6,7 @@ import { REPO, TP_LAUNCHER, readText, sh, writeJson } from "../lib.ts";
 import { Project } from "../project.ts";
 import { runPath } from "../runs.ts";
 import * as views from "../tern.ts";
-import { command, connection, endpointKey, inspect, launchMarker, sessionNames } from "./tern-host.ts";
+import { connection, endpointKey, inspect, launchMarker, sessionName } from "./tern-host.ts";
 import { ternDescriptor, type TernSettings } from "./tern-settings.ts";
 import type { FrontendAdapter, HostContext, LaunchTarget, PluginInstallation } from "./contract.ts";
 
@@ -22,12 +22,9 @@ function targetProject(target: LaunchTarget, ctx?: HostContext<TernSettings>): P
 
 export { rememberConnection } from "./tern-host.ts";
 
-const nativeChat = {
-  bridge(ctx, target) {
-    const project = targetProject(target, ctx);
-    return { argv: [TP_LAUNCHER, "--node", join(REPO, "bin", "acp-attach.ts"), runPath(project, target.launchId, "launch.json"), launchMarker(target.launchId)] };
-  },
-} satisfies NonNullable<FrontendAdapter<TernSettings>["nativeChat"]>;
+// The program a view pane runs to replay and follow one launch.
+const bridge = (project: Project, target: LaunchTarget): string[] =>
+  [TP_LAUNCHER, "--node", join(REPO, "bin", "acp-attach.ts"), runPath(project, target.launchId, "launch.json"), launchMarker(target.launchId)];
 
 export const ternAdapter = {
   ...ternDescriptor,
@@ -52,7 +49,7 @@ export const ternAdapter = {
   },
   attachView(ctx, target) {
     const project = targetProject(target, ctx);
-    return views.attach(project, target, ctx.frontendId, connection(project, ctx.settings), nativeChat.bridge(ctx, target));
+    return views.attach(project, target, ctx.frontendId, connection(project, ctx.settings), bridge(project, target));
   },
   focusView(ctx, target) {
     const project = targetProject(target, ctx);
@@ -80,13 +77,12 @@ export const ternAdapter = {
     }
     return lines;
   },
-  nativeChat,
 } satisfies FrontendAdapter<TernSettings>;
 
 // Plugin installation is local and also works when the daemon is offline.
 function installPlugin(ctx: HostContext<TernSettings>): PluginInstallation {
   const project = hostProject(ctx);
-  const quickProject = project && { dir: project.dir, sessions: sessionNames(project) };
+  const quickProject = project && { dir: project.dir, sessions: [sessionName(project)] };
   const tern = executable(program());
   const endpoint = connection(project, ctx.settings);
   const env = {

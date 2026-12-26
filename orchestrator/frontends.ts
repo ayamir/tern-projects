@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readJson, writeJson } from "./lib.ts";
 import { withLifecycleLock } from "./lifecycle-lock.ts";
-import { listSlugs, Project, type ProjectState } from "./project.ts";
-import type { FrontendAdapter, FrontendDescriptor, FrontendSettings, HostContext, NativeChatCapability, Operation, Probe } from "./frontends/contract.ts";
+import { Project } from "./project.ts";
+import type { FrontendAdapter, FrontendDescriptor, FrontendSettings, HostContext, Operation, Probe } from "./frontends/contract.ts";
 
 interface FrontendConfigEntry {
   adapter?: unknown;
@@ -34,8 +34,6 @@ export interface FrontendListing extends FrontendEntry<FrontendSettings> {
   operations: readonly Operation[];
   reason?: string;
   version?: string;
-  nativeChat?: readonly NativeChatCapability[];
-  nativeChatError?: string;
 }
 
 type Adapter = FrontendAdapter<FrontendSettings>;
@@ -76,34 +74,26 @@ function decode<S>(id: string, entry: FrontendConfigEntry, descriptor: FrontendD
   return { id, adapter: descriptor.id, enabled, settings: descriptor.settings(settings) };
 }
 
-// New roots prefer the CLI. Roots with legacy Tern-era projects keep Tern as the preference.
-export function defaultFrontend(root: string, config: RootConfig = configAt(root)): string {
-  if (config.defaults?.frontend) return config.defaults.frontend;
-  const legacy = listSlugs(root).some((slug) => readJson<ProjectState>(join(root, slug, ".state", "project.json"), {}).backend === "tern");
-  return legacy ? "tern" : "cli";
-}
+export const defaultFrontend = (config: RootConfig): string => config.defaults?.frontend || "cli";
 
-function candidates(root: string, config: RootConfig, adapter: string): [string, FrontendConfigEntry][] {
+function candidates(config: RootConfig, adapter: string): [string, FrontendConfigEntry][] {
   const choices = Object.entries(registered(config)).filter((item): item is [string, FrontendConfigEntry] =>
     entryObject(item[1]) && item[1].adapter === adapter).sort(([first], [second]) => first.localeCompare(second));
   if (choices.length < 2) return choices;
-  const preferred = defaultFrontend(root, config);
+  const preferred = defaultFrontend(config);
   const index = choices.findIndex(([id]) => id === preferred);
   if (index > 0) choices.unshift(...choices.splice(index, 1));
   return choices;
 }
 
-// Offline lookup also supplies the endpoint for older view records that stored only its key.
-export function* configuredEntries<S>(root: string, descriptor: FrontendDescriptor<S>, config = configAt(root)): Generator<FrontendEntry<S>> {
-  for (const [id, raw] of candidates(root, config, descriptor.id)) {
-    try { yield decode(id, raw, descriptor); }
-    catch { /* An invalid entry only affects that ID. */ }
-  }
-}
-
-// The legacy executor and migration use this offline lookup.
+// The first enabled, valid entry of an adapter, preferring the default frontend.
 export function active<S>(root: string, descriptor: FrontendDescriptor<S>, config = configAt(root)): FrontendEntry<S> | undefined {
-  for (const entry of configuredEntries(root, descriptor, config)) if (entry.enabled) return entry;
+  for (const [id, raw] of candidates(config, descriptor.id)) {
+    try {
+      const entry = decode(id, raw, descriptor);
+      if (entry.enabled) return entry;
+    } catch { /* An invalid entry only affects that ID. */ }
+  }
 }
 
 function update<T>(root: string, change: (frontends: Registered, config: RootConfig) => { entry: T; changed: boolean }): T {
@@ -130,8 +120,7 @@ export function setEnabled(root: string, id: string, enabled: boolean): Frontend
 export function requireOperation(frontend: FrontendSelection, operation: Operation): void {
   const operations = frontend.probe?.operations ?? frontend.adapter.operations;
   if (!operations.includes(operation)) {
-    const reason = operation === "native-chat" && frontend.probe?.nativeChatError;
-    throw new Error(`frontend ${frontend.id} does not support ${operation}; ${reason || `it supports ${operations.join(", ")}`}`);
+    throw new Error(`frontend ${frontend.id} does not support ${operation}; it supports ${operations.join(", ")}`);
   }
 }
 
@@ -144,7 +133,7 @@ interface SelectOptions {
 
 const operationMethods: Partial<Record<Operation, keyof Adapter>> = {
   "attach-view": "attachView", "list-views": "listViews", focus: "focusView", "close-view": "closeView",
-  "install-plugin": "installPlugin", "native-chat": "nativeChat",
+  "install-plugin": "installPlugin",
 };
 
 export function createRegistry(adapters: readonly Adapter[]) {
@@ -177,7 +166,7 @@ export function createRegistry(adapters: readonly Adapter[]) {
     const adapter = lookup(adapterId);
     const found = active(root, adapter, config);
     if (found) return bind(root, project, found, adapter);
-    const candidate = candidates(root, config, adapterId)[0];
+    const candidate = candidates(config, adapterId)[0];
     if (!candidate) throw new Error(`no ${adapterId} frontend is registered; run tp frontend add ${adapterId} --adapter ${adapterId}`);
     const [id, raw] = candidate;
     try { decode(id, raw, adapter); }
@@ -218,7 +207,7 @@ export function createRegistry(adapters: readonly Adapter[]) {
     },
     async list(root: string, project?: string, cache?: ProbeCache): Promise<FrontendListing[]> {
       const config = configAt(root);
-      const preferred = defaultFrontend(root, config);
+      const preferred = defaultFrontend(config);
       return Promise.all(Object.entries(registered(config)).map(async ([id, raw]) => {
         const adapter = entryObject(raw) && typeof raw.adapter === "string" ? raw.adapter : "";
         const base = { id, adapter, enabled: !entryObject(raw) || raw.enabled !== false, default: id === preferred };
@@ -227,8 +216,6 @@ export function createRegistry(adapters: readonly Adapter[]) {
           const status: Probe = base.enabled ? await listedProbe(frontend, cache) : { available: false, reason: `frontend ${id} is disabled` };
           return { ...base, ...(!status.available && { reason: status.reason }), available: status.available, settings: frontend.context.settings,
             ...(status.endpointKey && { endpointKey: status.endpointKey }), ...(status.version && { version: status.version }),
-            ...(status.available && status.nativeChat && { nativeChat: status.nativeChat }),
-            ...(status.available && status.nativeChatError && { nativeChatError: status.nativeChatError }),
             operations: status.available ? status.operations : [] };
         } catch (error) {
           return { ...base, available: false, settings: {}, operations: [], reason: (error as Error).message };
@@ -241,7 +228,7 @@ export function createRegistry(adapters: readonly Adapter[]) {
       const all = registered(config);
       const active = requested === undefined && defaultAdapter ? preferredFor(root, config, defaultAdapter, project) : undefined;
       const preferred = requested ?? active?.id ??
-        ((project && Project.open(root, project).read().settings.frontend) || defaultFrontend(root, config));
+        ((project && Project.open(root, project).read().settings.frontend) || defaultFrontend(config));
       let selected: FrontendSelection;
       try { selected = await usable(active ?? configured(root, preferred, all[preferred], project)); }
       catch (error) {

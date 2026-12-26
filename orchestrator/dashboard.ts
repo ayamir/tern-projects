@@ -6,7 +6,7 @@ import { validPrUrl } from "./pr.ts";
 import { SNAPSHOT_VERSION } from "./snapshot.ts";
 import { threadRole } from "./thread-role.ts";
 import { isOpen } from "./threads.ts";
-import { checkGovernance, type GovernanceAlert } from "./watcher/governance.ts";
+import { checkGovernance, type GovernanceAlert } from "./doctor.ts";
 import type { ActivityCard } from "./activity.ts";
 import type { FrontendListing } from "./frontends.ts";
 import type { ViewRef } from "./frontends/contract.ts";
@@ -19,7 +19,7 @@ import type { ThreadRole } from "./types.ts";
 
 interface PullRequest { url: string; state?: string; review?: string }
 type Approval = Pick<Interaction, "id" | "kind" | "title" | "message" | "mode" | "options" | "schema">;
-type DashboardView = Pick<ViewRef, "adapter" | "frontendId" | "endpointKey" | "viewId"> & { kind: "terminal" | "native-chat" };
+type DashboardView = Pick<ViewRef, "adapter" | "frontendId" | "endpointKey" | "viewId"> & { kind: "native-chat" };
 export type DashboardFrontend = Omit<FrontendListing, "settings">;
 interface DashboardLaunch {
   state: string;
@@ -35,7 +35,7 @@ interface DashboardThread extends DashboardLaunch {
   research: { github?: string; lastChecked?: string } | undefined;
 }
 
-// The same JSON project goes to the Tern, Paseo and Herdr dashboards.
+// The JSON project a frontend dashboard renders.
 export interface DashboardProject {
   slug: string;
   name: string;
@@ -71,9 +71,7 @@ function launch({ state, block, error, views = [], interactions = [] }: Displaye
   return {
     state, block, error,
     interactions: (interactions as Interaction[]).map(({ id, kind, title, message, mode, options, schema }) => ({ id, kind, title, message, mode, options, schema })),
-    views: views.map(({ adapter, frontendId, endpointKey, viewId, locator }) => ({
-      adapter, frontendId, endpointKey, viewId, kind: adapter === "tern" || locator.agent ? "native-chat" : "terminal",
-    })),
+    views: views.map(({ adapter, frontendId, endpointKey, viewId }) => ({ adapter, frontendId, endpointKey, viewId, kind: "native-chat" })),
   };
 }
 

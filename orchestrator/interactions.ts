@@ -6,8 +6,7 @@
 // Whether an answer reached the agent is recorded apart, by the runner, after it sent the reply:
 // <id>.delivery.json is "delivered" once the write to the agent completed, "failed" when that
 // write failed, or "withdrawn" when the agent stopped waiting first. Only the
-// decision, checked against what the request offered, reaches the agent. The Worker cannot write
-// here: its sandbox gets the project directory read-only.
+// decision, checked against what the request offered, reaches the agent.
 import { randomUUID } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";

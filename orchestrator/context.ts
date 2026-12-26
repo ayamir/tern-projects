@@ -58,15 +58,13 @@ export function brief(project: Project): string {
   const slug = project.slug, memory = project.recordPath("MEMORY.md");
   const names = new Map(repoIds(settings.repos).map((id, i) => [settings.repos[i].path, id]));
   const nameOf = (repo: string): string => names.get(repo) ?? (names.has(repo) ? repo : basename(repo));
-  const tools = [settings.local_test_runtime && "tp-host-test", settings.ide_test_runtime && "tp-ide-test",
-    settings.release_packaging && "tp-release-pack"].filter(Boolean);
   const header = [
     `# ${clip(oneLine(project.displayName(settings)), 160)} · ${slug}`,
     `目标 · ${clip(oneLine(settings.goal), 220) || "未填写"}`,
     `TP 命令前缀 · ${clip(prefix(project.root), 512)}`,
     `项目规则 · ${clip(project.path("PROJECT.md"), 512)}`,
     `永久记忆 · ${clip(memory, 1024)}`,
-    `测试脚手架 · ${[...tools, '使用简报给出的工作目录和短 $TMPDIR'].join(" · ")}`,
+    "临时文件 · 使用简报给出的工作目录和短 $TMPDIR",
   ].join("\n") + "\n";
   const footer = [
     "", `登记 · tp claim ${slug} --repo PATH_OR_ID --branch NAME --note TEXT`,

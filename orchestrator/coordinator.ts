@@ -5,10 +5,9 @@ import { prefix } from "./project.ts";
 import * as launches from "./launches.ts";
 import * as runs from "./runs.ts";
 import * as threads from "./threads.ts";
-import { hintLaunch } from "./watcher/launch.ts";
-import type { AfterRunClose, ExecutionObservation, LaunchPromptOptions } from "./launches.ts";
+import type { AfterRunClose, LaunchPromptOptions } from "./launches.ts";
 import type { Project } from "./project.ts";
-import type { CoordinatorRecord, LaunchRecord, ThreadRecord } from "./types.ts";
+import type { CoordinatorRecord, LaunchRecord, LiveState, ThreadRecord } from "./types.ts";
 
 // One project agent or thread launch in a recover() result.
 export interface RecoverResult {
@@ -17,7 +16,6 @@ export interface RecoverResult {
   previousLaunchId?: string;
   state: string;
   outcome?: string;
-  block?: number;
   reason?: string;
   error?: string;
   resumed?: boolean;
@@ -25,30 +23,28 @@ export interface RecoverResult {
   launch?: LaunchRecord | null;
 }
 
-type LaunchError = Error & { older?: boolean; busy?: boolean; pending?: boolean; state?: string };
+type LaunchError = Error & { busy?: boolean; pending?: boolean; state?: string };
 
 const active: string[] = ["starting", "working", "blocked", "idle"];
 
-// Opens or reuses the project's coordinator as an independent launch, started outside the root
-// lock. A frontend attaches its own view afterwards.
-export function open(project: Project, fresh = false, requested?: string, afterRunClose?: AfterRunClose): ExecutionObservation & { record: CoordinatorRecord } {
+// Opens or reuses the project's coordinator, started outside the project lock. A frontend attaches its own view afterwards.
+export function open(project: Project, fresh = false, requested?: string, afterRunClose?: AfterRunClose): { record: CoordinatorRecord; live: LiveState } {
   return start(project, "open", fresh, requested, afterRunClose);
 }
 
-export function restart(project: Project, fresh = false, requested?: string, afterRunClose?: AfterRunClose): ExecutionObservation & { record: CoordinatorRecord } {
+export function restart(project: Project, fresh = false, requested?: string, afterRunClose?: AfterRunClose): { record: CoordinatorRecord; live: LiveState } {
   return start(project, "restart", fresh, requested, afterRunClose);
 }
 
 type Command = "open" | "restart";
 const commandFor = (project: Project, action: Command) => `${prefix(project.root)} ${action === "open" ? "open" : "coordinator restart"} ${project.slug}`;
 
-function start(project: Project, action: Command, fresh: boolean, requested?: string, afterRunClose?: AfterRunClose): ExecutionObservation & { record: CoordinatorRecord } {
+function start(project: Project, action: Command, fresh: boolean, requested?: string, afterRunClose?: AfterRunClose): { record: CoordinatorRecord; live: LiveState } {
   const launch = project.lock(() => openIntent(project, fresh, requested, afterRunClose, action));
   settle(project, launch);
   const record = project.coordinator();
   if (record?.launch?.id !== launch.id) throw new Error("coordinator launch changed before it was ready");
-  // An independent launch is observed until its session opened, as recover() does.
-  if (!runs.owns(record.launch)) return { record, ...launches.observer(project).observe(record.launch) };
+  // Observed until its session opened, as recover() does.
   const live = runs.ready(project, record.launch, {
     fresh: `${commandFor(project, action)} --fresh`, check: `${prefix(project.root)} board ${project.slug}`,
   });
@@ -59,7 +55,7 @@ function settle(project: Project, launch: LaunchRecord | null | undefined): void
   runs.settle(project, launch, () => project.coordinator(), (record, change) => project.setCoordinator({ ...record, ...change }), "coordinator");
 }
 
-// The locked part of open(). An independent launch it records still needs settle().
+// The locked part of open(). A launch it records still needs settle().
 function openIntent(project: Project, fresh: boolean, requested?: string, afterRunClose?: AfterRunClose, action: Command = "open"): LaunchRecord {
   if (project.status === "archived") throw new Error("project is archived");
   const record = project.coordinator();
@@ -70,14 +66,9 @@ function openIntent(project: Project, fresh: boolean, requested?: string, afterR
   const keepProfile = action === "restart" ? record : reuse;
   const profile = requireAllowedProfile(settings, "coordinator", requested ?? (keepProfile ? previousProfile : settings.coordinator_profile));
   const resume = !fresh && profile === previousProfile;
-  const observer = launches.observer(project);
-  const status = observer.live(record?.launch);
-  // An idle legacy launch hands over to an independent run once its runner confirms it exited.
-  const migrate = !runs.owns(record?.launch) && status.state === "idle";
-  if (action === "open" && record?.launch && active.includes(status.state) && !migrate && resume) return record.launch;
+  const status = runs.live(project, record?.launch);
+  if (action === "open" && record?.launch && active.includes(status.state) && resume) return record.launch;
   if (status.state === "uncertain") throw new Error(`coordinator launch is unconfirmed${status.reason ? ` (${status.reason})` : ""}; check it before retrying`);
-  const observationError = observer.legacyProbe?.error;
-  if (status.state === "unknown") throw new Error(`coordinator launch cannot be observed${observationError ? ` (${observationError})` : ""}; check it before retrying`);
   // A running turn is never cut short: --fresh or another profile waits for it to finish.
   if (active.includes(status.state) && status.state !== "idle") {
     throw new Error(`the ${previousProfile} coordinator is ${status.state}; wait for its current turn to finish before retrying`);
@@ -100,15 +91,14 @@ function openIntent(project: Project, fresh: boolean, requested?: string, afterR
   if (record) {
     try { launches.close(project, record.launch, { ifIdle: status.state === "idle" }, afterRunClose); }
     catch (error) {
-      if ((error as LaunchError).older) throw new Error(`${(error as LaunchError).message}, then run ${retry} once it has exited`);
       throw (error as LaunchError).busy ? new Error(`${(error as LaunchError).message}. Wait for its turn to finish, then retry`) : error;
     }
   }
-  const saved = action === "restart" && status.state === "idle" && runs.owns(record?.launch) ? runs.live(project, record.launch) : status;
+  const saved = action === "restart" && status.state === "idle" ? runs.live(project, record?.launch) : status;
   const command = prefix(project.root);
   const save = (next: LaunchRecord) => project.setCoordinator({ launch: next, profile, agent_settings: agentSettings });
-  const launchOptions = {
-    ...options,
+  return runs.dispatch(project, save, {
+    ...options, binding: { coordinator: project.slug },
     title: `${project.displayName(settings)} · coordinator`, cwd, profile: agent, program,
     resume: resume ? saved.session : undefined,
     original: resume ? saved.session_config : undefined,
@@ -116,19 +106,15 @@ function openIntent(project: Project, fresh: boolean, requested?: string, afterR
     previous: resume ? record?.launch : undefined,
     previousLocation: resume && record?.launch ? launches.location(project, record.launch) : undefined,
     prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} and follow those instructions.`,
-  };
-  const launch = runs.dispatch(project, save, { ...launchOptions, binding: { coordinator: project.slug } });
-  hintLaunch?.({ event: "launch.observed", project: project.slug, launch_id: launch.id, stage: "intent", at_ms: Date.now() });
-  return launch;
+  });
 }
 
 // For the coordinator, enabled dispatcher and open threads: observed state and recovery result.
-// outcome is running, unstarted, started or confirmed (an unconfirmed independent launch),
+// outcome is running, unstarted, started or confirmed (an unconfirmed launch),
 // restarted (an ended launch resumed), needs_reconcile (state unverifiable; slot kept) or error.
 export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<RecoverResult, "launch">[] {
   const results = project.lock(() => {
     if (project.status !== "active") throw new Error("recovery needs an active project");
-    const observer = launches.observer(project);
     const record = project.coordinator();
     const dispatch = project.dispatcher();
     const targets: { id: string; launch: LaunchRecord | null | undefined; reopen: () => LaunchRecord }[] = [
@@ -141,24 +127,23 @@ export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<R
         reopen: () => dispatcher.startIntent(project, { ifEnabled: true, afterRunClose }),
       }] : []),
       ...threads.list(project).filter((thread) => threads.isOpen(thread) && !threads.isDeferred(thread) && thread.launch).map((thread) => ({
-        id: thread.id, launch: thread.launch, reopen: () => threads.restartIntent(project, thread.id, false, {}, afterRunClose, "recover").launch!,
+        id: thread.id, launch: thread.launch, reopen: () => threads.restartIntent(project, thread.id, false, {}, afterRunClose).launch!,
       })),
     ];
     return targets.map(({ id, launch, reopen }): RecoverResult => {
       const launchId = launch?.id;
       try {
-        const { live: status, pane } = observer.observe(launch);
-        if (runs.owns(launch)) {
+        const status = runs.live(project, launch);
+        if (launch) {
           if (!launch.confirmed && !status.ended && status.state !== "uncertain") {
             return { id, launchId, state: status.state, launch, outcome: status.pid ? "confirmed" : "started" };
           }
           // A runner still opening its session is observed below like one recovery starts.
           if (status.state === "starting") return { id, launchId, state: status.state, launch, outcome: "running", opening: true };
         }
-        if (!launch || active.includes(status.state)) return { id, launchId, state: status.state, block: pane?.block, outcome: launch ? "running" : "unstarted" };
-        if (["uncertain", "unknown"].includes(status.state)) {
-          const observationError = runs.owns(launch) ? undefined : observer.legacyProbe?.error;
-          return { id, launchId, state: status.state, outcome: "needs_reconcile", reason: status.reason ?? observationError ?? "the launch could not be verified" };
+        if (!launch || active.includes(status.state)) return { id, launchId, state: status.state, outcome: launch ? "running" : "unstarted" };
+        if (status.state === "uncertain") {
+          return { id, launchId, state: status.state, outcome: "needs_reconcile", reason: status.reason ?? "the launch could not be verified" };
         }
         if (!status.ended) throw new Error(`could not confirm the previous agent exited (${status.state})`);
         if (!status.session && id !== "dispatcher") throw new Error("previous agent has no saved session");
@@ -168,10 +153,10 @@ export function recover(project: Project, afterRunClose?: AfterRunClose): Omit<R
     });
   });
 
-  // Independent launches are started and confirmed outside the lock, then observed until their
+  // Launches are started and confirmed outside the lock, then observed until their
   // session opened: one that ended first (a session not resumed as recorded, a crashed adapter) failed.
   const command = prefix(project.root);
-  for (const result of results.filter(({ launch, opening }) => runs.owns(launch) && (opening || !launch.confirmed))) {
+  for (const result of results.filter(({ launch, opening }) => launch && (opening || !launch.confirmed))) {
     try {
       if (result.opening) delete result.opening;
       else if (result.id === "coordinator") settle(project, result.launch);

@@ -1,7 +1,6 @@
 // View lookup and the compatibility fields that the CLI and dashboard display.
 import * as interactions from "../interactions.ts";
 import * as launches from "../launches.ts";
-import * as runs from "../runs.ts";
 import * as snapshot from "../snapshot.ts";
 import * as records from "../thread-records.ts";
 import { reportText } from "../threads.ts";
@@ -17,7 +16,7 @@ interface DisplayedThread extends ThreadRow {
   live: DisplayedLive;
 }
 
-interface LegacyBoard extends Board {
+export interface DisplayedBoard extends Board {
   coordinator: DisplayedLive & { profile: string };
   dispatcher?: DisplayedLive & { enabled: boolean; profile: string };
   threads: DisplayedThread[];
@@ -34,8 +33,6 @@ export interface ViewSource {
   frontendId?: string;
   read(targets: readonly LaunchTarget[]): ViewObservation | Promise<ViewObservation>;
 }
-
-export interface TernScope { endpointKey: string; legacy: boolean }
 
 export function launchTarget(project: Project, owner: Owner, launch: LaunchRecord): LaunchTarget {
   return { root: project.root, project: project.slug, owner, launchId: launch.id };
@@ -57,8 +54,8 @@ export function attachReceipt({ view, reused, receipt }: AttachedView) {
   return { ...(receipt ?? view), reused, ...(block !== undefined && { block }) };
 }
 
-function projection(project: Project, sources: readonly ViewSource[], tern?: TernScope | null) {
-  const execution = launches.observer(project);
+// `tern` limits block numbers to one Tern endpoint; null shows none.
+function projection(project: Project, sources: readonly ViewSource[], tern?: string | null) {
   const targets: LaunchTarget[] = [];
   const blocks = new Map<string, number>();
   const viewRefs = new Map<string, ViewRef[]>();
@@ -73,15 +70,12 @@ function projection(project: Project, sources: readonly ViewSource[], tern?: Ter
   }
   return {
     observe(launch: LaunchRecord | null | undefined, owner: Owner): LiveState {
-      const { live, pane } = execution.observe(launch);
-      if (pane && (tern === undefined || tern?.legacy)) blocks.set(ownerKey(owner), pane.block);
-      if (runs.owns(launch)) targets.push(launchTarget(project, owner, launch));
-      return live;
+      if (launch) targets.push(launchTarget(project, owner, launch));
+      return launches.live(project, launch);
     },
     async collect() {
       const results = targets.length ? await Promise.allSettled(sources.map(async (source) => {
-        const shown = source.adapter === "tern" ? targets : targets.filter(({ owner }) => owner.kind !== "dispatcher");
-        return shown.length ? source.read(shown) : { views: [] };
+        return source.read(targets);
       })) : [];
       for (const [index, observation] of results.entries()) {
         const source = sources[index];
@@ -94,7 +88,7 @@ function projection(project: Project, sources: readonly ViewSource[], tern?: Ter
         for (const view of result.views) {
           const key = ownerKey(view.target.owner);
           const block = ternBlock(view);
-          if (block !== undefined && (tern === undefined || tern?.endpointKey === view.endpointKey)) blocks.set(key, block);
+          if (block !== undefined && (tern === undefined || tern === view.endpointKey)) blocks.set(key, block);
           const refs = viewRefs.get(key) ?? [];
           refs.push(view);
           viewRefs.set(key, refs);
@@ -110,15 +104,15 @@ function projection(project: Project, sources: readonly ViewSource[], tern?: Ter
     get ternError() {
       if (tern === null || !sources.some(({ adapter }) => adapter === "tern")) return;
       const error = viewErrors.find(({ adapter, endpointKey }) => adapter === "tern" &&
-        (tern === undefined || endpointKey === tern.endpointKey || endpointKey === undefined));
-      return ((tern === undefined || tern.legacy) ? execution.legacyProbe?.error : undefined) ?? error?.message;
+        (tern === undefined || endpointKey === tern || endpointKey === undefined));
+      return error?.message;
     },
     viewErrors,
   };
 }
 
 // The shared read model is built from execution first. Views only supply display coordinates.
-export async function board(project: Project, { seen = false, views = [], tern }: { seen?: boolean; views?: readonly ViewSource[]; tern?: TernScope | null } = {}): Promise<LegacyBoard> {
+export async function board(project: Project, { seen = false, views = [], tern }: { seen?: boolean; views?: readonly ViewSource[]; tern?: string | null } = {}): Promise<DisplayedBoard> {
   const projected = projection(project, views, tern);
   const data = snapshot.board(project, { seen, observe: projected.observe });
   await projected.collect();
@@ -146,7 +140,7 @@ const otherViews = (live: DisplayedLive) => (live.views ?? []).filter((view) => 
 
 export const claimLine = ({ id, repo, branch, owner, note }: ClaimRecord): string => [id, repo, branch, owner, note].filter(Boolean).join(" · ");
 
-export function renderBoard(data: LegacyBoard, details = false): string {
+export function renderBoard(data: DisplayedBoard, details = false): string {
   const lines = [
     `# ${data.settings.name || data.slug} · ${data.status}`,
     ...(data.settings.goal ? [`Goal: ${data.settings.goal}`] : []),

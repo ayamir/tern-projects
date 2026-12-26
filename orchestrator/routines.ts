@@ -1,7 +1,6 @@
 // Routines: scheduled prompts, `on = "pr"` prompts to a thread, and commands
 // that run only when the user enabled routine commands and approved the text.
 import { readdirSync, lstatSync } from "node:fs";
-import { join } from "node:path";
 import type { StdioOptions } from "node:child_process";
 import { readText, splitFront, parseToml, validateSlug, sha256, sh } from "./lib.ts";
 import type { Project } from "./project.ts";

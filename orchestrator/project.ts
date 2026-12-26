@@ -1,9 +1,9 @@
-import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { defaultRoot, namedProfile, readProfiles, validateProfileName, type Profile, type ProfileDefaults } from "./config.ts";
 import { TP_LAUNCHER, git, humanize, now, parseToml, quote, readJson, readText, scanToml, splitFront, tomlLine, validateSlug, writeAtomic, writeJson, type TomlPairItem, type TomlTableItem } from "./lib.ts";
-import { holds, withLifecycleLock } from "./lifecycle-lock.ts";
+import { withLifecycleLock } from "./lifecycle-lock.ts";
 import type { CoordinatorRecord, DispatcherRecord } from "./types.ts";
 
 export type StartThreads = "propose" | "auto";
@@ -29,12 +29,6 @@ export interface KnownSettings {
   nudge: boolean;
   mute: boolean;
   pr_checks: boolean;
-  internal_server_ssh: boolean;
-  lark: boolean;
-  browser: boolean;
-  local_test_runtime: boolean;
-  ide_test_runtime: boolean;
-  release_packaging: boolean;
 }
 
 // PROJECT.md front matter after defaults are applied. Unknown keys are kept as written.
@@ -50,7 +44,6 @@ export interface ProjectState {
   schemaVersion?: number;
   status?: string;
   created?: string;
-  backend?: string;
   [key: string]: unknown;
 }
 
@@ -60,8 +53,6 @@ const DEFAULTS: KnownSettings = {
   name: "", goal: "", frontend: "", coordinator_profile: "codex", thread_profile: "codex",
   coordinator_profiles: [], thread_profiles: [], start_threads: "propose",
   max_parallel_threads: 10, auto_resolve_days: 7, nudge: true, mute: false, pr_checks: true,
-  internal_server_ssh: false, lark: false, browser: false, local_test_runtime: false, ide_test_runtime: false,
-  release_packaging: false,
 };
 const dispatchModes: string[] = ["propose", "auto"];
 const profileLists = ["coordinator_profiles", "thread_profiles"] as const;
@@ -75,13 +66,11 @@ export function rootOf(value: string = defaultRoot()): string {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return root; throw error; }
 }
 
-const JOIN_ROOT = Symbol("join root protocol");
-
 export const PROJECT_OWNER = "tern-projects";
 export const SCHEMA_VERSION = 2;
 
-// "registered" for a current owner record or a recognizable legacy TP record (backend "tern"),
-// "foreign" when the directory has no TP record, "unreadable" when it has one TP cannot read.
+// "registered" for a TP record, "foreign" when the directory has none and
+// "unreadable" when it has one TP cannot read.
 export function registrationStatus(dir: string): RegistrationStatus {
   const file = join(dir, ".state", "project.json");
   let state: ProjectState | null;
@@ -90,31 +79,8 @@ export function registrationStatus(dir: string): RegistrationStatus {
     state = JSON.parse(readText(file));
   } catch { return "unreadable"; }
   if (!state || typeof state !== "object" || Array.isArray(state)) return "unreadable";
-  if (state.owner === PROJECT_OWNER) return Number.isSafeInteger(state.schemaVersion) && state.schemaVersion! >= SCHEMA_VERSION ? "registered" : "unreadable";
-  return state.owner === undefined && state.schemaVersion === undefined && state.backend === "tern" ? "registered" : "foreign";
-}
-
-// Present while TP versions that only know the root lock still write this root (#13 migration).
-// Every write then takes the root lock. Older TP also registers `tp new --repo` without any lock,
-// so worktree cleanup keeps every directory while the marker exists.
-export const LEGACY_WRITERS = ".legacy-writers";
-export const legacyWriters = (root: string): boolean => Boolean(lstatSync(join(root, LEGACY_WRITERS), { throwIfNoEntry: false }));
-
-// Turns the legacy protocol on before an older TP may write. Under the root lock it writes the
-// marker, then takes each project lock once: a writer that entered before the marker held only
-// its project lock and has finished when this returns; every later writer takes the root lock.
-// Off removes the marker; run it only after every older TP has been upgraded or stopped.
-export function setLegacyWriters(root: string, enabled: boolean): void {
-  mkdirSync(root, { recursive: true });
-  const marker = join(root, LEGACY_WRITERS);
-  return withLifecycleLock({ root }, () => {
-    if (!enabled) return rmSync(marker, { force: true });
-    writeAtomic(marker, "Older TP versions write this data root; remove with tp legacy-writers off after upgrading them.\n", true);
-    for (const { slug } of slugDirectories(root)) {
-      const state = join(root, slug, ".state");
-      if (lstatSync(join(state, ".project.lock"), { throwIfNoEntry: false })) withLifecycleLock({ root: state }, () => {}, ".project.lock", { wait: 15_000 });
-    }
-  }, undefined, { wait: 15_000 });
+  if (state.owner !== PROJECT_OWNER) return "foreign";
+  return Number.isSafeInteger(state.schemaVersion) && state.schemaVersion! >= SCHEMA_VERSION ? "registered" : "unreadable";
 }
 
 export const prefix = (root: string): string => `${quote(TP_LAUNCHER)} --root ${quote(root)}`;
@@ -149,20 +115,12 @@ export class Project {
   // Ordinary records take only this project's lock, so unrelated projects write in parallel.
   // `root` also takes the data-root lock first, for changes to references other projects'
   // worktree cleanup reads (repositories, thread directories) and for the final removal.
-  // A root with legacy writers keeps their protocol: every write takes the root lock.
   lock<T>(fn: () => T, { root = false, readOnly = false }: { root?: boolean; readOnly?: boolean } = {}): T {
     // Refuse a newer format before creating any lock file; the check inside the lock still decides.
     this.assertWritable();
-    const wait = { wait: 15_000, readOnly }, state = this.path(".state");
-    const records = () => withLifecycleLock({ root: state }, () => { this.assertWritable(); return fn(); }, ".project.lock", wait);
-    // A nested write keeps the lock its caller holds, even if tp legacy-writers on landed meanwhile:
-    // the root lock cannot be taken after a project lock.
-    if (!root && holds(state, ".project.lock")) return records();
-    if (root || legacyWriters(this.root)) return withLifecycleLock(this, records, undefined, wait);
-    // setLegacyWriters drains project locks after writing its marker. A writer that checked
-    // before the marker and locked after the drain sees it here and joins the root protocol.
-    const result: T | typeof JOIN_ROOT = withLifecycleLock({ root: state }, () => legacyWriters(this.root) ? JOIN_ROOT : records(), ".project.lock", wait);
-    return result === JOIN_ROOT ? this.lock(fn, { root: true, readOnly }) : result;
+    const wait = { wait: 15_000, readOnly };
+    const records = () => withLifecycleLock({ root: this.path(".state") }, () => { this.assertWritable(); return fn(); }, ".project.lock", wait);
+    return root ? withLifecycleLock(this, records, undefined, wait) : records();
   }
   get writable(): boolean {
     const version = this.state().schemaVersion;
@@ -175,8 +133,6 @@ export class Project {
     }
   }
   state(): ProjectState { return readJson<ProjectState>(this.path(".state", "project.json"), {}); }
-  // Registered before schemaVersion 2; only these keep the repository-name grant rules.
-  get legacy(): boolean { return this.state().owner !== PROJECT_OWNER; }
   get status(): string | undefined { return this.state().status; }
   setState(change: Partial<ProjectState>): void { this.lock(() => writeJson(this.path(".state", "project.json"), { ...this.state(), ...change }, true)); }
   coordinator(): CoordinatorRecord | null { return readJson<CoordinatorRecord>(this.path(".state", "coordinator.json")); }

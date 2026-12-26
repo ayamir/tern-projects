@@ -2,9 +2,8 @@ import { lstatSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { canonicalPrefix } from "./git-disposal.ts";
 import { readJson } from "./lib.ts";
-import { legacyWriters, Project, registrations, type ProjectSettings } from "./project.ts";
+import { Project, registrations, type ProjectSettings } from "./project.ts";
 import { problem, reclaimDirectory } from "./reclamation/directory.ts";
-import { releaseReclamation } from "./reclamation/release.ts";
 import { idPattern, isOpen, list, metadata, pathExists } from "./thread-records.ts";
 import type { DirectoryCleanup, ThreadRecord } from "./types.ts";
 
@@ -28,11 +27,6 @@ function readRegistry(project: Project): Registration[] {
 
 export const scratchRoot = (project: Project) => project.agentPath("scratch", "threads");
 export const scratchPath = (project: Project, id: string) => join(scratchRoot(project), id);
-
-export function assertNoLegacyWriters(project: Project): void {
-  // Older TP can register a reference outside this lock.
-  if (legacyWriters(project.root)) throw new Error("legacy writers protocol is on: an older TP may register a reference without the root lock; run tp legacy-writers off after upgrading every TP that writes this root");
-}
 
 export function checkRetention(thread: ThreadRecord, ignoreKeep?: boolean): void {
   const hold = join(metadata(thread), "cleanup.json");
@@ -100,7 +94,7 @@ export function reclamation(project: Project) {
     if (dependency) throw new Error(`dependency uses this directory: ${dependency}`);
   }
 
-  return { checkDirectoryReferences, worktreeDependencies, release: releaseReclamation(project, registry, checkDirectoryReferences) };
+  return { checkDirectoryReferences, worktreeDependencies };
 }
 
 export function worktreeResidue(thread: ThreadRecord): boolean {

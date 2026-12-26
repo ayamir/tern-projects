@@ -4,19 +4,14 @@ import type { AgentCapabilities } from "./acp-client.ts";
 import type { ProfileSettings } from "./config.ts";
 import type { ConfigSelection } from "./session-config.ts";
 
-// A launch as its owner (thread or coordinator record) keeps it. `ui` "run" is an independent
-// runner under .state/runs/<id>/; any other value is a legacy Tern pane under .state/panes/<id>/.
+// A launch as its owner (thread, coordinator or dispatcher record) keeps it. Its runner lives
+// under .state/runs/<id>/.
 export interface LaunchRecord {
   id: string;
   at?: string;
   confirmed?: boolean;
-  ui?: string;
   pid?: number;
   fresh_from?: FreshFrom;
-  tab?: number | string;
-  block?: number;
-  grant?: unknown;
-  releaseWorkspace?: string;
 }
 
 // The launch and session a fresh session replaced (thread restart --fresh, coordinator open).
@@ -93,12 +88,8 @@ export interface ThreadRecord {
   agent_settings?: ProfileSettings;
   cwd: string;
   thread_dir: string;
-  sandbox?: "safehouse" | "none";
   quiet?: boolean;
   interactive?: boolean;
-  docker?: boolean;
-  lark?: boolean;
-  browser?: boolean;
   directory: string;
   working_copy: WorkingCopyRecord | null;
   dependencies?: string[];
@@ -110,8 +101,6 @@ export interface ThreadRecord {
   reviews?: string;
   error?: string;
   sync_error?: string;
-  grant?: Grant | null;
-  pending_grant?: PendingGrant;
   report_hash?: string;
   acked_report_hash?: string;
   quiet_report_hash?: string;
@@ -180,7 +169,7 @@ export interface DirectoryCleanup {
   bytes?: number;
 }
 
-// The top-level result still describes the worktree. The other targets are independent.
+// The top-level result describes the worktree; the scratch directory is reclaimed independently.
 export interface CleanupOutcome {
   gone?: boolean;
   repository?: string;
@@ -190,12 +179,6 @@ export interface CleanupOutcome {
   reason?: string;
   bytes?: number;
   scratch?: DirectoryCleanup;
-  release_work?: {
-    directories: DirectoryCleanup[];
-    removed: string[];
-    blocked?: string;
-    error?: string;
-  };
 }
 
 // The model, mode and thinking setting an ACP session reported.
@@ -205,14 +188,14 @@ export interface SessionConfig {
   thinking?: string;
 }
 
-// .state/runs/<id>/runtime.json (and a legacy pane's): the state its runner last recorded.
+// .state/runs/<id>/runtime.json: the state its runner last recorded.
 export interface RuntimeRecord {
   state?: string;
   session?: string;
   session_config?: SessionConfig | null;
   turn?: string;
   steering?: boolean;
-  // The independent runner's ACP handshake, available after transcript rotation.
+  // The runner's ACP handshake, available after transcript rotation.
   agent_capabilities?: AgentCapabilities;
   startup_mode?: string;
   ended?: boolean;
@@ -220,9 +203,7 @@ export interface RuntimeRecord {
   resume_failed?: boolean;
   // The runner opened its session with the configuration it was asked for.
   opened?: boolean;
-  ui?: string;
   pid?: number;
-  close_if_idle?: boolean;
   at?: string;
 }
 
@@ -238,65 +219,9 @@ export interface LiveState extends Omit<RuntimeRecord, "state"> {
   interactions?: unknown[];
 }
 
-
-// Host worker authorization (worker-permissions.ts). Capability names and their revisions.
-export type Capability = "lark" | "browser" | "internalSsh" | "testRuntime" | "hostTest" | "docker" | "ideTest" | "releasePackaging";
-export type Capabilities = Partial<Record<Capability, number>>;
-
-// One bound resource of a grant: its stable identity and the access the worker gets.
-export interface GrantResource {
-  workflow: string;
-  slot: string;
-  id: string;
-  kind: string;
-  repo?: string;
-  path?: string;
-  instance?: string;
-  access: "read" | "use" | "run";
-  pinsNode?: boolean;
-}
-
-// The normalized grant record (policy GRANT_POLICY) a launch is started with.
-export interface Grant {
-  policy: number;
-  client: string;
-  capabilities: Capabilities;
-  resources: GrantResource[];
-  fingerprint: string;
-}
-
-// A thread's grant change that waits for a restart.
-export interface PendingGrant {
-  fingerprint: string;
-  changes: string[];
-  at: string;
-}
-
-// Flat launch fields derived from a grant, in the shape Safehouse and launch.json use.
-export interface LaunchGrants {
-  lark?: boolean;
-  browser?: boolean;
-  internalSsh?: boolean;
-  testRuntime?: boolean;
-  hostTest?: boolean;
-  ideTest?: boolean;
-  releasePackaging?: boolean;
-  browserRuntimeVersion?: number;
-  testRuntimeVersion?: number;
-  ideRuntimeVersion?: number;
-  releasePackagingVersion?: number;
-  gatewayRepo?: string;
-  releaseInputs?: Record<string, string>;
-  releaseNode?: string;
-  releaseInstance?: string;
-  releaseWorkspace?: string;
-  dockerInstance?: string;
-}
-
-// .state/runs/<id>/launch.json (and a legacy pane's launch.json): what the runner starts.
-export interface LaunchConfig extends LaunchGrants {
+// .state/runs/<id>/launch.json: what the runner starts.
+export interface LaunchConfig {
   id?: string;
-  executor?: string;
   title?: string;
   profile?: string;
   program?: string;
@@ -304,9 +229,6 @@ export interface LaunchConfig extends LaunchGrants {
   thinking?: string;
   mode?: string;
   native?: boolean;
-  sandbox?: string;
-  docker?: boolean;
-  grant?: Grant;
   adapter: { command: string; args: string[]; env?: Record<string, string> };
   cwd: string;
   binding?: { coordinator?: string; dispatcher?: string; thread?: string; request_id?: string; fingerprint?: string };
@@ -323,49 +245,7 @@ export interface LaunchConfig extends LaunchGrants {
   // tp thread restart --profile: the resumed session is set to this launch's model, thinking and mode.
   reconfigure?: boolean;
   recheckCommit?: string;
-  // A legacy Tern pane's daemon, for keystrokes the runner sends to its own pane.
-  tern?: { command: string; socket?: string; configDir?: string };
   fresh_from?: FreshFrom;
   additionalDirectories?: string[];
-  // Launches recorded before grant records bound the legacy release checkouts by name.
-  releaseRepos?: { ide: string; cliTui: string; harness: string };
   [key: string]: unknown;
-}
-
-// A legacy pane agent's (bin/agent.ts) request for approval or an answer.
-export interface AgentRequest {
-  id: unknown;
-  tool?: string;
-  label: string;
-  details?: Record<string, unknown>;
-  input?: "required" | "optional";
-  questions?: unknown;
-  formatAnswers?: (values: Record<string, unknown>) => unknown;
-  reply(allow: boolean, content?: unknown): void;
-}
-
-// What bin/agent.ts offers the Claude Code and Codex protocol adapters (agent-claude.ts, agent-codex.ts).
-export interface LegacyAgentClient {
-  write(message: unknown): void;
-  call(id: string | number, method: string, message: unknown): Promise<unknown>;
-  respond(id: unknown, result: unknown, failure?: string): void;
-  ask(request: AgentRequest): void;
-  ending(): boolean;
-  output(text: string | undefined): void;
-  command(text: string): void;
-  dismiss(id: unknown): void;
-  sessionOpened(id: string): void;
-  turnStarted(id: string): void;
-  turnEnded(id: string, outcome: string, detail?: string): void;
-}
-
-// A protocol adapter for a legacy pane agent; `receive` takes each parsed stdout line.
-export interface LegacyAgent {
-  name: string;
-  args: string[];
-  env?: Record<string, string | undefined>;
-  receive(message: unknown): void;
-  start(): Promise<unknown>;
-  prompt(text: string): unknown;
-  interrupt(turn: string): Promise<unknown>;
 }

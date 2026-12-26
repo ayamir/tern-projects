@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { readJson, readText } from "./lib.ts";
 import { released, withLifecycleLock } from "./lifecycle-lock.ts";
-import { assertNoLegacyWriters, checkRetention, reclaimScratch, reclamation, scratchRoot, worktreeResidue } from "./reclamation.ts";
+import { checkRetention, reclaimScratch, reclamation, scratchRoot, worktreeResidue } from "./reclamation.ts";
 import { canonicalDirectory, names, problem, reclaimDirectory } from "./reclamation/directory.ts";
 import { runIdPattern } from "./runs.ts";
 import { file, idPattern, isOpen, list, pathExists } from "./thread-records.ts";
@@ -9,21 +9,12 @@ import { cleanup } from "./threads.ts";
 import type { Project } from "./project.ts";
 import type { DirectoryCleanup, LaunchConfig, RuntimeRecord, ThreadRecord } from "./types.ts";
 
-const categories = ["worktree", "scratch", "release_work", "orphan_scratch", "runs", "views"] as const;
+const categories = ["worktree", "scratch", "orphan_scratch", "runs", "views"] as const;
 type Category = typeof categories[number];
 type Status = "removed" | "would-remove" | "blocked" | "error";
 interface Item { path: string; thread?: string; status: Status; bytes?: number; reason?: string }
 interface Summary { items: Item[]; counts: Record<Status, number>; bytes: number }
 export interface GcReport { project: string; dryRun: boolean; categories: Record<Category, Summary> }
-
-// Read-only observers, installed explicitly. Each runs after the locks unwind and receives a copy.
-// It cannot change the report, the exit status or anything GC removed, not even by rejecting later.
-type GcObserver = (report: GcReport) => void | PromiseLike<unknown>;
-const observers = new Set<GcObserver>();
-export function observeGc(observer: GcObserver): () => void {
-  observers.add(observer);
-  return () => { observers.delete(observer); };
-}
 
 const runRetention = 14 * 24 * 60 * 60 * 1000;
 const adapterName = /^[a-z][a-z0-9-]{0,31}$/;
@@ -42,7 +33,7 @@ function endedRunOwner(path: string, id: string, threads: Map<string, ThreadReco
   const launch = readJson<LaunchConfig>(record("launch.json"));
   const binding = launch?.binding as { thread?: string } | undefined;
   const thread = binding?.thread && threads.get(binding.thread);
-  if (launch?.id !== id || launch.executor !== "run" || !thread || isOpen(thread) || !thread.archived_at) {
+  if (launch?.id !== id || !thread || isOpen(thread) || !thread.archived_at) {
     throw new Error("run is not bound to an archived, resolved thread");
   }
   if (readJson<RuntimeRecord>(record("runtime.json"))?.ended !== true || !/^[1-9]\d*$/.test(readText(record("started")))) {
@@ -91,26 +82,20 @@ function reclaimView(parent: string, launchId: string, preview: boolean, authori
 }
 
 export function collect(project: Project, { preview = false, ignoreKeep = false } = {}): GcReport {
-  const report: GcReport = project.lock(() => {
+  return project.lock((): GcReport => {
     const summaries = Object.fromEntries(categories.map((category) => [category, summaryOf()])) as Record<Category, Summary>;
     const add = (category: Category, item: DirectoryCleanup, thread?: string) => addItem(summaries[category], item, preview, thread);
     const safety = reclamation(project);
     const threads = new Map(list(project).map((thread) => [thread.id, thread]));
-    const releaseBlocked = new Set<string>();
     for (const thread of threads.values()) {
       if (isOpen(thread)) continue;
       const worktree = worktreeResidue(thread);
-      const result = cleanup(project, thread.id, preview, undefined, { ignoreKeep, inventory: safety });
+      const result = cleanup(project, thread.id, preview, { ignoreKeep, inventory: safety });
       if (worktree) add("worktree", { path: thread.working_copy!.path, ...result }, thread.id);
       if (result.scratch && (result.scratch.bytes !== undefined || result.scratch.blocked || result.scratch.error)) add("scratch", result.scratch, thread.id);
-      for (const entry of result.release_work?.directories ?? []) add("release_work", entry, thread.id);
-      if (result.release_work?.blocked || result.release_work?.error) releaseBlocked.add(thread.id);
     }
 
-    const authorize = (path: string) => {
-      assertNoLegacyWriters(project);
-      safety.checkDirectoryReferences(path);
-    };
+    const authorize = safety.checkDirectoryReferences;
     for (const id of scan(scratchRoot(project), idPattern, (result) => add("orphan_scratch", result))) {
       // Check the index file as well as the parsed IDs, including an inconsistent record.
       if (threads.has(id) || pathExists(file(project, id, "json"))) continue;
@@ -137,8 +122,6 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
         const owner = endedRunOwner(path, id, threads, current, cutoff);
         thread = owner.id;
         checkRetention(owner, ignoreKeep);
-        // Keep the launch's workspace binding available for a retry.
-        if (releaseBlocked.has(owner.id)) throw new Error("the thread's release workspace cleanup is pending");
       };
       const planned = reclaimDirectory(runRoot, path, true, authorizeRun);
       if (planned.blocked || planned.error || planned.gone) {
@@ -167,13 +150,6 @@ export function collect(project: Project, { preview = false, ignoreKeep = false 
     }
     return { project: project.slug, dryRun: preview, categories: summaries };
   }, { root: true, readOnly: preview });
-  for (const observer of observers) {
-    try {
-      const pending = observer(structuredClone(report));
-      if (pending && typeof pending.then === "function") pending.then(undefined, () => {});
-    } catch { /* Observation cannot fail GC. */ }
-  }
-  return report;
 }
 
 export function render(result: Pick<GcReport, "project" | "dryRun"> & { categories: Record<string, Summary> }): string {

@@ -1,12 +1,11 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { readProfiles, TRIAGER_PROFILE, type Profile } from "../config.ts";
-import { readText, sha256, splitFront } from "../lib.ts";
-import { resolveRepoPath, type Project, type ProjectSettings } from "../project.ts";
-import { hasQuotaPool } from "../quota.ts";
-import { file as threadFile, load as loadThread } from "../thread-records.ts";
-import { resolveWorkerGrant, workerBindingProblems } from "../worker-permissions.ts";
-import { markdownLines, markdownTargets, profileNamespaces, profileReferences } from "./governance/markdown.ts";
+import { readProfiles, TRIAGER_PROFILE, type Profile } from "./config.ts";
+import { readText, sha256, splitFront } from "./lib.ts";
+import { resolveRepoPath, type Project, type ProjectSettings } from "./project.ts";
+import { hasQuotaPool } from "./quota.ts";
+import { file as threadFile, load as loadThread } from "./thread-records.ts";
+import { markdownLines, markdownTargets, profileNamespaces, profileReferences } from "./markdown.ts";
 import { familyOf } from "./pr.ts";
 
 type Rule = "B1" | "B2" | "B3" | "B4" | "B5";
@@ -26,25 +25,14 @@ const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === 
 const missingTarget = (error: unknown) => isMissing(error) || (error as NodeJS.ErrnoException).code === "ENOTDIR";
 type Report = (rule: Rule, path: string, title: string, detail: string, action: string, key?: string) => void;
 
-function checkRegistration(project: Project, settings: ProjectSettings, profiles: Map<string, Profile> | undefined, report: Report) {
+function checkRegistration(settings: ProjectSettings, report: Report) {
   const repoAction = "核对仓库路径和仓库 ID，更新 PROJECT.md 中对应的登记。";
-  const binding = (detail: string) => report("B1", projectFile, "工作流或授权无法绑定", detail,
-    "核对 PROJECT.md 的仓库、资源、工作流输入和项目授权。");
   for (const { path } of settings.repos) {
     try {
       if (!path.trim() || !statSync(resolveRepoPath(path), { throwIfNoEntry: false })?.isDirectory()) {
         report("B1", projectFile, "登记的仓库目录不存在", path || "仓库路径为空", repoAction);
       }
     } catch (error) { report("B1", projectFile, "无法读取登记的仓库", (error as Error).message, repoAction, path); }
-  }
-  try { workerBindingProblems(settings).forEach(binding); }
-  catch (error) { binding((error as Error).message); }
-  const client = profiles?.get(settings.thread_profile)?.agent;
-  const legacy = project.legacy;
-  for (const { path } of settings.repos) {
-    // The launch and its brief use this same resolver. Preflight never creates a launch or grant.
-    try { resolveWorkerGrant(settings, { repo: path }, { legacy, client }); }
-    catch (error) { binding((error as Error).message); }
   }
 }
 
@@ -176,7 +164,7 @@ export function checkGovernance(project: Project): GovernanceAlert[] {
   try { settings = project.readSettings(config?.defaults).settings; }
   catch (error) { report("B1", projectFile, "无法读取项目配置", (error as Error).message, "修正 PROJECT.md 的项目配置。", "settings"); }
   if (settings) {
-    checkRegistration(project, settings, config?.profiles, report);
+    checkRegistration(settings, report);
     if (config) checkProfiles(settings, config.profiles, configPath, report);
   }
   checkFiles(project, settings, config?.profiles, report);

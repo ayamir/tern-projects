@@ -191,7 +191,8 @@ test("an ACP refusal or timeout during a turn leaves the turn and its permission
   await view.load(session);
   const prompt = (id: number, text: string) => view.send({ id, method: "session/prompt", params: { sessionId: session, prompt: [{ type: "text", text }] } });
   prompt(3, "hold for steering");
-  const { turn } = await state("working");
+  // A claimed prompt already counts as working before its turn starts.
+  const turn = await eventually(() => show().turn);
   assert.equal(selected((await setConfig(view, 4, session, "effort", "high")).result, "reasoning_effort"), "high");
   view.send({ id: 5, method: "session/set_config_option", params: { sessionId: session, configId: "model", value: "another-model" } });
   const timeout = await eventually(() => view.frames.find(({ id, method }) => id === 5 && !method), 20_000);

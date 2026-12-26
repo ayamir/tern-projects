@@ -1,11 +1,12 @@
 // #12: with no frontend running, the ticker advances completion reminders, PR follow-up,
 // routines, reports and the Library from run records and receipts alone.
+import { endpointKey } from "../orchestrator/frontends/tern-host.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { quote, readJson, readText, sha256, writeJson } from "../orchestrator/lib.ts";
+import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.ts";
 import { Project, type ProjectState } from "../orchestrator/project.ts";
 import type { ActivityRecord } from "../orchestrator/activity.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
@@ -19,8 +20,6 @@ import type { ThreadRow } from "../orchestrator/thread-records.ts";
 import type { PendingRoutine, TickerState } from "../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
 import { approveRoutine } from "../orchestrator/ticker.ts";
-import { mockHerdr } from "./fixtures/herdr.ts";
-import { mockPaseo } from "./fixtures/paseo.ts";
 import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 type Run = ReturnType<typeof fixture>;
@@ -82,7 +81,6 @@ test("a CLI-only project runs the full lifecycle with zero calls to a present Te
   const opened = json<{ coordinator: { launchId: string } }>(["open", "cli-only", "--no-ticker"]);
   await eventually(() => json<Board>(["board", "cli-only"]).coordinator.state === "idle");
   const thread = await idleThread(run, "cli-only", source);
-  assert.equal(thread.launch?.ui, "run");
   const commands = (action: string, ...args: string[]) => ["thread", action, "cli-only", thread.id, ...args];
   json<Delivery>(commands("prompt", "--request-id", "format", "--text", "ask structured"));
   const request = await eventually(() => {
@@ -178,7 +176,7 @@ test("#12: offline, progress 100 and a report give one confirmed reminder; refre
   assert.equal(completions().length, 1);
 });
 
-test("#12: PR status, reports, quota and reclamation advance with Tern, Paseo and Herdr offline", async (context) => {
+test("#12: PR status, reports, quota and reclamation advance with Tern offline", async (context) => {
   const run = fixture(context);
   const { root, tp, json, repo, tools, temp } = run;
   const source = repo("pr-repo");
@@ -224,11 +222,11 @@ esac
   assert.equal(json(["thread", "show", "alpha", thread.id]).pr_unknown, false);
   assert.equal(json(["thread", "show", "alpha", thread.id]).pr_followups.length, 0);
 
-  // Polling and merged-PR resolution must stay offline even with all three views recorded.
+  // Polling and merged-PR resolution must stay offline even with a recorded view.
   const tern = recordTernCalls(run);
   const endpoint = { socket: "", configDir: "" };
   const project = Project.open(root, "alpha"), launchId = thread.launch!.id;
-  const viewDir = project.path(".state", "views", "tern", launchId, sha256("\0").slice(0, 16));
+  const viewDir = project.path(".state", "views", "tern", launchId, endpointKey(endpoint));
   mkdirSync(viewDir, { recursive: true });
   // An older record without a tab ID uses the launch's saved title to verify the tab's split.
   writeJson(join(viewDir, "view.json"), { launchId, block: 42, frontend: "tern", endpoint });
@@ -240,17 +238,7 @@ esac
     ] }],
   };
   tern.setInventory(inventory);
-  const paseo = await mockPaseo(context), herdr = await mockHerdr(context, run);
-  for (const [adapter, settings] of [["paseo", { url: paseo.url }], ["herdr", { socket: herdr.socket }]] as const) {
-    tp(["frontend", "add", adapter, "--adapter", adapter, "--settings", JSON.stringify(settings)]);
-    const attached = await run.background(["thread", "attach", "alpha", thread.id, "--frontend", adapter, "--json"]);
-    assert.equal(attached.status, 0, attached.stdout + attached.stderr);
-    assert.equal(JSON.parse(attached.stdout).view.adapter, adapter);
-  }
-  const connections = [paseo.connections, herdr.connections];
-  paseo.online = herdr.online = false;
   tern.offline(true);
-  assert.equal(readText(herdr.cliLog), "");
   const scratch = project.agentPath("scratch", "threads", thread.id);
   assert.ok(existsSync(thread.cwd) && existsSync(scratch));
   writeJson(state, { ...pull, state: "MERGED", statusCheckRollup: [] });
@@ -273,19 +261,14 @@ esac
   assert.equal(quota.sources.find(({ id }) => id === "antigravity")?.subscriptions[0]?.windows[0]?.remaining, 80);
   assert.match(readFileSync(join(root, "alpha", "threads", `${thread.id}.md`), "utf8"), /Approved in fixture/);
   assert.deepEqual(tern.calls(), []);
-  assert.deepEqual([paseo.connections, herdr.connections], connections);
-  assert.equal(readText(herdr.cliLog), "");
   assert.deepEqual(tern.inventory(), inventory);
   assert.equal(readFileSync(join(root, "alpha", "library", "Work", thread.id, "result.txt"), "utf8"), "fixture output\n");
 
   const resolve = ["thread", "resolve", "alpha", thread.id];
-  paseo.online = herdr.online = true;
   tern.offline(false);
   const detached = await run.background([...resolve, "--json"]);
   assert.equal(detached.status, 0, detached.stdout + detached.stderr);
   assert.equal((JSON.parse(detached.stdout) as ThreadRecord).resolved_reason, "merged");
-  assert.equal(paseo.terminals.size, 0);
-  assert.equal(herdr.panes.size, 0);
   assert.deepEqual(tern.calls().filter((call) => call.startsWith("tern close ")), ["tern close 44", "tern close 43", "tern close 42"]);
   assert.deepEqual(tern.inventory().panes, [{ pane: 45 }]);
   assert.deepEqual(tern.inventory().sessions[0].tabs, [inventory.sessions[0].tabs[1]]);

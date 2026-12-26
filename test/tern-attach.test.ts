@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -14,14 +14,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { readEvents } from "../orchestrator/acp-client.ts";
 import * as interactions from "../orchestrator/interactions.ts";
-import { defaultConfigDir, endpointKey } from "../orchestrator/frontends/tern-host.ts";
-import { readJson, sha256, writeJson } from "../orchestrator/lib.ts";
-import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
-import { commands } from "../paseo-plugin/server/commands.ts";
-import { mockHerdr } from "./fixtures/herdr.ts";
+import { defaultConfigDir } from "../orchestrator/frontends/tern-host.ts";
+import { readJson, writeJson } from "../orchestrator/lib.ts";
 import { fakeTern, openView } from "./fixtures/tern.ts";
-import { mockPaseo, terminalProcess } from "./fixtures/paseo.ts";
-import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
+import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage, PromptBlock, PromptParams, SessionResult, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
 import type { FrontendListing } from "../orchestrator/frontends.ts";
 import type { ViewRef } from "../orchestrator/frontends/contract.ts";
@@ -29,7 +25,6 @@ import type { ProjectState } from "../orchestrator/project.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { ViewRecord } from "../orchestrator/tern.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
-import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 
 function setup(context: TestContext) {
   const env = fixture(context);
@@ -55,7 +50,6 @@ test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or qui
   assert.equal(opened.frontend, "tern");
   assert.equal(opened.view.launchId, opened.coordinator.launchId);
   const thread = json([...startArgs("chipos", chipos, "first"), "--frontend", "tern"], { input: "Fixture task.", ...waiting });
-  assert.equal(thread.launch.ui, "run");
   assert.equal(thread.launch.confirmed, true);
   const launchId = thread.launch.id;
   assert.equal(thread.view.launchId, launchId);
@@ -175,125 +169,6 @@ test("#7 A3: a native approval and a CLI answer race to one decision; the late n
   assert.deepEqual([settled.state, settled.decision.option], ["answered", won]);
   // The agent received that one decision only.
   assert.match(show("race", thread.id).report, won === "allow" ? /Approved in fixture/ : /Denied in fixture/);
-});
-
-test("CLI, native Tern and the Paseo dashboard commit at most one of three conflicting answers", async (context) => {
-  const { root, tp, json, background, repo, show } = setup(context);
-  const host = await mockPaseo(context);
-  const source = repo("three-frontends-repo"), project = "three-frontends";
-  tp(["new", project, "--repo", source]);
-  tp(["frontend", "add", "paseo", "--adapter", "paseo", "--settings", JSON.stringify({ url: host.url })]);
-  const thread = json<ThreadRecord>([...startArgs(project, source, "form"), "--frontend", "tern"], { input: "Fixture task." });
-  const launchId = thread.launch!.id;
-  await eventually(() => show(project, thread.id).live.state === "idle");
-  const native = openView(context, root, project, launchId);
-  await native.load(show(project, thread.id).live.session);
-  const attached = await background(["thread", "attach", project, thread.id, "--frontend", "paseo", "--json"]);
-  assert.equal(attached.status, 0, attached.stderr);
-  assert.equal(JSON.parse(attached.stdout).view.target.launchId, launchId);
-  const plugin = commands({ node: process.execPath, tp: join(import.meta.dirname, "..", "bin", "tp.ts"), root, frontend: "paseo" });
-  const target = { project, owner: thread.id, launchId };
-  await plugin.prompt(target, "ask structured");
-  const asked = await eventually(() => native.requests("elicitation/create")[0]);
-  const id = String(asked.id).slice("tp-interaction-".length);
-  const cliFrame = json<TerminalSnapshot>(["view", "snapshot", project, thread.id]);
-  const paseoFrame = await plugin.snapshot(target) as TerminalSnapshot;
-  assert.equal(cliFrame.launchId, launchId);
-  assert.equal(paseoFrame.launchId, launchId);
-  assert.equal(cliFrame.interactions[0].id, id);
-  assert.equal(paseoFrame.interactions[0].id, id);
-
-  const submit = withLifecycleLock({ root: join(root, project, ".state") }, async () => {
-    const cli = background(["interaction", "answer", project, id, "--launch-id", launchId, "--option", "decline", "--json"]);
-    const paseo = plugin.answer({ ...target, id, kind: "text", value: "json" }).then(() => "", (error: Error) => error.message);
-    native.send({ id: asked.id, result: { action: "accept", content: { format: "yaml" } } });
-    // Let the three connections reach the project lock before any can decide.
-    await sleep(150);
-    return { cli, paseo };
-  }, ".project.lock");
-  const { cli, paseo } = await submit;
-  const results = await Promise.all([cli, paseo]);
-  await eventually(() => json<TerminalSnapshot>(["view", "snapshot", project, thread.id]).state === "idle");
-  const decision = json<interactions.Interaction>(["interaction", "show", project, id]);
-  assert.equal(decision.state, "answered");
-  const won = decision.decision?.content?.format ?? decision.decision?.action;
-  assert.ok(won === "json" || won === "yaml" || won === "decline");
-  if (won === "decline") assert.equal(results[0].status, 0);
-  else assert.match(results[0].stderr, /already answered/);
-  if (won === "json") assert.equal(results[1], "");
-  else assert.match(results[1], /already answered/);
-  if (won !== "yaml") await eventually(() => /already answered/.test(native.errors()));
-  const delivered = json<{ events: { direction: string; message: AcpMessage }[] }>(["thread", "events", project, thread.id]).events
-    .filter(({ direction, message }) => direction === "out" && /^elicit-/.test(String(message.id)) && message.result);
-  assert.equal(delivered.length, 1);
-  const result = delivered[0].message.result as { action: string; content?: { format?: string } };
-  assert.equal(result.content?.format ?? result.action, won);
-});
-
-test("CLI, native Tern and the Herdr TUI share one atomic approval and a nudge leaves other panes alone", async (context) => {
-  const s = setup(context);
-  const { root, tp, json, background, repo, show, ternd, tern } = s;
-  const host = await mockHerdr(context, s);
-  const source = repo("herdr-tern-repo"), project = "three-views";
-  tp(["new", project, "--repo", source]);
-  tp(["set", project, "nudge", "true"]);
-  const opened = json<{ coordinator: { launchId: string } }>(["open", project, "--frontend", "cli", "--no-ticker"]);
-  tp(["frontend", "add", "herdr", "--adapter", "herdr", "--settings", JSON.stringify({ socket: host.socket })]);
-  const thread = json<ThreadRecord>([...startArgs(project, source, "permission"), "--frontend", "tern"], { input: "Fixture task." });
-  const launch = thread.launch!.id;
-  await eventually(() => show(project, thread.id).live.state === "idle");
-  const native = openView(context, root, project, launch);
-  await native.load(show(project, thread.id).live.session);
-  const receipt = await background(["thread", "attach", project, thread.id, "--frontend", "herdr", "--json"]);
-  assert.equal(receipt.status, 0, receipt.stderr);
-  const { view } = JSON.parse(receipt.stdout) as { view: ViewRef };
-  assert.equal(view.target.launchId, launch);
-  const app = terminalProcess(context, process.execPath, [join(base, "herdr-plugin", "index.ts"), "view"], {
-    ...s.env, ...host.panes.get(view.locator.pane)!.env, HERDR_SOCKET_PATH: host.socket,
-  });
-  tp(["thread", "prompt", project, thread.id, "--launch-id", launch, "--text", "race for permission"]);
-  const asked = await eventually(() => native.requests("session/request_permission")[0]);
-  const request = String(asked.id).slice("tp-interaction-".length);
-  await eventually(() => app.output().includes(request));
-  const cli = await withLifecycleLock({ root: join(root, project, ".state") }, async () => {
-    const answer = background(["interaction", "answer", project, request, "--launch-id", launch, "--option", "reject", "--json"]);
-    native.send({ id: asked.id, result: { outcome: { outcome: "selected", optionId: "allow" } } });
-    app.send(`/answer ${request} reject-always`);
-    await sleep(150);
-    return { answer };
-  }, ".project.lock");
-  const cliReply = await cli.answer;
-  const decision = await eventually(() => {
-    const item = json<interactions.Interaction>(["interaction", "show", project, request]);
-    return item.state === "answered" && item;
-  });
-  const won = decision.decision?.option;
-  assert.ok(won === "allow" || won === "reject" || won === "reject-always");
-  if (won === "reject") assert.equal(cliReply.status, 0);
-  else assert.match(cliReply.stderr, /already answered/);
-  if (won === "reject-always") await eventually(() => /Interaction (decided|answered)/.test(app.output()));
-  else await eventually(() => /already answered|no longer pending/.test(app.output()));
-  const events = json<{ events: { direction: string; message: AcpMessage }[] }>(["thread", "events", project, thread.id, "--frontend", "cli"]);
-  const delivered = events.events.filter(({ direction, message }) => direction === "out" && /^permission-/.test(String(message.id)) && message.result);
-  assert.equal(delivered.length, 1);
-  assert.equal((delivered[0].message.result as { outcome: { optionId: string } }).outcome.optionId, won);
-
-  const other = host.unrelated(source);
-  const draft = { ...other, terminal_title: "OMP · half-typed draft" };
-  host.panes.set(other.pane_id, draft);
-  tern("new", "fixture", "unrelated", "draft in another pane");
-  const ternPanes = ternd.read().panes, herdrPanes = structuredClone([...host.panes]), hostCalls = host.calls.length;
-  tp(["report", "--thread", `${project}/${thread.id}`, "--percent", "100", "--activity", "Done"]);
-  tp(["ticker", "tick", project]);
-  const sent = join(root, project, ".state", "runs", opened.coordinator.launchId, "sent");
-  const nudge = await eventually(() => existsSync(sent) && readdirSync(sent).map((name) => readJson<Delivery>(join(sent, name)))
-    .find((item) => item?.key.startsWith("inbox:") && item.completed));
-  assert.match(nudge.text, new RegExp(`\\[tp inbox\\] ${thread.id} completed`));
-  assert.deepEqual(ternd.read().panes, ternPanes);
-  assert.deepEqual([...host.panes], herdrPanes);
-  assert.equal(host.calls.length, hostCalls);
-  app.send("/quit");
-  await app.closed;
 });
 
 test("#7 A4: focus is a Tern display operation; the CLI refuses it clearly, and the dashboard installs into the registered Tern", async (context) => {
@@ -621,13 +496,6 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   const views = () => json<ViewRef[]>(["view", "list", "m5", thread.id]);
   const aaView = views().find(({ frontendId }) => frontendId === "aa")!;
 
-  // An older binding used this whole directory as its pane's configuration parent.
-  const saved = join(root, "m5", ".state", "views", "tern", thread.launch.id);
-  const oldDir = join(saved, sha256(`\0${aa}`).slice(0, 16));
-  renameSync(join(saved, aaView.endpointKey), oldDir);
-  const oldSettings = join(oldDir, "tern", "settings.json");
-  const oldConfig = readFileSync(oldSettings);
-  assert.ok(existsSync(join(oldDir, ".view.lock")));
   const alias = join(temp, "aa-link");
   symlinkSync(aa, alias);
   const settings = JSON.stringify({ socket: join(alias, "daemon.sock"), config_dir: join(temp, "other-plugin-config") });
@@ -639,9 +507,6 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   assert.equal(registered.length, 2);
   assert.equal(registered.find(({ frontendId }) => frontendId === "aa-link")?.endpointKey, aaView.endpointKey);
   assert.notEqual(registered.find(({ frontendId }) => frontendId === "bb")?.endpointKey, aaView.endpointKey);
-  assert.equal(existsSync(join(oldDir, "view.json")), false);
-  assert.ok(existsSync(join(oldDir, ".view.lock")));
-  assert.deepEqual(readFileSync(oldSettings), oldConfig);
   assert.equal(panes(aa, thread.launch.id).length, 1);
 
   // Install dispatches to the selected frontend even though aa is preferred.
@@ -668,25 +533,11 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   assert.deepEqual([panes(aa, thread.launch.id).length, panes(bb, thread.launch.id).length], [0, 0]);
 });
 
-test("Tern resolves Linux XDG defaults and upgrades implicit endpoint keys without removing other files", async (context) => {
+test("Tern resolves Linux XDG defaults", () => {
   assert.equal(defaultConfigDir("linux", "/home/user", "/local/config"), "/local/config/tern");
   assert.equal(defaultConfigDir("linux", "/home/user", ""), "/home/user/.config/tern");
   assert.equal(defaultConfigDir("linux", "/home/user", "relative"), "/home/user/.config/tern");
   assert.equal(defaultConfigDir("darwin", "/Users/user", "/local/config"), "/Users/user/Library/Application Support/Tern");
-  const { root, repo, tp, json, show } = setup(context);
-  const source = repo("implicit"), slug = "implicit";
-  tp(["new", slug, "--repo", source]);
-  const thread = json<ThreadRecord>([...startArgs(slug, source, "implicit"), "--frontend", "tern"], { input: "Fixture task." });
-  await eventually(() => show(slug, thread.id).live.state === "idle");
-  const saved = join(root, slug, ".state", "views", "tern", thread.launch!.id), current = endpointKey({ socket: "", configDir: "" });
-  const old = join(saved, sha256("").slice(0, 16));
-  mkdirSync(old);
-  renameSync(join(saved, current, "view.json"), join(old, "view.json"));
-  writeFileSync(join(old, "other-data"), "preserve");
-  assert.equal(json<ViewRef[]>(["view", "list", slug, thread.id])[0].endpointKey, current);
-  tp(["thread", "attach", slug, thread.id, "--frontend", "tern"]);
-  assert.equal(existsSync(join(old, "view.json")), false);
-  assert.equal(existsSync(join(old, "other-data")), true);
 });
 
 test("#7 S1: a view that cannot be opened reports the full command that retries it", async (context) => {

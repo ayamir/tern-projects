@@ -8,7 +8,7 @@ import { TP_LAUNCHER, now, quote, readJson, readText, secondsSince, sha256, sh, 
 import { LifecycleBusy, lifecycleStdio, released, withLifecycleLock } from "./lifecycle-lock.ts";
 import { Project, SCHEMA_VERSION, listSlugs, prefix, type ProjectSettings } from "./project.ts";
 import { promptReceipt } from "./prompt-queue.ts";
-import { fault, owns } from "./runs.ts";
+import { fault, live as liveOf, runPath } from "./runs.ts";
 import { boardGroup, row as threadRow } from "./thread-records.ts";
 import { threadRole } from "./thread-role.ts";
 import * as launches from "./launches.ts";
@@ -17,7 +17,6 @@ import * as inbox from "./inbox.ts";
 import * as pr from "./pr.ts";
 import * as routines from "./routines.ts";
 import * as activity from "./activity.ts";
-import type { Observer } from "./launches.ts";
 import type { RoutineState } from "./routines.ts";
 import type { ThreadRecord } from "./types.ts";
 
@@ -56,24 +55,6 @@ export interface TickerState {
   routines: Record<string, RoutineRun>;
   last_pr_poll?: string;
   completion_nudge?: CompletionNudge;
-  outage?: string;
-}
-
-// Optional watcher hints: scalars copied after a commit. A sender runs in a later unref'd
-// macrotask, outside the project lock. Both a synchronous throw and a rejected promise are
-// consumed; nothing waits for the sender or retries it. Nothing is copied or queued unless
-// TP_WATCHER_SOCKET is set and a sender is installed. Records stay the source of truth.
-export type TickerHint =
-  | { kind: "pr"; project: string; thread: string; sequence: number; state: "OPEN" | "MERGED" | "CLOSED" | null; head_oid: string | null }
-  | { kind: "tick"; project: string; at: string };
-let hintSender: ((hint: TickerHint) => void | Promise<unknown>) | undefined;
-export function setTickerHintSender(sender?: (hint: TickerHint) => void | Promise<unknown>): void { hintSender = sender; }
-function hint(scalars: () => TickerHint): void {
-  const sender = hintSender;
-  if (!sender || !process.env.TP_WATCHER_SOCKET) return;
-  const value = scalars();
-  // A lost hint only lowers coverage.
-  setImmediate(() => { Promise.resolve().then(() => sender(value)).catch(() => {}); }).unref();
 }
 
 // A routine run that still needs attention (tp routine list).
@@ -91,7 +72,7 @@ export interface TickOptions {
 }
 
 const tickerPath = (root: string, suffix: string): string => join(root, `.ticker.${suffix}`);
-const states = new Set(["starting", "working", "blocked", "unknown", "uncertain"]);
+const states = new Set(["starting", "working", "blocked", "uncertain"]);
 const routineState = (project: Project): string => project.path(".state", "routines-approved.json");
 const tickerState = (project: Project): string => project.path(".state", "ticker.json");
 // Held from a claim until its result is recorded, by the ticker and the command it runs (and
@@ -341,17 +322,11 @@ function followOwnPr(project: Project, thread: ThreadRecord, settings: ProjectSe
   if (events.some((event) => event !== "opened") || summary.state === "CLOSED") {
     inbox.write(project, "pr", thread.id, pr.prEventPhrase(events, summary), `${url}: ${pr.describeChange(previous, summary)}`, "", `own:${sequence}`);
   }
-  const saved = threads.save(project, thread, {
+  return threads.save(project, thread, {
     pr: url, pr_state: summary.state, pr_review: summary.review_decision, pr_summary: summary,
     merged_at: summary.state === "MERGED" ? thread.merged_at || now() : "",
     pr_sequence: sequence, pr_followups: followups,
   });
-  hint(() => ({
-    kind: "pr", project: project.slug, thread: thread.id, sequence,
-    state: (["OPEN", "MERGED", "CLOSED"] as const).find((state) => state === summary.state) ?? null,
-    head_oid: /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(summary.head_oid) ? summary.head_oid : null,
-  }));
-  return saved;
 }
 
 function followReviewedPr(project: Project, thread: ThreadRecord): ThreadRecord {
@@ -366,24 +341,18 @@ function followReviewedPr(project: Project, thread: ThreadRecord): ThreadRecord 
   return threads.save(project, thread, { reviewed_pr: { url, state, merged_at: state === "MERGED" ? now() : "" } });
 }
 
-function followups(project: Project, thread: ThreadRecord, observer: Observer): ThreadRecord {
-  if (!thread.pr_followups?.length || observer.live(thread.launch).state !== "idle") return thread;
+function followups(project: Project, thread: ThreadRecord): ThreadRecord {
+  if (!thread.pr_followups?.length || liveOf(project, thread.launch).state !== "idle") return thread;
   for (const entry of thread.pr_followups) {
-    threads.prompt(project, thread.id, entry.text, entry.key, { observer });
+    threads.prompt(project, thread.id, entry.text, entry.key);
     inbox.write(project, "routine", entry.name, "sent to thread", `${entry.name} queued a follow-up for ${thread.id}`, "", entry.key);
   }
   return threads.save(project, threads.load(project, thread.id), { pr_followups: [] });
 }
 
-function updateThread(project: Project, thread: ThreadRecord, observer: Observer, { pollPrs, settings, at, started, active }: { pollPrs: boolean; settings: ProjectSettings; at: number; started: string; active: boolean }): void {
-  if (thread.status !== "open" && thread.launch) {
-    const { live, pane } = observer.observe(thread.launch);
-    if (pane && ["starting", "working", "blocked", "idle"].includes(live.state)) {
-      thread = threads.save(project, thread, { status: "open", error: "", launch: { ...thread.launch, confirmed: true, block: pane.block } });
-    }
-  }
+function updateThread(project: Project, thread: ThreadRecord, { pollPrs, settings, at, started, active }: { pollPrs: boolean; settings: ProjectSettings; at: number; started: string; active: boolean }): void {
   // Observe the end of the turn before syncing a report that may have been written during it.
-  const { live, pane } = observer.observe(thread.launch);
+  const live = liveOf(project, thread.launch);
   if (thread.status === "open") {
     try {
       thread = threads.sync(project, thread);
@@ -427,12 +396,10 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
       const sequence = sameStop ? thread.state_sequence ?? 0 : change;
       inbox.write(project, "thread-state", thread.id, inbox.stoppedWithoutReport, summary, body, `stopped:${sequence}`);
     } else if (thread.quiet !== true && (stateChanged || live.turn_error)
-      && ((state !== "unknown" && row.group === "waiting-on-you") || row.group === "landing")) {
-      // A launch that cannot be observed is not reported as waiting on the user.
-      const locator = pane ? ` · ${pane.label}` : "";
+      && ["waiting-on-you", "landing"].includes(row.group)) {
       const reason = row.group === "waiting-on-you" && (live.error || thread.error);
       inbox.write(project, "thread-state", thread.id, row.group === "landing" ? "landing" : "waiting on you",
-        `${thread.id} ${thread.title}: ${state}${locator}${reason ? ` · ${reason}` : ""}`, "", `state:${change}`);
+        `${thread.id} ${thread.title}: ${state}${reason ? ` · ${reason}` : ""}`, "", `state:${change}`);
     }
     thread = threads.save(project, thread, { last_state: state, last_group: row.group, last_state_launch: launchId, state_sequence: change, last_state_change: now() });
   } else if (launchId !== thread.last_state_launch) {
@@ -461,8 +428,7 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
     if (Boolean(thread.pr_unknown) !== prUnknown) thread = threads.save(project, thread, { pr_unknown: prUnknown });
   }
   const requested = thread.pr_followups?.length;
-  if (active) thread = followups(project, thread, observer);
-  // An unobservable launch is "unknown", so nothing below acts on a state it cannot see.
+  if (active) thread = followups(project, thread);
   if (thread.pr_unknown || states.has(state) || row.group === "waiting-on-you" || requested || thread.status !== "open" || thread.research) return;
   if (threadRole(thread) === "triager") return;
   const ownMerged = thread.pr_state === "MERGED";
@@ -479,41 +445,34 @@ function updateThread(project: Project, thread: ThreadRecord, observer: Observer
 
 function completionNudgePending(project: Project, batch: CompletionNudge, activeLaunch: string | undefined): boolean {
   for (const launch of new Set([batch.launch, activeLaunch].filter(Boolean) as string[])) {
-    if (promptReceipt(launches.locationOf(project, launch), batch.key, { sentOnly: true })) {
+    if (promptReceipt(runPath(project, launch), batch.key, { sentOnly: true })) {
       inbox.markSeen(project, batch.ids);
       return false;
     }
   }
-  return Boolean(activeLaunch && promptReceipt(launches.locationOf(project, activeLaunch), batch.key));
+  return Boolean(activeLaunch && promptReceipt(runPath(project, activeLaunch), batch.key));
 }
 
-// One pass over a project from its run records and receipts. Tern is asked only about Tern
-// launches, so a project of independent launches advances with no frontend running.
+// One pass over a project from its run records and receipts. It asks no frontend, so a project
+// advances with none running.
 export function tick(project: Project, options: TickOptions = {}): void {
   const at = options.at ?? Date.now();
-  const ticked = tickRecords(project, { ...options, at });
-  if (!ticked) return;
-  const { observer, commands } = ticked;
+  const commands = tickRecords(project, { ...options, at });
+  if (!commands) return;
   // Final cleanup takes the root lock before the project lock, so it runs after tickRecords.
   for (const thread of threads.list(project)) {
     const last = thread.cleanup;
-    if (threads.isOpen(thread) || ((!thread.working_copy || last?.gone) && last?.scratch?.gone
-        && last.release_work && !last.release_work.blocked && !last.release_work.error)) continue;
-    // A Tern launch's exit cannot be confirmed while Tern is unreachable; the next tick retries.
-    try {
-      if (thread.launch && !owns(thread.launch) && !observer.legacyAvailable(thread.launch)) continue;
-      threads.cleanup(project, thread.id, false, observer);
-    }
+    if (threads.isOpen(thread) || ((!thread.working_copy || last?.gone) && last?.scratch?.gone)) continue;
+    try { threads.cleanup(project, thread.id); }
     catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${(error as Error).message}`); }
   }
   for (const name of commands) {
     try { runCommand(project, name, at); }
     catch (error) { console.error(`${now()} ${project.slug}/routine ${name}: ${(error as Error).message}`); }
   }
-  hint(() => ({ kind: "tick", project: project.slug, at: new Date(at).toISOString() }));
 }
 
-function tickRecords(project: Project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() }: TickOptions = {}): { observer: Observer; commands: string[] } | undefined {
+function tickRecords(project: Project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() }: TickOptions = {}): string[] | undefined {
   return project.lock(() => {
     if (project.status === "archived") return;
     const path = tickerState(project);
@@ -521,12 +480,11 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
     const { settings } = project.read();
     const active = project.status === "active";
     const pollPrs = forcePr || !state.last_pr_poll || secondsSince(state.last_pr_poll, at) >= 120;
-    const observer = launches.observer(project);
     const records = threads.list(project);
     for (const thread of records) {
       try {
         if (threads.isDeferred(thread)) continue;
-        if (threads.isOpen(thread)) updateThread(project, thread, observer, { pollPrs, settings, at, started, active });
+        if (threads.isOpen(thread)) updateThread(project, thread, { pollPrs, settings, at, started, active });
         else threads.captureReport(project, thread);
       } catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${(error as Error).message}`); }
     }
@@ -536,7 +494,7 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
     const due = active ? runRoutines(project, state, at) : [];
     const dispatcher = project.dispatcher();
     const target = dispatcher?.enabled ? dispatcher.launch : project.coordinator()?.launch;
-    const targetState = observer.live(target).state;
+    const targetState = liveOf(project, target).state;
     if (state.completion_nudge && !completionNudgePending(project, state.completion_nudge, target?.id)) {
       delete state.completion_nudge;
     }
@@ -552,22 +510,14 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
         writeJson(path, state, true);
       }
       if (!promptReceipt(launches.location(project, target), key)) {
-        observer.queue(target, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key);
+        launches.queue(project, target, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key);
       }
-    }
-    const probe = observer.legacyProbe;
-    if (probe?.attempted) {
-      if (!probe.error && state.outage) inbox.write(project, "outage", "local", "working again", probe.recovered, "", `up:${state.outage}`);
-      if (probe.error) {
-        state.outage ??= now();
-        inbox.write(project, "outage", "local", "unreachable", probe.error, "", `down:${state.outage}`);
-      } else delete state.outage;
     }
     if (pollPrs) {
       state.last_pr_poll = new Date(at).toISOString();
       inbox.pruneDone(project, 30);
     }
     writeJson(path, state, true);
-    return { observer, commands: due };
+    return due;
   });
 }

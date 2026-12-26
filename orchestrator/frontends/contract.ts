@@ -1,7 +1,7 @@
 export type Operation =
   | "board" | "snapshot" | "context" | "dashboard"
   | "attach-view" | "list-views" | "focus" | "close-view"
-  | "install-plugin" | "native-chat" | "terminal-view";
+  | "install-plugin";
 
 export type Owner = { kind: "coordinator" } | { kind: "dispatcher" } | { kind: "thread"; id: string };
 
@@ -39,11 +39,8 @@ export interface ViewObservation {
 
 export interface ViewIssue { message: string; frontendId?: string; endpointKey?: string }
 
-export type NativeChatCapability = "text" | "history" | "tool-updates";
-
 export type Probe =
-  | { available: true; endpointKey: string; operations: readonly Operation[]; version?: string;
-      nativeChat?: readonly NativeChatCapability[]; nativeChatError?: string }
+  | { available: true; endpointKey: string; operations: readonly Operation[]; version?: string }
   | { available: false; reason: string; endpointKey?: string; version?: string };
 
 export interface FrontendDescriptor<S> {
@@ -56,10 +53,6 @@ export interface FrontendDescriptor<S> {
 export interface ViewQuery {
   // Read durable bindings, including ones whose host is currently offline.
   recorded?: boolean;
-  // A user-facing list can verify recorded bindings when the host is reachable.
-  verify?: boolean;
-  // Explicit close can reconcile a recorded create whose receipt was lost.
-  includePending?: boolean;
 }
 
 export interface AttachedView {
@@ -79,14 +72,6 @@ export interface PluginInstallation {
   message: string;
 }
 
-export interface InstallPluginOptions {
-  configureSidebar?: boolean;
-}
-
-export interface NativeChatBridge {
-  argv: readonly [program: string, ...args: string[]];
-}
-
 type HostResult<T> = T | Promise<T>;
 
 export interface FrontendAdapter<S> extends FrontendDescriptor<S> {
@@ -98,11 +83,6 @@ export interface FrontendAdapter<S> extends FrontendDescriptor<S> {
   closeView?(view: ViewRef, options: CloseViewOptions): HostResult<void>;
   // Synchronous view cleanup that must succeed before a lifecycle write commits.
   closeLaunchBeforeCommit?(target: LaunchTarget, options: CloseViewOptions): undefined;
-  installPlugin?(ctx: HostContext<S>, options?: InstallPluginOptions): HostResult<PluginInstallation>;
+  installPlugin?(ctx: HostContext<S>): HostResult<PluginInstallation>;
   diagnose?(ctx: HostContext<S>): readonly string[];
-  nativeChat?: {
-    bridge(ctx: HostContext<S>, target: LaunchTarget): NativeChatBridge;
-    attach?(ctx: HostContext<S>, target: LaunchTarget): HostResult<AttachedView>;
-    install?(ctx: HostContext<S>): HostResult<PluginInstallation>;
-  };
 }

@@ -4,21 +4,17 @@ import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
-import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile, safehouseExecutable } from "../orchestrator/config.ts";
+import { agentAdapter, agentExecutable, executable, namedProfile, readProfiles, requireAllowedProfile } from "../orchestrator/config.ts";
 import { REPO, readJson, readText } from "../orchestrator/lib.ts";
-import { Project, create, legacyWriters, listSlugs, prefix, rootOf, set, setLegacyWriters } from "../orchestrator/project.ts";
+import { Project, create, listSlugs, prefix, rootOf, set } from "../orchestrator/project.ts";
 import * as coordinator from "../orchestrator/coordinator.ts";
 import * as dispatcher from "../orchestrator/dispatcher.ts";
 import * as threads from "../orchestrator/threads.ts";
 import { cliAdapter } from "../orchestrator/frontends/cli.ts";
-import { herdrAdapter, herdrTuiBinding } from "../orchestrator/frontends/herdr.ts";
-import { sweepResolvedThreadWorkspaces } from "../orchestrator/frontends/herdr-workspaces.ts";
-import { paseoAdapter } from "../orchestrator/frontends/paseo.ts";
 import { rememberConnection, ternAdapter } from "../orchestrator/frontends/tern.ts";
 import { connection, endpointKey } from "../orchestrator/frontends/tern-host.ts";
 import * as presentation from "../orchestrator/frontends/presentation.ts";
-import { terminalConnection, terminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
-import { runTui } from "../orchestrator/frontends/tui.ts";
+import { terminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
 import * as launches from "../orchestrator/launches.ts";
 import * as runs from "../orchestrator/runs.ts";
 import { SNAPSHOT_VERSION } from "../orchestrator/snapshot.ts";
@@ -31,17 +27,15 @@ import * as routines from "../orchestrator/routines.ts";
 import * as dashboard from "../orchestrator/dashboard.ts";
 import { createRegistry, requireOperation, setEnabled } from "../orchestrator/frontends.ts";
 import * as activity from "../orchestrator/activity.ts";
-import * as migrate from "../orchestrator/migrate.ts";
 import * as gc from "../orchestrator/gc.ts";
 import { sweepResolvedRemoteBranches } from "../orchestrator/gc-remote-branches.ts";
 import * as interactions from "../orchestrator/interactions.ts";
 import { chooseProfile, quotaSnapshot } from "../orchestrator/quota.ts";
-import { checkGovernance } from "../orchestrator/watcher/governance.ts";
+import { checkGovernance } from "../orchestrator/doctor.ts";
 import type { SessionUpdate } from "../orchestrator/acp-client.ts";
 import type { FrontendListing, FrontendSelection } from "../orchestrator/frontends.ts";
 import type { FrontendAdapter, FrontendSettings, LaunchTarget, Owner, Probe } from "../orchestrator/frontends/contract.ts";
 import type { AfterRunClose } from "../orchestrator/launches.ts";
-import type { MigrationPreview } from "../orchestrator/migrate.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { EventPage } from "../orchestrator/snapshot.ts";
 import { ROLES } from "../orchestrator/thread-role.ts";
@@ -51,19 +45,18 @@ const text = { type: "string" } as const, flag = { type: "boolean" } as const;
 const options = {
   root: text, name: text, goal: text, repo: { ...text, multiple: true }, json: flag, fresh: flag, brief: flag,
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
-  github: text, ref: text, docker: flag, lark: flag, browser: flag, revoke: flag, unsandboxed: flag, sandboxed: flag,
+  github: text, ref: text, revoke: flag,
   quiet: flag, "no-quiet": flag, "if-enabled": flag,
   reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
-  frontend: text, settings: text, cursor: text, option: { ...text, multiple: true }, turn: text, "launch-id": text, "herdr-binding": text, "coordinator-only": flag,
+  frontend: text, settings: text, cursor: text, option: { ...text, multiple: true }, turn: text, "launch-id": text, "coordinator-only": flag,
   summary: text, behavior: text, architecture: text, risks: text, action: text, choice: text, note: text, branch: text, owner: text,
   "author-family": text,
-  "configure-sidebar": flag,
 } satisfies ParseArgsOptionsConfig;
 type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];
 // A thread as the CLI shows it: its record, maybe its board row and the view it opened.
 type ShownThread = ThreadRecord & { view?: ReturnType<typeof presentation.attachReceipt>; viewError?: string; live?: { block?: number } };
-const adapters: readonly FrontendAdapter<FrontendSettings>[] = [cliAdapter, ternAdapter, paseoAdapter, herdrAdapter];
+const adapters: readonly FrontendAdapter<FrontendSettings>[] = [cliAdapter, ternAdapter];
 const frontends = createRegistry(adapters);
 const help = `TP (Tern Project)
 
@@ -76,19 +69,17 @@ tp recover <slug> [--json]
 tp list [--all] [--json]
 tp context [<slug>] [--frontend ID] [--json]
 tp context <slug> --brief
-tp chat <slug> [--title TITLE] [--repo PATH] [--profile NAME] [--unsandboxed] [--no-quiet] [--frontend tern] [--json]
+tp chat <slug> [--title TITLE] [--repo PATH] [--profile NAME] [--no-quiet] [--frontend tern] [--json]
 tp claim <slug> --repo PATH_OR_ID [--branch NAME] --note TEXT [--owner NAME] [--json]
 tp unclaim <slug> <id> [--json]
 tp claims <slug> [--json]
 tp submit-pr <slug> <PR_URL> [--note TEXT] [--author-family codex|claude|gemini] [--json]
 tp board <slug> [--frontend ID] [--json]
 tp dashboard [<slug>] [--frontend TERN_ID] --json
-tp dashboard install [<slug>] [--frontend ID] [--configure-sidebar]
+tp dashboard install [<slug>] [--frontend ID]
 tp view list <slug> [<id>|coordinator] [--frontend ID] [--launch-id ID] [--json]
 tp view close <slug> <id|coordinator> [--frontend ID] [--launch-id ID] [--json]
-tp view native <slug> <id|coordinator> --frontend ID [--launch-id ID] [--json]
 tp view snapshot <slug> <id|coordinator> [--json]
-tp view tui <slug> <id|coordinator> [--cursor CURSOR] [--launch-id ID]
 tp quota --json
 tp profile choose <slug> <name> [name ...]
 tp coordinator attach <slug> [--frontend ID] [--launch-id ID] [--json]
@@ -103,14 +94,11 @@ tp dispatcher prompt <slug> (--text TEXT | --text-file PATH) [--request-id ID] [
 tp dispatcher attach <slug> [--frontend tern] [--json]
 tp set <slug> KEY VALUE [--json]
 tp set <slug> frontend ID|default
-tp set <slug> release_packaging true|false
-tp set <slug> governance_max_pending_gates N
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
-tp legacy-writers on|off
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
-    [--kind worktree|tab|checkout] [--profile NAME] [--role ${ROLES.join("|")}] [--docker] [--lark] [--browser] [--from-task TITLE] [--reviews URL] [--request-id ID]
-    [--unsandboxed] [--quiet | --no-quiet] [--frontend ID] [--json]
+    [--kind worktree|tab|checkout] [--profile NAME] [--role ${ROLES.join("|")}] [--from-task TITLE] [--reviews URL] [--request-id ID]
+    [--quiet | --no-quiet] [--frontend ID] [--json]
 tp thread list <slug> [--frontend ID] [--json]
 tp thread show <slug> <id> [--frontend ID] [--json]
 tp thread focus <slug> <id> [--frontend ID] [--launch-id ID]
@@ -118,7 +106,7 @@ tp thread stop <slug> <id> [--launch-id ID] [--turn TURN] [--json]
 tp thread attach <slug> <id> [--frontend ID] [--launch-id ID] [--cursor CURSOR] [--json]
 tp thread events <slug> <id> [--frontend ID] [--cursor CURSOR] [--json]
 tp thread delivery <slug> <id> [--request-id ID] [--json]
-tp thread restart <slug> <id> [--profile NAME] [--role ${ROLES.join("|")}] [--fresh] [--lark] [--browser] [--unsandboxed | --sandboxed] [--quiet | --no-quiet] [--revoke] [--frontend ID] [--json]
+tp thread restart <slug> <id> [--profile NAME] [--role ${ROLES.join("|")}] [--fresh] [--quiet | --no-quiet] [--revoke] [--frontend ID] [--json]
 tp thread defer <slug> <id> [--github URL] [--base REF] [--text TEXT | --text-file FILE] [--json]
 tp thread recheck <slug> <id> --ref REF [--fresh] [--json]
 tp thread ack <slug> <id>
@@ -146,24 +134,13 @@ tp routine list <slug>
 tp routine approve <slug> <name>
 tp ticker start|status|stop|run
 tp ticker tick <slug>
-tp watcher start [--json]
-tp watcher run [--once] [--interval-ms N] [--json]
-tp watcher stop [--json]
-tp watcher status [--project SLUG] [--json]
-tp watcher events <slug> [--event NAME] [--thread ID] [--limit N] [--json]
-tp watcher backfill <slug> [--through THREAD] [--as-of ISO] [--dry-run | --publish --expect-input DIGEST] [--json]
 tp frontend list [--json]
 tp frontend add <id> --adapter ${adapters.map(({ id }) => id).join("|")} [--settings JSON] [--update]
 tp frontend enable|disable <id>
-tp frontend install-native <id>
 tp doctor [slug] [--profile NAME]
-tp migrate preview|apply [<slug> ...] [--json]
-tp migrate rollback <slug> [--json]
 
 Run tp context from a project directory to omit the slug. list --all includes
-archived projects. Use --root PATH to select a TP root. migrate preview reads
-the root. apply moves legacy projects to schemaVersion 2, and rollback restores
-the project registration if its snapshot still matches and no newer data exists.
+archived projects. Use --root PATH to select a TP root.
 Use --task-file - or --text-file - to read multiline text from standard input.
 gate add takes --summary or at least one of --behavior, --architecture and --risks.
 thread prompt and next --line start a turn when idle and require steering
@@ -188,34 +165,14 @@ thread cleanup and gc preview without writing files when given --dry-run.
 Each Worker and coordinator has a local execution process. Multiple frontends
 can attach to the same launch. Closing a view leaves its runner and pending
 input in place. New roots prefer cli. Use --frontend ID to select a registered
-Tern, Paseo or Herdr endpoint. Otherwise TP uses the project preference, then
-the root default. Set the project preference to default to inherit again.
+frontend. Otherwise TP uses the project preference, then the root default. Set the project preference to default to inherit again.
 An explicit unavailable endpoint fails before dispatch. open can fall back to
 cli when the preferred endpoint is unavailable.
 thread start requires its selected or preferred frontend. frontend list shows
-the operations the probed endpoint supports.
+the operations the probed endpoint supports.`;
 
-Legacy launches that older TP versions started in a Tern pane stay there while
-working or waiting for an answer. thread restart (or open for the coordinator)
-hands one over to an independent run, resuming the same session: TP waits until
-its runner has exited and starts nothing when the exit cannot be confirmed. A
-compatible runner is asked to end once idle. A runner of an older release
-(c4df246) would stop on any request, even mid-turn, so this automatic handoff
-never asks it: finish or answer its turn in its Tern pane, exit that Agent, then
-hand over. Explicit actions still end it: thread restart --revoke (a permission
-change, --profile or --fresh) and thread resolve stop it at once, mid-turn too; thread stop
-only interrupts the current turn. It kept
-no session configuration and answered approvals only in its pane, so neither
-is carried over. migrate preview lists these launches under handoff.
-Run legacy-writers on before an older TP writes the same root and off once
-every older TP is upgraded or stopped. migrate rollback restores the registration
-only while no new launch, prompt, receipt or approval was recorded since the
-migration, no turn is running and the registration files hold no other edits;
-otherwise stay on this version and reconcile with thread delivery, interaction
-show|answer and recover. tp doctor reports both.`;
-
-const frontendLine = ({ id, adapter, available, reason, operations, default: preferred, version, nativeChat, nativeChatError }: FrontendListing) =>
-  `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${version ? ` ${version}` : ""}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}${nativeChat ? ` (${nativeChat.join(", ")})` : ""}${nativeChatError ? ` · native ACP: ${nativeChatError}` : ""}`;
+const frontendLine = ({ id, adapter, available, reason, operations, default: preferred, version }: FrontendListing) =>
+  `${id} · ${available ? "available" : "unavailable"}${reason ? ` · ${reason}` : ""} · adapter ${adapter}${version ? ` ${version}` : ""}${preferred ? " · default" : ""}${operations.length ? ` · ${operations.join(", ")}` : ""}`;
 
 const viewSources = ({ adapter, context }: FrontendSelection): presentation.ViewSource[] =>
   adapter.listViews ? [{ adapter: adapter.id, frontendId: context.frontendId, read: (targets) => adapter.listViews!(context, targets) }] : [];
@@ -227,7 +184,7 @@ function ternViews(project: Project): presentation.ViewSource[] {
 
 function displayViews(project: Project, requested?: string): presentation.ViewSource[] {
   if (requested !== undefined) return viewSources(frontends.configured(project.root, requested, project.slug, { allowDisabled: true }));
-  return [...ternViews(project), ...recordedViewSources.filter(({ adapter }) => adapter !== "tern")];
+  return ternViews(project);
 }
 
 const recordedViewSources = adapters.flatMap((adapter): presentation.ViewSource[] => adapter.listViews
@@ -246,7 +203,7 @@ function dashboardEndpoint(root: string, requested?: string, project?: string): 
 // retries it (`retry`: the tp arguments after the root); the launch keeps running.
 async function attachView(selected: FrontendSelection, project: Project, owner: Owner, launch: LaunchRecord | null | undefined,
     retry: string, { bestEffort = false } = {}) {
-  if (!runs.owns(launch) || !selected.probe?.operations.includes("attach-view") || !selected.adapter.attachView) return {};
+  if (!launch || !selected.probe?.operations.includes("attach-view") || !selected.adapter.attachView) return {};
   try {
     const attached = await selected.adapter.attachView(selected.context, presentation.launchTarget(project, owner, launch));
     return { view: presentation.attachReceipt(attached) };
@@ -258,7 +215,6 @@ async function attachView(selected: FrontendSelection, project: Project, owner: 
 }
 
 // Explicit lifecycle commands clean up registered views after execution has ended.
-const pendingViewCloses: { target: LaunchTarget; withAttachments: boolean }[] = [];
 const detach: AfterRunClose = (project, launch, { withAttachments = false }) => {
   const binding = readJson<LaunchConfig>(runs.runPath(project, launch.id, "launch.json"))?.binding;
   const owner: Owner | undefined = binding?.thread ? { kind: "thread", id: binding.thread }
@@ -266,51 +222,15 @@ const detach: AfterRunClose = (project, launch, { withAttachments = false }) => 
     : binding?.coordinator ? { kind: "coordinator" } : undefined;
   if (!owner) return;
   const target = presentation.launchTarget(project, owner, launch);
-  if (owner.kind === "dispatcher") return ternAdapter.closeLaunchBeforeCommit(target, { withAttachments, skipOffline: true });
-  pendingViewCloses.push({ target, withAttachments });
   for (const adapter of adapters) adapter.closeLaunchBeforeCommit?.(target, { withAttachments, skipOffline: true });
 };
 
-async function closeDetachedViews(): Promise<void> {
-  // Asynchronous host calls follow the project commit.
-  for (const { target, withAttachments } of pendingViewCloses.splice(0)) {
-    for (const adapter of adapters) {
-      if (adapter.closeLaunchBeforeCommit || !adapter.listViews || !adapter.closeView) continue;
-      const failed = (error: unknown) => {
-        if (!withAttachments) return;
-        console.error(adapter.id + " view cleanup: " + (error as Error).message);
-        process.exitCode = 1;
-      };
-      try {
-        const { views } = await adapter.listViews(undefined, [target], { recorded: true, includePending: true });
-        for (const view of views) {
-          try { await adapter.closeView(view, { withAttachments, skipOffline: true }); }
-          catch (error) { failed(error); }
-        }
-      } catch (error) { failed(error); }
-    }
-  }
-}
-
-async function attachNative(project: Project, owner: Owner, args: Args) {
-  const launch = owner.kind === "thread" ? threads.load(project, owner.id).launch : project.coordinator()?.launch;
-  launches.requireExpected(launch, args["launch-id"]);
-  if (!runs.owns(launch)) throw new Error("An independent launch is required for a native view");
-  const frontend = requireOne(args.frontend, "--frontend ID");
-  const selected = await frontends.select(project.root, frontend, { project: project.slug, operation: "native-chat" });
-  const attach = selected.adapter.nativeChat?.attach;
-  if (!attach) throw new Error(`Use the regular attach command for the ${frontend} frontend`);
-  const receipt = await attach(selected.context, presentation.launchTarget(project, owner, launch));
-  if (args.json) nice(presentation.attachReceipt(receipt));
-  else console.log(presentation.viewLabel(receipt.view));
-}
-
 function historicalViewTarget(project: Project, ownerId: string | undefined, launchId: string): LaunchTarget {
   if (!ownerId || !runs.runIdPattern.test(launchId)) throw new Error("--launch-id requires an owner and an independent launch ID");
-  const config = readJson<{ id?: string; executor?: string; binding?: { thread?: string; coordinator?: string } }>(runs.runPath(project, launchId, "launch.json"));
+  const config = readJson<{ id?: string; binding?: { thread?: string; coordinator?: string } }>(runs.runPath(project, launchId, "launch.json"));
   const owner: Owner = ownerId === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: ownerId };
   const matches = owner.kind === "thread" ? config?.binding?.thread === owner.id : config?.binding?.coordinator === project.slug;
-  if (!matches || config?.id !== launchId || config.executor !== "run") throw new Error("launch does not belong to this view target");
+  if (!matches || config?.id !== launchId) throw new Error("launch does not belong to this view target");
   return { root: project.root, project: project.slug, owner, launchId };
 }
 
@@ -322,18 +242,18 @@ async function viewCommand(project: Project, action: string, ownerId: string | u
   else {
     if (!ownerId || ownerId === "coordinator") {
       const launch = project.coordinator()?.launch;
-      if (runs.owns(launch)) targets.push(presentation.launchTarget(project, { kind: "coordinator" }, launch));
+      if (launch) targets.push(presentation.launchTarget(project, { kind: "coordinator" }, launch));
     }
     const items = !ownerId ? threads.list(project) : ownerId === "coordinator" ? [] : [threads.load(project, ownerId)];
     for (const { id, launch } of items) {
-      if (runs.owns(launch)) targets.push(presentation.launchTarget(project, { kind: "thread", id }, launch));
+      if (launch) targets.push(presentation.launchTarget(project, { kind: "thread", id }, launch));
     }
   }
   const views = [];
   for (const adapter of selected ? [selected.adapter] : adapters) {
     if (!adapter.listViews || (action === "close" && !adapter.closeView)) continue;
     const { views: found, error } = await adapter.listViews(selected?.context, targets, {
-      recorded: true, includePending: action === "close", verify: action === "list",
+      recorded: true,
     });
     if (error) console.error(error);
     for (const view of found) {
@@ -353,7 +273,7 @@ async function attachOpenThreads(selected: FrontendSelection, project: Project) 
   const attached: ({ id: string; launchId: string; state: LiveState["state"] } & Awaited<ReturnType<typeof attachView>>)[] = [];
   if (!selected.probe?.operations.includes("attach-view") || !selected.adapter.attachView) return attached;
   for (const { id, status, launch } of threads.list(project)) {
-    if (status !== "open" || !runs.owns(launch)) continue;
+    if (status !== "open" || !launch) continue;
     const { state } = runs.live(project, launch);
     if (!["starting", "working", "blocked", "idle"].includes(state)) continue;
     const result = await attachView(selected, project, { kind: "thread", id }, launch, threadRetry(project, id), { bestEffort: true });
@@ -382,13 +302,9 @@ const contents = (file: string) => file === "-" ? readFileSync(0, "utf8") : read
 const message = (args: Args) => args["text-file"] ? contents(args["text-file"]) : requireOne(args.text, "--text or --text-file");
 
 function showThread(thread: ShownThread, json: boolean | undefined) {
-  const sandbox = thread.sandbox === "none" ? "none" : "safehouse";
-  const block = thread.view?.block ?? thread.live?.block ?? thread.launch?.block;
-  const view = thread.view;
-  const terminal = view && "adapter" in view && typeof view.viewId === "string"
-    ? " · " + (view.adapter === "paseo" ? "Paseo terminal" : `${String(view.adapter)} view`) + " " + view.viewId : "";
-  if (json) nice({ ...thread, sandbox, unsandboxed: sandbox === "none", quiet: thread.quiet === true });
-  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : terminal}\n${thread.cwd}\nSandbox: ${sandbox}${sandbox === "none" ? " [unsandboxed]" : ""}`);
+  const block = thread.view?.block ?? thread.live?.block;
+  if (json) nice({ ...thread, quiet: thread.quiet === true });
+  else console.log(`${thread.id} · ${thread.title} · ${thread.profile ?? "codex"} · ${thread.status}${!threads.isDeferred(thread) && block ? ` · Tern block ${block}` : ""}\n${thread.cwd}`);
   if (!json && thread.interactive) console.log(["手工会话", thread.repo || "独立目录", thread.branch].filter(Boolean).join(" · "));
   if (!json && thread.quiet === true) console.log("Quiet: on");
   if (!json && thread.viewError) console.error(thread.viewError);
@@ -403,9 +319,6 @@ async function threadCommand(project: Project, action: string, id: string, args:
   if ((action === "start" || action === "restart") && args.quiet && args["no-quiet"]) {
     throw new Error("--quiet 与 --no-quiet 不能同时使用。");
   }
-  if ((action === "start" || action === "restart") && args.unsandboxed && args.sandboxed) {
-    throw new Error("--unsandboxed 与 --sandboxed 不能同时使用，请选择一种沙箱模式。");
-  }
   const quiet = args["no-quiet"] ? false : args.quiet;
   if (action === "start") {
     if (args.repo?.length! > 1) throw new Error("a thread takes one --repo");
@@ -414,9 +327,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
     const started = threads.start(project, {
       title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
-      requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], docker: args.docker,
-      lark: args.lark, browser: args.browser,
-      sandbox: args.unsandboxed ? "none" : "safehouse", quiet,
+      requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], quiet,
     });
     return showThread(await attachStartedThread(selected, project, started), args.json);
   }
@@ -435,7 +346,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
       // A Tern view of a launch that still runs; an ended launch only has its record to show. Its
       // state needs no Tern view; the row below asks for the view's block once.
-      const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(launches.observer(project).live(thread.launch).state)
+      const { view, viewError } = threads.isOpen(thread) && ["starting", "working", "blocked", "idle"].includes(launches.live(project, thread.launch).state)
         ? await attachView(selected, project, owner, thread.launch, threadRetry(project, id)) : {};
       const views = selected.adapter.id === cliAdapter.id && args.frontend !== undefined ? ternViews(project)
         : displayViews(project, selected.adapter.id === ternAdapter.id || selected.adapter.id === cliAdapter.id ? undefined : selected.id);
@@ -466,8 +377,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       break;
     }
     case "show": {
-      const sandbox: NonNullable<ThreadRecord["sandbox"]> = thread.sandbox === "none" ? "none" : "safehouse";
-      const row = { ...await presentation.threadRow(project, thread, displayViews(project, args.frontend)), sandbox, unsandboxed: sandbox === "none", grant_status: threads.grantStatus(project, thread) };
+      const row = await presentation.threadRow(project, thread, displayViews(project, args.frontend));
       const report = threads.reportText(project, thread);
       if (args.json) nice({ ...row, report, quiet: row.quiet === true });
       else {
@@ -476,9 +386,6 @@ async function threadCommand(project: Project, action: string, id: string, args:
         for (const request of row.live.interactions ?? []) console.log(interactions.line(request as interactions.Interaction));
         if (row.research) console.log(`GitHub: ${row.research.github}\nLast checked: ${row.research.last_checked ?? row.research.baseline}`);
         if (row.live.error || row.error) console.log(row.live.error || row.error);
-        const { effective, changes, error } = row.grant_status;
-        if (effective) console.log(`Grant ${effective.fingerprint.slice(0, 12)}${changes.length ? ` · pending: ${changes.join("; ")}` : ""}`);
-        if (error) console.log(`Grant: ${error}`);
         if (row.pr) console.log(`${row.pr_state}: ${row.pr}`);
         if (row.cleanup) nice(row.cleanup);
         console.log(report.trim());
@@ -508,10 +415,7 @@ async function threadCommand(project: Project, action: string, id: string, args:
       // The new launch is shown in the requested frontend, else where the project or root prefers; an
       // unavailable preference needs no view. An unavailable --frontend fails before any launch.
       const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
-      const restarted = threads.restart(project, id, args.fresh, {
-        ...args, sandbox: args.unsandboxed ? "none" : args.sandboxed ? "safehouse" : undefined,
-        quiet,
-      }, detach);
+      const restarted = threads.restart(project, id, args.fresh, { revoke: args.revoke, profile: args.profile, role: args.role, quiet }, detach);
       showThread({ ...restarted, ...await attachView(selected, project, owner, restarted.launch, threadRetry(project, id)) }, args.json);
       break;
     }
@@ -533,13 +437,11 @@ async function threadCommand(project: Project, action: string, id: string, args:
     case "resolve": {
       if (args["dry-run"]) throw new Error("use thread cleanup --dry-run to preview thread resource removal");
       const result = threads.resolveThread(project, id, "manual", detach);
-      await closeDetachedViews();
-      await sweepResolvedThreadWorkspaces(project, { only: id });
       showThread(result, args.json);
       if (!args.json && result.cleanup) nice(result.cleanup);
       break;
     }
-    case "cleanup": nice(threads.cleanup(project, id, args["dry-run"], undefined, { ignoreKeep: args["ignore-keep"] })); break;
+    case "cleanup": nice(threads.cleanup(project, id, args["dry-run"], { ignoreKeep: args["ignore-keep"] })); break;
     case "next": {
       if (args.add !== undefined) threads.addNext(project, id, args.add);
       const next = threads.nextLines(project, id);
@@ -593,7 +495,7 @@ async function dispatcherCommand(project: Project, action: string, args: Args): 
   }) : action === "stop" ? dispatcher.stop(project, detach) : dispatcher.status(project);
   let view: Awaited<ReturnType<typeof attachView>> = {};
   if (action === "attach") {
-    if (!data.enabled || !runs.owns(data.launch) || data.ended) throw new Error(`start the dispatcher with tp dispatcher start ${project.slug}`);
+    if (!data.enabled || !data.launch || data.ended) throw new Error(`start the dispatcher with tp dispatcher start ${project.slug}`);
     const frontend = dashboardEndpoint(project.root, args.frontend, project.slug);
     if (!frontend) throw new Error("the dispatcher requires a Tern frontend to attach");
     const selected = await frontends.select(project.root, frontend.id, { project: project.slug, operation: "attach-view" });
@@ -629,57 +531,9 @@ async function approve(project: Project, name: string) {
   console.log(`approved ${name}`);
 }
 
-function migrationPreview({ ticker, legacyWriters, frontend, foreign, projects }: MigrationPreview) {
-  console.log(`ticker · ${ticker.upgraded ? "ready" : `pid ${ticker.pid} writes an older format; restart it with this TP before apply`}`);
-  if (legacyWriters) console.log("legacy writers · on; upgrade older TP versions and run tp legacy-writers off before apply");
-  if (frontend.planned) console.log(`frontend · default becomes ${frontend.planned}`);
-  for (const { slug, reason } of foreign) console.log(`foreign · ${slug} · ${reason}`);
-  for (const project of projects) {
-    console.log(`\n${project.slug} · ${project.status} · ${project.action} · ${project.threads.length} threads · ${project.launches.length} launches`);
-    for (const blocker of project.blockers ?? []) console.log(`  blocked · ${blocker}`);
-    for (const note of project.notes ?? []) console.log(`  note · ${note}`);
-    for (const { id, capability, repo, inputs } of project.plan?.workflows ?? []) console.log(`  workflow ${id} · ${capability} · ${repo} · ${inputs.join(", ")}`);
-    for (const { id, kind, repo, instance } of project.plan?.resources ?? []) console.log(`  resource ${id} · ${kind} · ${repo ?? instance}`);
-    if (project.plan?.endpoint) console.log(`  endpoint · ${JSON.stringify(project.plan.endpoint)}`);
-    if (project.endpoints.differs) console.log(`  endpoints differ · ${JSON.stringify({ legacy: project.endpoints.legacy, own: project.endpoints.own, frontend: project.endpoints.frontend })}`);
-    const counts = (receipts: Record<string, number>) => Object.entries(receipts).filter(([, count]) => count).map(([state, count]) => `${state} ${count}`).join(", ");
-    const total: Record<string, number> = {};
-    for (const { receipts } of project.launches) for (const [state, count] of Object.entries(receipts)) total[state] = (total[state] ?? 0) + count;
-    console.log(`  history · ${project.launches.length} launches · ${counts(total) || "no receipts"}`);
-    // Only launches that still need attention: not ended, unsettled receipts or unknown files.
-    for (const { id, executor, owner, ended, receipts, unknown } of project.launches) {
-      if (ended && !unknown.length && !receipts.queued && !receipts.delivering && !receipts.uncertain && !receipts.failed) continue;
-      console.log(`  launch ${id} · ${executor} · ${owner ?? "history"} · ${ended ? "ended" : "not ended"}${counts(receipts) ? ` · ${counts(receipts)}` : ""}${unknown.length ? ` · unknown ${unknown.join(", ")}` : ""}`);
-    }
-    for (const { target, launchId, state, approval, executor } of project.handoff) console.log(`  handoff · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · ${executor} executor`);
-  }
-}
-
 async function main() {
-  // Keep Watcher and its option table off every existing command's path.
-  const argv = process.argv.slice(2);
-  const commandIndex = argv[0] === "--root" ? 2 : argv[0]?.startsWith("--root=") ? 1 : 0;
-  if (argv[commandIndex] === "watcher") {
-    const { watcher } = await import("../orchestrator/watcher/cli.ts");
-    process.exitCode = await watcher(argv.slice(0, commandIndex), argv.slice(commandIndex + 1));
-    return;
-  }
-  if (process.env.TP_WATCHER_SOCKET && ["ticker", "gc"].includes(argv[commandIndex])) {
-    try {
-      const { emitHint } = await import("../orchestrator/telemetry/emit.ts");
-      ticker.setTickerHintSender(h => emitHint(h.kind === "tick"
-        ? { event: "ticker.tick", project: h.project, at_ms: Date.parse(h.at) }
-        : { event: "pr.observed", project: h.project, thread_id: h.thread, sequence: h.sequence }));
-      gc.observeGc(report => {
-        if (!report.dryRun) emitHint({ event: "cleanup.completed", project: report.project, at_ms: Date.now() });
-      });
-    } catch { /* 提示不可用时仍执行原命令。 */ }
-  }
   const { positionals, values: args } = parseArgs({ options, allowPositionals: true, strict: true });
   const [command, ...rest] = positionals;
-  if (args["configure-sidebar"] && !(command === "dashboard" && rest[0] === "install")) {
-    throw new Error("--configure-sidebar is available with tp dashboard install --frontend HERDR_ID");
-  }
   const root = rootOf(args.root);
   const openProject = (slug: string | undefined) => Project.open(root, requireOne(slug, "project slug"));
   if (!command || command === "help") { console.log(help); return; }
@@ -692,12 +546,6 @@ async function main() {
     console.log(realpathSync(created.dir));
     return;
   }
-  if (command === "legacy-writers") {
-    if (!["on", "off"].includes(rest[0]) || rest.length !== 1) throw new Error("use tp legacy-writers on or off");
-    setLegacyWriters(root, rest[0] === "on");
-    console.log(rest[0] === "on" ? "legacy writers protocol on; worktree removal waits until it is off" : "legacy writers protocol off");
-    return;
-  }
   if (command === "frontend") {
     const [action, id] = rest;
     if (action === "list" && rest.length === 1) {
@@ -707,29 +555,8 @@ async function main() {
     } else if (action === "add" && rest.length === 2) {
       const settings: unknown = args.settings === undefined ? undefined : JSON.parse(args.settings);
       nice(frontends.register(root, id, requireOne(args.adapter, "--adapter"), { replace: args.update, settings }));
-    } else if (action === "install-native" && rest.length === 2) {
-      const selected = frontends.configured(root, id);
-      const install = selected.adapter.nativeChat?.install;
-      if (!install) throw new Error(`frontend ${id} has no native provider to register`);
-      console.log((await install(selected.context)).message);
     } else if (["enable", "disable"].includes(action) && rest.length === 2) nice(setEnabled(root, id, action === "enable"));
-    else throw new Error("use tp frontend list, add <id> --adapter ADAPTER, enable|disable <id> or install-native <id>");
-    return;
-  }
-  if (command === "migrate") {
-    const [action, ...slugs] = rest;
-    type Applied = ReturnType<typeof migrate.apply>;
-    type Restored = ReturnType<typeof migrate.rollback>;
-    let result: MigrationPreview | Applied | Restored;
-    if (action === "preview") result = migrate.preview(root, slugs);
-    else if (action === "apply") result = migrate.apply(root, slugs);
-    else if (action === "rollback" && slugs.length === 1) result = migrate.rollback(openProject(slugs[0]));
-    else throw new Error("use tp migrate preview|apply [<slug> ...] or tp migrate rollback <slug>");
-    if (args.json) nice(result);
-    else if (action === "rollback") console.log(`${(result as Restored).slug} · ${(result as Restored).outcome} · ${(result as Restored).files.join(", ")}`);
-    else if (action === "apply") for (const { slug, outcome, blockers = [], error } of (result as Applied).projects) console.log([slug, outcome, ...blockers, error].filter(Boolean).join(" · "));
-    else migrationPreview(result as MigrationPreview);
-    if (action === "apply" && (result as Applied).projects.some(({ outcome }) => outcome === "error")) process.exitCode = 1;
+    else throw new Error("use tp frontend list, add <id> --adapter ADAPTER, or enable|disable <id>");
     return;
   }
   if (command === "list") {
@@ -748,17 +575,14 @@ async function main() {
       const endpoint = dashboardEndpoint(root, args.frontend, rest[0]);
       const probes = {
         results: new Map<string, Promise<Probe>>(),
-        // Tern can override the registry per project. The other adapters resolve the same
-        // registered settings for every project, including a Herdr session name.
+        // Tern can override the registry per project.
         scope: ({ adapter, context }: FrontendSelection) => adapter === ternAdapter && context.project
           ? endpointKey(connection(Project.open(root, context.project), context.settings))
           : JSON.stringify(context.settings),
       };
-      nice(await dashboard.snapshot(root, rest[0], (project) => {
-        const tern = endpoint ? endpointKey(connection(project, endpoint.context.settings)) : undefined;
-        return presentation.board(project, { views: recordedViewSources, tern: tern === undefined ? null
-          : { endpointKey: tern, legacy: tern === endpointKey(connection(project)) } });
-      }, async (project) => ({
+      nice(await dashboard.snapshot(root, rest[0], (project) => presentation.board(project, {
+        views: recordedViewSources, tern: endpoint ? endpointKey(connection(project, endpoint.context.settings)) : null,
+      }), async (project) => ({
         frontends: (await frontends.list(root, project.slug, probes)).map(({ settings: _settings, ...capabilities }) => capabilities),
         ternFrontend: endpoint?.id,
       })));
@@ -766,39 +590,21 @@ async function main() {
     else if (rest[0] === "install" && rest.length <= 2) {
       const selected = args.frontend === undefined ? frontends.requireActive(root, ternAdapter.id, rest[1])
         : frontends.configured(root, args.frontend, rest[1]);
-      if (args["configure-sidebar"] && selected.adapter.id !== herdrAdapter.id) {
-        throw new Error("--configure-sidebar requires a Herdr frontend");
-      }
       requireOperation(selected, "install-plugin");
-      console.log((await selected.adapter.installPlugin!(selected.context, { configureSidebar: args["configure-sidebar"] })).message);
-    } else throw new Error("use tp dashboard [<slug>] [--frontend TERN_ID] --json or tp dashboard install [<slug>] [--frontend ID] [--configure-sidebar]");
+      console.log((await selected.adapter.installPlugin!(selected.context)).message);
+    } else throw new Error("use tp dashboard [<slug>] [--frontend TERN_ID] --json or tp dashboard install [<slug>] [--frontend ID]");
     return;
   }
   if (command === "view") {
     const [action, slug, owner] = rest;
-    if (action === "native" && rest.length === 3) {
-      const target: Owner = owner === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: owner };
-      return attachNative(openProject(slug), target, args);
-    }
-    if ((action === "snapshot" || action === "tui") && rest.length === 3) {
-      const project = openProject(slug);
-      const target: Owner = owner === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: owner };
-      if (action === "snapshot") {
-        const data = terminalSnapshot(project, target);
-        if (args.json) nice(data);
-        else console.log([data.title, data.state, data.launchId, data.notice].filter(Boolean).join(" · "));
-        return;
-      }
-      const launchId = args["launch-id"];
-      if (launchId !== undefined && !runs.runIdPattern.test(launchId)) throw new Error("--launch-id must be an independent launch ID");
-      const binding = args["herdr-binding"] === undefined ? undefined : herdrTuiBinding({
-        root, project: project.slug, owner: target, launchId: requireOne(launchId, "--launch-id"),
-      }, args["herdr-binding"]);
-      if (binding && process.stdin.isTTY && process.stdout.isTTY) process.stdout.write("\x1b]0;" + binding.title + "\x07");
-      return runTui(terminalConnection(project, target), { cursor: args.cursor, launchId, attached: binding?.attached });
+    if (action === "snapshot" && rest.length === 3) {
+      const data = terminalSnapshot(openProject(slug), owner === "coordinator" ? { kind: "coordinator" } : { kind: "thread", id: owner });
+      if (args.json) nice(data);
+      else console.log([data.title, data.state, data.launchId, data.notice].filter(Boolean).join(" · "));
+      return;
     }
     if (!((action === "list" && rest.length >= 2 && rest.length <= 3) || (action === "close" && rest.length === 3))) {
-      throw new Error("use tp view list <slug> [<id>|coordinator] or tp view close|native|snapshot|tui <slug> <id|coordinator>");
+      throw new Error("use tp view list <slug> [<id>|coordinator] or tp view close|snapshot <slug> <id|coordinator>");
     }
     return viewCommand(openProject(slug), action, owner, args);
   }
@@ -851,7 +657,6 @@ async function main() {
     console.log("## Core");
     for (const program of ["git", "perl", "rsync", "gh"]) check(program, () => executable(program));
     console.log("\n## Worker");
-    check("worker sandbox", safehouseExecutable);
     for (const name of new Set(names)) {
       check(name, () => {
         const { agent, mode } = namedProfile(profiles, name);
@@ -859,16 +664,6 @@ async function main() {
         agentAdapter(agent, program, mode);
         return program;
       });
-    }
-    // Migration state: the legacy writers protocol and, for a project, legacy launches awaiting handoff.
-    console.log("\n## Data root");
-    console.log(`legacy writers · ${legacyWriters(root) ? "on; resource cleanup waits until tp legacy-writers off" : "off"}`);
-    for (const { target, launchId, state, approval, executor } of project ? migrate.preview(root, [project.slug]).projects[0]?.handoff ?? [] : []) {
-      const how = target === "coordinator" ? `tp open ${project!.slug}` : `tp thread restart ${project!.slug} ${target}`;
-      // An older runner stops on any shutdown request, so only its own pane may end it.
-      const next = executor === "older" ? `older executor · finish${approval ? " or answer" : ""} its turn in its Tern pane, exit that Agent, then hand over with ${how}`
-        : `hand over with ${how} once idle`;
-      console.log(`legacy launch · ${target} · ${launchId} · ${state}${approval ? " · approval pending" : ""} · ${next}`);
     }
     console.log("\n## Frontends");
     const observed = new Map(adapters.map((adapter) => [adapter.id, frontends.active(root, adapter.id, project?.slug)]));
@@ -899,13 +694,11 @@ async function main() {
     if (rest.length !== 1) throw new Error("use tp gc <slug> [--dry-run] [--ignore-keep] [--json]");
     const project = openProject(rest[0]);
     const report = gc.collect(project, { preview: args["dry-run"], ignoreKeep: args["ignore-keep"] });
-    const workspaces = await sweepResolvedThreadWorkspaces(project, { preview: report.dryRun });
     const remoteBranches = sweepResolvedRemoteBranches(project, { preview: report.dryRun, ignoreKeep: args["ignore-keep"] });
     const result = {
       ...report,
       categories: {
         ...report.categories,
-        herdr_workspaces: gc.summarize(workspaces, report.dryRun),
         remote_branches: gc.summarize(remoteBranches, report.dryRun),
       },
     };
@@ -1027,7 +820,7 @@ async function main() {
         catch (error) { console.error(`Could not focus the coordinator view: ${(error as Error).message}`); }
       }
       if (!args["no-ticker"]) await ticker.start(root);
-      const block = view?.block || opened.pane?.block || launch.block;
+      const block = view?.block;
       if (args.json) {
         nice({
           project: project.slug, frontend: selected.id, ...(selected.fallback && { fallback: selected.fallback }),
@@ -1052,8 +845,8 @@ async function main() {
     case "recover": {
       const results = coordinator.recover(project, detach);
       if (args.json) nice(results);
-      else for (const { id, launchId, outcome, state, resumed, block, error, reason } of results) {
-        console.log(`${id} · ${resumed ? "resumed · " : ""}${state}${block ? ` · Tern block ${block}` : ""}${launchId ? ` · launch ${launchId} · ${outcome}` : ""}${error || reason ? ` · ${error || reason}` : ""}`);
+      else for (const { id, launchId, outcome, state, resumed, error, reason } of results) {
+        console.log(`${id} · ${resumed ? "resumed · " : ""}${state}${launchId ? ` · launch ${launchId} · ${outcome}` : ""}${error || reason ? ` · ${error || reason}` : ""}`);
       }
       if (results.some(({ error, outcome }) => error || outcome === "needs_reconcile")) process.exitCode = 1;
       break;
@@ -1074,15 +867,13 @@ async function main() {
       if ((args.repo?.length ?? 0) > 1 || rest.length !== 1) throw new Error("tp chat 需要一个项目，且最多指定一个 --repo");
       const selected = await frontends.select(project.root, args.frontend, { project: project.slug });
       const started = threads.startChat(project, { title: args.title, repo: args.repo?.[0], profile: args.profile,
-        quiet: !args["no-quiet"], sandbox: args.unsandboxed ? "none" : "safehouse" });
-      const owner = { kind: "thread", id: started.id } as const;
+        quiet: !args["no-quiet"] });
       if (!args.json && selected.fallback) console.error(`前端 ${selected.fallback.from} 不可用，使用 ${selected.id} · ${selected.fallback.reason}`);
-      if (!args.json && selected.adapter === cliAdapter && process.stdin.isTTY && process.stdout.isTTY) {
-        await runTui(terminalConnection(project, owner), { launchId: started.launch?.id });
-        break;
-      }
       showThread(await attachStartedThread(selected, project, started), args.json);
-      if (!args.json && selected.adapter === cliAdapter) console.log(`${prefix(project.root)} view tui ${project.slug} ${started.id}`);
+      if (!args.json && selected.adapter === cliAdapter) {
+        const command = prefix(project.root);
+        console.log(`${command} thread prompt ${project.slug} ${started.id} --text TEXT\n${command} thread attach ${project.slug} ${started.id}`);
+      }
       break;
     }
     case "claim": {
@@ -1139,4 +930,3 @@ catch (error) {
   console.error((error as Error).message);
   process.exitCode = 1;
 }
-finally { await closeDetachedViews(); }

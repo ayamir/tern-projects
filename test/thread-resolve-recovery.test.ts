@@ -14,7 +14,7 @@ import * as threads from "../orchestrator/threads.ts";
 import * as worktree from "../orchestrator/working-copy.ts";
 import type { CleanupOutcome, LaunchConfig, ThreadRecord } from "../orchestrator/types.ts";
 import { eventually, fixture } from "./fixtures/runs.ts";
-import { mockHerdr } from "./fixtures/herdr.ts";
+import { fakeTern } from "./fixtures/tern.ts";
 
 const put = (path: string, content = "test data"): string => {
   mkdirSync(dirname(path), { recursive: true });
@@ -75,18 +75,16 @@ test("Probe A: APFS reboot dev drift on thread.directory, working_copy.identity 
   const synced = threads.sync(project, threads.load(project, id));
   assert.ok(synced.report_hash);
 
-  // verifyLaunch and Herdr view attachment must also accept APFS dev drift when ino, birthtimeNs and workingCopy match.
+  // verifyLaunch and Tern view attachment must also accept APFS dev drift when ino, birthtimeNs and workingCopy match.
   const launchFile = runs.runPath(project, started.launch!.id, "launch.json");
   const launchConfig = readJson<LaunchConfig>(launchFile)!;
   writeJson(launchFile, { ...launchConfig, identity: driftedDir, workingCopy: driftedCopy });
-  const herdr = await mockHerdr(context, { temp: dirname(project.root), tools: join(dirname(project.root), "tools") });
-  const registerResult = await background(["frontend", "add", "herdr-dev", "--adapter", "herdr", "--settings", JSON.stringify({ socket: herdr.socket })]);
-  assert.equal(registerResult.status, 0, registerResult.stdout + registerResult.stderr);
-  const attachResult = await background(["thread", "attach", "alpha", id, "--frontend", "herdr-dev", "--json"]);
+  fakeTern({ temp: dirname(project.root), tools: join(dirname(project.root), "tools") });
+  const attachResult = await background(["thread", "attach", "alpha", id, "--frontend", "tern", "--json"]);
   assert.equal(attachResult.status, 0, attachResult.stdout + attachResult.stderr);
-  const attached = JSON.parse(attachResult.stdout) as { view?: { viewId: string }; viewError?: string };
+  const attached = JSON.parse(attachResult.stdout) as { view?: { block: number }; viewError?: string };
   assert.equal(attached.viewError, undefined);
-  assert.ok(attached.view?.viewId);
+  assert.ok(attached.view?.block);
   const previousCwd = process.cwd();
   process.chdir(started.cwd);
   try {
@@ -101,7 +99,7 @@ test("Probe A: APFS reboot dev drift on thread.directory, working_copy.identity 
     process.chdir(previousCwd);
   }
 
-  // Full resolve must archive report & library, close attached Herdr view, remove the clean managed worktree and reclaim scratch.
+  // Full resolve must archive report & library, close attached Tern view, remove the clean managed worktree and reclaim scratch.
   const resolveResult = await background(["thread", "resolve", "alpha", id, "--json"]);
   assert.equal(resolveResult.status, 0, resolveResult.stdout + resolveResult.stderr);
   const resolved = JSON.parse(resolveResult.stdout) as ThreadRecord;
@@ -239,7 +237,7 @@ test("Probe D: orphaned worktree never bypasses launch close ordering or assertA
 
   // D1: Unconfirmed/uncertain launch (missing launch.json) blocks markResolved before final archive, status="resolved", or scratch cleanup.
   const missingLaunchId = randomUUID();
-  editThread(project, id, { launch: { id: missingLaunchId, ui: "run", confirmed: true } });
+  editThread(project, id, { launch: { id: missingLaunchId, confirmed: true } });
   assert.match(fail(["thread", "resolve", "alpha", id]).stderr, /cannot close an unconfirmed launch/);
   const afterBlockedResolve = threads.load(project, id);
   assert.equal(afterBlockedResolve.status, "open");
@@ -251,7 +249,7 @@ test("Probe D: orphaned worktree never bypasses launch close ordering or assertA
   const activeRunId = randomUUID();
   const activeRunDir = runs.runPath(project, activeRunId);
   mkdirSync(join(activeRunDir, "queue"), { recursive: true });
-  writeJson(join(activeRunDir, "launch.json"), { id: activeRunId, executor: "run", binding: { thread: id } });
+  writeJson(join(activeRunDir, "launch.json"), { id: activeRunId, binding: { thread: id } });
   writeJson(join(activeRunDir, "runtime.json"), { state: "working", ended: false });
   const ready = join(temp, "runner-locked");
   const lockFile = put(join(activeRunDir, ".agent.lock"), "");
@@ -272,7 +270,7 @@ test("Probe D: orphaned worktree never bypasses launch close ordering or assertA
   context.after(() => holder.kill("SIGKILL"));
   await eventually(() => existsSync(ready));
   put(join(activeRunDir, "started"), String(holder.pid));
-  editThread(project, id, { launch: { id: activeRunId, ui: "run", confirmed: true, pid: holder.pid } });
+  editThread(project, id, { launch: { id: activeRunId, confirmed: true, pid: holder.pid } });
 
   const resolved = json<ThreadRecord>(["thread", "resolve", "alpha", id]);
   await holderExited;

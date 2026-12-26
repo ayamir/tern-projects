@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, readText, writeJson } from "../orchestrator/lib.ts";
+import { readJson, writeJson } from "../orchestrator/lib.ts";
 import { deliveries } from "../orchestrator/prompt-queue.ts";
 import type { LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
@@ -41,7 +41,7 @@ test("without a dispatcher an ordinary thread completion still nudges the coordi
   await eventually(() => nudges(run, slug, coordinator.launchId).some(({ completed, text }) => completed && text.includes(`${id} completed`)));
 });
 
-test("a project opts in to a separate, unsandboxed dispatcher and reuses its launch", async (context) => {
+test("a project opts in to a separate dispatcher and reuses its launch", async (context) => {
   const run = fixture(context), slug = "dispatch";
   run.tp(["new", slug, "--coordinator-profile", "claude"]);
   const status = () => run.json<Status>(["dispatcher", "status", slug]);
@@ -55,11 +55,9 @@ test("a project opts in to a separate, unsandboxed dispatcher and reuses its lau
   });
   assert.equal(active.enabled, true);
   assert.ok(active.pid);
-  assert.equal(active.launch?.ui, "run");
   assert.equal(JSON.parse(first.stdout).launch.id, active.launch?.id);
   assert.equal(JSON.parse(second.stdout).launch.id, active.launch?.id);
   assert.deepEqual(run.runDirs(slug), [active.launch?.id]);
-  assert.equal(readText(run.sandboxLog), "");
   assert.equal(readJson(join(run.root, slug, ".state", "coordinator.json")), null);
 });
 

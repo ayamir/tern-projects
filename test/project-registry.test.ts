@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join, sep } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { SyntaxKind } from "typescript/unstable/ast";
 import { createScanner, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast/scanner";
@@ -209,7 +209,7 @@ test("the registry accepts adapter-specific settings and uses the capabilities o
   assert.throws(() => registry.register(root, "bad", "local", { settings: { url, session, executable: "/bin/sh" } }), /unknown setting executable/);
 });
 
-test("legacy projects round-trip ordinary settings without losing data", (context) => {
+test("hand-written settings round-trip without losing data", (context) => {
   const { root, tp, repo } = fixture(context);
   const first = repo("ide"), second = repo("ide-moved");
   const dir = join(root, "legacy");
@@ -240,7 +240,7 @@ repo = "ide"
 inputs = ["gateway-objects"]
 +++
 ${body}`);
-  const state = `${JSON.stringify({ backend: "tern", status: "active", created: "2025-01-01T00:00:00.000Z", socket: "/tmp/old.sock", tern_config: "/tmp/old-config", extra: { keep: true } }, null, 2)}\n`;
+  const state = `${JSON.stringify({ owner: "tern-projects", schemaVersion: 2, status: "active", created: "2025-01-01T00:00:00.000Z", socket: "/tmp/old.sock", tern_config: "/tmp/old-config", extra: { keep: true } }, null, 2)}\n`;
   writeFileSync(join(dir, ".state", "project.json"), state);
   assert.deepEqual(JSON.parse(tp("list", "--json")), [{ slug: "legacy", name: "Legacy", status: "active" }]);
   const original = front(join(dir, "PROJECT.md"));
@@ -372,37 +372,27 @@ function relativeImports(text: string): { specs: string[]; requires: string[]; d
 }
 
 // Every file the given orchestrator modules reach through relative imports, and the edges taken.
-function reach(modules: string[], { allowLegacyExecutor = false } = {}) {
-  const seen = new Set<string>(), edges = new Set<string>(), deferred = new Set<string>();
-  const launchRouter = join(base, "orchestrator", "launches.ts");
+function reach(modules: string[]) {
+  const seen = new Set<string>(), edges = new Set<string>();
   const visit = (file: string) => {
     if (seen.has(file)) return;
     seen.add(file);
     const { specs, requires, dynamic } = relativeImports(readFileSync(file, "utf8"));
     assert.equal(dynamic, 0, `${file} has an import or require() the scan cannot follow`);
-    for (const spec of requires) {
-      if (allowLegacyExecutor && file === launchRouter && spec === "./legacy/tern-pane.ts") {
-        deferred.add(`${basename(file)} -> ${spec}`);
-      } else specs.push(spec);
-    }
-    for (const spec of specs) {
+    for (const spec of [...specs, ...requires]) {
       edges.add(`${basename(file)} -> ${basename(spec)}`);
       visit(join(dirname(file), spec));
     }
   };
   for (const name of modules) visit(join(base, "orchestrator", name));
-  return { seen, edges, deferred };
+  return { seen, edges };
 }
 
-const forbiddenFrontendModule = /^(?:tern|tern-host|tern-pane|paseo|paseo-host|herdr|herdr-host|dashboard|presentation|agent-chat)\.ts$/;
 const assertFrontendBoundary = (seen: Set<string>): void => {
   const frontendDir = join(base, "orchestrator", "frontends");
-  const pluginDirs = ["paseo-plugin", "herdr-plugin"].map((name) => join(base, name) + sep);
-  const pureFrontendFiles = new Set(["contract.ts", "tern-settings.ts", "paseo-settings.ts", "herdr-settings.ts"]);
-  assert.deepEqual([...seen].filter((file) => forbiddenFrontendModule.test(basename(file))
-    || pluginDirs.some((dir) => file.startsWith(dir))
-    || (dirname(file) === frontendDir && !pureFrontendFiles.has(basename(file)))), []);
-  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /["'](?:@stencil-hq\/tern(?:["'/])|@getpaseo\/)/, file);
+  assert.deepEqual([...seen].filter((file) => ["tern.ts", "dashboard.ts"].includes(basename(file))
+    || (dirname(file) === frontendDir && !["contract.ts", "tern-settings.ts"].includes(basename(file)))), []);
+  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /["']@stencil-hq\/tern(?:["'/])/, file);
 };
 
 test("the static import scan reads declarations from tokens, not from strings, comments or regular expressions", () => {
@@ -454,43 +444,21 @@ test("the static import scan reads declarations from tokens, not from strings, c
 
 test("project registration, read-only snapshots and settings descriptors have no host runtime dependencies", () => {
   const { seen, edges } = reach(["project.ts", "config.ts", "snapshot.ts", "thread-records.ts", "types.ts",
-    "frontends/contract.ts", "frontends/tern-settings.ts", "frontends/paseo-settings.ts", "frontends/herdr-settings.ts"]);
+    "frontends/contract.ts", "frontends/tern-settings.ts"]);
   // snapshot.ts imports runs.ts, which imports prompt-queue.ts over several lines.
   assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
   assertFrontendBoundary(seen);
-  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos/i, file);
 });
 
-// #15: after the legacy launches are handed over, the independent run, delivery, interaction,
-// routine/Inbox, worktree reclamation and frontend registry modules need neither Tern nor a
-// project name. The scan follows static relative imports and re-exports, including ones that span
-// several lines, and require() calls. These modules have no dynamic imports.
-test("#15 r1 O-1: core run, delivery, routine, reclamation and registry modules have no host view dependencies or project names", () => {
+test("#15 r1 O-1: core run, delivery, routine, reclamation and registry modules have no host view dependencies", () => {
   const { seen, edges } = reach(["runs.ts", "prompt-queue.ts", "interactions.ts", "inbox.ts", "routines.ts", "quota.ts", "working-copy.ts", "git-disposal.ts", "lifecycle-lock.ts", "frontends.ts"]);
   // runs.ts imports prompt-queue.ts over several lines.
   assert.ok(edges.has("runs.ts -> prompt-queue.ts"), [...edges].join("\n"));
   assertFrontendBoundary(seen);
-  for (const file of seen) assert.doesNotMatch(readFileSync(file, "utf8"), /chipos|ide-dsh|global_script|dock\.composer/i, file);
 });
 
-test("execution scheduling and GC reach the legacy executor only through the lazy launch router and have no view dependency", () => {
-  const { seen, deferred } = reach(["launches.ts", "threads.ts", "coordinator.ts", "ticker.ts", "gc.ts", "reclamation.ts"], { allowLegacyExecutor: true });
-  assert.deepEqual([...deferred], ["launches.ts -> ./legacy/tern-pane.ts"]);
-  assertFrontendBoundary(seen);
-  for (const file of seen) {
-    // The existing Worker authorization policy still decodes legacy project-bound grants.
-    if (file !== join(base, "orchestrator", "worker-permissions.ts")) {
-      assert.doesNotMatch(readFileSync(file, "utf8"), /chipos|ide-dsh|global_script|dock\.composer/i, file);
-    }
-  }
-});
-
-// The Worker sandbox, tool service and host test runner name variables such as CHIPOS_HOME.
-// The Tern and dynamic-import boundaries still apply.
-test("Safehouse, the worker tool service and its host test runner have no host view dependencies", () => {
-  const { seen, edges } = reach(["safehouse.ts", "worker-services.ts", "worker-host-test.ts"]);
-  assert.ok(edges.has("worker-services.ts -> worker-host-test.ts"), [...edges].join("\n"));
-  assertFrontendBoundary(seen);
+test("execution scheduling and GC have no view dependency", () => {
+  assertFrontendBoundary(reach(["launches.ts", "threads.ts", "coordinator.ts", "ticker.ts", "gc.ts", "reclamation.ts"]).seen);
 });
 
 // A stand-in Tern that logs every call and answers inspect only on the expected socket.
@@ -582,12 +550,11 @@ test("M3: board, dashboard and doctor use the registered Tern adapter and its co
   assert.doesNotMatch(doctor.stdout, /^tern · missing/m);
 
   // Each field is resolved independently, including in the project-scoped probe.
-  const project = Project.open(root, "alpha"), legacyConfig = join(temp, "legacy-config");
-  writeJson(project.path(".state", "tern.json"), { socket });
-  writeJson(project.path(".state", "project.json"), { ...project.state(), socket: join(temp, "legacy.sock"), tern_config: legacyConfig });
+  const project = Project.open(root, "alpha"), ownConfig = join(temp, "own-config");
+  writeJson(project.path(".state", "tern.json"), { socket, tern_config: ownConfig });
   writeJson(join(root, "config.json"), { frontends: { tern: { adapter: "tern", socket: join(temp, "unused.sock"), config_dir: join(temp, "unused-config") } } });
   assert.match(run("doctor", "alpha").stdout, /^0 Tern panes visible$/m);
-  assert.equal(stub.calls().at(-1), `inspect --json socket=${socket} config=${legacyConfig}`);
+  assert.equal(stub.calls().at(-1), `inspect --json socket=${socket} config=${ownConfig}`);
 
   // Re-binding the tern ID to the CLI adapter stops all Tern observation.
   assert.equal(run("frontend", "add", "tern", "--adapter", "cli", "--update").status, 0);
@@ -650,8 +617,10 @@ test("S2: read-only board observation creates no files", (context) => {
   const alpha = Project.open(root, "alpha");
   addThread(alpha, { title: "Gone pane", percent: 30, next: "next" });
   writeJson(alpha.path("threads", "t-0001.json"), { ...readJson<ThreadRecord>(alpha.path("threads", "t-0001.json")), launch: { id: "l1", confirmed: true, block: 7 } });
-  mkdirSync(alpha.path(".state", "panes", "l1"), { recursive: true });
-  writeJson(alpha.path(".state", "panes", "l1", "runtime.json"), { state: "idle" });
+  mkdirSync(alpha.path(".state", "runs", "l1"), { recursive: true });
+  writeJson(alpha.path(".state", "runs", "l1", "launch.json"), { id: "l1" });
+  writeJson(alpha.path(".state", "runs", "l1", "runtime.json"), { state: "exited", ended: true });
+  writeFileSync(alpha.path(".state", "runs", "l1", "started"), "1");
   const before = snapshotDir(alpha.dir);
   const result = spawnSync(process.execPath, [command, "--root", root, "board", "alpha", "--json"], { env: { ...env, TP_TERN: stub.program }, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);

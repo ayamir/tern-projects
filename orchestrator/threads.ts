@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { REPO, git, host, now, readJson, readText, secondsSince, sha256, sh, slugify, writeAtomic, writeJson } from "./lib.ts";
-import { agentAdapter, agentExecutable, namedProfile, profileSettings, requireAllowedProfile, safehouseExecutable, type ProfileSettings } from "./config.ts";
+import { agentAdapter, agentExecutable, namedProfile, profileSettings, requireAllowedProfile, type ProfileSettings } from "./config.ts";
 import { prefix, Project, repoPath, resolveRepoPath, type RepoEntry } from "./project.ts";
 import { brief as contextBrief } from "./context.ts";
 import { reviewedPrLine, validPrUrl } from "./pr.ts";
@@ -12,24 +12,22 @@ import * as runs from "./runs.ts";
 import * as queue from "./prompt-queue.ts";
 import * as interactions from "./interactions.ts";
 import * as worktree from "./working-copy.ts";
-import { assertDirectory, file, homeReportPath, isDeferred, isOpen, list, load, metadata, nextLines, pathExists } from "./thread-records.ts";
+import { assertDirectory, file, homeReportPath, isDeferred, isOpen, list, load, metadata, pathExists } from "./thread-records.ts";
 import * as inbox from "./inbox.ts";
 import * as activity from "./activity.ts";
 import { inside, worktreeDisposal } from "./git-disposal.ts";
 import { lifecycleStdio } from "./lifecycle-lock.ts";
-import { assertNoLegacyWriters, checkRetention, reclaimScratch, reclamation, scratchPath, worktreeResidue } from "./reclamation.ts";
+import { checkRetention, reclaimScratch, reclamation, scratchPath, worktreeResidue } from "./reclamation.ts";
 import { problem } from "./reclamation/directory.ts";
 import { assertAgentExited } from "./reclamation/launch.ts";
-import { effectiveGrant, grantDrift, grantInstructions, launchGrants, resolveWorkerGrant, type GrantRequest } from "./worker-permissions.ts";
 import { ROLES, threadRole } from "./thread-role.ts";
-import { hintLaunch, rememberLaunch, type RestartReason } from "./watcher/launch.ts";
 import type { Interaction } from "./interactions.ts";
-import type { AfterRunClose, ExecutionObservation, LaunchPromptOptions, Observer } from "./launches.ts";
+import type { AfterRunClose, LaunchPromptOptions } from "./launches.ts";
 import type { Delivery } from "./prompt-queue.ts";
-import type { CleanupOutcome, FreshFrom, Grant, LaunchConfig, LaunchRecord, PendingGrant, RuntimeRecord, SessionConfig, ThreadKind, ThreadRecord, ThreadRole } from "./types.ts";
+import type { CleanupOutcome, FreshFrom, LaunchConfig, LaunchRecord, LiveState, RuntimeRecord, SessionConfig, ThreadKind, ThreadRecord, ThreadRole } from "./types.ts";
 
-// launches.close() errors: a busy launch, or an older runner that cannot end only when idle.
-type CloseError = Error & { older?: boolean; busy?: boolean };
+// launches.close() reports a launch that is still busy.
+type CloseError = Error & { busy?: boolean };
 
 // tp thread start: what a new thread is asked to do. A replayed request ID returns its thread.
 export interface StartOptions {
@@ -43,40 +41,23 @@ export interface StartOptions {
   repo?: string;
   base?: string;
   requestId?: string;
-  docker?: boolean;
-  lark?: boolean;
-  browser?: boolean;
-  sandbox?: "safehouse" | "none";
   quiet?: boolean;
   interactive?: boolean;
 }
 
 // Settings tp thread restart applies, and whether it may end a running launch to apply them.
 export interface RestartOptions {
-  lark?: boolean;
-  browser?: boolean;
   revoke?: boolean;
   profile?: string;
   role?: string;
-  sandbox?: "safehouse" | "none";
   quiet?: boolean;
 }
-
-export type RestartGrants = RestartOptions;
 
 // tp thread defer: the research record of a thread set aside for a later recheck.
 export interface DeferOptions {
   github?: string;
   base?: string;
   reproduction?: string;
-}
-
-// The grant a thread's registration asks for next to the one its launch runs with.
-export interface GrantStatus {
-  desired: Grant | null;
-  error?: string;
-  effective: Grant | null | undefined;
-  changes: string[];
 }
 
 // How tp interaction answer decides a request: CLI flags or a frontend's native ACP reply.
@@ -99,8 +80,6 @@ interface LaunchOptions {
 }
 
 interface ReopenOptions {
-  fromProfile?: string;
-  reason: RestartReason;
   fresh?: boolean;
   newRound?: boolean;
   revoke?: boolean;
@@ -171,47 +150,10 @@ function prepare(project: Project, thread: ThreadRecord, repos: RepoEntry[]): Th
   return thread;
 }
 
-function excludeMetadata(cwd: string): void {
-  const path = git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude");
-  if (!pathExists(dirname(path))) mkdirSync(dirname(path));
-  assertDirectory(dirname(path));
-  const prior = pathExists(path);
-  if (prior && (!prior.isFile() || prior.nlink !== 1)) return;
-  const { O_CREAT, O_RDWR, O_APPEND, O_NOFOLLOW, O_NONBLOCK } = constants;
-  const fd = openSync(path, O_CREAT | O_RDWR | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o644);
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1) return;
-    const text = readFileSync(fd, "utf8");
-    if (!text.split("\n").includes("/.paseo-project/")) {
-      appendFileSync(fd, `${text && !text.endsWith("\n") ? "\n" : ""}/.paseo-project/\n`);
-    }
-  } finally { closeSync(fd); }
-}
-
-// The one grant record per launch: the brief, the Safehouse launch and the restart comparison use it.
-export function resolveGrant(project: Project, thread: GrantRequest, client: string | undefined = thread.agent_settings?.agent): Grant {
-  return resolveWorkerGrant(project.read().settings, thread, { legacy: project.legacy, client });
-}
-
 const launchConfig = (project: Project, launch: LaunchRecord | null | undefined): LaunchConfig | null | undefined => launch && readJson<LaunchConfig>(join(launches.location(project, launch), "launch.json"));
-const launchGrant = (project: Project, launch: LaunchRecord | null | undefined): Grant | null | undefined => launch && effectiveGrant(launchConfig(project, launch));
-
-// Desired grant from the current registration next to the grant the current launch runs with.
-export function grantStatus(project: Project, thread: ThreadRecord): GrantStatus {
-  const effective = launchGrant(project, thread.launch);
-  try {
-    const desired = resolveGrant(project, thread);
-    return { desired, effective, changes: thread.launch ? grantDrift(desired, effective) : [] };
-  } catch (error) {
-    return { desired: null, error: (error as Error).message, effective, changes: [] };
-  }
-}
-
-export function writeBrief(project: Project, thread: ThreadRecord, restart = false, grant: Grant = resolveGrant(project, thread)): string {
+export function writeBrief(project: Project, thread: ThreadRecord, restart = false): string {
   verify(thread);
   const metadataRoot = dirname(thread.thread_dir);
-  if (thread.kind !== "tab" && metadataRoot === join(thread.cwd, ".paseo-project")) excludeMetadata(thread.cwd);
   const scratch = scratchPath(project, thread.id);
   const library = join(thread.thread_dir, "library");
   for (const directory of [project.agentPath(), project.agentPath("scratch"), dirname(scratch), scratch, metadataRoot, thread.thread_dir, library]) {
@@ -239,9 +181,6 @@ export function writeBrief(project: Project, thread: ThreadRecord, restart = fal
       `- Report \`${report}\``,
       `- Library \`${library}\``,
       `- Scratch \`${scratch}\``,
-      ...(thread.sandbox === "none" ? [
-        "- Sandbox `none` (**unsandboxed**): 本次启动不使用 Safehouse，直接继承宿主文件、SSH 与工具环境；不会创建 Safehouse 专用代理或私有测试运行时。",
-      ] : ["- Sandbox `safehouse`：本次启动使用 Safehouse。", ...grantInstructions(grant)]),
       ...(thread.working_copy ? [`- Worktree retention \`${join(thread.thread_dir, "cleanup.json")}\``] : []),
       `- Project uploads (read-only input) \`${project.path("uploads")}\``,
       `- Progress \`${prefix(project.root)} report --thread ${project.slug}/${thread.id} --percent N --activity '…'\`. After writing the final report, run this command with \`--percent 100\`.`,
@@ -253,29 +192,16 @@ export function writeBrief(project: Project, thread: ThreadRecord, restart = fal
   return brief;
 }
 
-const pendingGrant = (desired: Grant, changes: string[]): PendingGrant | undefined => (changes.length ? { fingerprint: desired.fingerprint, changes, at: now() } : undefined);
-
-// Records an independent launch intent that settle() starts outside the lock. Frontends attach
+// Records a launch intent that settle() starts outside the lock. Frontends attach
 // their own views afterwards.
 function startLaunch(project: Project, thread: ThreadRecord, { program, agentSettings, resume, original, fresh_from, previous, restart = false, reconfigure }: LaunchOptions): ThreadRecord {
-  const desired = resolveGrant(project, thread, agentSettings.agent);
   const record = (launch: LaunchRecord): void => { thread = save(project, thread, { launch, agent_settings: agentSettings }); };
-  if (!restart && thread.launch && !runs.owns(thread.launch)) {
-    // Confirming an earlier Tern launch keeps the brief and grant it started with; changes wait for a
-    // restart. An unconfirmed independent launch keeps its recorded intent through settle().
-    const grant = launchGrant(project, thread.launch);
-    launches.confirmLegacy(project, thread.launch, record);
-    return save(project, thread, { status: "open", error: "", grant, pending_grant: pendingGrant(desired, grantDrift(desired, grant)) });
-  }
-  const grant = desired;
-  const brief = writeBrief(project, thread, restart, grant);
+  const brief = writeBrief(project, thread, restart);
   const { agent, ...options } = agentSettings;
-  const launch = runs.dispatch(project, record, {
+  runs.dispatch(project, record, {
     binding: { thread: thread.id, request_id: thread.request_id ?? "", fingerprint: thread.fingerprint ?? "" },
     ...options,
-    title: thread.id, sandbox: thread.sandbox === "none" ? "none" : "safehouse",
-    docker: thread.docker === true,
-    ...launchGrants(grant), grant,
+    title: thread.id,
     prompt: thread.interactive
       ? `请阅读 ${JSON.stringify(brief)} 了解项目和测试环境。这是由用户手工驱动的会话，请等待用户发来任务。`
       : `Read ${JSON.stringify(brief)} and ${restart ? "continue" : "perform"} the task. Write your report to the specified location.`,
@@ -285,9 +211,7 @@ function startLaunch(project: Project, thread: ThreadRecord, { program, agentSet
     recheckCommit: thread.recheck?.commit,
     additionalDirectories: [thread.thread_dir, scratchPath(project, thread.id)].filter((directory) => directory !== thread.cwd),
   });
-  hintLaunch?.({ event: "launch.observed", project: project.slug, thread_id: thread.id, launch_id: launch.id, stage: "intent", at_ms: Date.now() });
-  if (hintLaunch && !restart) rememberLaunch(launch, null);
-  return save(project, thread, { error: "", grant, pending_grant: undefined });
+  return save(project, thread, { error: "" });
 }
 
 export function settle(project: Project, thread: ThreadRecord): ThreadRecord {
@@ -296,10 +220,10 @@ export function settle(project: Project, thread: ThreadRecord): ThreadRecord {
   runs.settle(project, thread.launch, () => load(project, thread.id), (current, change) => save(project, current, {
     ...change, ...(change.launch && current.status === "starting" && { status: "open" }),
   }), thread.id);
-  return runs.owns(thread.launch) ? load(project, thread.id) : thread;
+  return thread.launch ? load(project, thread.id) : thread;
 }
 
-export function startChat(project: Project, options: Pick<StartOptions, "repo" | "title" | "profile" | "sandbox" | "quiet">): ThreadRecord {
+export function startChat(project: Project, options: Pick<StartOptions, "repo" | "title" | "profile" | "quiet">): ThreadRecord {
   const { settings, profiles } = project.read();
   const allowed = settings.thread_profiles;
   const triage = profiles.has("triage") && (!allowed.length || allowed.includes("triage"));
@@ -315,7 +239,7 @@ export function startChat(project: Project, options: Pick<StartOptions, "repo" |
 
 // A new thread's repository and directory are references other projects' cleanup reads.
 export function start(project: Project, options: StartOptions): ThreadRecord {
-  return settle(project, project.lock(() => {
+  return settle(project, project.lock((): ThreadRecord => {
     if (project.status !== "active") throw new Error(`project is ${project.status}`);
     const { settings, profiles } = project.read();
     const title = options.title?.trim();
@@ -346,10 +270,7 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
     const quiet = options.quiet ?? (role === "triager");
     const inputs: unknown[] = [title, task, kind, repo, options.base, options.reviews, options.fromTask];
     if (profile !== "codex") inputs.push(profile);
-    if (options.docker) inputs.push({ docker: true });
-    if (options.lark || options.browser) inputs.push({ lark: !!options.lark, browser: !!options.browser });
     if (options.role) inputs.push({ role: options.role });
-    if (options.sandbox === "none") inputs.push({ sandbox: "none" });
     // Keep retries of earlier requests stable while distinguishing the Triager opt-out.
     if (options.quiet === true || (role === "triager" && options.quiet === false)) inputs.push({ quiet: options.quiet });
     if (options.interactive) inputs.push({ interactive: true });
@@ -358,19 +279,17 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
     if (thread && ((thread.profile ?? "codex") !== profile || (thread.fingerprint && thread.fingerprint !== fingerprint))) {
       throw new Error(`request ID already belongs to ${thread.id} with different inputs`);
     }
-    // An unconfirmed independent launch is settled outside the lock.
-    if (thread?.launch?.confirmed || runs.owns(thread?.launch) || thread?.status === "resolved" || (thread && isDeferred(thread))) return thread;
+    // An unconfirmed launch is settled outside the lock.
+    if (thread?.launch || thread?.status === "resolved" || (thread && isDeferred(thread))) return thread;
     requireAllowedProfile(settings, "thread", profile);
     const agentSettings = profileSettings(profiles, profile, thread?.agent_settings);
-    if ((thread?.sandbox ?? options.sandbox) !== "none") safehouseExecutable();
-    const program = thread?.launch ? undefined : agentExecutable(agentSettings.agent);
-    const observer = launches.observer(project);
+    const program = agentExecutable(agentSettings.agent);
     if (!thread) {
       // Launches whose state cannot be verified may still run, so they keep their slot.
       const running = threads.filter(isOpen).filter((item) => {
         if (isDeferred(item)) return false;
-        const state = observer.live(item.launch).state;
-        return ["starting", "working", "blocked", "uncertain", "unknown"].includes(state) || item.status === "starting";
+        const state = runs.live(project, item.launch).state;
+        return ["starting", "working", "blocked", "uncertain"].includes(state) || item.status === "starting";
       });
       if (running.length >= settings.max_parallel_threads) throw new Error("project parallel thread limit reached");
       const sequence = Number(threads.at(-1)?.id.slice(2) ?? 0) + 1;
@@ -383,9 +302,6 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
       thread = {
         id, title, repo, origin, branch: workingCopy ? branch : "", base, status: "starting", kind: kind as ThreadKind,
         role, profile, agent_settings: agentSettings, cwd, thread_dir: project.agentPath("threads", id),
-        docker: options.docker === true,
-        lark: !!options.lark, browser: !!options.browser,
-        sandbox: options.sandbox === "none" ? "none" : "safehouse",
         quiet,
         ...(options.interactive && { interactive: true }),
         directory: kind === "checkout" ? worktree.dirIdentity(cwd) : "", working_copy: workingCopy, launch: null,
@@ -393,7 +309,6 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
       };
       writeAtomic(file(project, id, "task.md"), `${task}\n`, true);
       thread = save(project, thread);
-      hintLaunch?.({ event: "thread.recorded", project: project.slug, thread_id: id, at_ms: Date.now() });
     }
     try { return startLaunch(project, prepare(project, thread, settings.repos), { program, agentSettings }); }
     catch (error) {
@@ -403,15 +318,15 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
   }, { root: true }));
 }
 
-export function restart(project: Project, id: string, fresh?: boolean, grants?: RestartOptions, afterRunClose?: AfterRunClose): ThreadRecord {
-  return launched(project, project.lock(() => restartIntent(project, id, fresh, grants, afterRunClose)));
+export function restart(project: Project, id: string, fresh?: boolean, options?: RestartOptions, afterRunClose?: AfterRunClose): ThreadRecord {
+  return launched(project, project.lock(() => restartIntent(project, id, fresh, options, afterRunClose)));
 }
 
 // Starts a restarted launch outside the lock and waits for its session, so a session that could
 // not be resumed (or an adapter that crashed) fails the restart with its reason.
 function launched(project: Project, thread: ThreadRecord): ThreadRecord {
   thread = settle(project, thread);
-  if (runs.owns(thread.launch)) runs.ready(project, thread.launch, readyHints(project, thread.id));
+  if (thread.launch) runs.ready(project, thread.launch, readyHints(project, thread.id));
   return thread;
 }
 
@@ -420,71 +335,33 @@ const readyHints = (project: Project, id: string): { fresh: string; check: strin
   check: `${prefix(project.root)} thread show ${project.slug} ${id}`,
 });
 
-// The locked part of a restart. An independent launch it records still needs settle().
-export function restartIntent(project: Project, id: string, fresh?: boolean, grants: RestartOptions = {}, afterRunClose?: AfterRunClose,
-  cause?: "recover" | "resume_failed"): ThreadRecord {
+// The locked part of a restart. The launch it records still needs settle().
+export function restartIntent(project: Project, id: string, fresh?: boolean, options: RestartOptions = {}, afterRunClose?: AfterRunClose): ThreadRecord {
   const thread = load(project, id);
   if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
   if (!isOpen(thread) || project.status !== "active") throw new Error("restart needs an open thread in an active project");
-  const role = grants.role as ThreadRole | undefined;
+  const role = options.role as ThreadRole | undefined;
   if (role !== undefined && !ROLES.includes(role)) throw new Error(`--role takes ${ROLES.join(", ")}`);
-  const updated = {
-    ...thread, lark: !!(thread.lark || grants.lark), browser: !!(thread.browser || grants.browser),
-    ...(grants.quiet !== undefined && { quiet: grants.quiet }),
-  };
-  const configured = grants.sandbox === undefined ? updated : { ...updated, sandbox: grants.sandbox };
-  const sandboxChange = (configured.sandbox === "none") !== (thread.sandbox === "none");
+  const updated = { ...thread, ...(options.quiet !== undefined && { quiet: options.quiet }) };
   const ran = launchConfig(project, thread.launch);
   // Profile and role changes are recorded with the new launch and its brief.
-  const profiled = grants.profile === undefined ? configured : switchProfile(project, configured, ran, grants.profile, fresh);
-  const profileChange = profiled !== configured;
+  const profiled = options.profile === undefined ? updated : switchProfile(project, updated, ran, options.profile, fresh);
+  const profileChange = profiled !== updated;
   const roleChange = role !== undefined && role !== thread.role;
   const target = roleChange ? { ...profiled, role } : profiled;
   const retryConfiguration = `${profileChange ? ` --profile ${target.profile}` : ""}${roleChange ? ` --role ${role}` : ""}`;
-  const observation = launches.observer(project).observe(thread.launch);
-  const { live: status } = observation;
-  const busy = ["starting", "working", "blocked"].includes(status.state);
-  // A switch whose launch never opened its session (a failed resume) is still due on the next one.
-  const reconfigure = profileChange || (runs.owns(thread.launch) && ran?.reconfigure === true && !status.opened);
-  // --fresh rebuilds with the profile's current client, as reopenLaunch() does.
-  const desired = resolveGrant(project, target, fresh ? launchSettings(project, target, fresh).agent : undefined);
-  const changes = thread.launch ? grantDrift(desired, launchGrant(project, thread.launch)) : [];
-  const grantChange = changes.length > 0;
-  const reopen = (next: ThreadRecord, revoke: boolean, configure = false) => reopenLaunch(project, next, observation, {
-    fresh, revoke, reconfigure: configure, afterRunClose, fromProfile: thread.profile,
-    reason: cause ?? (profileChange ? "profile" : grantChange ? "grant" : "manual"),
-  });
-  if (sandboxChange && busy) {
-    if (grants.revoke === true) return reopen(target, true, reconfigure);
-    throw new Error("当前启动仍在运行，请等待本轮结束或先运行 thread stop；也可加 --revoke 结束当前启动后切换沙箱模式。");
-  }
-  if ((profileChange || roleChange) && busy) {
-    if (grants.revoke === true) return reopen(target, true, reconfigure);
+  const status = runs.live(project, thread.launch);
+  const change = Boolean(fresh || profileChange || roleChange);
+  if (change && ["starting", "working", "blocked"].includes(status.state) && options.revoke !== true) {
     throw new Error(`launch ${thread.launch!.id} is ${status.state}; wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${id}, `
-      + `then retry${retryConfiguration}, or add --revoke to end the launch now`);
+      + `then retry${fresh ? " --fresh" : ""}${retryConfiguration}, or add --revoke to end the launch now`);
   }
-  if (grantChange && busy) {
-    // The running launch keeps its grant until it exits; the difference stays visible meanwhile.
-    const waiting = save(project, updated, { pending_grant: pendingGrant(desired, changes) });
-    // --revoke ends the launch now: reopenLaunch rebuilds only after close() confirms it exited.
-    if (grants.revoke === true) return reopen(waiting, true);
-    throw new Error(`wait for the current turn to finish before changing thread permissions, or use --revoke to stop it now; pending: ${changes.join("; ")}`);
-  }
-  if (fresh && busy) {
-    if (grants.revoke === true) return reopen(updated, true);
-    throw new Error(`launch ${thread.launch!.id} is ${status.state}; wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${id}, `
-      + "then retry --fresh, or add --revoke to end the launch now");
-  }
+  const revoke = change && options.revoke === true;
   const mode = thread.agent_settings?.mode;
-  // An idle legacy launch (a Tern pane, ui "acp") hands over to an independent run: reopenLaunch ends
-  // it only once its runner confirms it is idle and has exited, then resumes the same session.
-  const migrate = status.state === "idle" && (fresh || grantChange || profileChange || roleChange || sandboxChange || !runs.owns(thread.launch) || status.steering === undefined
-    || (mode !== undefined && status.startup_mode !== mode));
-  if (liveStates.includes(status.state) && !migrate) {
-    return (grants.lark && !thread.lark) || (grants.browser && !thread.browser) || thread.pending_grant || updated.quiet !== thread.quiet
-      ? save(project, updated, { pending_grant: undefined }) : thread;
-  }
-  if (["uncertain", "unknown"].includes(status.state) || (thread.launch && !status.ended && !migrate)) {
+  // Without a change, an idle launch is replaced only to pick up a runner capability or mode it lacks.
+  const replace = revoke || (status.state === "idle" && (change || status.steering === undefined || (mode !== undefined && status.startup_mode !== mode)));
+  if (liveStates.includes(status.state) && !replace) return updated.quiet !== thread.quiet ? save(project, updated) : thread;
+  if (status.state === "uncertain" || (thread.launch && !status.ended && !replace)) {
     // It may still be running: starting another session now could leave two Workers on one thread.
     throw new Error(`could not confirm launch ${thread.launch!.id} stopped (${status.state}${status.reason ? `: ${status.reason}` : ""}); `
       + `no new session was started. Check it, then run ${prefix(project.root)} recover ${project.slug}`);
@@ -493,9 +370,9 @@ export function restartIntent(project: Project, id: string, fresh?: boolean, gra
     throw new Error(`launch ${thread.launch!.id} has no saved session to resume; run ${prefix(project.root)} thread restart ${project.slug} ${id} --fresh`
       + `${retryConfiguration} to open a new one`);
   }
-  // An explicit --revoke for a settings change or --fresh ends an idle launch too,
-  // even one whose runner cannot end only when idle (c4df246); a plain restart keeps the idle-only handoff.
-  return reopen(target, grants.revoke === true && !!(grantChange || fresh || profileChange || roleChange || sandboxChange), reconfigure);
+  // A switch whose launch never opened its session (a failed resume) is still due on the next one.
+  const reconfigure = profileChange || (ran?.reconfigure === true && !status.opened);
+  return reopenLaunch(project, target, status, { fresh, revoke, reconfigure, afterRunClose });
 }
 
 // The thread with the profile --profile names, or the same record when that changes nothing. A
@@ -526,17 +403,16 @@ function launchSettings(project: Project, thread: ThreadRecord, fresh?: boolean)
   return profileSettings(profiles, profile, stored);
 }
 
-function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pane }: ExecutionObservation,
-  { fresh, newRound = false, revoke = false, reconfigure = false, afterRunClose, fromProfile, reason }: ReopenOptions): ThreadRecord {
+function reopenLaunch(project: Project, thread: ThreadRecord, status: LiveState,
+  { fresh, newRound = false, revoke = false, reconfigure = false, afterRunClose }: ReopenOptions): ThreadRecord {
   let launching = false;
   try {
-    const { settings, profiles } = project.read();
+    const { settings } = project.read();
     requireAllowedProfile(settings, "thread", thread.profile ?? "codex");
     const agentSettings = launchSettings(project, thread, fresh);
-    if (thread.sandbox !== "none") safehouseExecutable();
     const program = agentExecutable(agentSettings.agent);
     agentAdapter(agentSettings.agent, program, agentSettings.mode);
-    if (pane || runs.owns(thread.launch)) {
+    if (thread.launch) {
       // An idle launch is ended only if its runner still finds itself idle; --revoke ends it regardless.
       try { launches.close(project, thread.launch, { ifIdle: status.state === "idle" && !revoke }, afterRunClose); }
       catch (error) {
@@ -544,17 +420,14 @@ function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pa
         const saved = load(project, thread.id);
         const retry = `${fresh ? " --fresh" : ""}${reconfigure ? ` --profile ${thread.profile}` : ""}`
           + `${thread.role && thread.role !== saved.role ? ` --role ${thread.role}` : ""}`
-          + `${thread.lark && !saved.lark ? " --lark" : ""}${thread.browser && !saved.browser ? " --browser" : ""}`
-          + `${thread.quiet !== saved.quiet ? thread.quiet ? " --quiet" : " --no-quiet" : ""}`
-          + `${(thread.sandbox === "none") !== (saved.sandbox === "none") ? thread.sandbox === "none" ? " --unsandboxed" : " --sandboxed" : ""}`;
-        if ((error as CloseError).older) throw new Error(`${(error as Error).message}, then run ${prefix(project.root)} thread restart ${project.slug} ${thread.id}${retry} once it has exited`);
+          + `${thread.quiet !== saved.quiet ? thread.quiet ? " --quiet" : " --no-quiet" : ""}`;
         if (!(error as CloseError).busy) throw error;
         throw new Error(`${(error as Error).message}. Wait for its turn to finish or run ${prefix(project.root)} thread stop ${project.slug} ${thread.id}, `
-          + "then retry, or add --revoke to end the launch now");
+          + `then retry thread restart${retry}, or add --revoke to end the launch now`);
       }
     }
     launching = true;
-    const next = startLaunch(project, prepare(project, thread, settings.repos), {
+    return startLaunch(project, prepare(project, thread, settings.repos), {
       program, agentSettings, restart: true, resume: fresh ? undefined : status.session,
       original: fresh ? undefined : status.session_config,
       // A resumed session takes the switched profile's model, thinking setting and mode.
@@ -566,11 +439,6 @@ function reopenLaunch(project: Project, thread: ThreadRecord, { live: status, pa
           : thread.launch.fresh_from,
       previous: fresh || newRound ? undefined : thread.launch,
     });
-    if (hintLaunch && thread.launch && next.launch && thread.launch.id !== next.launch.id) rememberLaunch(next.launch, {
-      previous_launch: thread.launch.id, from_profile: fromProfile && profiles.has(fromProfile) ? fromProfile : undefined,
-      to_profile: next.profile && profiles.has(next.profile) ? next.profile : undefined, fresh: !!fresh, reason,
-    });
-    return next;
   } catch (error) {
     if (newRound || launching) {
       save(project, load(project, thread.id), { status: "failed", error: (error as Error).message });
@@ -628,8 +496,7 @@ export async function recheck(project: Project, id: string, ref: string, fresh?:
     let thread = load(project, id);
     if (!isOpen(thread) || !thread.research || project.status !== "active") throw new Error("recheck needs a deferred thread in an active project");
     const commit = worktree.gitBaseline(host, thread.repo, ref);
-    const observation = launches.observer(project).observe(thread.launch);
-    const { live: status } = observation;
+    const status = runs.live(project, thread.launch);
     if (!isDeferred(thread) && thread.recheck?.commit === commit && !fresh && liveStates.includes(status.state)) return { thread };
     // The same commit is rechecked again with --fresh, or after its launch failed (e.g. a resume error).
     if (!isDeferred(thread) && !(thread.recheck?.commit === commit && status.ended && (fresh || ["failed", "starting"].includes(thread.status) || status.state === "error"))) {
@@ -640,9 +507,7 @@ export async function recheck(project: Project, id: string, ref: string, fresh?:
     checkoutRecheck(thread, commit);
     writeJson(join(metadata(thread), "progress.json"), { percent: 0, activity: "Rechecking", at: now() });
     thread = save(project, thread, { status: "starting", recheck: { commit }, acked_report_hash: thread.report_hash });
-    return { thread: reopenLaunch(project, thread, observation, {
-      fresh, newRound: true, afterRunClose, reason: "recheck", fromProfile: thread.profile,
-    }), resuming: !fresh && Boolean(status.session) };
+    return { thread: reopenLaunch(project, thread, status, { fresh, newRound: true, afterRunClose }), resuming: !fresh && Boolean(status.session) };
   });
   attempt.thread = settle(project, attempt.thread);
   const hints = { ...readyHints(project, id), fresh: `${prefix(project.root)} thread recheck ${project.slug} ${id} --ref ${ref} --fresh` };
@@ -654,7 +519,7 @@ export async function recheck(project: Project, id: string, ref: string, fresh?:
     if (!attempt.resuming || (error as { pending?: unknown }).pending || !(runtime?.ended && runtime.resume_failed)) throw error;
     const next = project.lock(() => {
       const current = load(project, id);
-      return current.status === "open" && current.launch?.id === attempt.thread.launch!.id ? restartIntent(project, id, true, {}, afterRunClose, "resume_failed") : undefined;
+      return current.status === "open" && current.launch?.id === attempt.thread.launch!.id ? restartIntent(project, id, true, {}, afterRunClose) : undefined;
     });
     return next ? launched(project, next) : load(project, id);
   }
@@ -662,8 +527,8 @@ export async function recheck(project: Project, id: string, ref: string, fresh?:
 }
 
 export function prompt(project: Project, id: string, text: string, key: string = randomUUID(), {
-  observer = launches.observer(project), steer = false, expectedLaunchId, prompt,
-}: LaunchPromptOptions & { observer?: Observer } = {}): Delivery | null {
+  steer = false, expectedLaunchId, prompt,
+}: LaunchPromptOptions = {}): Delivery | null {
   return project.lock(() => {
     const thread = load(project, id);
     launches.requireExpected(thread.launch, expectedLaunchId);
@@ -673,15 +538,13 @@ export function prompt(project: Project, id: string, text: string, key: string =
     const location = thread.launch && launches.location(project, thread.launch);
     const prior = location && queue.delivery(location, key, text, { prompt });
     if (prior) return prior;
-    const { state, turn, steering, stopping } = observer.live(thread.launch);
-    if (!liveStates.includes(state)) throw new Error(`pane is ${state}; restart the thread`);
+    const { state, turn, steering, stopping } = runs.live(project, thread.launch);
+    if (!liveStates.includes(state)) throw new Error(`launch is ${state}; restart the thread`);
     if (stopping) throw queue.stoppingError(thread.launch!.id);
     if (steer && turn && steering === undefined) throw new Error("run thread restart after the active turn to enable steering");
     if (steer && turn && !steering) throw new Error("the ACP adapter does not support steering");
-    if (prompt !== undefined) {
-      if (!runs.owns(thread.launch)) throw new Error("ACP content requires an independent launch");
-      queue.validatePrompt(text, prompt);
-    } else if (!text.trim() || Buffer.byteLength(text) > 128 * 1024 || text.includes("\0")) throw new Error("invalid prompt");
+    if (prompt !== undefined) queue.validatePrompt(text, prompt);
+    else if (!text.trim() || Buffer.byteLength(text) > 128 * 1024 || text.includes("\0")) throw new Error("invalid prompt");
     const taskFile = file(project, id, "task.md");
     const task = readText(taskFile);
     const marker = `<!-- follow-up ${sha256(key)} -->`;
@@ -689,7 +552,7 @@ export function prompt(project: Project, id: string, text: string, key: string =
       const followUp = text.trim() || "[ACP attachment]";
       writeAtomic(taskFile, `${task.trimEnd()}${task.includes("\n## Follow-ups\n") ? "" : "\n\n## Follow-ups"}\n\n${marker}\n\n${followUp}\n`, true);
     }
-    observer.queue(thread.launch!, text, key, { steer, prompt });
+    launches.queue(project, thread.launch, text, key, { steer, prompt });
     return queue.delivery(location!, key);
   });
 }
@@ -721,14 +584,12 @@ function findInteraction(project: Project, id: string): FoundInteraction {
   for (const owner of owners) {
     const location = launches.location(project, owner.launch);
     const record = interactions.read(location, id);
-    if (record) return { ...owner, location, record, launchState: () => (runs.owns(owner.launch) ? runs.live(project, owner.launch) : launches.observer(project).live(owner.launch)).state };
+    if (record) return { ...owner, location, record, launchState: () => runs.live(project, owner.launch).state };
   }
-  for (const kind of ["runs", "panes"]) {
-    const dir = project.path(".state", kind);
-    for (const launch of existsSync(dir) ? readdirSync(dir) : []) {
-      const record = interactions.read(join(dir, launch), id);
-      if (record) return { earlier: true, location: join(dir, launch), record, launchState: () => "replaced" };
-    }
+  const dir = project.path(".state", "runs");
+  for (const launch of existsSync(dir) ? readdirSync(dir) : []) {
+    const record = interactions.read(join(dir, launch), id);
+    if (record) return { earlier: true, location: join(dir, launch), record, launchState: () => "replaced" };
   }
   throw new Error(`no interaction ${id} in project ${project.slug}`);
 }
@@ -775,7 +636,7 @@ export function progress(project: Project, id: string, percent: string | undefin
   if (!/^\d{1,3}$/.test(percent ?? "") || Number(percent) > 100 || !activity?.trim() || activity.length > 160) {
     throw new Error("report needs --percent 0..100 and --activity");
   }
-  // Workers report from their sandbox without the root lock, so check the format here.
+  // Workers report without the project lock, so check the format here.
   project.assertWritable();
   const thread = load(project, id);
   if (!isOpen(thread)) throw new Error("thread is resolved");
@@ -899,10 +760,10 @@ export function captureReport(project: Project, thread: ThreadRecord): ThreadRec
   });
 }
 
-function checkClosed(project: Project, thread: ThreadRecord, observer: Observer): void {
+function checkClosed(project: Project, thread: ThreadRecord): void {
   if (isOpen(thread)) throw new Error("the thread is open; resolve the thread before cleanup");
   if (!thread.archived_at) throw new Error("report and library archival is unconfirmed");
-  if (thread.launch) assertAgentExited(project, thread.launch, observer);
+  if (thread.launch) assertAgentExited(project, thread.launch);
 }
 
 // All resources share the closure and retention gates; each reports failures independently.
@@ -922,20 +783,19 @@ interface CleanupOptions {
   inventory?: ReturnType<typeof reclamation>;
 }
 
-export function cleanup(project: Project, id: string, preview = false, observer = launches.observer(project), { ignoreKeep, inventory }: CleanupOptions = {}): CleanupOutcome {
+export function cleanup(project: Project, id: string, preview = false, { ignoreKeep, inventory }: CleanupOptions = {}): CleanupOutcome {
   return project.lock(() => {
     const thread = load(project, id);
     if (isOpen(thread) && !preview) throw new Error("resolve the thread before cleanup");
     const safety = inventory ?? reclamation(project);
     const present = inventory && worktreeResidue(thread);
-    const closed = once(() => checkClosed(project, thread, observer));
+    const closed = once(() => checkClosed(project, thread));
     const authorize = once(() => {
       closed();
       checkRetention(thread, ignoreKeep);
-      assertNoLegacyWriters(project);
     });
 
-    const { scratch: _scratch, release_work: _release, ...previousWorktree } = thread.cleanup ?? {};
+    const { scratch: _scratch, ...previousWorktree } = thread.cleanup ?? {};
     let outcome: CleanupOutcome = Object.keys(previousWorktree).length ? previousWorktree : { retained: true, reason: "no managed Git worktree" };
     const copy = thread.working_copy;
     if (copy && !outcome.gone) {
@@ -956,13 +816,12 @@ export function cleanup(project: Project, id: string, preview = false, observer 
       authorize();
       safety.checkDirectoryReferences(path);
     });
-    outcome.release_work = safety.release(thread, preview, authorize);
 
-    const { scratch, release_work: release } = outcome;
-    const residual = present || scratch.bytes !== undefined || scratch.error || scratch.blocked || release.directories.length;
+    const { scratch } = outcome;
+    const residual = present || scratch.bytes !== undefined || scratch.error || scratch.blocked;
     if (!preview && (!inventory || residual)) {
       if (JSON.stringify(outcome) !== JSON.stringify(thread.cleanup)) save(project, thread, { cleanup: outcome });
-      const reasons = new Set([outcome.blocked ?? outcome.error, scratch.blocked ?? scratch.error, release.blocked ?? release.error]);
+      const reasons = new Set([outcome.blocked ?? outcome.error, scratch.blocked ?? scratch.error]);
       for (const reason of reasons) if (reason) inbox.write(project, "cleanup", id, "resource blocked", `${id}: ${reason}`, "", `cleanup:${reason}`);
     }
     return outcome;
@@ -979,7 +838,7 @@ export function markResolved(project: Project, id: string, reason = "manual", af
       if (thread.directory) thread = sync(project, thread, true, true);
       thread = captureReport(project, thread);
       thread = save(project, thread, { status: "resolved", archived_at: now(), resolved_reason: reason });
-    } else if (runs.owns(thread.launch)) {
+    } else if (thread.launch) {
       // Explicit resolve can retry view cleanup after archival, including when an endpoint was offline.
       afterRunClose?.(project, thread.launch, { withAttachments: true });
     }

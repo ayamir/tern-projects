@@ -31,7 +31,7 @@ const command = join(base, "bin", "tp.ts");
 const holder = fileURLToPath(new URL("fixtures/hold-lock.ts", import.meta.url));
 const hostPath = process.env.PATH!.split(delimiter).filter((dir) => dir && !existsSync(join(dir, "tern"))).join(delimiter);
 
-// Final removal inspects every host mount. A Safehouse worker cannot stat some of them, so
+// Final removal inspects every host mount. A sandboxed host cannot stat some of them, so
 // there removal stops at that inspection, after every reference, process and retention check.
 const mountsReadable = spawnSync("mount", { encoding: "utf8" }).stdout.split("\n").every((line) => {
   const mount = /^.+? on (\/.*?) \(/.exec(line)?.[1];
@@ -54,7 +54,6 @@ function fixture(context: TestContext) {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), "tp-reclaim-")));
   const root = join(temp, "projects"), tools = join(temp, "tools");
   mkdirSync(tools);
-  writeFileSync(join(tools, "safehouse"), "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n", { mode: 0o755 });
   writeFileSync(join(tools, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   writeFileSync(join(tools, "codex-acp"), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL("fixtures/acp.ts", import.meta.url)))} codex\n`, { mode: 0o755 });
   // Never reach a Tern the host may be running: Tern commands fail, in children and in this process.
@@ -266,7 +265,7 @@ test("thread cleanup respects a Git worktree lock and reclaims a previously init
 });
 
 test("A8: an unrelated project writes ordinary records while another project holds its lock", async (context) => {
-  const { root, tp, background, hold } = fixture(context);
+  const { tp, background, hold } = fixture(context);
   for (const slug of ["alpha", "beta"]) tp(["new", slug]);
   const alpha = await hold("project", "alpha", 6000);
   // Several real processes write beta while alpha is locked, and one more waits for alpha.
@@ -289,7 +288,7 @@ test("A8: an unrelated project writes ordinary records while another project hol
 });
 
 test("A8: an in-flight root operation blocks cross-project references but not ordinary writes", async (context) => {
-  const { root, tp, background, hold, repo } = fixture(context);
+  const { tp, background, hold, repo } = fixture(context);
   for (const slug of ["alpha", "beta"]) tp(["new", slug]);
   const source = repo("shared");
   const cleanupInFlight = await hold("root", undefined, 4000);
@@ -303,89 +302,6 @@ test("A8: an in-flight root operation blocks cross-project references but not or
   assert.equal(reference.status, 0, reference.stderr);
   assert.ok(reference.finished >= cleanupInFlight.released(), "repository registration did not wait for the root lock");
   assert.deepEqual(JSON.parse(tp(["board", "beta", "--json"])).settings.repos.map(({ path }: { path: string }) => path), [source]);
-});
-
-test("A8: a root marked for legacy writers keeps the serialized root-lock protocol", async (context) => {
-  const { root, tp, background, hold } = fixture(context);
-  for (const slug of ["alpha", "beta"]) tp(["new", slug]);
-  // Turning the protocol on waits for a new-protocol writer still inside its project lock.
-  const inFlight = await hold("project", "alpha", 3000);
-  const on = await background(["legacy-writers", "on"]);
-  await inFlight.done;
-  assert.equal(on.status, 0, on.stderr);
-  assert.ok(on.finished >= inFlight.released(), "tp legacy-writers on did not drain the in-flight project lock");
-  assert.ok(existsSync(join(root, ".legacy-writers")));
-  // A new TP holding alpha's records, and an older TP that only knows the root lock.
-  for (const [mode, slug] of [["project", "alpha"], ["root", undefined]] as [string, string | undefined][]) {
-    const other = await hold(mode, slug, 3000);
-    const write = await background(["set", "beta", "goal", `after ${mode}`]);
-    await other.done;
-    assert.equal(write.status, 0, write.stderr);
-    assert.ok(write.finished >= other.released(), `beta did not wait for the ${mode} holder under the legacy protocol`);
-  }
-  tp(["legacy-writers", "off"]);
-  assert.equal(existsSync(join(root, ".legacy-writers")), false);
-  const alpha = await hold("project", "alpha", 3000);
-  const write = await background(["set", "beta", "goal", "parallel again"]);
-  await alpha.done;
-  assert.equal(write.status, 0, write.stderr);
-  assert.ok(write.finished < alpha.released());
-});
-
-test("A8: a writer that checked before the legacy marker appeared joins the root protocol once it holds its project lock", async (context) => {
-  const { root, tp, background, hold } = fixture(context);
-  tp(["new", "beta"]);
-  const project = await hold("project", "beta", 2500);
-  const write = background(["set", "beta", "goal", "late"]);
-  await sleep(800);
-  // The marker appears while the writer waits for beta's lock, and an older TP takes the root lock.
-  writeFileSync(join(root, ".legacy-writers"), "");
-  const older = await hold("root", undefined, 4000);
-  const [result] = await Promise.all([write, project.done, older.done]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.ok(result.finished >= older.released(), "the writer kept the project-only protocol after the marker appeared");
-  assert.equal(JSON.parse(tp(["board", "beta", "--json"])).settings.goal, "late");
-});
-
-test("A8: with an unmodified older TP CLI writing the root, worktrees are kept until the legacy protocol is off", async (context) => {
-  const { temp, root, tp, background, hold, repo, managed } = fixture(context);
-  // The last TP that only knows the root lock, as released before this change.
-  const older = join(temp, "tp-a713f9a");
-  mkdirSync(older);
-  const exported = spawnSync("sh", ["-c", 'git -C "$1" archive a713f9aabc625ea5b0ce371879b12eadb91c3ddd | tar -x -C "$2"', "sh", base, older]);
-  if (exported.status !== 0) return context.skip("baseline commit a713f9a is not available in this clone");
-  symlinkSync(join(base, "node_modules"), join(older, "node_modules"));
-  const oldCli = join(older, "bin", "tp.mjs");
-  const source = repo("alpha-repo");
-  for (const slug of ["alpha", "gamma"]) tp(["new", slug]);
-  const { project: alpha, copy } = managed("alpha", "t-0001", source);
-  const identity = JSON.parse(JSON.stringify(copy));
-  tp(["legacy-writers", "on"]);
-
-  // The older `tp new --repo` takes no lock at all; it races the final removal and the worktree stays.
-  const [registered, removal] = await Promise.all([
-    background(["new", "beta", "--repo", copy.path], oldCli),
-    background(["thread", "cleanup", "alpha", "t-0001"]),
-  ]);
-  assert.equal(registered.status, 0, registered.stderr);
-  assert.match(JSON.parse(removal.stdout).blocked, /^legacy writers protocol is on/);
-  assert.match(threads.cleanup(alpha, "t-0001", true).blocked!, /^legacy writers protocol is on/);
-  assert.ok(existsSync(copy.path));
-  assert.deepEqual(threads.load(alpha, "t-0001").working_copy, identity);
-  assert.match(readFileSync(join(root, "beta", "PROJECT.md"), "utf8"), new RegExp(copy.path));
-
-  // An older `tp set` waits for a new writer holding gamma's records under the legacy protocol.
-  const newWriter = await hold("project", "gamma", 3000);
-  const oldWrite = await background(["set", "gamma", "goal", "old writer"], oldCli);
-  await newWriter.done;
-  assert.equal(oldWrite.status, 0, oldWrite.stderr);
-  assert.ok(oldWrite.finished >= newWriter.released(), "the older CLI wrote while a new writer held gamma's records");
-
-  // After upgrading, the protocol is turned off and the reference the older CLI recorded is honored.
-  tp(["legacy-writers", "off"]);
-  assert.match(JSON.parse(tp(["thread", "cleanup", "alpha", "t-0001"])).blocked, /dependency uses this worktree/);
-  tp(["set", "beta", "repos.remove", copy.path]);
-  assertReclaimed(JSON.parse(tp(["thread", "cleanup", "alpha", "t-0001"])), copy.path);
 });
 
 test("locks are taken root before project; the reverse order is refused instead of risking a deadlock", (context) => {
@@ -464,19 +380,16 @@ test("A8: preview and cleanup keep the worktree with an accurate reason until ev
   edit(alpha, "t-0001", { archived_at: new Date().toISOString(), status: "open" });
   assert.match(threads.cleanup(alpha, "t-0001", true).blocked!, /resolve the thread before cleanup/);
   assert.throws(() => threads.cleanup(alpha, "t-0001"), /resolve the thread before cleanup/);
-  edit(alpha, "t-0001", { status: "resolved", launch: { id: "tern-launch", ui: "acp", confirmed: true } });
-  retained(/may still be running \(unknown: .*Tern/);
-  tp(["frontend", "disable", "tern"]);
-  retained(/may still be running \(unknown: no Tern frontend is enabled\)/);
+  edit(alpha, "t-0001", { status: "resolved" });
   // The runner's liveness lock cannot be checked although its last record says it ended.
   const broken = runs.runPath(alpha, "broken-run");
   mkdirSync(join(broken, ".agent.lock"), { recursive: true });
   writeJson(join(broken, "launch.json"), { id: "broken-run" });
   writeJson(join(broken, "runtime.json"), { state: "exited", ended: true });
-  edit(alpha, "t-0001", { launch: { id: "broken-run", ui: "run", confirmed: true } });
-  assert.deepEqual([runs.live(alpha, { id: "broken-run", ui: "run", confirmed: true }).state, runs.live(alpha, { id: "broken-run", ui: "run", confirmed: true }).ended], ["uncertain", false]);
+  edit(alpha, "t-0001", { launch: { id: "broken-run", confirmed: true } });
+  assert.deepEqual([runs.live(alpha, { id: "broken-run", confirmed: true }).state, runs.live(alpha, { id: "broken-run", confirmed: true }).ended], ["uncertain", false]);
   retained(/may still be running \(uncertain: runner liveness could not be checked/);
-  edit(alpha, "t-0001", { launch: { id: "lost-run", ui: "run", confirmed: true } });
+  edit(alpha, "t-0001", { launch: { id: "lost-run", confirmed: true } });
   retained(/may still be running \(uncertain: the launch record is missing\)/);
   edit(alpha, "t-0001", { launch: null });
 
@@ -487,7 +400,7 @@ test("A8: preview and cleanup keep the worktree with an accurate reason until ev
 });
 
 test("A8: registering a reference and the final removal race to one consistent result", async (context) => {
-  const { root, tp, background, repo, managed } = fixture(context);
+  const { tp, background, repo, managed } = fixture(context);
   const source = repo("alpha-repo");
   for (const slug of ["alpha", "beta"]) tp(["new", slug]);
   for (const [index, cleanupFirst] of [true, false, true, false].entries()) {
@@ -519,8 +432,8 @@ test("A8: registering a reference and the final removal race to one consistent r
   }
 });
 
-test("A8: a failed attempt and retries across the legacy protocol keep the worktree identity and retention list", (context) => {
-  const { root, tp, repo, managed } = fixture(context);
+test("A8: a failed attempt and its retry keep the worktree identity and retention list", (context) => {
+  const { tp, repo, managed } = fixture(context);
   const source = repo("alpha-repo");
   tp(["new", "alpha"]);
   const { project: alpha, copy, threadDir } = managed("alpha", "t-0001", source);
@@ -532,15 +445,8 @@ test("A8: a failed attempt and retries across the legacy protocol keep the workt
   assert.deepEqual(record.working_copy, identity);
   assert.deepEqual(record.cleanup, blocked);
   assert.equal(readFileSync(keep, "utf8"), '{"keep":[{"path":".","why":"review"}]}\n');
-  // The retention is withdrawn while an older TP shares the root: the retry keeps the worktree.
+  // Once the retention is withdrawn, the next retry removes it and the identity record survives.
   rmSync(keep);
-  tp(["legacy-writers", "on"]);
-  const legacy = JSON.parse(tp(["thread", "cleanup", "alpha", "t-0001"]));
-  assert.match(legacy.blocked, /^legacy writers protocol is on/);
-  assert.deepEqual(threads.load(alpha, "t-0001").working_copy, identity);
-  assert.ok(existsSync(copy.path));
-  // Once every TP is upgraded, the next retry removes it and the identity record survives.
-  tp(["legacy-writers", "off"]);
   assertReclaimed(JSON.parse(tp(["thread", "cleanup", "alpha", "t-0001"])), copy.path);
   assert.deepEqual(threads.load(alpha, "t-0001").working_copy, identity);
 });
@@ -570,28 +476,6 @@ test("#4 S-1: an intent that never started is reclaimed after resolve and is nev
   assert.deepEqual([replayed.id, replayed.status, replayed.launch.id], ["t-0001", "resolved", launch.id]);
   assert.equal(readFileSync(gamma.path("threads", "t-0001.json"), "utf8"), record);
   assert.deepEqual(readdirSync(gamma.path(".state", "runs")), [launch.id]);
-});
-
-// #15 (review of #13 r2 S1/O1).
-test("#15 S1: a nested project write after tp legacy-writers on keeps the project lock it holds instead of failing on lock order", (context) => {
-  const { root, tp } = fixture(context);
-  tp(["new", "alpha"]);
-  const alpha = Project.open(root, "alpha");
-  const settings = alpha.lock(() => {
-    // The marker lands while this writer is inside its project lock (the drain window).
-    writeFileSync(join(root, ".legacy-writers"), "");
-    return set(alpha, "goal", "nested");
-  });
-  assert.equal(settings.goal, "nested");
-  assert.equal(JSON.parse(tp(["board", "alpha", "--json"])).settings.goal, "nested");
-});
-
-test("#15 O1: tp legacy-writers on creates a data root that does not exist yet", (context) => {
-  const { temp, env } = fixture(context);
-  const root = join(temp, "fresh", "projects");
-  const result = spawnSync(process.execPath, [command, "--root", root, "legacy-writers", "on"], { env, encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
-  assert.ok(existsSync(join(root, ".legacy-writers")));
 });
 
 test("resolve archives a thread whose managed worktree is gone but whose thread_dir is intact, and nothing looser", (context) => {

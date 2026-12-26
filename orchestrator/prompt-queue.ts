@@ -1,4 +1,4 @@
-// Per-launch prompt queue and turn control files, shared by every execution backend.
+// Per-launch prompt queue and turn control files, shared by the CLI, ticker and attached views.
 // A delivery record keyed by its request ID moves queue/ → claimed/ → sent/:
 //   queue/   "queued"      waiting for the runner
 //   claimed/ "delivering"  one runner claimed it (an atomic rename) and persisted that before
@@ -146,11 +146,6 @@ export function queuePrompt(location: string, text: string, key: string, { steer
   writeJson(join(location, "queue", fileOf(key)), { key, text: clean, prompt, fingerprint: sha256(encoded ?? clean), at: Date.now(), ...(steer && { steer }) }, true);
 }
 
-// Legacy pane agents (bin/agent.ts) write the prompt and record it as accepted in one step.
-export function claimPrompt(location: string, file: string): void {
-  renameSync(join(location, "queue", file), join(location, "sent", file));
-}
-
 // Claims a queued prompt for one runner and persists the claim before it goes to ACP.
 // Returns false when another executor already claimed it.
 export function beginDelivery(location: string, file: string): boolean {
@@ -189,7 +184,7 @@ export function completeDelivery(location: string, file: string, outcome: { stop
 
 // How claims whose runner has exited settle, from its ACP transcript: a reply to the request (or
 // an accepted steer) proves receipt; an unanswered request stays uncertain; a claim never handed
-// to ACP has failed. Without a complete transcript (e.g. a Tern pane) the claim stays uncertain.
+// to ACP has failed. Without a complete transcript the claim stays uncertain.
 // Returns file → { folder, record } as reconcile() stores it; nothing is written.
 function settlement(location: string, files = promptFiles(join(location, "claimed"))): Map<string, StoredEntry> {
   const settled = new Map<string, StoredEntry>();

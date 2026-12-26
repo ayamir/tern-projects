@@ -23,7 +23,7 @@ interface StartOptions {
 
 const defaultProfile = (settings: ProjectSettings): string => settings.dispatcher_profile ?? settings.coordinator_profile;
 
-function describe(project: Project, record: DispatcherRecord | null, live = launches.observer(project).live(record?.launch)): Status {
+function describe(project: Project, record: DispatcherRecord | null, live = launches.live(project, record?.launch)): Status {
   return {
     ...live,
     enabled: record?.enabled ?? false,

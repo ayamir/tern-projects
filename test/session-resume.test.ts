@@ -8,20 +8,19 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readJson, sha256, writeJson } from "../orchestrator/lib.ts";
 import { dirIdentity } from "../orchestrator/working-copy.ts";
 import { released } from "../orchestrator/lifecycle-lock.ts";
-import { promptReceipt, queuePrompt, requestShutdown } from "../orchestrator/prompt-queue.ts";
+import { queuePrompt, requestShutdown } from "../orchestrator/prompt-queue.ts";
 // A namespace import keeps each case reporting its own gap on a baseline without these exports.
 import * as promptQueue from "../orchestrator/prompt-queue.ts";
 import * as runs from "../orchestrator/runs.ts";
 import { Project } from "../orchestrator/project.ts";
 import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { TestContext } from "node:test";
-import type { AcpError, AcpMessage, PromptParams, SessionResult, TranscriptEvent } from "../orchestrator/acp-client.ts";
+import type { AcpError, AcpMessage, PromptParams, TranscriptEvent } from "../orchestrator/acp-client.ts";
 import type { RecoverResult } from "../orchestrator/coordinator.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { ThreadRow } from "../orchestrator/thread-records.ts";
@@ -324,46 +323,6 @@ test("#8: a research recheck whose session cannot be resumed keeps its controlle
   assert.notEqual(renewed.live.session, original);
 });
 
-for (const { client } of clients) {
-  test(`#8 ${client}: a frontend prompt with an image attachment reaches the client and its delivery is recorded`, async (context) => {
-    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-attach-")));
-    const config = join(cwd, "launch.json");
-    const native = join(cwd, "tern");
-    for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
-    writeJson(config, {
-      id: "attach", cwd, profile: client, identity: dirIdentity(cwd),
-      adapter: { command: process.execPath, args: [acpFixture, client], env: client === "codex" ? { INITIAL_AGENT_MODE: "workspace-write" } : {} },
-      tern: { command: "/usr/bin/true" },
-    });
-    const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.ts"), config, "tp-launch-attach"], {
-      cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "ignore", "inherit"],
-    });
-    context.after(async () => {
-      if (runner.exitCode === null && runner.signalCode === null) {
-        const exited = once(runner, "exit");
-        runner.stdin.end();
-        await exited;
-      }
-      rmSync(cwd, { force: true, recursive: true });
-    });
-    const request = (id: number, method: string, params: unknown) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    const runtime = () => readJson<RuntimeRecord>(join(cwd, "runtime.json"));
-    request(1, "session/new", { cwd });
-    const sessionId = await eventually(() => runtime()?.state === "idle" && runtime()!.session);
-    const text = "Compare with the attached screenshot";
-    queuePrompt(cwd, text, "attached");
-    await eventually(() => runtime()?.state === "working");
-    request(2, "session/prompt", { sessionId, prompt: [
-      { type: "text", text },
-      { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aBC0AAAAASUVORK5CYII=" },
-    ] });
-    await eventually(() => existsSync(join(cwd, "attachments.jsonl")));
-    assert.deepEqual(JSON.parse(readFileSync(join(cwd, "attachments.jsonl"), "utf8")), [{ type: "image", mimeType: "image/png" }]);
-    assert.equal(promptReceipt(cwd, "attached", { sentOnly: true })?.text, text);
-    await eventually(() => runtime()?.state === "idle");
-  });
-}
-
 test("#6 race: a prompt the runner claimed but has not yet marked working keeps the launch working, not idle", async (context) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "tp-live-")));
   const id = "00000000-0000-4000-8000-000000000001";
@@ -391,37 +350,6 @@ test("#6 race: a prompt the runner claimed but has not yet marked working keeps 
   // A claim that ended (the client never got it) no longer counts as work in flight.
   writeJson(join(location, "claimed", file), { key: "next", text: "Next", at: Date.now(), state: "failed" });
   assert.equal(runs.live(project, launch).state, "idle");
-});
-
-test("#8: a configuration change a frontend makes during the session is what a later resume must match", async (context) => {
-  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-config-")));
-  const config = join(cwd, "launch.json");
-  const native = join(cwd, "tern");
-  for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
-  writeJson(config, {
-    id: "config", cwd, profile: "codex", identity: dirIdentity(cwd),
-    adapter: { command: process.execPath, args: [acpFixture, "codex"], env: { INITIAL_AGENT_MODE: "workspace-write" } },
-    tern: { command: "/usr/bin/true" },
-  });
-  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.ts"), config, "tp-launch-config"], {
-    cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "ignore", "inherit"],
-  });
-  context.after(async () => {
-    if (runner.exitCode === null && runner.signalCode === null) {
-      const exited = once(runner, "exit");
-      runner.stdin.end();
-      await exited;
-    }
-    rmSync(cwd, { force: true, recursive: true });
-  });
-  const request = (id: number, method: string, params: unknown) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-  const runtime = () => readJson<RuntimeRecord>(join(cwd, "runtime.json"));
-  request(1, "session/new", { cwd });
-  const sessionId = await eventually(() => runtime()?.state === "idle" && runtime()!.session);
-  assert.deepEqual(runtime()!.session_config, { model: "fixture-model", mode: "workspace-write", thinking: "default" });
-  request(2, "session/set_config_option", { sessionId, configId: "model", value: "another-model" });
-  await eventually(() => runtime()?.session_config?.model === "another-model");
-  assert.deepEqual(runtime()!.session_config, { model: "another-model", mode: "workspace-write", thinking: "default" });
 });
 
 // Round 2 (review t-0228).
@@ -472,30 +400,21 @@ test("#8 S-2: tp open does not quietly open a new coordinator session when the p
   assert.deepEqual(readJson<CoordinatorRecord>(join(root, "alpha", ".state", "coordinator.json"))!.launch!.fresh_from, { launch: first });
 });
 
-// A Tern-path runner for `launch` (written into its own directory under `cwd`); returns its controls.
+// A runner for `launch` (written into its own directory under `cwd`); returns its controls.
 function relay(context: TestContext, cwd: string, launch: Partial<LaunchConfig> & { id: string }) {
   const location = join(cwd, launch.id);
   mkdirSync(join(location, "queue"), { recursive: true });
   mkdirSync(join(location, "sent"));
-  writeJson(join(location, "launch.json"), { cwd, identity: dirIdentity(cwd), tern: { command: "/usr/bin/true" }, ...launch });
+  writeJson(join(location, "launch.json"), { cwd, identity: dirIdentity(cwd), ...launch });
   const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.ts"), join(location, "launch.json"), `tp-launch-${launch.id}`], {
-    cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: join(cwd, "tern") }, stdio: ["pipe", "pipe", "inherit"],
+    cwd, env: process.env, stdio: ["ignore", "ignore", "inherit"],
   });
-  const replies = new Map<unknown, AcpMessage>();
-  createInterface({ input: runner.stdout }).on("line", (line) => { const message = JSON.parse(line); if (message.id !== undefined) replies.set(message.id, message); });
-  const exited = once(runner, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
+  const exited = once(runner, "exit");
   // Stopped before relayWorkspace removes the directory the runner still writes to.
   relayStops.get(context)!.push(async () => {
-    if (runner.exitCode === null && runner.signalCode === null) { runner.stdin.end(); await exited; }
+    if (runner.exitCode === null && runner.signalCode === null) { runner.kill(); await exited; }
   });
-  return {
-    request: (id: number, method: string, params: unknown) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`),
-    reply: (id: number) => eventually(() => replies.get(id)),
-    runtime: () => readJson<RuntimeRecord>(join(location, "runtime.json")),
-    // Ends the runner and returns its exit code.
-    end: async () => { runner.stdin.end(); return (await exited)[0]; },
-    exited,
-  };
+  return { runtime: () => readJson<RuntimeRecord>(join(location, "runtime.json")), exited };
 }
 
 // Runners of a test's relay workspace, stopped before the workspace is removed.
@@ -503,9 +422,6 @@ const relayStops = new WeakMap<TestContext, (() => Promise<void>)[]>();
 
 function relayWorkspace(context: TestContext) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tp-relay-")));
-  mkdirSync(join(cwd, "tern"));
-  // The fixture agent reads its Tern-path settings from here.
-  writeJson(join(cwd, "launch.json"), {});
   const stops: (() => Promise<void>)[] = [];
   relayStops.set(context, stops);
   context.after(async () => {
@@ -514,28 +430,6 @@ function relayWorkspace(context: TestContext) {
   });
   return cwd;
 }
-
-test("#8 S-1: a Claude session without a configured mode that switched to plan resumes in plan", async (context) => {
-  const cwd = relayWorkspace(context);
-  const adapter = { command: process.execPath, args: [acpFixture, "claude"], env: {} };
-  const first = relay(context, cwd, { id: "first", profile: "claude", adapter });
-  first.request(1, "session/new", { cwd });
-  const sessionId = ((await first.reply(1)).result as SessionResult).sessionId;
-  first.request(2, "session/set_config_option", { sessionId, configId: "mode", value: "plan" });
-  await eventually(() => first.runtime()?.session_config?.mode === "plan");
-  const original = first.runtime()!.session_config!;
-  assert.equal(await first.end(), 0);
-
-  const second = relay(context, cwd, { id: "second", profile: "claude", adapter, resume: sessionId, original });
-  second.request(1, "session/load", { cwd, sessionId });
-  const loaded = await second.reply(1);
-  assert.equal(loaded.error, undefined, JSON.stringify(loaded.error));
-  assert.equal((loaded.result as SessionResult).configOptions!.find(({ id }: { id: string }) => id === "mode")!.currentValue, "plan");
-  await eventually(() => second.runtime()?.state === "idle");
-  assert.deepEqual(second.runtime()!.session_config, original);
-  assert.equal(await second.end(), 0);
-  assert.equal(second.runtime()!.state, "exited");
-});
 
 test("#8 S-3: a resumed launch that fails before its session opens keeps the original configuration for the next attempt", async (context) => {
   const cwd = relayWorkspace(context);
@@ -555,42 +449,6 @@ test("#8 S-3: a resumed launch that fails before its session opens keeps the ori
   await closed.exited;
   assert.equal(closed.runtime()!.state, "exited");
   assert.deepEqual(closed.runtime()!.session_config, original);
-});
-
-test("a session open request from the frontend without a usable cwd, sessionId or configOptions is refused with the reason, not a TypeError", async (context) => {
-  const cwd = relayWorkspace(context);
-  const adapter = { command: process.execPath, args: [acpFixture, "codex"], env: {} };
-  const options = 'configOptions must be an array of { configId, value } with a string ID and a string value, or a boolean one marked type: "boolean"';
-  for (const [id, method, params, reason] of [
-    ["no-cwd", "session/new", {}, "session/new: cwd must be a path"],
-    ["load-no-session", "session/load", { cwd }, "session/load: sessionId must be a nonempty string"],
-    ["load-empty-session", "session/load", { cwd, sessionId: "" }, "session/load: sessionId must be a nonempty string"],
-    ["resume-no-session", "session/resume", { cwd }, "session/resume: sessionId must be a nonempty string"],
-    ["fork-no-session", "session/fork", { cwd }, "session/fork: sessionId must be a nonempty string"],
-    ["fork-null-session", "session/fork", { cwd, sessionId: null }, "session/fork: sessionId must be a nonempty string"],
-    ["fork-empty-session", "session/fork", { cwd, sessionId: "" }, "session/fork: sessionId must be a nonempty string"],
-    ["options-not-array", "session/new", { cwd, configOptions: "plan" }, `session/new: ${options}`],
-    ["option-empty", "session/new", { cwd, configOptions: [{}] }, `session/new: ${options}`],
-    ["option-null", "session/new", { cwd, configOptions: [null] }, `session/new: ${options}`],
-    ["option-bad-id", "session/new", { cwd, configOptions: [{ configId: 7, value: "plan" }] }, `session/new: ${options}`],
-    ["option-bad-value", "session/new", { cwd, configOptions: [{ configId: "mode", value: { id: "plan" } }] }, `session/new: ${options}`],
-    // A boolean value is marked `type: "boolean"`; an unmarked value is a value ID.
-    ["option-boolean-string", "session/new", { cwd, configOptions: [{ configId: "flag", type: "boolean", value: "false" }] }, `session/new: ${options}`],
-    ["option-unmarked-boolean", "session/new", { cwd, configOptions: [{ configId: "flag", value: true }] }, `session/new: ${options}`],
-  ] as const) {
-    const runner = relay(context, cwd, { id, profile: "codex", adapter });
-    runner.request(1, method, params);
-    assert.deepEqual((await runner.reply(1)).error, { code: -32602, message: reason });
-    await runner.exited;
-    assert.equal(runner.runtime()!.error, reason);
-  }
-  // Both shapes the pinned ACP SDK schema allows pass the check.
-  const recording = { command: process.execPath, args: [join(base, "test", "fixtures", "recording-acp.ts")], env: {} };
-  const runner = relay(context, cwd, { id: "options-valid", profile: "codex", adapter: recording });
-  runner.request(1, "session/new", { cwd, configOptions: [{ configId: "mode", value: "plan" }, { configId: "flag", type: "boolean", value: false }] });
-  const opened = await runner.reply(1);
-  assert.equal(opened.error, undefined, JSON.stringify(opened.error));
-  assert.equal(await runner.end(), 0);
 });
 
 // Round 3 (review t-0230).

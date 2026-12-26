@@ -1,18 +1,16 @@
-// Tern view bindings for independent launches. Their panes only relay input and output.
+// Tern view bindings of launches. Their panes only relay input and output.
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, rmdirSync, unlinkSync, type Dirent } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { mkdirSync, readdirSync, unlinkSync, type Dirent } from "node:fs";
+import { join } from "node:path";
 import { agentNames, executable } from "./config.ts";
-import { closeAttachments, closeBlock, command, endpointKey, inspect, launchMarker, matching, paneWords, sessionNames, tabFor } from "./frontends/tern-host.ts";
-import { now, readJson, sha256, writeJson } from "./lib.ts";
+import { closeAttachments, closeBlock, command, endpointKey, inspect, launchMarker, matching, paneWords, sessionName, tabFor } from "./frontends/tern-host.ts";
+import { now, readJson, writeJson } from "./lib.ts";
 import { holds, withLifecycleLock } from "./lifecycle-lock.ts";
-import { assertCurrent, owns, runPath } from "./runs.ts";
+import { assertCurrent, runPath } from "./runs.ts";
 import { load } from "./thread-records.ts";
 import { threadRole } from "./thread-role.ts";
-import type { AttachedView, CloseViewOptions, LaunchTarget, NativeChatBridge, ViewIssue, ViewObservation, ViewRef } from "./frontends/contract.ts";
-import type { TernEndpoint, TernPane, TernView } from "./frontends/tern-host.ts";
-import type * as LegacyPane from "./legacy/tern-pane.ts";
+import type { AttachedView, CloseViewOptions, LaunchTarget, ViewIssue, ViewObservation, ViewRef } from "./frontends/contract.ts";
+import type { TernEndpoint, TernView } from "./frontends/tern-host.ts";
 import type { Project } from "./project.ts";
 import type { LaunchConfig, RuntimeRecord } from "./types.ts";
 
@@ -32,7 +30,6 @@ interface Binding {
   record: ViewRecord;
 }
 
-const require = createRequire(import.meta.url);
 const viewPath = (project: Project, id: string, ...parts: string[]): string => project.path(".state", "views", "tern", id, ...parts);
 const validBlock = (block: number | undefined): block is number => typeof block === "number" && Number.isSafeInteger(block) && block > 0;
 
@@ -49,12 +46,7 @@ function bindings(project: Project, launchId: string): Binding[] {
     if (record?.launchId !== launchId || !validBlock(record.block) || !record.endpoint) continue;
     const { socket, configDir } = record.endpoint;
     if (typeof socket !== "string" || typeof configDir !== "string") continue;
-    // Accept bindings written before keys were derived from the canonical daemon socket.
-    const previousKey = sha256(`${socket}\0${configDir}`).slice(0, 16);
-    // Before the Linux default path was known, implicit endpoints hashed the empty address.
-    const oldDefault = !socket && !configDir && key === sha256("").slice(0, 16);
-    if (key === previousKey || oldDefault) found.push({ file, key: endpointKey(record.endpoint), record });
-    else found.unshift({ file, key, record });
+    if (key === endpointKey(record.endpoint)) found.push({ file, key, record });
   }
   return found;
 }
@@ -121,11 +113,11 @@ function targetLaunch(project: Project, { owner }: LaunchTarget) {
 
 function currentConfig(project: Project, target: LaunchTarget): LaunchConfig {
   const launch = assertCurrent(project, target.launchId);
-  if (!owns(launch) || targetLaunch(project, target)?.id !== launch.id) throw new Error(`launch ${launch.id} does not belong to this target`);
+  if (targetLaunch(project, target)?.id !== launch.id) throw new Error(`launch ${launch.id} does not belong to this target`);
   return readJson<LaunchConfig>(runPath(project, launch.id, "launch.json"))!;
 }
 
-export function attach(project: Project, target: LaunchTarget, frontendId: string, endpoint: TernEndpoint, bridge: NativeChatBridge): AttachedView {
+export function attach(project: Project, target: LaunchTarget, frontendId: string, endpoint: TernEndpoint, bridge: string[]): AttachedView {
   const { launchId } = target;
   const key = endpointKey(endpoint);
   const dir = viewPath(project, launchId, key), native = join(dir, "tern");
@@ -136,7 +128,6 @@ export function attach(project: Project, target: LaunchTarget, frontendId: strin
   return withLifecycleLock({ root: dir }, () => {
     const config = project.lock(() => currentConfig(project, target));
     const file = join(dir, "view.json");
-    const superseded = bindings(project, launchId).filter((item) => item.key === key && item.file !== file);
     let view = inspect(project, endpoint);
     let pane = matching(view, launchId);
     // A pane whose view process exited shows nothing. Replace it.
@@ -149,16 +140,16 @@ export function attach(project: Project, target: LaunchTarget, frontendId: strin
     let created: number | undefined;
     if (!pane) {
       const marker = launchMarker(launchId);
-      const [program, ...args] = bridge.argv;
+      const [program, ...args] = bridge;
       writeJson(join(native, "settings.json"), {
         agents: { custom: [{ id: marker, name: agentNames[config.profile as keyof typeof agentNames] ?? "Agent", command: program, args }], own_tools: [marker] },
       }, true);
       const session = readJson<RuntimeRecord>(runPath(project, launchId, "runtime.json"))?.session;
-      const [name, legacyName] = sessionNames(project);
-      const existing = view.sessions.find((item) => item.name === name) ?? view.sessions.find((item) => item.name === legacyName);
+      const name = sessionName(project);
+      const existing = view.sessions.some((item) => item.name === name);
       try {
         const result = JSON.parse(command(project, [
-          "new", existing ? "tab" : "session", existing?.name ?? name, "--json", "--keep-open", "--cwd", config.cwd,
+          "new", existing ? "tab" : "session", name, "--json", "--keep-open", "--cwd", config.cwd,
           "--", "/usr/bin/env", `TERN_CONFIG_DIR=${native}`, attempt, ...(process.env.TP_ATTACH_TRACE ? [`TP_ATTACH_TRACE=${process.env.TP_ATTACH_TRACE}`] : []),
           executable(process.env.TP_TERN || "tern"), "acp", marker, ...(session ? ["--resume", session] : []),
         ], endpoint)) as { block?: number; tab?: number } | null;
@@ -184,14 +175,6 @@ export function attach(project: Project, target: LaunchTarget, frontendId: strin
       project.lock(() => {
         try { currentConfig(project, target); } catch (error) { stale = true; throw error; }
         writeJson(file, record, true);
-        for (const old of superseded) {
-          unlinkSync(old.file);
-          // A live pane can still use its old tern/settings.json. GC reclaims that directory with the run.
-          try { rmdirSync(dirname(old.file)); }
-          catch (error) {
-            if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-          }
-        }
       });
     } catch (error) {
       if (created && (stale || !project.writable)) {
@@ -217,8 +200,7 @@ export function closeView(project: Project, view: ViewRef, { withAttachments, sk
   // the endpoint lock and is about to recheck the launch under the project lock.
   const wait = holds(project.path(".state"), ".project.lock") ? 0 : 15_000;
   withLifecycleLock({ root: dir }, () => {
-    const group = bindings(project, target.launchId).filter((item) => item.key === key);
-    const binding = group[0];
+    const binding = bindings(project, target.launchId).find((item) => item.key === key);
     if (!binding || String(binding.record.block) !== viewId) return;
     const { endpoint, tab } = binding.record;
     let layout: TernView;
@@ -227,26 +209,19 @@ export function closeView(project: Project, view: ViewRef, { withAttachments, sk
     if (withAttachments) layout = closeAttachments(project, runPath(project, target.launchId), tab, owner, layout, layout, endpoint);
     const primary = matching(layout, target.launchId);
     if (primary) closeBlock(project, primary.pane, endpoint);
-    if (withAttachments) for (const { file } of group) unlinkSync(file);
+    if (withAttachments) unlinkSync(binding.file);
   }, ".view.lock", { wait });
 }
 
 export function focus(project: Project, target: LaunchTarget, frontendId: string, endpoint: TernEndpoint): ViewRef {
   const launch = targetLaunch(project, target);
-  if (!launch || launch.id !== target.launchId) throw new Error("pane is unstarted");
-  const view = inspect(project, endpoint);
+  if (!launch || launch.id !== target.launchId) throw new Error("the launch has not started");
   const key = endpointKey(endpoint);
-  let pane: TernPane | undefined;
-  if (owns(launch)) {
-    if (bindings(project, launch.id).some((binding) => binding.key === key)) pane = matching(view, launch.id);
+  const view = inspect(project, endpoint);
+  const pane = bindings(project, launch.id).some((binding) => binding.key === key) ? matching(view, launch.id) : undefined;
+  if (!pane) {
     const action = target.owner.kind === "thread" ? "thread attach" : target.owner.kind === "dispatcher" ? "dispatcher attach" : "open";
-    const retry = `${action} --frontend ${frontendId}`;
-    if (!pane) throw new Error(`no Tern view shows this launch; run tp ${retry} first`);
-  } else {
-    const legacy: typeof LegacyPane = require("./legacy/tern-pane.ts");
-    const { live, pane: located } = legacy.live(project, launch, view);
-    if (!located) throw new Error(`pane is ${live.state}`);
-    pane = { pane: located.block };
+    throw new Error(`no Tern view shows this launch; run tp ${action} --frontend ${frontendId} first`);
   }
   command(project, ["focus", String(pane.pane)], endpoint);
   return ref(target, key, { block: pane.pane, tab: tabFor(view, pane.pane)?.id, frontend: frontendId });

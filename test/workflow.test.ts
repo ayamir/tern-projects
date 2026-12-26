@@ -3,8 +3,7 @@ import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { createInterface } from "node:readline";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { agentAdapter, profileSettings } from "../orchestrator/config.ts";
@@ -13,22 +12,16 @@ import { quote, readJson, sha256, writeJson } from "../orchestrator/lib.ts";
 import { hashIds, pendingNudges, write as writeInbox } from "../orchestrator/inbox.ts";
 import { promptReceipt, queuePrompt } from "../orchestrator/prompt-queue.ts";
 import { dirIdentity } from "../orchestrator/working-copy.ts";
-import { tick } from "../orchestrator/ticker.ts";
 import { Project } from "../orchestrator/project.ts";
 import type { QuotaCandidate, QuotaSource, QuotaWindow } from "../orchestrator/quota.ts";
-import type { AcpMessage, SessionResult, TurnResult } from "../orchestrator/acp-client.ts";
 import type { ActivityCard } from "../orchestrator/activity.ts";
 import type { DashboardProject } from "../orchestrator/dashboard.ts";
 import type { RuntimeRecord } from "../orchestrator/types.ts";
 
-interface ConfigOption { id: string; currentValue: string }
-// A node of Tern's control tree or accessibility tree.
-interface UiNode { name?: string; text?: string; bounds: [number, number, number, number] }
 
 const base = fileURLToPath(new URL("..", import.meta.url));
 const command = join(base, "bin", "tp.ts");
 const acpFixture = fileURLToPath(new URL("fixtures/acp.ts", import.meta.url));
-const useTern = process.env.TP_REAL_TERN === "1";
 
 interface RunOptions { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; fail?: boolean }
 
@@ -49,94 +42,44 @@ async function eventually<T>(check: () => T, timeout = 9000): Promise<NonNullabl
   assert.fail(`timed out waiting for ${check.name || check.toString()}`);
 }
 
-test("ACP records delivery of a queued prompt with an image attachment", async (context) => {
-  const cwd = realpathSync(mkdtempSync("/tmp/tp-acp-receipt-"));
-  const config = join(cwd, "launch.json");
-  const native = join(cwd, "tern");
-  for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
-  writeJson(config, {
-    id: "receipt", cwd, profile: "claude", identity: dirIdentity(cwd),
-    adapter: { command: process.execPath, args: [acpFixture, "claude"], env: {} },
-    tern: { command: "/usr/bin/true" },
+// Runs the ACP runner on a launch record in its own directory, as an independent launch does.
+function acpRunner(context: TestContext, launch: Record<string, unknown>) {
+  const cwd = realpathSync(mkdtempSync("/tmp/tp-acp-")), config = join(cwd, "launch.json");
+  for (const directory of ["queue", "sent"]) mkdirSync(join(cwd, directory));
+  writeJson(config, { id: "fixture", cwd, identity: dirIdentity(cwd), ...launch });
+  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.ts"), config, "tp-launch-fixture"], {
+    cwd, env: { ...process.env, TP_FIXTURE_STATE: cwd }, stdio: ["ignore", "ignore", "inherit"],
   });
-  const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.ts"), config, "tp-launch-receipt"], {
-    cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "ignore", "inherit"],
-  });
+  const exited = once(runner, "exit");
   context.after(async () => {
-    if (runner.exitCode === null && runner.signalCode === null) {
-      const exited = once(runner, "exit");
-      runner.stdin.end();
-      await exited;
-    }
+    runner.kill("SIGTERM");
+    await exited;
     rmSync(cwd, { force: true, recursive: true });
   });
-  const request = (id: number, method: string, params: unknown) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-  const runtime = () => readJson<RuntimeRecord>(join(cwd, "runtime.json"));
-  request(1, "session/new", { cwd });
-  const sessionId = await eventually(() => runtime()?.state === "idle" && runtime()!.session);
-  const reminder = "[tp inbox] t-0045 completed\nRun tp context";
-  queuePrompt(cwd, reminder, "completion");
-  await eventually(() => runtime()?.state === "working");
-  request(2, "session/prompt", {
-    sessionId, prompt: [
-      { type: "text", text: reminder },
-      { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aBC0AAAAASUVORK5CYII=" },
-    ],
-  });
-  await eventually(() => existsSync(join(cwd, "prompts.jsonl")));
-  assert.equal(promptReceipt(cwd, "completion", { sentOnly: true })?.text, reminder);
-  await eventually(() => runtime()?.state === "idle");
-});
+  return { cwd, runtime: () => readJson<RuntimeRecord>(join(cwd, "runtime.json")) };
+}
 
 for (const { profile, native, mode } of [
   { profile: "codex", native: false, mode: "agent-full-access" },
   { profile: "codex", native: true, mode: "agent-full-access" },
   { profile: "claude", native: true, mode: "bypassPermissions" },
 ]) {
-  test(`ACP restores the ${native ? "native" : "legacy"} ${profile} session configuration`, async (context) => {
-    const cwd = realpathSync(mkdtempSync("/tmp/tp-acp-mode-"));
-    const config = join(cwd, "launch.json");
-    const ternConfig = join(cwd, "tern");
-    const sessionId = "original-session";
-    for (const directory of [ternConfig, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
+  test(`ACP restores the ${native ? "native" : "routed"} ${profile} session configuration`, async (context) => {
     const env = profile === "codex" ? {
       INITIAL_AGENT_MODE: "workspace-write", MODEL_PROVIDER: "magpie", CODEX_CONFIG: '{"model_provider":"magpie"}',
       OPENAI_BASE_URL: "http://127.0.0.1:3425", OPENAI_API_KEY: "fixture-key",
     } : {
       ANTHROPIC_BASE_URL: "http://127.0.0.1:3425", ANTHROPIC_AUTH_TOKEN: "fixture-key",
     };
-    writeJson(config, {
-      id: "mode", cwd, profile, native, identity: dirIdentity(cwd), resume: sessionId, mode, model: "another-model",
+    const { runtime } = acpRunner(context, {
+      profile, native, resume: "original-session", mode, model: "another-model",
       adapter: { command: process.execPath, args: [acpFixture, profile], env },
-      tern: { command: "/usr/bin/true" },
     });
-    const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.ts"), config, "tp-launch-mode"], {
-      cwd, env: { ...process.env, PATH: "/usr/bin:/bin", TERN_PANE: "1", TERN_CONFIG_DIR: ternConfig }, stdio: ["pipe", "pipe", "inherit"],
-    });
-    const responses = createInterface({ input: runner.stdout });
-    context.after(async () => {
-      responses.close();
-      if (runner.exitCode === null && runner.signalCode === null) {
-        const exited = once(runner, "exit");
-        runner.stdin.end();
-        await exited;
-      }
-      rmSync(cwd, { force: true, recursive: true });
-    });
-    let reply: AcpMessage | undefined;
-    responses.on("line", (line) => {
-      const message = JSON.parse(line);
-      if (message.id === 1) reply = message;
-    });
-    const configOptions = [{ configId: "mode", value: "plan" }, { configId: "model", value: "fixture-model" }];
-    const settings = { env, apiKeyHelper: "/bad/gateway-key-helper" };
-    const params = { cwd, sessionId, configOptions, _meta: { claudeCode: { options: { env, settings } } } };
-    runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/load", params })}\n`);
-    const { result } = await eventually(() => reply, 3500) as { result: { sessionId: string; configOptions: ConfigOption[] } };
-    assert.equal(result.sessionId, sessionId);
-    assert.equal(result.configOptions.find(({ id }: ConfigOption) => id === "mode")!.currentValue, mode);
-    assert.equal(result.configOptions.find(({ id }: ConfigOption) => id === "model")!.currentValue, native ? "another-model" : "fixture-model");
-    assert.equal(readJson<RuntimeRecord>(join(cwd, "runtime.json"))!.startup_mode, mode);
+    const ready = await eventually(() => runtime()?.state === "idle" ? runtime() : null);
+    assert.equal(ready.session, "original-session");
+    // Only a native launch resends the profile's model; a routed session keeps the one it had.
+    assert.deepEqual([ready.session_config?.mode, ready.session_config?.model], [mode, native ? "another-model" : "fixture-model"]);
+    assert.equal(ready.startup_mode, mode);
   });
 }
 
@@ -145,85 +88,30 @@ for (const settings of [
   { title: "restores the Orchestrator model without a thinking option", model: "gemini-pro-orchestrator", resume: "original-session" },
 ] as { title: string; model: string; thinking?: string; resume?: string }[]) {
   test(`ACP ${settings.title}`, async (context) => {
-    const cwd = realpathSync(mkdtempSync("/tmp/tp-antigravity-"));
-    const config = join(cwd, "launch.json");
-    const native = join(cwd, "tern");
-    const sendLog = join(cwd, "tern-send.log");
-    const tern = join(cwd, "tern-command");
-    for (const directory of [native, join(cwd, "queue"), join(cwd, "sent")]) mkdirSync(directory);
-    writeFileSync(tern, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${quote(sendLog)}\n`, { mode: 0o700 });
-    const mode = "full-access";
-    const adapter = agentAdapter("antigravity", process.execPath, mode);
+    const mode = "full-access", adapter = agentAdapter("antigravity", process.execPath, mode);
     assert.deepEqual(adapter.args, ["acp", "--dangerously-skip-permissions"]);
-    writeJson(config, {
-      id: "antigravity", cwd, profile: "antigravity", identity: dirIdentity(cwd),
-      model: settings.model, thinking: settings.thinking, mode, resume: settings.resume,
+    const { cwd, runtime } = acpRunner(context, {
+      profile: "antigravity", model: settings.model, thinking: settings.thinking, mode, resume: settings.resume,
       adapter: { ...adapter, args: [acpFixture, "antigravity", ...adapter.args] },
-      tern: { command: tern },
     });
-    const runner = spawn(process.execPath, [join(base, "bin", "acp-agent.ts"), config, "tp-launch-antigravity"], {
-      cwd, env: { ...process.env, TERN_PANE: "1", TERN_CONFIG_DIR: native }, stdio: ["pipe", "pipe", "inherit"],
-    });
-    const responses = new Map<number, AcpMessage>();
-    const stream = createInterface({ input: runner.stdout });
-    stream.on("line", (line) => {
-      const response = JSON.parse(line);
-      if (!response.method) responses.set(response.id, response);
-    });
-    context.after(async () => {
-      stream.close();
-      if (runner.exitCode === null && runner.signalCode === null) {
-        const exited = once(runner, "exit");
-        runner.stdin.end();
-        await exited;
-      }
-      rmSync(cwd, { force: true, recursive: true });
-    });
-    const send = (method: string, params: unknown, id?: number) => runner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    const reply = (id: number) => eventually(() => responses.get(id));
-    const runtime = () => readJson<RuntimeRecord>(join(cwd, "runtime.json"));
-    const readTexts = (file: string) => readFileSync(join(cwd, file), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    send("initialize", { protocolVersion: 1 }, 1);
-    assert.deepEqual(((await reply(1)).result as SessionResult)._meta, { antigravity: { tier: true }, steering: { supported: true } });
-    send(settings.resume ? "session/resume" : "session/new", { cwd, sessionId: settings.resume }, 2);
-    const { sessionId, configOptions } = (await reply(2)).result as { sessionId: string; configOptions: ConfigOption[] };
-    if (settings.resume) assert.equal(sessionId, settings.resume);
-    const applied = Object.fromEntries(configOptions.map(({ id, currentValue }: ConfigOption) => [id, currentValue]));
-    assert.deepEqual(applied, { model: settings.model, mode: "default", ...(settings.thinking && { thought_level: settings.thinking }) });
-    assert.equal(runtime()!.state, "idle");
-    assert.equal(runtime()!.startup_mode, mode);
-    assert.equal(responses.size, 2);
+    const ready = await eventually(() => runtime()?.state === "idle" ? runtime() : null);
+    if (settings.resume) assert.equal(ready.session, settings.resume);
+    assert.deepEqual([ready.session_config?.model, ready.session_config?.thinking], [settings.model, settings.thinking]);
+    assert.equal(ready.startup_mode, mode);
     if (settings.resume) return;
 
-    const prompt = (text: string) => ({ sessionId, prompt: [{ type: "text", text }] });
-    send("session/prompt", prompt("wait for permission"), 3);
+    const readTexts = (file: string) => readFileSync(join(cwd, file), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const sent = (key: string) => promptReceipt(cwd, key, { sentOnly: true });
+    queuePrompt(cwd, "wait for permission", "first");
     const turn = await eventually(() => runtime()?.state === "blocked" && runtime()!.turn);
-    for (const [id, text] of [[4, "Use the updated instructions"], [5, "Keep the tool running"], [6, "decline steering"]] as [number, string][]) {
+    for (const text of ["Use the updated instructions", "Keep the tool running"]) {
       queuePrompt(cwd, text, text, { steer: true });
-      await eventually(() => existsSync(sendLog) && readFileSync(sendLog, "utf8").includes(text));
-      send("_session/steering", prompt(text), id);
-      const result = await eventually(() => responses.get(id) ?? responses.get(3));
-      assert.equal(responses.has(3), false, "the original Tern turn stays open during steering");
-      assert.equal(runtime()!.turn, turn);
+      await eventually(() => sent(text));
+      assert.equal(runtime()!.turn, turn, "the original turn stays open during steering");
       assert.equal(runtime()!.state, "blocked");
-      if (text !== "decline steering") {
-        assert.equal((result.result as TurnResult).outcome, "injected");
-        assert.equal(promptReceipt(cwd, text, { sentOnly: true })!.text, text);
-      } else {
-        assert.equal(result.error!.message, "Fixture declined steering");
-        assert.equal(promptReceipt(cwd, text, { sentOnly: true }), null);
-        assert.equal(promptReceipt(cwd, text)!.text, text);
-      }
     }
-    send("session/cancel", { sessionId });
-    assert.equal(((await reply(3)).result as TurnResult).stopReason, "cancelled");
-    send("_session/steering", prompt("decline steering"), 7);
-    assert.equal(((await reply(7)).result as TurnResult).outcome, "promptRequired");
-    send("session/prompt", prompt("decline steering"), 8);
-    await reply(8);
-    assert.equal(promptReceipt(cwd, "decline steering", { sentOnly: true })!.text, "decline steering");
-    assert.deepEqual(readTexts("steers.jsonl"), ["Use the updated instructions", "Keep the tool running", "decline steering"]);
-    assert.deepEqual(readTexts("prompts.jsonl"), ["wait for permission", "decline steering"]);
+    assert.deepEqual(readTexts("steers.jsonl"), ["Use the updated instructions", "Keep the tool running"]);
+    assert.deepEqual(readTexts("prompts.jsonl"), ["wait for permission"]);
   });
 }
 
@@ -307,7 +195,7 @@ test("Library groups resolved threads and preserves historical artifact paths", 
   assert.deepEqual(JSON.parse(tp("library", "organize", "demo")), []);
 });
 
-test("dashboard and ticker use the project launcher with mise", (context) => {
+test("dashboard and ticker use the project launcher with mise", async (context) => {
   const temp = realpathSync(mkdtempSync("/tmp/tp-launcher-"));
   context.after(() => rmSync(temp, { recursive: true, force: true }));
   const plugins = join(temp, "plugins");
@@ -316,7 +204,7 @@ test("dashboard and ticker use the project launcher with mise", (context) => {
   const tern = join(temp, "tern");
   const launcher = join(base, "bin", "tp");
   const linked = join(tools, "linked-tp");
-  const launch = { id: "fixture-coordinator", confirmed: true, ui: "acp" };
+  const launch = { id: "fixture-coordinator", confirmed: true };
   for (const directory of [plugins, tools]) mkdirSync(directory);
   symlinkSync(launcher, linked);
   writeFileSync(join(tools, "node"), "#!/bin/sh\nexit 92\n", { mode: 0o755 });
@@ -346,9 +234,15 @@ esac
 
   const project = Project.open(root, "demo");
   project.setCoordinator({ launch, profile: "codex" });
-  const location = project.path(".state", "panes", launch.id);
+  const location = project.path(".state", "runs", launch.id);
   for (const folder of ["queue", "sent"]) mkdirSync(join(location, folder), { recursive: true });
-  writeJson(join(location, "runtime.json"), { state: "idle" });
+  for (const [name, value] of [["launch.json", launch], ["runtime.json", { state: "idle", opened: true }], ["started", process.pid]] as const) {
+    writeJson(join(location, name), value);
+  }
+  // This test stands in for the launch's runner: holding its lock keeps the launch live.
+  const runner = spawn("/usr/bin/perl", ["-e", 'use Fcntl qw(:flock); open(my $l, ">", $ARGV[0]); flock($l, LOCK_EX); $| = 1; print "held\n"; sleep 60', join(location, ".agent.lock")], { stdio: ["ignore", "pipe", "inherit"] });
+  context.after(() => runner.kill());
+  await once(runner.stdout, "data");
   const item = writeInbox(project, "thread-completion", "t-0001", "completed", "Fixture completion");
   tp("ticker", "tick", "demo");
   const receipt = readJson<{ text: string }>(join(location, "queue", `${sha256(`inbox:${hashIds([item])}`)}.json`))!;
@@ -593,7 +487,7 @@ touch ${quote(magpieCalled)}
 exit 1
 `, { mode: 0o700 });
   writeFileSync(codex, `#!/bin/sh
-exec ${quote(process.execPath)} ${quote(fileURLToPath(new URL("fixtures/codex.ts", import.meta.url)))} "$@"
+exec ${quote(process.execPath)} ${quote(fileURLToPath(new URL("fixtures/codex-quota.ts", import.meta.url)))} "$@"
 `, { mode: 0o700 });
   writeFileSync(agy, `#!/bin/sh
 [ "$*" = 'usage --json' ] || exit 1
@@ -644,139 +538,4 @@ exec /bin/cat ${quote(antigravity)}
   rmSync(antigravity);
   assert.deepEqual(choose("neon", "codex"), { profile: "codex", reason: "quota-unavailable" });
   assert.equal(existsSync(magpieCalled), false);
-});
-
-// Since #7 Tern no longer owns launches: closing its pane or restarting its daemon leaves the
-// Worker running, which this flow asserts the opposite of. test/real-tern-attach.test.ts covers
-// Tern with independent launches; worktree, PR, recovery and resolution flows run without Tern.
-test("Tern's built-in chat controls for Claude and Codex", {
-  skip: !useTern, timeout: 60_000,
-}, async (context) => {
-  const temp = realpathSync(mkdtempSync("/tmp/tp-chat-"));
-  const control = join(temp, "control.sock");
-  const ternBinary = run("/usr/bin/which", ["tern"]);
-  const env = { ...process.env, TERN_CONFIG_DIR: join(temp, "config"), TERN_DAEMON_SOCKET: join(temp, "daemon.sock"),
-    STENCIL_LOG_DIR: join(temp, "logs"), TERN_PANE: "", TERN_WINDOW_KEY: "", TMUX: "", STY: "", ZELLIJ: "",
-  };
-  const server = spawn("tern", ["serve", "--control", control], { env, cwd: temp, stdio: ["ignore", "ignore", "pipe"] });
-  let serverError = "";
-  server.stderr.on("data", (chunk) => { serverError += chunk; });
-  context.after(async () => {
-    if (existsSync(control)) spawnSync("tern", ["ctl", "--control", control, "quit"], { env, timeout: 5000 });
-    if (server.exitCode === null && server.signalCode === null) {
-      server.kill("SIGTERM");
-      await once(server, "exit");
-    }
-    rmSync(temp, { force: true, recursive: true, maxRetries: 5 });
-  });
-  await eventually(function controlSocket() {
-    if (server.exitCode !== null) assert.fail(serverError);
-    return existsSync(control);
-  });
-  const ctl = (...args: string[]) => {
-    const result = JSON.parse(run("tern", ["ctl", "--control", control, ...args], { env }));
-    assert.equal(result.ok, true, `${args.join(" ")}: ${result.error}`);
-    return result;
-  };
-  const tree = (selector: string): UiNode[] => ctl("tree", selector).nodes ?? [];
-  const text = (selector: string) => tree(selector).map((node) => node.text).join("\n");
-  const type = (value: string) => ctl("type", JSON.stringify(value));
-  const findNamed = (node: unknown, name: RegExp): UiNode | undefined => {
-    if (!node || typeof node !== "object") return;
-    if (name.test((node as UiNode).name ?? "")) return node as UiNode;
-    for (const child of Object.values(node)) {
-      const found: UiNode | undefined = findNamed(child, name);
-      if (found) return found;
-    }
-  };
-  const accessible = (name: RegExp) => findNamed(ctl("a11y"), name);
-  const allowOnce = /^Allow once(?: enter)?$/;
-  const clickNamed = (name: RegExp) => {
-    const node = accessible(name);
-    assert.ok(node, `missing native control ${name}`);
-    const [left, top, width, height] = node!.bounds;
-    ctl("click", String(left + width / 2), String(top + height / 2));
-  };
-  ctl("size", "1280", "1200");
-  async function ready(state: () => string | undefined, selector: string, word: string) {
-    try {
-      await eventually(() => {
-        assert.notEqual(state(), "error");
-        return state() === "idle" && text(selector).includes(word);
-      });
-    } catch (error) {
-      throw new Error(`${state()} waiting for ${word}\n${text(selector)}\n${text(".sf-dock")}`, { cause: error });
-    }
-  }
-
-  async function launch(profile: string, name: string, initialMode: string) {
-    const cwd = join(temp, profile), native = join(cwd, "tern");
-    const file = join(cwd, "launch.json"), id = `tp-launch-${profile}`;
-    for (const dir of ["queue", "sent", "library", "tern"]) mkdirSync(join(cwd, dir), { recursive: true });
-    writeJson(file, {
-      id: profile, cwd, profile, identity: dirIdentity(cwd),
-      adapter: { command: process.execPath, args: [acpFixture, profile], env: { INITIAL_AGENT_MODE: "workspace-write" } },
-      tern: { command: ternBinary },
-    });
-    writeJson(join(native, "settings.json"), { agents: {
-      custom: [{ id, name, command: process.execPath, args: [join(base, "bin", "acp-agent.ts"), file, id] }],
-      own_tools: [id],
-    } });
-    ctl("ready");
-    const pane = ctl("state").focused.id;
-    type(`cd ${quote(cwd)} && TERN_PANE=${pane} TERN_TSP=1 TERN_CONFIG_DIR=${quote(native)} exec ${quote(ternBinary)} acp ${id}`);
-    ctl("key", "Enter");
-    const runtime = () => readJson<RuntimeRecord>(join(cwd, "runtime.json"));
-    const state = () => runtime()?.state;
-    await ready(state, ".sf-dock", initialMode);
-    assert.ok(text(".sf-dock").includes("Fixture model"));
-    assert.equal(runtime()!.ui, "acp");
-    type(`Read ${JSON.stringify(join(cwd, "brief.md"))} and perform the task.`);
-    ctl("key", "Enter");
-    await eventually(() => state() === "blocked" && accessible(allowOnce) && accessible(/^Deny escape$/));
-    return { cwd, state };
-  }
-
-  const claude = await launch("claude", "Claude Code", "Manual");
-  const choose = /^Choose enter\b/;
-  clickNamed(accessible(choose) ? choose : allowOnce);
-  await eventually(() => claude.state() === "idle");
-  assert.equal(readFileSync(join(claude.cwd, "library", "result.txt"), "utf8"), "Claude fixture output\n");
-  type("消息第一行");
-  ctl("key", "Shift+Enter");
-  type("消息第二行");
-  await eventually(() => text(".sf-editor").includes("消息第二行"));
-  ctl("key", "Enter");
-  const delivered = (cwd: string, expected: string) => readFileSync(join(cwd, "prompts.jsonl"), "utf8")
-    .split("\n").includes(JSON.stringify(expected));
-  await eventually(() => claude.state() === "idle" && delivered(claude.cwd, "消息第一行\n消息第二行"));
-  type("ask a question");
-  ctl("key", "Enter");
-  await ready(claude.state, ".sf-main p", "Which format?");
-  type("Summary");
-  ctl("key", "Enter");
-  await ready(claude.state, ".sf-main p", "Question answered");
-  type("wait for interrupt");
-  ctl("key", "Enter");
-  await eventually(() => claude.state() === "working" && accessible(/^Stop esc$/));
-  clickNamed(/^Stop esc$/);
-  await ready(claude.state, ".sf-main p", "Fixture interrupted");
-  assert.equal(accessible(/^Stop esc$/), undefined);
-
-  ctl("tab", "new");
-  const codex = await launch("codex", "Codex", "Workspace access");
-  clickNamed(/^Deny escape$/);
-  await eventually(() => codex.state() === "idle");
-  assert.equal(existsSync(join(codex.cwd, "library", "result.txt")), false);
-  assert.match(readFileSync(join(codex.cwd, "report.md"), "utf8"), /Denied in fixture/);
-  clickNamed(/^Model: Fixture model\b/);
-  await eventually(() => accessible(/^Another model$/));
-  clickNamed(/^Another model$/);
-  ctl("key", "Enter");
-  await ready(codex.state, ".sf-dock", "Another model");
-  clickNamed(/^Mode: Workspace access\b/);
-  await eventually(() => accessible(/^Plan$/));
-  clickNamed(/^Plan$/);
-  ctl("key", "Enter");
-  await ready(codex.state, ".sf-dock", "Plan");
 });

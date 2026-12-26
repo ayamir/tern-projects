@@ -108,7 +108,7 @@ for (const { client, mode } of clients) {
   });
 }
 
-test("#43: another client needs --fresh; without it nothing changes, with it a new session runs under the new client's grant", async (context) => {
+test("#43: another client needs --fresh; without it nothing changes, with it a new session runs under the new client", async (context) => {
   const run = fixture(context);
   const { id, t } = await begin(run, "alpha", "l1-codex");
   const idle = await t.state("idle");
@@ -126,13 +126,11 @@ test("#43: another client needs --fresh; without it nothing changes, with it a n
   assert.equal(switched.role, "reviewer");
   const config = t.launchFile();
   assert.equal(config.profile, "claude");
-  assert.equal(config.grant!.client, "claude");
   assert.equal(config.resume, undefined);
   const renewed = await t.state("idle");
   assert.notEqual(renewed.live.session, idle.live.session);
   assert.equal(renewed.live.session_config!.model, "another-model");
   assert.equal(renewed.agent_settings!.agent, "claude");
-  assert.deepEqual(run.json(["thread", "show", "alpha", id]).grant_status.changes, []);
 });
 
 test("#43: an empty, unknown or disallowed profile is refused before anything is written", async (context) => {

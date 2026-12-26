@@ -1,14 +1,12 @@
 // One frontend's ACP view of an independent launch. The runner owns the transcript and every
 // turn. The view replays events and uses the same project writes as TP's CLI for permitted input.
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { appendFileSync, closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { isPrompt, promptText, readEvents, type AcpMessage, type InitializeResult, type PromptBlock, type PromptCapabilities, type PromptParams, type SessionResult, type SessionUpdate, type TranscriptEvent, type TurnResult } from "../orchestrator/acp-client.ts";
 import * as coordinator from "../orchestrator/coordinator.ts";
 import * as dispatcher from "../orchestrator/dispatcher.ts";
-import { nativeLaunch } from "../orchestrator/frontends/paseo-bindings.ts";
 import * as interactions from "../orchestrator/interactions.ts";
 import { readJson, sha256 } from "../orchestrator/lib.ts";
 import { Project } from "../orchestrator/project.ts";
@@ -26,34 +24,10 @@ const requiredCapability = new Map<string, keyof PromptCapabilities>([
   ["image", "image"], ["audio", "audio"], ["resource", "embeddedContext"],
 ]);
 
-const paseo = process.argv[2] === "--paseo";
-if (paseo && process.env.NO_BROWSER === "true" && process.env.PASEO_AGENT_ID === undefined) {
-  // Both supported Paseo daemons open a disposable ACP session to discover models and modes.
-  // A catalog probe has no agent binding and cannot read or write a TP launch.
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  input.on("line", (line) => {
-    let message: AcpMessage;
-    try { message = JSON.parse(line); } catch { return; }
-    if (message?.id === undefined) return;
-    const { id, method } = message;
-    const result = method === "initialize" ? { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
-      : method === "session/new" ? { sessionId: "tp-provider-probe" } : undefined;
-    const frame = result ? { id, result } : { id, error: { code: -32601, message: "A TP view binding is required" } };
-    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
-  });
-  await once(input, "close");
-  process.exit(0);
-}
-let launchFile: string;
-try {
-  launchFile = paseo ? nativeLaunch(process.env.PASEO_AGENT_ID) : process.argv[2];
-} catch (error) {
-  console.error("tp attach: " + (error as Error).message);
-  process.exit(2);
-}
+const launchFile = process.argv[2];
 const config = launchFile ? readJson<LaunchConfig>(launchFile) : null;
-if (!config || config.executor !== "run" || typeof config.id !== "string" || (!paseo && process.argv[3] !== `tp-launch-${config.id}`)) {
-  console.error("tp attach: expected a bound independent launch");
+if (!config || typeof config.id !== "string" || process.argv[3] !== `tp-launch-${config.id}`) {
+  console.error("tp attach: expected a bound launch");
   process.exit(2);
 }
 const launchId = config.id;
@@ -126,30 +100,19 @@ function show({ direction, message, gap }: Shown) {
   if (direction === "in" && message!.method === "session/update") {
     const fields = (message!.params as SessionUpdate).update;
     if (fields?.sessionUpdate === "config_option_update") return;
-    if (!paseo || fields?.sessionUpdate === "tool_call" || fields?.sessionUpdate === "tool_call_update" ||
-        (fields?.content?.type === "text" && ["agent_message_chunk", "agent_thought_chunk", "user_message_chunk"].includes(fields.sessionUpdate ?? ""))) {
-      update(fields);
-    }
+    update(fields);
   }
   if (direction === "out" && ["session/prompt", "_session/steering"].includes(message!.method!)) {
     const key = /^tp-(?:prompt|steer)-([0-9a-f]{16})$/.exec((message!.id ?? "") as string)?.[1];
     if (key && visiblePrompts.has(key)) return;
-    if (key && !paseo) visiblePrompts.add(key);
+    if (key) visiblePrompts.add(key);
     const prompt = (message!.params as Partial<PromptParams> | undefined)?.prompt ?? [];
-    if (paseo) {
-      const text = promptText(prompt);
-      if (text) update({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
-    } else {
-      for (const content of prompt) update({ sessionUpdate: "user_message_chunk", content });
-    }
+    for (const content of prompt) update({ sessionUpdate: "user_message_chunk", content });
   }
 }
 
 // Pending requests are shown natively; one decided elsewhere is withdrawn from the native view.
 function syncRequests() {
-  // Paseo makes Auto Accept decisions inside the client. Its ACP replies cannot prove user
-  // intent, so approvals and forms stay in TP Projects, the terminal view and the CLI.
-  if (paseo) return;
   const pending = new Set<string>();
   for (const record of interactions.list(location)) {
     if (record.state !== "pending") continue;
@@ -169,7 +132,6 @@ function syncRequests() {
 // A view that cancels or dismisses a request (or acknowledges its withdrawal) only stops showing
 // it: the request stays pending for the other connections and for a later view.
 function answer({ id, result, error }: AcpMessage & { result?: interactions.ReplyResult }) {
-  if (paseo) return;
   const interaction = /^tp-interaction-(.+)$/.exec(String(id))?.[1];
   const record = interaction && interactions.read(location, interaction);
   if (!record) return;
@@ -204,18 +166,15 @@ function follow(id: AcpMessage["id"], key: string, settle: (record: Delivery) =>
 
 function promptInput(id: AcpMessage["id"], params: Partial<PromptParams> | undefined): PromptInput | undefined {
   const blocks = params?.prompt;
-  const textOnly = "only text input reaches an attached launch";
   const refuse = (message: string, code = -32602): undefined => {
     write({ id, error: { code, message } });
   };
-  if (!Array.isArray(blocks) || (paseo ? blocks.some((block) => block?.type !== "text" || typeof block.text !== "string") : !isPrompt(blocks))) {
-    return refuse(paseo ? textOnly : "prompt must contain valid ACP content blocks");
-  }
+  if (!Array.isArray(blocks) || !isPrompt(blocks)) return refuse("prompt must contain valid ACP content blocks");
   const state = runtime();
   if (state.ended) return refuse("this launch has ended; restart the thread with tp", -32000);
   const text = promptText(blocks).trim();
   if (blocks.every(({ type }) => type === "text")) {
-    if (!text) return refuse(paseo ? textOnly : "prompt must be nonempty");
+    if (!text) return refuse("prompt must be nonempty");
   } else {
     if (!state.agent_capabilities) return refuse("restart the launch with tp to enable attachments");
     const unsupported = blocks.find(({ type }) => {
@@ -224,14 +183,12 @@ function promptInput(id: AcpMessage["id"], params: Partial<PromptParams> | undef
     });
     if (unsupported) return refuse(`this agent does not support ACP prompt blocks of type ${unsupported.type}`);
   }
-  return { text, prompt: !paseo && state.agent_capabilities ? blocks : undefined };
+  return { text, prompt: state.agent_capabilities ? blocks : undefined };
 }
 
 // Queues input under a new key this view remembers, so its own input is not echoed back.
-function submit(id: AcpMessage["id"], input: PromptInput, steer: boolean, requestKey?: string) {
-  // Existing Tern delivery lookups use the tern- prefix.
-  const prefix = paseo ? "tp-view-" : "tern-";
-  const key = prefix + (requestKey === undefined ? randomUUID() : sha256(JSON.stringify([launchId, requestKey])));
+function submit(id: AcpMessage["id"], input: PromptInput, steer: boolean) {
+  const key = `tern-${randomUUID()}`;
   try {
     enqueue(input, key, steer);
     visiblePrompts.add(sha256(key).slice(0, 16));
@@ -246,8 +203,7 @@ function submit(id: AcpMessage["id"], input: PromptInput, steer: boolean, reques
 // carried it ends.
 function prompt(id: AcpMessage["id"], params: Partial<PromptParams> | undefined) {
   const input = promptInput(id, params);
-  const requestKey = params?.requestKey ?? params?.messageId;
-  const key = input && submit(id, input, false, paseo && typeof requestKey === "string" && requestKey ? requestKey : undefined);
+  const key = input && submit(id, input, false);
   if (!key) return;
   follow(id, key, (record) => {
     if (!record.completed) return false;
@@ -295,38 +251,28 @@ async function changeConfig(id: AcpMessage["id"], input: Partial<ConfigChange> |
 }
 
 // Waits for the runner to open its session, then shows the history and follows the launch.
-async function open(id: AcpMessage["id"], method: string, requested: unknown) {
+async function open(id: AcpMessage["id"], method: string) {
   const state = await waitSession();
-  if (!state.session || (!paseo && state.state === "starting")) return write({ id, error: { code: -32000, message: state.error || "the launch has no session yet; retry attaching with tp" } });
-  const viewSession = paseo ? `tp-launch-${launchId}` : state.session;
-  if (paseo) {
-    locked(() => {});
-    if (method !== "session/new" && requested !== viewSession) {
-      return write({ id, error: { code: -32602, message: "session does not match this launch" } });
-    }
-  }
-  session = viewSession;
+  if (!state.session || state.state === "starting") return write({ id, error: { code: -32000, message: state.error || "the launch has no session yet; retry attaching with tp" } });
+  session = state.session;
   const history = newEvents();
   const historyOptions = (event: Shown) => optionUpdate(event) ?? (event.direction === "in" ? (event.message?.result as SessionResult | undefined)?.configOptions : undefined);
-  const options = !paseo && (latestOptions() ?? historyOptions(history.findLast(historyOptions) ?? {}));
+  const options = latestOptions() ?? historyOptions(history.findLast(historyOptions) ?? {});
   const result = { sessionId: session, ...(options && { configOptions: options }) };
   // session/load replays history before its reply; session/new opens first.
   if (method === "session/new") write({ id, result });
   for (const event of history) show(event);
   if (method !== "session/new") write({ id, result });
-  if (paseo) update({ sessionUpdate: "available_commands_update", availableCommands: [] });
   syncRequests();
   timer = setInterval(() => {
     const batch = newEvents();
     for (const event of batch) show(event);
     // The open reply already contains the latest choices. During follow, publish the current
     // snapshot once per batch, including when retention may have removed a configuration update.
-    if (!paseo) {
-      const changed = batch.findLast(optionUpdate);
-      if (changed || batch[0]?.gap) {
-        const options = latestOptions() ?? (changed && optionUpdate(changed));
-        if (options) update({ sessionUpdate: "config_option_update", configOptions: options });
-      }
+    const changed = batch.findLast(optionUpdate);
+    if (changed || batch[0]?.gap) {
+      const options = latestOptions() ?? (changed && optionUpdate(changed));
+      if (options) update({ sessionUpdate: "config_option_update", configOptions: options });
     }
     syncRequests();
   }, poll);
@@ -334,15 +280,13 @@ async function open(id: AcpMessage["id"], method: string, requested: unknown) {
 
 async function waitSession() {
   let state = runtime();
-  for (const until = Date.now() + 30_000; (!state.session || (!paseo && state.state === "starting")) && !state.ended && Date.now() < until; state = runtime()) {
+  for (const until = Date.now() + 30_000; (!state.session || state.state === "starting") && !state.ended && Date.now() < until; state = runtime()) {
     await new Promise((resolve) => setTimeout(resolve, poll));
   }
   return state;
 }
 
 async function initialize(id: AcpMessage["id"]) {
-  // Paseo displays this view's capabilities rather than those of the underlying Worker.
-  if (paseo) return write({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: {} }, authMethods: [] } });
   const state = await waitSession();
   const agent = state.agent_capabilities ?? (readEvents(transcript).find(({ direction, message }) =>
     direction === "in" && (message.result as InitializeResult | undefined)?.protocolVersion !== undefined)?.message.result as InitializeResult | undefined)?.agentCapabilities;
@@ -364,21 +308,16 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
   if (["session/new", "session/load", "session/resume"].includes(method)) {
     if (opening || session) return write({ id, error: { code: -32000, message: "this view already shows the launch" } });
     opening = true;
-    return void open(id, method, (params as Partial<PromptParams> | undefined)?.sessionId)
+    return void open(id, method)
       .catch((error) => write({ id, error: { code: -32000, message: (error as Error).message } }))
       .finally(() => { opening = false; });
   }
   if (method === "session/prompt") {
-    const input = params as Partial<PromptParams> | undefined;
-    if (paseo && (!session || input?.sessionId !== session)) return write({ id, error: { code: -32602, message: "session does not match this launch" } });
-    return prompt(id, input);
+    return prompt(id, params as Partial<PromptParams> | undefined);
   }
-  if (!paseo && method === "_session/steering") return steer(id, params as Partial<PromptParams> | undefined);
-  if (!paseo && method === setConfigMethod && id !== undefined) return void changeConfig(id, params as Partial<ConfigChange> | undefined);
-  // Paseo sends identical cancel notifications for interrupt and lifecycle close. Only an
-  // explicit TP stop carrying the observed launch and turn may interrupt a runner from Paseo.
-  if (paseo && method === "session/cancel" && id === undefined) return;
-  if (!paseo && method === "session/cancel") {
+  if (method === "_session/steering") return steer(id, params as Partial<PromptParams> | undefined);
+  if (method === setConfigMethod && id !== undefined) return void changeConfig(id, params as Partial<ConfigChange> | undefined);
+  if (method === "session/cancel") {
     try {
       locked((launch) => {
         const { turn, state } = live(project!, launch);

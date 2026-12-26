@@ -1,4 +1,4 @@
-// The Tern CLI and layout shared by attached views and the legacy pane executor.
+// The Tern CLI and its pane layout.
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -21,15 +21,14 @@ export interface TernEndpoint { socket: string; configDir: string }
 const connectionFile = (project: Project): string => project.path(".state", "tern.json");
 
 // Tern endpoint, per field in this fixed order: the project's own Tern record (.state/tern.json),
-// legacy project.json fields, then the connection of the selected Tern frontend (by default the
+// then the connection of the selected Tern frontend (by default the
 // active one). Without any of them Tern uses its default endpoint.
 export function connection(project?: Project, settings = project && active(project.root, ternDescriptor)?.settings): TernEndpoint {
   const own = project && readJson<{ socket?: string; tern_config?: string }>(connectionFile(project));
-  const legacy = project?.state() as { socket?: string; tern_config?: string } | undefined;
   const frontend: TernSettings = settings ?? {};
   return {
-    socket: own?.socket || legacy?.socket || frontend.socket || "",
-    configDir: own?.tern_config || legacy?.tern_config || frontend.config_dir || "",
+    socket: own?.socket || frontend.socket || "",
+    configDir: own?.tern_config || frontend.config_dir || "",
   };
 }
 
@@ -51,7 +50,7 @@ export function endpointKey({ socket, configDir }: TernEndpoint): string {
   return sha256(canonicalPath(socket || join(configDir || defaultConfigDir(), "daemon.sock"))).slice(0, 16);
 }
 
-// Pins the Tern endpoint a project was created from, as legacy project.json records did.
+// Pins the Tern endpoint a project was created from.
 export function rememberConnection(project: Project): void {
   const { TERN_DAEMON_SOCKET: socket, TERN_CONFIG_DIR: config } = process.env;
   if (!socket && !config) return;
@@ -77,7 +76,7 @@ export function inspect(project?: Project, endpoint?: TernEndpoint): TernView {
 export const launchMarker = (id: string): string => `tp-launch-${id}`;
 export const paneWords = (pane: { args?: string[] }): string[] => pane.args?.flatMap((arg) => arg.split(/[\s'"]+/)) ?? [];
 const tabContains = (tab: TernTab, block: number | undefined): boolean => tab.blocks?.some(({ id }) => id === block);
-const managedPane = (pane: { args?: string[] }): boolean => paneWords(pane).some((word) => /^(?:TP_LAUNCH=)?tp-launch-/.test(word));
+const managedPane = (pane: { args?: string[] }): boolean => paneWords(pane).some((word) => /^tp-launch-/.test(word));
 const tabsIn = (view: TernView): TernTab[] => view.sessions.flatMap(({ tabs }) => tabs ?? []);
 
 export function tabFor(view: TernView, block: number | undefined): TernTab | undefined {
@@ -87,17 +86,14 @@ export function tabFor(view: TernView, block: number | undefined): TernTab | und
 export function matching(view: TernView, id: string): TernPane | undefined {
   const marker = launchMarker(id);
   const panes = view.panes.filter((pane) => paneWords(pane).some((part) =>
-    part === marker || part === `TP_LAUNCH=${marker}` || part.startsWith(`${marker}:`)));
+    part === marker || part.startsWith(`${marker}:`)));
   if (panes.length > 1 || panes.some((pane) => !Number.isSafeInteger(pane.pane) || pane.pane <= 0)) {
     throw new Error(`ambiguous Tern pane for ${marker}`);
   }
   return panes[0];
 }
 
-export function sessionNames(project: Project): [string, string] {
-  const suffix = `${project.slug}-${sha256(project.dir).slice(0, 10)}`;
-  return [`tp-${suffix}`, `pp-${suffix}`];
-}
+export const sessionName = (project: Project): string => `tp-${project.slug}-${sha256(project.dir).slice(0, 10)}`;
 
 export function closeBlock(project: Project, block: number, endpoint?: TernEndpoint): TernView {
   let failure: unknown;
@@ -114,8 +110,7 @@ export function closeAttachments(project: Project, location: string, tabId: numb
   const title = readJson<LaunchConfig>(join(location, "launch.json"))?.title;
   let tab = tabFor(layout, owner);
   if (!owner && tabId && title) {
-    const names = sessionNames(project);
-    tab = view.sessions.filter((session) => names.includes(session.name)).flatMap(({ tabs }) => tabs ?? [])
+    tab = view.sessions.filter(({ name }) => name === sessionName(project)).flatMap(({ tabs }) => tabs ?? [])
       .find((candidate) => candidate.id === tabId && candidate.name === title);
   }
   if (!tab) return view;

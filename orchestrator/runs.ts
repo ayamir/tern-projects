@@ -1,5 +1,4 @@
-// Independent execution layer. Each launch is owned by one detached local runner
-// (bin/acp-agent.ts without a frontend) recorded under .state/runs/<launchId>/, so the
+// Execution layer. Each launch is owned by one detached local runner (bin/acp-agent.ts) recorded under .state/runs/<launchId>/, so the
 // Worker outlives whichever CLI or frontend started it. Callers persist the intent under
 // the project lock, start the runner outside it, then record the runner's reply.
 import { spawn } from "node:child_process";
@@ -19,7 +18,6 @@ import { dirIdentity } from "./working-copy.ts";
 import { isOpen, load } from "./thread-records.ts";
 import { configChanges, configChangeTimeout, configReplyGrace, configSnapshot, sessionConfigOf, thinkingConfigId, viewSelections,
   type ConfigChange, type ConfigChangeReply, type ConfigSnapshot } from "./session-config.ts";
-import { hintConfirmation, hintLaunch } from "./watcher/launch.ts";
 import type { Project } from "./project.ts";
 import type { TranscriptEvent } from "./acp-client.ts";
 import type { LaunchConfig, LaunchRecord, LiveState, RuntimeRecord, ThreadRecord } from "./types.ts";
@@ -39,7 +37,6 @@ type Owner = { launch?: LaunchRecord | null };
 const runner = () => process.env.TP_RUNNER || join(REPO, "bin", "acp-agent.ts");
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export const runPath = (project: Project, id: string, ...parts: string[]): string => project.path(".state", "runs", id, ...parts);
-export const owns = (launch: LaunchRecord | null | undefined): launch is LaunchRecord & { ui: "run" } => launch?.ui === "run";
 export const runIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 // Test hook: the caller exits at one of its crash points around a launch
@@ -74,9 +71,9 @@ export function dispatch(project: Project, record: (launch: LaunchRecord) => voi
       }
     }
   }
-  writeJson(join(location, "launch.json"), { ...config, identity: dirIdentity(options.cwd), id, adapter, executor: "run" }, true);
+  writeJson(join(location, "launch.json"), { ...config, identity: dirIdentity(options.cwd), id, adapter }, true);
   if (options.prompt) queuePrompt(location, options.prompt, "launch");
-  const launch: LaunchRecord = { id, at: now(), confirmed: false, ui: "run", ...(config.fresh_from && { fresh_from: config.fresh_from }) };
+  const launch: LaunchRecord = { id, at: now(), confirmed: false, ...(config.fresh_from && { fresh_from: config.fresh_from }) };
   record(launch);
   return launch;
 }
@@ -109,7 +106,7 @@ export function ensure(project: Project, launch: LaunchRecord, timeout = 10_000)
 // commit if the owner (`read`) still points at that launch. Safe to repeat at every step: a
 // started runner is confirmed, an unstarted intent is started, an unverifiable one is refused.
 export function settle<R extends Owner>(project: Project, launch: LaunchRecord | null | undefined, read: () => R | null | undefined, write: (record: R, change: Partial<Owner> & { error: string }) => void, label: string): void {
-  if (!owns(launch) || launch.confirmed) return;
+  if (!launch || launch.confirmed) return;
   fault("after-intent");
   let status: LiveState;
   try { status = ensure(project, launch); }
@@ -118,15 +115,12 @@ export function settle<R extends Owner>(project: Project, launch: LaunchRecord |
   project.lock(() => {
     const record = read();
     if (record?.launch?.id !== launch.id || record.launch.confirmed) return;
-    const thread_id = label.startsWith("t-") ? label : undefined;
     if (!status.pid || status.state === "uncertain") {
       const reason = status.reason ?? `the runner did not start (${status.state}); see ${runPath(project, launch.id, "runner.log")}`;
       write(record, { error: reason });
-      if (label !== "dispatcher") hintLaunch?.({ event: "launch.observed", project: project.slug, thread_id, launch_id: launch.id, stage: "unconfirmed", at_ms: Date.now() });
       throw new Error(`${label}: launch ${launch.id} is unconfirmed: ${reason}. Check it, then run tp recover ${project.slug}.`);
     }
     write(record, { launch: { ...record.launch!, confirmed: true, pid: status.pid }, error: "" });
-    if (label !== "dispatcher") hintConfirmation(project.slug, launch, thread_id);
   });
   fault("after-ack");
 }
@@ -203,9 +197,8 @@ export function live(project: Project, launch: LaunchRecord | null | undefined, 
 }
 
 // The launch's retained event stream in sequence order; `first` is the oldest retained sequence.
-// Only independent launches keep a transcript.
 export function events(project: Project, launch: LaunchRecord | null | undefined): { first: number; events: TranscriptEvent[] } {
-  const list = owns(launch) ? readEvents(runPath(project, launch.id, "events.jsonl")) : [];
+  const list = launch ? readEvents(runPath(project, launch.id, "events.jsonl")) : [];
   return { first: list[0]?.seq ?? 1, events: list };
 }
 

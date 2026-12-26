@@ -13,15 +13,12 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import { TP_LAUNCHER, quote, readJson, sha256, writeJson } from "../orchestrator/lib.ts";
-import { Project } from "../orchestrator/project.ts";
-import * as runs from "../orchestrator/runs.ts";
+import { quote } from "../orchestrator/lib.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage, InitializeResult, PromptParams, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
 import type { Delivery } from "../orchestrator/prompt-queue.ts";
 import type { TernPane } from "../orchestrator/frontends/tern-host.ts";
 import type { DisplayedLive } from "../orchestrator/frontends/presentation.ts";
-import type { LaunchConfig, RuntimeRecord } from "../orchestrator/types.ts";
 
 // One line of the attach trace (TP_ATTACH_TRACE): a frame the view sent or received.
 interface TraceEntry {
@@ -256,36 +253,3 @@ test("#7 real Tern: close panes and quit Tern while working and awaiting approva
   if (process.env.TP_REAL_TERN_EVIDENCE) writeFileSync(process.env.TP_REAL_TERN_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`);
 });
 
-test("#7 real Tern: a legacy Tern-owned ACP launch is still observed, prompted and closed", { skip, timeout: 120_000 }, async (context) => {
-  const { root, fixtureEnv, repo, socket, tp, project: newProject, json, tern, startTern, panesOf, show, state } = realTern(context);
-  await startTern();
-  const source = repo("legacy-repo");
-  newProject("legacy", source);
-  const thread = json(startArgs("legacy", source, "legacy", "Legacy"), { input: "Fixture task." });
-  await state("legacy", thread.id, "idle");
-  // Rebuild it as TP before #7 dispatched Tern launches: Tern's own ACP client in a pane runs
-  // bin/acp-agent.ts, and the thread records that pane as its launch.
-  const project = Project.open(root, "legacy");
-  runs.close(project, thread.launch);
-  const id = "00000000-0000-4000-8000-00000000000a", marker = `tp-launch-${id}`;
-  const location = project.path(".state", "panes", id), native = join(location, "tern");
-  for (const dir of ["queue", "sent", "tern"]) mkdirSync(join(location, dir), { recursive: true });
-  const { executor, ...config } = readJson<LaunchConfig>(runs.runPath(project, thread.launch.id, "launch.json"))!;
-  assert.equal(executor, "run");
-  writeJson(join(location, "launch.json"), { ...config, id, tern: { command: ternBin, socket, configDir: "" } });
-  writeJson(join(native, "settings.json"), { agents: { custom: [{ id: marker, name: "Codex", command: TP_LAUNCHER, args: ["--node", join(import.meta.dirname, "..", "bin", "acp-agent.ts"), join(location, "launch.json"), marker] }], own_tools: [marker] } });
-  const session = `tp-legacy-${sha256(project.dir).slice(0, 10)}`;
-  const { block, tab } = JSON.parse(tern("new", "session", session, "--json", "--keep-open", "--cwd", config.cwd, "--", "/usr/bin/env", `PATH=${fixtureEnv.PATH}`, `TERN_CONFIG_DIR=${native}`, ternBin!, "acp", marker));
-  const record = project.path("threads", `${thread.id}.json`);
-  writeJson(record, { ...readJson<Record<string, unknown>>(record), launch: { id, at: new Date().toISOString(), confirmed: true, ui: "acp", block, tab } });
-
-  await state("legacy", thread.id, "idle");
-  assert.deepEqual([show("legacy", thread.id).live.ui, show("legacy", thread.id).live.block], ["acp", block]);
-  tp(["thread", "prompt", "legacy", thread.id, "--text", "Summary", "--request-id", "legacy-summary"]);
-  const delivered = await eventually(() => json(["thread", "delivery", "legacy", thread.id, "--request-id", "legacy-summary"])?.completed, 30_000);
-  assert.equal(delivered.stopReason, "end_turn");
-  // Resolving ends the launch and closes its pane, as before #7.
-  assert.equal(json(["thread", "resolve", "legacy", thread.id]).status, "resolved");
-  assert.deepEqual(panesOf(id), []);
-  assert.equal(readJson<RuntimeRecord>(join(location, "runtime.json"))!.ended, true);
-});

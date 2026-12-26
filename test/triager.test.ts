@@ -12,7 +12,7 @@ import { threadRole } from "../orchestrator/thread-role.ts";
 import { tabTitle } from "../orchestrator/tern.ts";
 import { tick } from "../orchestrator/ticker.ts";
 import type { ThreadRecord } from "../orchestrator/types.ts";
-import { checkGovernance } from "../orchestrator/watcher/governance.ts";
+import { checkGovernance } from "../orchestrator/doctor.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 const reviewUrl = "https://github.com/example/product/pull/7";
@@ -49,7 +49,7 @@ test("Triager 继承数据根的默认档位，支持同名覆写", (context) =>
   }
 });
 
-test("Watcher B2 接受 Triager 客户端默认模型，仍检查显式模型路由", (context) => {
+test("B2 接受 Triager 客户端默认模型，仍检查显式模型路由", (context) => {
   const run = fixture(context), slug = "triage";
   run.tp(["new", slug]);
   run.tp(["set", slug, "thread_profiles", "Triager"]);
