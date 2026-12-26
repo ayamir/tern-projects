@@ -97,22 +97,22 @@
               "kind": "native-chat"
             },
             {
-              "adapter": "paseo",
-              "frontendId": "paseo",
+              "adapter": "remote",
+              "frontendId": "remote",
               "endpointKey": "bbbbbbbbbbbbbbbb",
               "viewId": "terminal-3",
               "kind": "terminal"
             },
             {
-              "adapter": "paseo",
-              "frontendId": "paseo",
+              "adapter": "remote",
+              "frontendId": "remote",
               "endpointKey": "bbbbbbbbbbbbbbbb",
               "viewId": "agent-4",
               "kind": "native-chat"
             },
             {
-              "adapter": "herdr",
-              "frontendId": "herdr",
+              "adapter": "relay",
+              "frontendId": "relay",
               "endpointKey": "cccccccccccccccc",
               "viewId": "pane-1",
               "kind": "terminal"
@@ -196,7 +196,6 @@
             "snapshot",
             "dashboard",
             "focus",
-            "native-chat",
             "attach-view",
             "list-views",
             "close-view",
@@ -205,8 +204,8 @@
           "version": "0.9.54"
         },
         {
-          "id": "paseo",
-          "adapter": "paseo",
+          "id": "remote",
+          "adapter": "remote",
           "available": true,
           "enabled": true,
           "default": false,
@@ -216,20 +215,13 @@
             "attach-view",
             "list-views",
             "close-view",
-            "install-plugin",
-            "terminal-view",
-            "native-chat"
+            "install-plugin"
           ],
-          "version": "0.16.2",
-          "nativeChat": [
-            "text",
-            "history",
-            "tool-updates"
-          ]
+          "version": "0.16.2"
         },
         {
-          "id": "herdr",
-          "adapter": "herdr",
+          "id": "relay",
+          "adapter": "relay",
           "available": true,
           "enabled": true,
           "default": false,
@@ -240,8 +232,7 @@
             "close-view",
             "install-plugin",
             "dashboard",
-            "attach-view",
-            "terminal-view"
+            "attach-view"
           ],
           "version": "0.9.5"
         }
@@ -329,22 +320,22 @@
           ],
           "views": [
             {
-              "adapter": "paseo",
-              "frontendId": "paseo",
+              "adapter": "remote",
+              "frontendId": "remote",
               "endpointKey": "bbbbbbbbbbbbbbbb",
               "viewId": "terminal-3",
               "kind": "terminal"
             },
             {
-              "adapter": "paseo",
-              "frontendId": "paseo",
+              "adapter": "remote",
+              "frontendId": "remote",
               "endpointKey": "bbbbbbbbbbbbbbbb",
               "viewId": "agent-4",
               "kind": "native-chat"
             },
             {
-              "adapter": "herdr",
-              "frontendId": "herdr",
+              "adapter": "relay",
+              "frontendId": "relay",
               "endpointKey": "cccccccccccccccc",
               "viewId": "pane-1",
               "kind": "terminal"
@@ -435,8 +426,8 @@
           "reason": "tern inspect failed for the selected daemon"
         },
         {
-          "id": "paseo",
-          "adapter": "paseo",
+          "id": "remote",
+          "adapter": "remote",
           "available": true,
           "enabled": true,
           "default": false,
@@ -446,15 +437,13 @@
             "attach-view",
             "list-views",
             "close-view",
-            "install-plugin",
-            "terminal-view"
+            "install-plugin"
           ],
-          "version": "0.15.9",
-          "nativeChatError": "Native ACP is gated to Paseo 0.13.2 or 0.16.2"
+          "version": "0.15.9"
         },
         {
-          "id": "herdr",
-          "adapter": "herdr",
+          "id": "relay",
+          "adapter": "relay",
           "available": true,
           "enabled": true,
           "default": false,
@@ -465,8 +454,7 @@
             "close-view",
             "install-plugin",
             "dashboard",
-            "attach-view",
-            "terminal-view"
+            "attach-view"
           ],
           "version": "0.9.5"
         }

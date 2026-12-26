@@ -1,103 +1,70 @@
-// #6 at the runner (bin/acp-agent.ts) with a native frontend on its stdin and a recording agent:
-// the agent receives exactly one reply per request whichever connection answers, an answer the
-// agent stopped waiting for is recorded as withdrawn, and form answers meet the declared constraints.
+// #6 at the runner (acp-agent) with a recording agent: the agent receives exactly one reply per
+// request, an answer the agent stopped waiting for is recorded as withdrawn, and form answers
+// meet the declared constraints.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as interactions from "../orchestrator/interactions.ts";
-import { readJson } from "../orchestrator/lib.ts";
-import { interruptTurn, queuePrompt } from "../orchestrator/prompt-queue.ts";
-import { dirIdentity } from "../orchestrator/working-copy.ts";
+import * as interactions from "../src/runtime/interactions.ts";
+import { readJson } from "../src/core/lib.ts";
+import { interruptTurn, queuePrompt } from "../src/runtime/prompt-queue.ts";
+import { dirIdentity } from "../src/core/worktree.ts";
 import { eventually } from "./fixtures/runs.ts";
-import type { AcpMessage, TurnResult } from "../orchestrator/acp-client.ts";
-import type { FieldSchema, Interaction } from "../orchestrator/interactions.ts";
-import type { RuntimeRecord } from "../orchestrator/types.ts";
+import type { AcpMessage } from "../src/core/acp.ts";
+import type { FieldSchema, Interaction } from "../src/runtime/interactions.ts";
+import type { RuntimeRecord } from "../src/core/types.ts";
 
-const runner = fileURLToPath(new URL("../bin/acp-agent.ts", import.meta.url));
+const runner = fileURLToPath(new URL("../src/cli/acp-agent.ts", import.meta.url));
 const agent = fileURLToPath(new URL("fixtures/recording-acp.ts", import.meta.url));
 
-// The runner with a native frontend on its stdin (a Tern pane whose key input goes nowhere), or
-// headless, as an independent launch whose own client takes prompts from the queue.
-function relay(context: Pick<TestContext, "after">, env: Record<string, string> = {},
-    { headless = false, preload }: { headless?: boolean; preload?: string } = {}) {
+// The headless runner takes prompts from the queue and decisions from the interaction store.
+function relay(context: Pick<TestContext, "after">, env: Record<string, string> = {}, { preload }: { preload?: string } = {}) {
   const location = realpathSync(mkdtempSync(join(tmpdir(), "tp-relay-")));
   const config = join(location, "launch.json");
   for (const folder of ["queue", "sent"]) mkdirSync(join(location, folder));
   writeFileSync(config, JSON.stringify({ id: "relay", cwd: location, identity: dirIdentity(location), profile: "codex",
-    adapter: { command: process.execPath, args: [agent] }, ...(headless ? { executor: "run" } : { tern: { command: "/usr/bin/true" } }) }));
+    adapter: { command: process.execPath, args: [agent] } }));
   const nodeOptions: string[] = [];
   if (preload) {
     const file = join(location, "preload.mjs");
     writeFileSync(file, preload);
     nodeOptions.push("--import", file);
   }
-  const child = spawn(process.execPath, [...nodeOptions, runner, config, "tp-launch-relay"], { cwd: location, env: { ...process.env, ...env, ...(!headless && { TERN_PANE: "1" }) }, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(process.execPath, [...nodeOptions, runner, config, "tp-launch-relay"], { cwd: location, env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "inherit"] });
   const closed = once(child, "close");
-  const toFrontend: AcpMessage[] = [];
-  createInterface({ input: child.stdout }).on("line", (line) => toFrontend.push(JSON.parse(line)));
   context.after(async () => {
-    // A headless runner does not read its stdin; SIGTERM stops either kind.
-    child.stdin.end();
     child.kill("SIGTERM");
     await closed;
     rmSync(location, { recursive: true, force: true });
   });
-  const send = (frame: AcpMessage) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
   const received = () => existsSync(join(location, "received.jsonl"))
     ? readFileSync(join(location, "received.jsonl"), "utf8").trim().split("\n").map((line): AcpMessage => JSON.parse(line)) : [];
-  const ask = async (id: string, text: string) => {
-    send({ id, method: "session/prompt", params: { sessionId: "fixture", prompt: [{ type: "text", text }] } });
+  const ask = async (text: string) => {
+    await eventually(() => runtime().state === "idle");
+    queuePrompt(location, text, text);
   };
   const wire = () => existsSync(join(location, "wire.jsonl"))
     ? readFileSync(join(location, "wire.jsonl"), "utf8").trim().split("\n").map((line): AcpMessage => JSON.parse(line)) : [];
   const runtime = () => readJson<RuntimeRecord>(join(location, "runtime.json"), {});
-  return { location, send, received, ask, toFrontend, wire, runtime };
+  return { location, received, ask, wire, runtime };
 }
 
-test("#6 M1: after another connection's answer reaches the agent, a late native reply to the same request is dropped; other replies pass", async (context) => {
-  const { location, send, received, ask, toFrontend } = relay(context);
-  await ask("p1", "form");
-  const [form] = await eventually(() => interactions.list(location).length && interactions.list(location)) as Interaction[];
-  interactions.decide(location, form.id, interactions.check(form, interactions.fromFlags(form, { text: "3" })));
-  await eventually(() => received().length === 1);
-  // The native frontend answers the same request the opposite way, too late.
-  send({ id: "form", result: { action: "decline" } });
-  // A reply to an ordinary client request still reaches the agent.
-  await ask("p2", "fs");
-  await eventually(() => toFrontend.some(({ id }) => id === "fs-1"));
-  send({ id: "fs-1", result: { content: "file text" } });
-  await eventually(() => received().length >= 2);
-  await sleep(500);
-  assert.deepEqual(received().map(({ id, result }) => [id, result]), [
-    ["form", { action: "accept", content: { rows: 3 } }],
-    ["fs-1", { content: "file text" }],
-  ]);
-  const settled = interactions.read(location, form.id)!;
-  assert.equal(settled.state, "answered");
-  assert.equal(settled.delivery!.state, "delivered");
-  assert.deepEqual(settled.decision!.content, { rows: 3 });
-});
-
 test("#6 M5: an answer recorded but not yet sent when the agent withdraws the request is withdrawn, and nothing reaches the agent", async (context) => {
-  // The runner does not poll for recorded decisions during this test.
-  const { location, send, received, ask } = relay(context, { TP_RUNNER_POLL_MS: "600000" });
-  await ask("p1", "form");
+  // The next poll for recorded decisions comes well after the agent withdrew the request.
+  const { location, received, ask } = relay(context, { TP_RUNNER_POLL_MS: "5000" });
+  await ask("form");
   const [form] = await eventually(() => interactions.list(location).length && interactions.list(location)) as Interaction[];
   interactions.decide(location, form.id, interactions.check(form, interactions.fromFlags(form, { text: "4" })));
   assert.equal(interactions.read(location, form.id)!.state, "decided");
-  send({ method: "withdraw", params: { requestId: "form" } });
+  writeFileSync(join(location, "withdraw"), "");
   const withdrawn = await eventually(() => interactions.read(location, form.id)!.state === "withdrawn" && interactions.read(location, form.id)) as Interaction;
   assert.equal(withdrawn.delivery!.reason, "the agent withdrew it");
   assert.deepEqual(withdrawn.decision!.content, { rows: 4 }, "the first decision is kept unchanged");
-  // A late native answer to the withdrawn request is dropped as well.
-  send({ id: "form", result: { action: "accept", content: { rows: 2 } } });
   await sleep(500);
   assert.deepEqual(received(), []);
 });
@@ -165,7 +132,7 @@ test("#6 M4: form answers must meet every constraint the request declares; a ref
 });
 
 test("#6 M2: a question the agent sends after the stop of its turn is answered as cancelled at once, and the session takes the next turn", async (context) => {
-  const { location, wire, received, runtime } = relay(context, {}, { headless: true });
+  const { location, wire, received, runtime } = relay(context);
   await eventually(() => runtime().state === "idle");
   queuePrompt(location, "late form", "late");
   const { turn } = await eventually(() => runtime().state === "working" && runtime().turn && runtime()) as RuntimeRecord;
@@ -190,7 +157,7 @@ test("#6 M2: a question the agent sends after the stop of its turn is answered a
 });
 
 test("a stop published between the runner's interrupt check and decision read sends cancel first", async (context) => {
-  const { location, wire, runtime } = relay(context, {}, { headless: true, preload: `
+  const { location, wire, runtime } = relay(context, {}, { preload: `
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -228,50 +195,9 @@ syncBuiltinESMExports();
     ["session/cancel", { action: "cancel" }]);
 });
 
-test("#6 M2: a question arriving before the runner polled the recorded stop takes that stop first and is cancelled", async (context) => {
-  // The runner does not poll: only the arriving request can take the interrupt file.
-  const { location, send, received, ask, runtime, toFrontend } = relay(context, { TP_RUNNER_POLL_MS: "600000" });
-  await ask("p1", "late form");
-  const { turn } = await eventually(() => runtime().turn && runtime()) as RuntimeRecord;
-  interactions.cancelTurn(location, turn);
-  interruptTurn(location, turn);
-  // The frontend's own cancel reaches the agent, whose question crosses it.
-  send({ method: "session/cancel", params: { sessionId: "fixture" } });
-  await eventually(() => received().length === 1);
-  assert.deepEqual(received().map(({ id, result }) => [id, result]), [["late", { action: "cancel" }]]);
-  assert.equal(existsSync(join(location, "interrupt.json")), false, "the arriving request took the interrupt");
-  const [late] = interactions.list(location);
-  assert.equal(late.state, "cancelled");
-  assert.ok(!toFrontend.some(({ id }) => id === "late"), "the frontend is not asked a cancelled question");
-  // The turn ends (this frontend never opened a session, so the runner reports no idle state).
-  await eventually(() => toFrontend.some(({ id, result }) => id === "p1" && (result as TurnResult | undefined)?.stopReason === "cancelled") && !runtime().turn);
-  await ask("p2", "form");
-  await eventually(() => runtime().state === "blocked");
-  assert.equal(interactions.list(location).find(({ id }) => id !== late.id)!.state, "pending");
-});
-
-test("#6 M2: a native reply arriving after the stop was recorded but before the runner polled is not delivered; the interrupt goes first", async (context) => {
-  const { location, send, received, ask } = relay(context, { TP_RUNNER_POLL_MS: "600000" });
-  await ask("p1", "form");
-  const [form] = await eventually(() => interactions.list(location).length && interactions.list(location)) as Interaction[];
-  interactions.decide(location, form.id, interactions.check(form, interactions.fromFlags(form, { text: "3" })));
-  interactions.cancelTurn(location, form.turn);
-  interruptTurn(location, form.turn);
-  send({ id: "form", result: { action: "decline" } });
-  const settled = await eventually(() => interactions.read(location, form.id)!.state === "withdrawn" && interactions.read(location, form.id)) as Interaction;
-  assert.match(settled.delivery!.reason!, /its turn was interrupted before the answer was sent/);
-  assert.deepEqual(received().map(({ id, result }) => [id, result]), [["form", { action: "cancel" }]]);
-  assert.equal(existsSync(join(location, "interrupt.json")), false, "the reply path took the interrupt");
-  // The turn ends; the next one asks again and its question stays pending.
-  send({ method: "finish" });
-  await ask("p2", "form");
-  await eventually(() => interactions.list(location).length === 2);
-  assert.equal(interactions.list(location).find(({ id }) => id !== form.id)!.state, "pending");
-});
-
 test("#6 M5: a reply whose write to the agent fails (EPIPE) is recorded as failed, never as delivered", async (context) => {
   const { location, received, ask } = relay(context);
-  await ask("p1", "close");
+  await ask("close");
   const [form] = await eventually(() => existsSync(join(location, "closed")) && interactions.list(location).length && interactions.list(location)) as Interaction[];
   interactions.decide(location, form.id, interactions.check(form, interactions.fromFlags(form, { text: "3" })));
   const failed = await eventually(() => ["failed", "answered"].includes(interactions.read(location, form.id)!.state) && interactions.read(location, form.id)) as Interaction;
@@ -281,17 +207,3 @@ test("#6 M5: a reply whose write to the agent fails (EPIPE) is recorded as faile
   assert.deepEqual(received(), []);
 });
 
-test("#6 S2: an ordinary request reusing the ID of a resolved question gets its reply; only late replies to the question are dropped", async (context) => {
-  const { location, send, received, ask, toFrontend } = relay(context);
-  await ask("p1", "form");
-  const [form] = await eventually(() => interactions.list(location).length && interactions.list(location)) as Interaction[];
-  interactions.decide(location, form.id, interactions.check(form, interactions.fromFlags(form, { text: "2" })));
-  await eventually(() => received().length === 1);
-  send({ id: "form", result: { action: "decline" } });
-  await ask("p2", "echo");
-  await eventually(() => toFrontend.some(({ id, method }) => id === "form" && method === "fixture/echo"));
-  send({ id: "form", result: { echoed: true } });
-  await eventually(() => received().length === 2);
-  await sleep(300);
-  assert.deepEqual(received().map(({ id, result }) => [id, result]), [["form", { action: "accept", content: { rows: 2 } }], ["form", { echoed: true }]]);
-});

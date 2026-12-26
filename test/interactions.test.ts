@@ -2,20 +2,18 @@
 // any later connection finds and answers them exactly once, and thread stop interrupts only the
 // matching turn while the launch keeps its session for the next one.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { Interaction } from "../orchestrator/interactions.ts";
-import type { Delivery } from "../orchestrator/prompt-queue.ts";
-import type { EventPage } from "../orchestrator/snapshot.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
-import type { SessionUpdate, TranscriptEvent } from "../orchestrator/acp-client.ts";
-import type { ReplyResult } from "../orchestrator/interactions.ts";
+import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
+import type { Interaction } from "../src/runtime/interactions.ts";
+import type { Delivery } from "../src/runtime/prompt-queue.ts";
+import type { EventPage } from "../src/frontends/snapshot.ts";
+import type { ThreadRow } from "../src/core/thread.ts";
+import type { LaunchRecord, LiveState, ThreadRecord } from "../src/core/types.ts";
+import type { SessionUpdate, TranscriptEvent } from "../src/core/acp.ts";
+import type { ReplyResult } from "../src/runtime/interactions.ts";
 
 // A thread row as tp prints it with --json, with the pending requests its launch lists. The
 // tests read the launch, its pid and turn only once a launch runs.
@@ -38,12 +36,12 @@ function threadTools({ tp, json, fail }: ReturnType<typeof fixture>, slug: strin
   return { show, attach, pending, answer, refuse, state, events, prompt, stop: (...args: string[]) => tp(["thread", "stop", slug, "t-0001", ...args]) };
 }
 
-test("#6: an approval waits with nobody attached, a new connection answers it once, and the answer cannot widen the grant", async (context) => {
+test("#6: an approval waits with nobody attached, a new connection answers it once", async (context) => {
   const run = fixture(context);
-  const { tp, repo, tools, sandboxLog, root } = run;
+  const { tp, repo, tools } = run;
   const source = repo("alpha-repo");
-  tp(["new", "alpha", "--repo", source]);
-  tp(["new", "beta", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
+  tp(["init", "beta", "--repo", source]);
   // The dispatching CLI exits right away: no frontend is attached while the Worker asks.
   const thread = run.json<ThreadRecord>(startArgs("alpha", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, attach, pending, answer, refuse, state, events } = threadTools(run, "alpha");
@@ -96,23 +94,17 @@ test("#6: an approval waits with nobody attached, a new connection answers it on
   // The agent received exactly one response, carrying only the chosen option.
   const responses = events().filter(({ direction, message }) => direction === "out" && !message.method && (message.result as ReplyResult | undefined)?.outcome);
   assert.deepEqual(responses.map(({ message }) => message.result), [{ outcome: { outcome: "selected", optionId: chosen } }]);
-  // The client declares no host file or terminal access, and the Worker cannot write the decisions.
+  // The client declares no host file or terminal access.
   const initialize = (events().find(({ message }) => message.method === "initialize")!.message.params as { clientCapabilities: Record<string, unknown> }).clientCapabilities;
   assert.equal(initialize.terminal, false);
   assert.deepEqual(initialize.fs, { readTextFile: false, writeTextFile: false });
-  const store = join(root, "alpha", ".state", "runs", thread.launch!.id);
-  const grants = readFileSync(sandboxLog, "utf8").match(/--(?:workdir|add-dirs)=\S+/g)!;
-  assert.ok(grants.length);
-  for (const grant of grants) {
-    for (const path of grant.replace(/^--[a-z-]+=/, "").split(":")) assert.ok(!store.startsWith(path), `${path} lets the Worker write ${store}`);
-  }
 });
 
 test("#6: a structured question is answered from another connection with input checked against its schema", async (context) => {
   const run = fixture(context);
   const { tp, repo } = run;
   const source = repo("gamma-repo");
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   run.json(startArgs("gamma", source, "first"), { input: "Fixture task." });
   const { pending, answer, refuse, state, prompt, events } = threadTools(run, "gamma");
   await state("idle");
@@ -138,7 +130,7 @@ test("#6: thread stop interrupts only the matching turn, cancels its pending req
   const run = fixture(context);
   const { tp, repo, tools } = run;
   const source = repo("delta-repo");
-  tp(["new", "delta", "--repo", source]);
+  tp(["init", "delta", "--repo", source]);
   run.json(startArgs("delta", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, pending, answer, refuse, state, prompt, stop } = threadTools(run, "delta");
   await state("blocked");
@@ -193,7 +185,7 @@ test("#6 M2/S1: an accepted stop wins over an answer submitted after it, and an 
   const run = fixture(context);
   const { tp, repo, tools } = run;
   const source = repo("eta-repo");
-  tp(["new", "eta", "--repo", source]);
+  tp(["init", "eta", "--repo", source]);
   run.json(startArgs("eta", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, pending, answer, refuse, state, prompt, stop, events } = threadTools(run, "eta");
   await state("blocked");
@@ -233,37 +225,11 @@ test("#6 M2/S1: an accepted stop wins over an answer submitted after it, and an 
   assert.match(refuse(second.id, "--option", "allow"), /withdrawn before it was sent/);
 });
 
-test("#6 M3: an answer commits under the project lock and waits for a legacy writer holding the root lock", async (context) => {
-  const run = fixture(context);
-  const { tp, repo, tools, root, temp } = run;
-  const source = repo("theta-repo");
-  tp(["new", "theta", "--repo", source]);
-  run.json(startArgs("theta", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
-  const { pending, state, show } = threadTools(run, "theta");
-  await state("blocked");
-  const [asked] = pending();
-  tp(["legacy-writers", "on"]);
-  const ready = join(temp, "held");
-  const holder = spawn(process.execPath, [join(base, "test", "fixtures", "hold-lock.ts"), "root", root, "theta", ready, "2000"]);
-  const held = once(holder, "close");
-  await eventually(() => existsSync(ready));
-  const answers = await Promise.all(["allow", "reject", "allow", "reject"].map((option) =>
-    run.background(["interaction", "answer", "theta", asked.id, "--option", option, "--json"]).then((result) => ({ ...result, finished: Date.now() }))));
-  await held;
-  const released = Number(readFileSync(`${ready}.released`, "utf8"));
-  for (const { finished } of answers) assert.ok(finished >= released, "an answer committed while a legacy writer held the root lock");
-  const won = answers.filter(({ status }) => status === 0).map(({ stdout }) => JSON.parse(stdout).decision.option);
-  assert.equal(won.length, 2, answers.map(({ stderr }) => stderr).join(""));
-  assert.equal(new Set(won).size, 1, "both successful answers carry the same, first decision");
-  await state("idle");
-  assert.match(show().report, won[0] === "allow" ? /Approved/ : /Denied/);
-});
-
 test("#6 M5/S1: when the runner dies after an answer was recorded but before it was sent, retries and queries report it as uncertain", async (context) => {
   const run = fixture(context);
   const { tp, repo, tools, root } = run;
   const source = repo("iota-repo");
-  tp(["new", "iota", "--repo", source]);
+  tp(["init", "iota", "--repo", source]);
   const thread = run.json(startArgs("iota", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, pending, answer, refuse, state, events } = threadTools(run, "iota");
   await state("blocked");

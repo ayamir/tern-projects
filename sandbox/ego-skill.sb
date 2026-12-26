@@ -1,3 +1,0 @@
-(allow file-read*
-  (home-literal "/.agents/skills/ego-browser")
-  (home-subpath "/.config/magpie/library/skills/ego-browser"))

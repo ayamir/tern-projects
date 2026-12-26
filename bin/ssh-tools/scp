@@ -1,2 +1,0 @@
-#!/bin/sh
-exec /usr/bin/scp -F "$TP_SSH_CONFIG" "$@"

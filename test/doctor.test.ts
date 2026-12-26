@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { eventually, fixture } from "./fixtures/runs.ts";
+
+type Alert = { id: string; rule: string; severity: string; title: string; detail: string; path: string; prompt: string };
+const slug = "governance";
+const rules = ["B1", "B2", "B3", "B4", "B5"];
+
+function projectFixture(t: Parameters<typeof fixture>[0]) {
+  const s = fixture(t);
+  writeFileSync(join(s.tools, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  const repo = s.repo("app"), dependency = s.repo("dependency");
+  s.tp(["init", slug]);
+  const dir = join(s.root, slug);
+  const files = {
+    project: "project.toml", instructions: "INSTRUCTIONS.md", tasks: "TASKS.md",
+    memory: "memory/MEMORY.md", rules: "memory/rules.md", archive: "memory/archive-2025.md",
+  };
+  const write = (file: string, data: string) => writeFileSync(join(dir, file), data);
+  const configure = () => writeFileSync(join(s.root, "config.json"), JSON.stringify({
+    profiles: {
+      "worker-steady": { provider: "codex/gpt-6.2-sol" },
+      "coord-steady": { provider: "claude/claude-opus-5-5" },
+      "third-party": { provider: "antigravity/claude-opus-5-5", quota_model: "claude-opus-5-5" },
+      "gemini-profile": { provider: "antigravity/gemini-helium" },
+      "route-missing": { provider: "codex/gpt-unlisted" },
+      "pool-missing": { provider: "antigravity/gemini-helium", quota_model: "not-a-pool" },
+    },
+    defaults: { coordinator_profile: "coord-steady", thread_profile: "worker-steady" },
+  }));
+  configure();
+  const settings = (broken = false, thresholds = "") => write(files.project, `schema_version = 2
+name = "治理验收"
+
+[profiles]
+coordinator = "coord-steady"
+default_thread = "${broken ? "missing-default" : "worker-steady"}"
+allowed_coordinators = ["coord-steady", "third-party"${broken ? ', "route-missing"' : ""}]
+allowed_threads = ["worker-steady", "gemini-profile"${broken ? ', "pool-missing", "missing-enabled"' : ""}]
+
+[doctor]
+${thresholds}
+
+[[repos]]
+id = "app"
+path = ${JSON.stringify(repo)}
+[[repos]]
+id = "dependency"
+path = ${JSON.stringify(broken ? join(s.temp, "missing-repository") : dependency)}
+`);
+  write(files.instructions, "# 项目说明\n\n[规则](memory/rules.md)\n");
+  const alertList = () => s.json<{ project: { governanceAlerts: Alert[] } }>(["dashboard", slug]).project.governanceAlerts;
+  return { ...s, dir, files, write, configure, settings, alertList };
+}
+
+test("B1–B5 由 dashboard 和 doctor 检出，修复后清零", t => {
+  const s = projectFixture(t), { files, write } = s;
+  s.settings(true);
+  for (const [id, status] of [["t-0001", "resolved"], ["t-0002", "open"]]) {
+    write(`threads/${id}.json`, JSON.stringify({ id, status, kind: "tab", title: id }));
+  }
+  write(files.tasks, [
+    "- [ ] 已结案 · t-0001", "- [ ] 找不到 · t-9999", "- [ ] 正常 · t-0002",
+    "- [x] 已处理 · t-9998", "- [ ] 提及但未绑定 t-9997", "x".repeat(8192),
+  ].join("\n"));
+  write(files.memory, "记".repeat(1025));
+  write(files.rules, [
+    "[失效](missing%20rule.md#step)", "[绝对](<" + join(s.dir, "missing absolute.md") + ">)",
+    "[引用][gone]", "[gone]: gone.md \"说明\"", "Profile `retired-agent`", "`worker-retired`",
+    "--profile retired-cli", 'thread_profiles = ["retired-list"]', "保留 `worker-steady` 和普通的 `overview`",
+    "命令示例 `tp thread start demo --profile NAME`",
+    "[远程](https://example.invalid/remote.md) [页内](#part) [资源](image.png)",
+    "`[示范](example.md)`", "x".repeat(10240),
+    "历史归档", "--------", "### 2025", "Profile `retired-history` 与 [旧规则](history.md)",
+  ].join("\n"));
+  write(files.archive, "[忽略](missing.md) Profile `retired-archive`\n" + "x".repeat(10241));
+
+  const alerts = s.alertList();
+  assert.ok(Array.isArray(alerts));
+  assert.deepEqual([...new Set(alerts.map(alert => alert.rule))].sort(), rules);
+  assert.equal(new Set(alerts.map(alert => alert.id)).size, alerts.length);
+  assert.deepEqual(s.alertList(), alerts);
+  const index = s.json<{ projects: { governanceAlerts: Alert[] }[] }>(["dashboard"]);
+  assert.deepEqual(index.projects[0].governanceAlerts, alerts);
+  for (const [rule, expected] of [
+    ["B1", ["missing-repository"]],
+    ["B2", ["route-missing", "pool-missing", "missing-default", "missing-enabled"]],
+    ["B3", ["t-0001", "t-9999"]],
+    ["B4", ["missing rule.md", "missing absolute.md", "gone.md", "retired-agent", "worker-retired", "retired-cli", "retired-list"]],
+    ["B5", [files.memory, files.tasks, files.rules]],
+  ] as const) {
+    const group = alerts.filter(alert => alert.rule === rule);
+    assert.equal(group.length, expected.length, JSON.stringify(group));
+    for (const part of expected) assert.ok(group.some(({ detail, path }) => detail.includes(part) || path.includes(part)), `${rule} missing ${part}`);
+  }
+  for (const alert of alerts) {
+    assert.equal(alert.severity, "warning");
+    for (const part of [alert.rule, alert.path, alert.detail]) assert.ok(alert.prompt.includes(part), alert.prompt);
+  }
+  // The hand-edited default is also a worker check failure. The governance section contains
+  // every drift even when another doctor check returns a nonzero status.
+  const doctor = s.exec(["doctor", slug]).stdout;
+  for (const { rule, title, path } of alerts) assert.ok(doctor.includes(rule) && doctor.includes(title) && doctor.includes(path), title);
+  assert.equal(existsSync(join(s.dir, ".state", "coordinator.json")), false);
+
+  s.settings();
+  write(files.tasks, "- [x] 已结案 · t-0001\n- [ ] 正常 · t-0002");
+  write(files.memory, "记".repeat(1024));
+  write(files.rules, "# 规则\n[任务](../TASKS.md)\nProfile `worker-steady`");
+  assert.deepEqual(s.alertList(), []);
+  assert.match(s.tp(["doctor", slug]), /治理告警.*0/);
+});
+
+test("B5 按 UTF-8 字节应用三个项目阈值，略过 archive 文件", t => {
+  const s = projectFixture(t), { files, write } = s;
+  s.settings(false, "memory_max_bytes = 6\ntasks_max_bytes = 9\nrules_max_bytes = 12");
+  write(files.memory, "中文！");
+  write(files.tasks, "x".repeat(10));
+  write(files.instructions, "x".repeat(13));
+  write(files.rules, "x".repeat(12));
+  write(files.archive, "x".repeat(10241));
+  const sizeAlerts = () => s.alertList().filter(({ rule }) => rule === "B5");
+  assert.deepEqual(sizeAlerts().map(({ path }) => path).sort(), [files.memory, files.tasks, files.instructions].sort());
+  const ids = Object.fromEntries(sizeAlerts().map(({ path, id }) => [path, id]));
+  write(files.memory, "中文字！");
+  assert.equal(sizeAlerts().find(({ path }) => path === files.memory)?.id, ids[files.memory]);
+  write(files.memory, "中文");
+  write(files.tasks, "x".repeat(9));
+  write(files.instructions, "x".repeat(12));
+  assert.deepEqual(sizeAlerts(), []);
+});
+
+test("档位配置损坏时仍检查项目与文档", t => {
+  const s = projectFixture(t), { files, write } = s;
+  s.settings();
+  write(files.rules, "# Rules");
+  writeFileSync(join(s.root, "config.json"), '{"defaults":{"thread_profile":"unregistered-default"}}');
+  write(files.rules, "[Missing](missing.md)");
+  assert.deepEqual([...new Set(s.alertList().map(({ rule }) => rule))], ["B2", "B4"]);
+  const doctor = s.exec(["doctor", slug]);
+  assert.match(doctor.stdout, /治理告警 · 2 条/);
+  assert.match(doctor.stdout, /B2.*unregistered-default/);
+});
+
+test("CLI 仅拉起协调者，等待就绪后可接收单条和批量治理提示", async t => {
+  const s = projectFixture(t), { files, write } = s;
+  write(files.tasks, "- [ ] Missing · t-9001");
+  write(files.rules, "[Broken](missing.md)");
+  const snapshot = () => s.json(["view", "snapshot", slug, "coordinator"]);
+  assert.equal(snapshot().state, "unstarted");
+  const { coordinator, threads } = s.json(["open", slug, "--coordinator-only", "--frontend", "cli", "--no-ticker"]);
+  assert.ok(["idle", "working"].includes(coordinator.state));
+  assert.deepEqual(threads, []);
+  assert.equal(existsSync(join(s.root, ".ticker.json")), false);
+  const alerts = s.alertList().filter(({ rule }) => rule === "B3" || rule === "B4");
+  assert.deepEqual(alerts.map(({ rule }) => rule), ["B3", "B4"]);
+  const sent = join(s.dir, ".state", "runs", coordinator.launchId, "sent");
+  const submit = async (text: string, key: string) => {
+    assert.equal(s.json(["coordinator", "prompt", slug, "--text-file", "-", "--request-id", key], { input: text }).state, "queued");
+    const receipt = await eventually(() => existsSync(sent) && readdirSync(sent).filter(file => file.endsWith(".json"))
+      .map(file => JSON.parse(readFileSync(join(sent, file), "utf8"))).find(item => item.key === key));
+    assert.equal(receipt.text, text);
+  };
+  await submit(alerts[0].prompt, "single-alert");
+  assert.equal(snapshot().launchId, coordinator.launchId);
+  await submit(alerts.map(({ prompt }) => prompt).join("\n\n"), "all-alerts");
+  assert.deepEqual(s.runDirs(slug), [coordinator.launchId]);
+  assert.deepEqual(s.alertList().filter(({ rule }) => rule === "B3" || rule === "B4"), alerts);
+});

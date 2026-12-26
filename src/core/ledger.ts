@@ -1,0 +1,67 @@
+// Append-only account of what happened in a project: <project>/ledger.jsonl, one JSON object per
+// line. The core only writes facts. Reading, scoring and recommending belong to external tools,
+// which act through the ordinary CLI and gates (docs/v2-architecture.md).
+import { closeSync, constants, openSync, writeSync } from "node:fs";
+import { join } from "node:path";
+
+// Counters the agent reported for one turn; null when it reported none.
+export interface TurnUsage {
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly cachedTokens: number | null;
+  readonly costUsd: number | null;
+}
+
+export interface LedgerEvents {
+  "thread.started": { role: string; profile: string; agent: string; model: string | null; repo: string | null; title: string };
+  "turn.completed": { profile: string; agent: string; model: string | null; durationMs: number; stopReason: string | null; error: boolean; usage: TurnUsage };
+  "thread.reworked": { round: number; profile: string; model: string | null; reason: "prompt" | "restart" | "recheck" };
+  "gate.resolved": { gateId: string; kind: string; decision: string; waitMs: number | null };
+  "thread.resolved": { role: string; profile: string; model: string | null; totalDurationMs: number | null; reworkCount: number; prMerged: boolean | null };
+}
+
+export interface LedgerContext {
+  threadId?: string;
+  policyId?: string;
+  meta?: Readonly<Record<string, unknown>>;
+}
+
+export type LedgerEntry<E extends keyof LedgerEvents = keyof LedgerEvents> = Readonly<{
+  v: 1; ts: string; project: string; event: E; data: Readonly<LedgerEvents[E]>;
+}> & Readonly<LedgerContext>;
+
+export function ledgerEntry<E extends keyof LedgerEvents>(project: string, event: E, data: LedgerEvents[E],
+  { threadId, policyId, meta }: LedgerContext = {}, ts = new Date().toISOString()): LedgerEntry<E> {
+  return { v: 1, ts, project, event, ...(threadId && { threadId }), ...(policyId && { policyId }), data, ...(meta && { meta }) };
+}
+
+const count = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+
+// `usage` is ACP's session/prompt usage. Cost arrives as a running total for the session, so a
+// turn's cost is the difference; an unknown or restarted total leaves it null.
+export function turnUsage(usage: unknown, costBefore?: number | null, costAfter?: number | null): TurnUsage {
+  const { inputTokens, outputTokens, cachedReadTokens } = (usage ?? {}) as Record<string, unknown>;
+  const before = count(costBefore), after = count(costAfter);
+  return {
+    inputTokens: count(inputTokens), outputTokens: count(outputTokens), cachedTokens: count(cachedReadTokens),
+    costUsd: before !== null && after !== null && after >= before ? after - before : null,
+  };
+}
+
+// The milliseconds between two timestamps, or null when either is missing or unreadable.
+export function elapsed(from: string | undefined, to: string | undefined): number | null {
+  const ms = Date.parse(to ?? "") - Date.parse(from ?? "");
+  return Number.isFinite(ms) ? Math.max(0, ms) : null;
+}
+
+// Best effort: a ledger that cannot be written never delays or fails the operation it describes.
+// O_NONBLOCK keeps a FIFO or a stalled device at this path from blocking the caller.
+export function record<E extends keyof LedgerEvents>(project: { dir: string; slug: string }, event: E, data: LedgerEvents[E], context: LedgerContext = {}): void {
+  try {
+    const policyId = context.policyId ?? process.env.TP_POLICY_ID;
+    const line = `${JSON.stringify(ledgerEntry(project.slug, event, data, { ...context, policyId }))}\n`;
+    const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = constants;
+    const fd = openSync(join(project.dir, "ledger.jsonl"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600);
+    try { writeSync(fd, line); } finally { closeSync(fd); }
+  } catch { /* The ledger is an observation, never a condition. */ }
+}

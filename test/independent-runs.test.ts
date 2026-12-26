@@ -4,17 +4,17 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { withLifecycleLock } from "../src/core/lock.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { RecoverResult } from "../orchestrator/coordinator.ts";
-import type { FrontendListing } from "../orchestrator/frontends.ts";
-import type { Grant, LaunchConfig, RuntimeRecord, ThreadRecord } from "../orchestrator/types.ts";
+import type { RecoverResult } from "../src/runtime/coordinator.ts";
+import type { FrontendListing } from "../src/frontends/registry.ts";
+import type { RuntimeRecord, ThreadRecord } from "../src/core/types.ts";
 
 test("CLI opens a coordinator and dispatches a worker without Tern; a new CLI finds the same launch and report", async (context) => {
-  const { root, tp, json, fail, repo, runDirs, sandboxLog } = fixture(context);
+  const { root, tp, json, fail, repo, runDirs } = fixture(context);
   const source = repo("alpha-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const frontends = json<FrontendListing[]>(["frontend", "list"]);
   assert.equal(frontends.find(({ id }) => id === "tern")!.available, false);
   assert.equal(frontends.find(({ id }) => id === "cli")!.default, true);
@@ -47,7 +47,6 @@ test("CLI opens a coordinator and dispatches a worker without Tern; a new CLI fi
   // The dispatching CLI exits as soon as the launch is confirmed; the runner keeps working.
   const thread = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
   assert.equal(thread.id, "t-0001");
-  assert.equal(thread.launch.ui, "run");
   assert.equal(thread.launch.confirmed, true);
   const launchId = thread.launch.id;
   assert.deepEqual(runDirs("alpha").sort(), [launchId, opened.coordinator.launchId].sort());
@@ -76,10 +75,6 @@ test("CLI opens a coordinator and dispatches a worker without Tern; a new CLI fi
   assert.equal(json(startArgs("alpha", source, "first"), { input: "Fixture task." }).launch.id, launchId);
   assert.equal(runDirs("alpha").length, 2);
 
-  // macOS Workers go through the existing Safehouse launcher.
-  const sandboxed = readFileSync(sandboxLog, "utf8");
-  assert.match(sandboxed, new RegExp(`--workdir=${thread.cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} `));
-  assert.match(sandboxed, /--append-profile=\S+\/sandbox\/worker\.sb/);
   // The runner keeps a transcript of the session next to its launch record.
   const events = readFileSync(join(root, "alpha", ".state", "runs", launchId, "events.jsonl"), "utf8");
   assert.match(events, /Fixture done/);
@@ -95,7 +90,7 @@ test("CLI opens a coordinator and dispatches a worker without Tern; a new CLI fi
 test("concurrent dispatches with one request ID share one thread, launch and slot; the cap counts unknown launches", async (context) => {
   const { root, tp, json, fail, background, repo, runDirs, threadFiles, tools } = fixture(context);
   const source = repo("beta-repo");
-  tp(["new", "beta", "--repo", source]);
+  tp(["init", "beta", "--repo", source]);
   const results = await Promise.all([1, 2].map(() => background(startArgs("beta", source, "same"), { input: "Shared task." })));
   for (const { status, stdout, stderr } of results) assert.equal(status, 0, stdout + stderr);
   const [first, second] = results.map(({ stdout }) => JSON.parse(stdout));
@@ -133,7 +128,7 @@ for (const point of ["before-intent", "after-intent", "before-ack", "after-ack"]
   test(`a caller interrupted ${point} is re-entrant and never starts a second worker`, async (context) => {
     const { root, tp, json, fail, repo, runDirs, threadFiles } = fixture(context);
     const source = repo("gamma-repo");
-    tp(["new", "gamma", "--repo", source]);
+    tp(["init", "gamma", "--repo", source]);
     const crashed = fail(startArgs("gamma", source, "crash"), { input: "Task.", env: { TP_FAULT_POINT: point } });
     assert.equal(crashed.status, 86, crashed.stderr);
     const before = runDirs("gamma");
@@ -171,7 +166,7 @@ for (const point of ["before-intent", "after-intent", "before-ack", "after-ack"]
 test("a runner that vanished before its launch was confirmed needs reconciliation and keeps its slot", async (context) => {
   const { root, tp, json, fail, repo, runDirs } = fixture(context);
   const source = repo("delta-repo");
-  tp(["new", "delta", "--repo", source]);
+  tp(["init", "delta", "--repo", source]);
   tp(["set", "delta", "max_parallel_threads", "1"]);
   assert.equal(fail(startArgs("delta", source, "lost"), { input: "Task.", env: { TP_FAULT_POINT: "before-ack" } }).status, 86);
   const [launchId] = runDirs("delta");
@@ -191,7 +186,7 @@ test("a runner that vanished before its launch was confirmed needs reconciliatio
 test("running workers hold no data-root lock, so two projects read and write in parallel", async (context) => {
   const { root, json, tp, background, repo, tools } = fixture(context);
   const sources: Record<string, string> = { one: repo("one-repo"), two: repo("two-repo") };
-  for (const [slug, path] of Object.entries(sources)) tp(["new", slug, "--repo", path]);
+  for (const [slug, path] of Object.entries(sources)) tp(["init", slug, "--repo", path]);
   const waiting = { env: { TP_CODEX_ACP: join(tools, "acp-wait") } };
   const started = Object.keys(sources).map((slug) => json(startArgs(slug, sources[slug], "work"), { input: "Wait.", ...waiting }));
   for (const [index, slug] of Object.keys(sources).entries()) {
@@ -210,46 +205,11 @@ test("running workers hold no data-root lock, so two projects read and write in 
   }
 });
 
-test("#9: an independent CLI launch records the normalized grant and its declared Colima instance", async (context) => {
-  const { temp, root, tp, json, fail, repo, runDirs, sandboxLog, tools } = fixture(context);
-  const source = repo("grant-repo");
-  tp(["new", "grants", "--repo", source]);
-  tp(["set", "grants", "lark", "true"]);
-  // A newly registered project gets no Docker until it declares a controlled instance.
-  assert.match(fail([...startArgs("grants", source, "docker-undeclared"), "--docker", "--frontend", "cli"], { input: "Task." }).stderr,
-    /--docker requires a \[\[resources\]\] entry with kind = "colima-docker"/);
-  assert.deepEqual(runDirs("grants"), []);
-
-  const file = join(root, "grants", "PROJECT.md");
-  writeFileSync(file, readFileSync(file, "utf8").replace(/\n\+\+\+\n/, '\n\n[[resources]]\nid = "builder"\nkind = "colima-docker"\ninstance = "team-a"\n+++\n'));
-  // The host checks of the declared instance: its saved config and a live mount listing.
-  const home = join(temp, "home");
-  mkdirSync(join(home, ".colima", "team-a"), { recursive: true });
-  writeFileSync(join(home, ".colima", "team-a", "colima.yaml"), "vmType: vz\nmounts: null\n");
-  writeFileSync(join(tools, "colima"), "#!/bin/sh\necho ext4\n", { mode: 0o755 });
-  const thread = json([...startArgs("grants", source, "docker-declared"), "--docker", "--frontend", "cli"], { input: "Task.", env: { HOME: home } });
-  assert.equal(thread.launch.ui, "run");
-  const location = join(root, "grants", ".state", "runs", thread.launch.id);
-  const launch = readJson<LaunchConfig & { grant: Grant }>(join(location, "launch.json"))!;
-  assert.deepEqual(Object.keys(launch.grant.capabilities).sort(), ["docker", "lark"]);
-  assert.deepEqual(launch.grant.resources, [{ workflow: "docker", slot: "instance", id: "builder", kind: "colima-docker", instance: "team-a", access: "use" }]);
-  assert.match(launch.grant.fingerprint, /^[0-9a-f]{64}$/);
-  assert.equal(launch.dockerInstance, "team-a");
-  assert.deepEqual(thread.grant, launch.grant);
-  const shown = json(["thread", "show", "grants", thread.id]);
-  assert.equal(shown.grant_status.effective.fingerprint, launch.grant.fingerprint);
-  assert.deepEqual(shown.grant_status.changes, []);
-  // Safehouse received the per-launch policy for that instance only.
-  await eventually(() => existsSync(sandboxLog) && readFileSync(sandboxLog, "utf8").includes(`--append-profile=${join(location, "docker.sb")}`));
-  assert.match(readFileSync(sandboxLog, "utf8"), /--append-profile=\S+\/sandbox\/lark\.sb/);
-  assert.match(readFileSync(join(location, "docker.sb"), "utf8"), /"\/\.colima\/team-a\/docker\.sock"/);
-});
-
 // #15 (review of #7 r2 S1): restart checks an explicit frontend before it rebuilds anything, like open and thread start.
 test("#15 S1: thread restart with an unavailable --frontend fails before any new launch exists", async (context) => {
   const { tp, json, fail, repo, runDirs } = fixture(context);
   const source = repo("restart-frontend-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   const thread = json(startArgs("alpha", source, "first"), { input: "Fixture task." });
   const idle = await eventually(() => { const row = json(["thread", "show", "alpha", thread.id]); return row.live.state === "idle" && row; });
   const before = runDirs("alpha");

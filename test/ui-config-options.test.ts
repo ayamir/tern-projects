@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readEvents, type SessionResult, type SessionUpdate, type TurnResult } from "../orchestrator/acp-client.ts";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import { acceptsConfigValue, configOption } from "../orchestrator/session-config.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { RuntimeRecord, ThreadRecord } from "../orchestrator/types.ts";
+import { readEvents } from "../src/runtime/acp-client.ts";
+import { type SessionResult, type SessionUpdate, type TurnResult } from "../src/core/acp.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { acceptsConfigValue, configOption } from "../src/core/session-config.ts";
+import type { ThreadRow } from "../src/core/thread.ts";
+import type { RuntimeRecord, ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import { fakeTern, openView } from "./fixtures/tern.ts";
 
@@ -20,7 +21,7 @@ test("a Tern thread switches its model and thinking on the live session and shar
   const run = fixture(context);
   fakeTern(run);
   const source = run.repo("config-repo");
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   const thread = run.json<ThreadRecord>([...startArgs(slug, source, "worker"), "--frontend", "tern"], {
     input: "Fixture task.", env: { TP_EVENTS_LIMIT: "4500" },
   });
@@ -82,7 +83,7 @@ test("an Antigravity restart keeps a Tern-selected model that has no thinking op
   const run = fixture(context);
   fakeTern(run);
   const source = run.repo("antigravity-repo");
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   writeJson(join(run.root, "config.json"), { profiles: {
     "ui-antigravity": { provider: "antigravity/fixture-model", thinking: "high", mode: "default" },
   } });
@@ -113,7 +114,7 @@ test("a native thread restart keeps the Tern selections until a profile or fresh
   const run = fixture(context);
   fakeTern(run);
   const source = run.repo("config-repo");
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   writeJson(join(run.root, "config.json"), { native: true, profiles: {
     "ui-default": { provider: "codex/fixture-model", thinking: "default", mode: "workspace-write" },
     "ui-profile": { provider: "codex/fixture-model", thinking: "default", mode: "plan" },
@@ -160,7 +161,7 @@ test("a native thread restart keeps the Tern selections until a profile or fresh
 test("a Tern coordinator uses the agent's declared model and thinking categories", async (context) => {
   const run = fixture(context);
   fakeTern(run);
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const { coordinator: { launchId } } = run.json<{ coordinator: { launchId: string } }>(["open", slug, "--frontend", "tern", "--no-ticker"], {
     env: run.adapter("codex", { TP_FIXTURE_CUSTOM_CONFIG_IDS: "1" }),
   });
@@ -180,7 +181,7 @@ test("an ACP refusal or timeout during a turn leaves the turn and its permission
   const run = fixture(context);
   fakeTern(run);
   const source = run.repo("busy-repo");
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   const { id, launch } = run.json<ThreadRecord>([...startArgs(slug, source, "busy"), "--frontend", "tern"], {
     input: "Fixture task.", env: run.adapter("codex", { TP_FIXTURE_BUSY_CONFIG: "1" }),
   });
@@ -191,7 +192,8 @@ test("an ACP refusal or timeout during a turn leaves the turn and its permission
   await view.load(session);
   const prompt = (id: number, text: string) => view.send({ id, method: "session/prompt", params: { sessionId: session, prompt: [{ type: "text", text }] } });
   prompt(3, "hold for steering");
-  const { turn } = await state("working");
+  // A claimed prompt already counts as working before its turn starts.
+  const turn = await eventually(() => show().turn);
   assert.equal(selected((await setConfig(view, 4, session, "effort", "high")).result, "reasoning_effort"), "high");
   view.send({ id: 5, method: "session/set_config_option", params: { sessionId: session, configId: "model", value: "another-model" } });
   const timeout = await eventually(() => view.frames.find(({ id, method }) => id === 5 && !method), 20_000);

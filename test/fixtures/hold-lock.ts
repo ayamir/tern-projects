@@ -2,8 +2,8 @@
 // ordinary write lock, `root` the data-root lock (an older TP, or an in-flight final cleanup).
 // Writes READY once held and READY.released after the lock is closed.
 import { writeFileSync } from "node:fs";
-import { withLifecycleLock } from "../../orchestrator/lifecycle-lock.ts";
-import { Project } from "../../orchestrator/project.ts";
+import { withLifecycleLock } from "../../src/core/lock.ts";
+import { Project } from "../../src/core/project.ts";
 
 const [mode, root, slug, ready, ms] = process.argv.slice(2);
 const hold = () => {

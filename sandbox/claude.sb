@@ -1,2 +1,0 @@
-(allow file-read* file-write* (home-subpath "/.claude") (home-prefix "/.claude.json"))
-(allow file-read* (home-subpath "/.local/share/claude"))

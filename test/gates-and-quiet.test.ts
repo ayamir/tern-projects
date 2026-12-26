@@ -2,19 +2,19 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
-import type { DashboardProject } from "../orchestrator/dashboard.ts";
-import type { Gate } from "../orchestrator/gates.ts";
-import type { InboxItem } from "../orchestrator/inbox.ts";
-import type { Interaction } from "../orchestrator/interactions.ts";
-import type { PromptRecord } from "../orchestrator/prompt-queue.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import type { DashboardProject } from "../src/frontends/dashboard.ts";
+import type { Gate } from "../src/core/gate.ts";
+import type { InboxItem } from "../src/core/inbox.ts";
+import type { Interaction } from "../src/runtime/interactions.ts";
+import type { PromptRecord } from "../src/runtime/prompt-queue.ts";
+import type { ThreadRow } from "../src/core/thread.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 test("静默线程保留互动、报告和动态，只有普通线程写入收件箱并唤醒协调者", async (context) => {
   const run = fixture(context), slug = "quiet-demo", repo = run.repo("source");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   const opened = run.json<{ coordinator: { launchId: string } }>(["open", slug, "--frontend", "cli", "--no-ticker"]);
   const quiet = run.json<ThreadRecord>([...startArgs(slug, repo, "quiet", "Quiet thread"), "--quiet"], { input: "Direct chat." });
   const ordinary = run.json<ThreadRecord>(startArgs(slug, repo, "ordinary"), { input: "Normal work." });
@@ -59,7 +59,7 @@ test("静默线程保留互动、报告和动态，只有普通线程写入收�
 
 test("静默线程的启动崩溃在原线程与看板显示原因", async (context) => {
   const run = fixture(context), slug = "quiet-crash", repo = run.repo("source");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   run.exec([...startArgs(slug, repo, "crash"), "--quiet"], { input: "Direct chat.", env: { TP_CODEX_ACP: join(run.tools, "acp-crash") } });
   const thread = await eventually(() => {
     const row = run.json<ThreadRow>(["thread", "show", slug, "t-0001", "--frontend", "cli"]);
@@ -75,7 +75,7 @@ test("静默线程的启动崩溃在原线程与看板显示原因", async (cont
 
 test("Gate CLI 串行分配并发编号，记录选项及首次决策，关闭后仍可查询", async (context) => {
   const run = fixture(context), slug = "gate-demo";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const list = (...args: string[]) => run.json<Gate[]>(["gate", "list", slug, ...args]);
   const add = (kind: string, title: string, ...args: string[]) =>
     ["gate", "add", slug, "--kind", kind, "--title", title, "--summary", "确认本轮操作的范围。", ...args];
@@ -124,7 +124,7 @@ test("Gate CLI 串行分配并发编号，记录选项及首次决策，关闭�
 
 test("线程静默默认关闭，重启保留、原地切换并拒绝冲突参数", async (context) => {
   const run = fixture(context), slug = "quiet-flags", repo = run.repo("source");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   const thread = run.json<ThreadRecord>(startArgs(slug, repo, "legacy"), { input: "Direct chat." });
   const show = () => run.json<ThreadRow>(["thread", "show", slug, thread.id, "--frontend", "cli"]);
   const restart = (...args: string[]) => run.json<ThreadRecord>(["thread", "restart", slug, thread.id, "--frontend", "cli", ...args]);

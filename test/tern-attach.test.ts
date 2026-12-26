@@ -1,35 +1,30 @@
 // #7: a Tern frontend attaches a native view to an independent launch instead of owning it.
-// The Tern daemon is a stand-in that records panes; the view's ACP agent (bin/acp-attach.ts) is
+// The Tern daemon is a stand-in that records panes; the view's ACP agent (src/cli/acp-attach.ts) is
 // started from the settings Tern would use and driven as Tern's ACP client. Closing the view or
 // quitting Tern never ends the Worker: the CLI observes and answers it, and a new view continues
 // the same launch. The real Tern run of this flow is test/real-tern-attach.test.ts.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import { readEvents } from "../orchestrator/acp-client.ts";
-import * as interactions from "../orchestrator/interactions.ts";
-import { defaultConfigDir, endpointKey } from "../orchestrator/frontends/tern-host.ts";
-import { readJson, sha256, writeJson } from "../orchestrator/lib.ts";
-import { withLifecycleLock } from "../orchestrator/lifecycle-lock.ts";
-import { commands } from "../paseo-plugin/server/commands.ts";
-import { mockHerdr } from "./fixtures/herdr.ts";
+import { readEvents } from "../src/runtime/acp-client.ts";
+import * as interactions from "../src/runtime/interactions.ts";
+import { defaultConfigDir } from "../src/frontends/tern-host.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
 import { fakeTern, openView } from "./fixtures/tern.ts";
-import { mockPaseo, terminalProcess } from "./fixtures/paseo.ts";
-import { base, eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { AcpMessage, PromptBlock, PromptParams, SessionResult, SessionUpdate, TurnResult } from "../orchestrator/acp-client.ts";
-import type { FrontendListing } from "../orchestrator/frontends.ts";
-import type { ViewRef } from "../orchestrator/frontends/contract.ts";
-import type { ProjectState } from "../orchestrator/project.ts";
-import type { Delivery } from "../orchestrator/prompt-queue.ts";
-import type { ViewRecord } from "../orchestrator/tern.ts";
-import type { ThreadRecord } from "../orchestrator/types.ts";
-import type { TerminalSnapshot } from "../orchestrator/frontends/terminal-view.ts";
+import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
+import type { AcpMessage, PromptBlock, PromptParams, SessionResult, SessionUpdate, TurnResult } from "../src/core/acp.ts";
+import type { FrontendListing } from "../src/frontends/registry.ts";
+import type { ViewRef } from "../src/frontends/types.ts";
+import type { ProjectState } from "../src/core/project.ts";
+import type { Delivery } from "../src/runtime/prompt-queue.ts";
+import type { ViewRecord } from "../src/frontends/tern-views.ts";
+import type { ThreadRecord } from "../src/core/types.ts";
 
 function setup(context: TestContext) {
   const env = fixture(context);
@@ -45,8 +40,8 @@ const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=", _meta: {
 test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or quitting Tern leaves the Worker to the CLI, and a new view continues the same launch", async (context) => {
   const { root, tp, json, fail, repo, runDirs, ternd, waiting, show } = setup(context);
   const chipos = repo("chipos-repo"), other = repo("other-repo");
-  tp(["new", "chipos", "--repo", chipos]);
-  tp(["new", "other", "--repo", other]);
+  tp(["init", "chipos", "--repo", chipos]);
+  tp(["init", "other", "--repo", other]);
   const frontends = json<FrontendListing[]>(["frontend", "list"]);
   assert.equal(frontends.find(({ id }) => id === "tern")!.available, true);
 
@@ -55,7 +50,6 @@ test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or qui
   assert.equal(opened.frontend, "tern");
   assert.equal(opened.view.launchId, opened.coordinator.launchId);
   const thread = json([...startArgs("chipos", chipos, "first"), "--frontend", "tern"], { input: "Fixture task.", ...waiting });
-  assert.equal(thread.launch.ui, "run");
   assert.equal(thread.launch.confirmed, true);
   const launchId = thread.launch.id;
   assert.equal(thread.view.launchId, launchId);
@@ -145,7 +139,7 @@ test("#7 A2/A3: a Tern view attaches to an independent launch; closing it or qui
 test("#7 A3: a native approval and a CLI answer race to one decision; the late native reply is dropped and the view withdraws the request", async (context) => {
   const { root, tp, json, background, repo, waiting, show } = setup(context);
   const source = repo("race-repo");
-  tp(["new", "race", "--repo", source]);
+  tp(["init", "race", "--repo", source]);
   const thread = json([...startArgs("race", source, "race"), "--frontend", "tern"], { input: "Fixture task.", ...waiting });
   await eventually(() => show("race", thread.id).live.state === "blocked");
   const { session } = show("race", thread.id).live;
@@ -177,129 +171,10 @@ test("#7 A3: a native approval and a CLI answer race to one decision; the late n
   assert.match(show("race", thread.id).report, won === "allow" ? /Approved in fixture/ : /Denied in fixture/);
 });
 
-test("CLI, native Tern and the Paseo dashboard commit at most one of three conflicting answers", async (context) => {
-  const { root, tp, json, background, repo, show } = setup(context);
-  const host = await mockPaseo(context);
-  const source = repo("three-frontends-repo"), project = "three-frontends";
-  tp(["new", project, "--repo", source]);
-  tp(["frontend", "add", "paseo", "--adapter", "paseo", "--settings", JSON.stringify({ url: host.url })]);
-  const thread = json<ThreadRecord>([...startArgs(project, source, "form"), "--frontend", "tern"], { input: "Fixture task." });
-  const launchId = thread.launch!.id;
-  await eventually(() => show(project, thread.id).live.state === "idle");
-  const native = openView(context, root, project, launchId);
-  await native.load(show(project, thread.id).live.session);
-  const attached = await background(["thread", "attach", project, thread.id, "--frontend", "paseo", "--json"]);
-  assert.equal(attached.status, 0, attached.stderr);
-  assert.equal(JSON.parse(attached.stdout).view.target.launchId, launchId);
-  const plugin = commands({ node: process.execPath, tp: join(import.meta.dirname, "..", "bin", "tp.ts"), root, frontend: "paseo" });
-  const target = { project, owner: thread.id, launchId };
-  await plugin.prompt(target, "ask structured");
-  const asked = await eventually(() => native.requests("elicitation/create")[0]);
-  const id = String(asked.id).slice("tp-interaction-".length);
-  const cliFrame = json<TerminalSnapshot>(["view", "snapshot", project, thread.id]);
-  const paseoFrame = await plugin.snapshot(target) as TerminalSnapshot;
-  assert.equal(cliFrame.launchId, launchId);
-  assert.equal(paseoFrame.launchId, launchId);
-  assert.equal(cliFrame.interactions[0].id, id);
-  assert.equal(paseoFrame.interactions[0].id, id);
-
-  const submit = withLifecycleLock({ root: join(root, project, ".state") }, async () => {
-    const cli = background(["interaction", "answer", project, id, "--launch-id", launchId, "--option", "decline", "--json"]);
-    const paseo = plugin.answer({ ...target, id, kind: "text", value: "json" }).then(() => "", (error: Error) => error.message);
-    native.send({ id: asked.id, result: { action: "accept", content: { format: "yaml" } } });
-    // Let the three connections reach the project lock before any can decide.
-    await sleep(150);
-    return { cli, paseo };
-  }, ".project.lock");
-  const { cli, paseo } = await submit;
-  const results = await Promise.all([cli, paseo]);
-  await eventually(() => json<TerminalSnapshot>(["view", "snapshot", project, thread.id]).state === "idle");
-  const decision = json<interactions.Interaction>(["interaction", "show", project, id]);
-  assert.equal(decision.state, "answered");
-  const won = decision.decision?.content?.format ?? decision.decision?.action;
-  assert.ok(won === "json" || won === "yaml" || won === "decline");
-  if (won === "decline") assert.equal(results[0].status, 0);
-  else assert.match(results[0].stderr, /already answered/);
-  if (won === "json") assert.equal(results[1], "");
-  else assert.match(results[1], /already answered/);
-  if (won !== "yaml") await eventually(() => /already answered/.test(native.errors()));
-  const delivered = json<{ events: { direction: string; message: AcpMessage }[] }>(["thread", "events", project, thread.id]).events
-    .filter(({ direction, message }) => direction === "out" && /^elicit-/.test(String(message.id)) && message.result);
-  assert.equal(delivered.length, 1);
-  const result = delivered[0].message.result as { action: string; content?: { format?: string } };
-  assert.equal(result.content?.format ?? result.action, won);
-});
-
-test("CLI, native Tern and the Herdr TUI share one atomic approval and a nudge leaves other panes alone", async (context) => {
-  const s = setup(context);
-  const { root, tp, json, background, repo, show, ternd, tern } = s;
-  const host = await mockHerdr(context, s);
-  const source = repo("herdr-tern-repo"), project = "three-views";
-  tp(["new", project, "--repo", source]);
-  tp(["set", project, "nudge", "true"]);
-  const opened = json<{ coordinator: { launchId: string } }>(["open", project, "--frontend", "cli", "--no-ticker"]);
-  tp(["frontend", "add", "herdr", "--adapter", "herdr", "--settings", JSON.stringify({ socket: host.socket })]);
-  const thread = json<ThreadRecord>([...startArgs(project, source, "permission"), "--frontend", "tern"], { input: "Fixture task." });
-  const launch = thread.launch!.id;
-  await eventually(() => show(project, thread.id).live.state === "idle");
-  const native = openView(context, root, project, launch);
-  await native.load(show(project, thread.id).live.session);
-  const receipt = await background(["thread", "attach", project, thread.id, "--frontend", "herdr", "--json"]);
-  assert.equal(receipt.status, 0, receipt.stderr);
-  const { view } = JSON.parse(receipt.stdout) as { view: ViewRef };
-  assert.equal(view.target.launchId, launch);
-  const app = terminalProcess(context, process.execPath, [join(base, "herdr-plugin", "index.ts"), "view"], {
-    ...s.env, ...host.panes.get(view.locator.pane)!.env, HERDR_SOCKET_PATH: host.socket,
-  });
-  tp(["thread", "prompt", project, thread.id, "--launch-id", launch, "--text", "race for permission"]);
-  const asked = await eventually(() => native.requests("session/request_permission")[0]);
-  const request = String(asked.id).slice("tp-interaction-".length);
-  await eventually(() => app.output().includes(request));
-  const cli = await withLifecycleLock({ root: join(root, project, ".state") }, async () => {
-    const answer = background(["interaction", "answer", project, request, "--launch-id", launch, "--option", "reject", "--json"]);
-    native.send({ id: asked.id, result: { outcome: { outcome: "selected", optionId: "allow" } } });
-    app.send(`/answer ${request} reject-always`);
-    await sleep(150);
-    return { answer };
-  }, ".project.lock");
-  const cliReply = await cli.answer;
-  const decision = await eventually(() => {
-    const item = json<interactions.Interaction>(["interaction", "show", project, request]);
-    return item.state === "answered" && item;
-  });
-  const won = decision.decision?.option;
-  assert.ok(won === "allow" || won === "reject" || won === "reject-always");
-  if (won === "reject") assert.equal(cliReply.status, 0);
-  else assert.match(cliReply.stderr, /already answered/);
-  if (won === "reject-always") await eventually(() => /Interaction (decided|answered)/.test(app.output()));
-  else await eventually(() => /already answered|no longer pending/.test(app.output()));
-  const events = json<{ events: { direction: string; message: AcpMessage }[] }>(["thread", "events", project, thread.id, "--frontend", "cli"]);
-  const delivered = events.events.filter(({ direction, message }) => direction === "out" && /^permission-/.test(String(message.id)) && message.result);
-  assert.equal(delivered.length, 1);
-  assert.equal((delivered[0].message.result as { outcome: { optionId: string } }).outcome.optionId, won);
-
-  const other = host.unrelated(source);
-  const draft = { ...other, terminal_title: "OMP · half-typed draft" };
-  host.panes.set(other.pane_id, draft);
-  tern("new", "fixture", "unrelated", "draft in another pane");
-  const ternPanes = ternd.read().panes, herdrPanes = structuredClone([...host.panes]), hostCalls = host.calls.length;
-  tp(["report", "--thread", `${project}/${thread.id}`, "--percent", "100", "--activity", "Done"]);
-  tp(["ticker", "tick", project]);
-  const sent = join(root, project, ".state", "runs", opened.coordinator.launchId, "sent");
-  const nudge = await eventually(() => existsSync(sent) && readdirSync(sent).map((name) => readJson<Delivery>(join(sent, name)))
-    .find((item) => item?.key.startsWith("inbox:") && item.completed));
-  assert.match(nudge.text, new RegExp(`\\[tp inbox\\] ${thread.id} completed`));
-  assert.deepEqual(ternd.read().panes, ternPanes);
-  assert.deepEqual([...host.panes], herdrPanes);
-  assert.equal(host.calls.length, hostCalls);
-  app.send("/quit");
-  await app.closed;
-});
-
 test("#7 A4: focus is a Tern display operation; the CLI refuses it clearly, and the dashboard installs into the registered Tern", async (context) => {
   const { root, temp, tp, json, fail, repo, ternd, show } = setup(context);
   const source = repo("display-repo");
-  tp(["new", "display", "--repo", source]);
+  tp(["init", "display", "--repo", source]);
   const thread = json([...startArgs("display", source, "shown"), "--frontend", "tern"], { input: "Fixture task." });
   await eventually(() => show("display", thread.id).live.state === "idle");
   assert.match(fail(["thread", "focus", "display", thread.id, "--frontend", "cli"]).stderr,
@@ -324,12 +199,12 @@ test("#7 A4: focus is a Tern display operation; the CLI refuses it clearly, and 
   assert.equal(ternd.read().panes.some(({ pane }) => pane === thread.view.block), false);
 });
 
-const ATTACH = join(import.meta.dirname, "..", "bin", "acp-attach.ts");
+const ATTACH = join(import.meta.dirname, "..", "src", "cli", "acp-attach.ts");
 
 test("#7 M1: concurrent attaches of one launch to one Tern converge on a single pane", async (context) => {
   const { tp, json, background, repo, ternd, show } = setup(context);
   const source = repo("m1-repo");
-  tp(["new", "m1", "--repo", source]);
+  tp(["init", "m1", "--repo", source]);
   const thread = json([...startArgs("m1", source, "m1"), "--frontend", "cli"], { input: "Fixture task." });
   await eventually(() => show("m1", thread.id).live.state === "idle");
   const attaches = await Promise.all(Array.from({ length: 4 }, () => background(["thread", "attach", "m1", thread.id, "--frontend", "tern", "--json"])));
@@ -359,7 +234,7 @@ function userBlocks(view: ReturnType<typeof openView>) {
 test("Tern forwards image-only and mixed ACP prompts and replays their original blocks once after reconnect", async (context) => {
   const { root, tp, json, repo, show, adapter } = setup(context);
   const source = repo("images-repo");
-  tp(["new", "images", "--repo", source]);
+  tp(["init", "images", "--repo", source]);
   const capabilities = { image: true, audio: true, embeddedContext: true };
   const thread = json([...startArgs("images", source, "images"), "--role", "triager", "--frontend", "tern"], {
     input: "Fixture task.", env: adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: JSON.stringify(capabilities) }),
@@ -396,7 +271,7 @@ test("Tern forwards image-only and mixed ACP prompts and replays their original 
 test("Tern also sends image-only prompts to the coordinator and dispatcher", async (context) => {
   const { root, tp, json, adapter } = setup(context);
   const slug = "image-owners";
-  tp(["new", slug, "--coordinator-profile", "claude"]);
+  tp(["init", slug, "--coordinator-profile", "claude"]);
   const claudeCaps = { image: true, embeddedContext: true };
   const agyCaps = { image: true, audio: true, embeddedContext: true };
   const coordinator = json(["open", slug, "--frontend", "tern", "--no-ticker"], {
@@ -421,7 +296,7 @@ test("Tern also sends image-only prompts to the coordinator and dispatcher", asy
 test("Tern retains a complete image event and its capability after transcript rotation", async (context) => {
   const { root, tp, json, repo, show, adapter } = setup(context);
   const source = repo("large-image-repo");
-  tp(["new", "large-image", "--repo", source]);
+  tp(["init", "large-image", "--repo", source]);
   const limit = 4096;
   const thread = json([...startArgs("large-image", source, "large-image"), "--frontend", "tern"], {
     input: "Fixture task.", env: { ...adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: '{"image":true}' }), TP_EVENTS_LIMIT: String(limit) },
@@ -448,7 +323,7 @@ test("Tern retains a complete image event and its capability after transcript ro
 test("#7 M2: native steering during an active turn reaches the same turn through the launch's queue", async (context) => {
   const { root, tp, json, repo, show, adapter } = setup(context);
   const source = repo("m2-repo");
-  tp(["new", "m2", "--repo", source]);
+  tp(["init", "m2", "--repo", source]);
   const thread = json([...startArgs("m2", source, "m2"), "--frontend", "tern"], {
     input: "Fixture task.", env: adapter("codex", { TP_FIXTURE_PROMPT_CAPABILITIES: '{"image":true}' }),
   });
@@ -543,7 +418,7 @@ test("#7 M3: the view follows a transcript that retention replaced with a file o
 test("#7 M4: attach and native input write through the project contract: a newer project format or a replaced launch refuses them", async (context) => {
   const { root, tp, json, exec, repo, waiting, show, runDirs } = setup(context);
   const source = repo("m4-repo");
-  tp(["new", "m4", "--repo", source]);
+  tp(["init", "m4", "--repo", source]);
   const projectFile = join(root, "m4", ".state", "project.json");
   const upgrade = (version: number) => writeJson(projectFile, { ...readJson<ProjectState>(projectFile), schemaVersion: version });
   const views = join(root, "m4", ".state", "views");
@@ -597,7 +472,7 @@ test("#7 M4: attach and native input write through the project contract: a newer
 test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, focus and restart, with one view record per endpoint", async (context) => {
   const { root, temp, tp, json, repo, ternd, show } = setup(context);
   const source = repo("m5-repo");
-  tp(["new", "m5", "--repo", source]);
+  tp(["init", "m5", "--repo", source]);
   const aa = join(temp, "tern-aa"), bb = join(temp, "tern-bb");
   mkdirSync(aa);
   mkdirSync(bb);
@@ -621,13 +496,6 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   const views = () => json<ViewRef[]>(["view", "list", "m5", thread.id]);
   const aaView = views().find(({ frontendId }) => frontendId === "aa")!;
 
-  // An older binding used this whole directory as its pane's configuration parent.
-  const saved = join(root, "m5", ".state", "views", "tern", thread.launch.id);
-  const oldDir = join(saved, sha256(`\0${aa}`).slice(0, 16));
-  renameSync(join(saved, aaView.endpointKey), oldDir);
-  const oldSettings = join(oldDir, "tern", "settings.json");
-  const oldConfig = readFileSync(oldSettings);
-  assert.ok(existsSync(join(oldDir, ".view.lock")));
   const alias = join(temp, "aa-link");
   symlinkSync(aa, alias);
   const settings = JSON.stringify({ socket: join(alias, "daemon.sock"), config_dir: join(temp, "other-plugin-config") });
@@ -639,9 +507,6 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   assert.equal(registered.length, 2);
   assert.equal(registered.find(({ frontendId }) => frontendId === "aa-link")?.endpointKey, aaView.endpointKey);
   assert.notEqual(registered.find(({ frontendId }) => frontendId === "bb")?.endpointKey, aaView.endpointKey);
-  assert.equal(existsSync(join(oldDir, "view.json")), false);
-  assert.ok(existsSync(join(oldDir, ".view.lock")));
-  assert.deepEqual(readFileSync(oldSettings), oldConfig);
   assert.equal(panes(aa, thread.launch.id).length, 1);
 
   // Install dispatches to the selected frontend even though aa is preferred.
@@ -668,31 +533,17 @@ test("#7 M5: an explicit Tern frontend is used for probing, the pane, lookup, fo
   assert.deepEqual([panes(aa, thread.launch.id).length, panes(bb, thread.launch.id).length], [0, 0]);
 });
 
-test("Tern resolves Linux XDG defaults and upgrades implicit endpoint keys without removing other files", async (context) => {
+test("Tern resolves Linux XDG defaults", () => {
   assert.equal(defaultConfigDir("linux", "/home/user", "/local/config"), "/local/config/tern");
   assert.equal(defaultConfigDir("linux", "/home/user", ""), "/home/user/.config/tern");
   assert.equal(defaultConfigDir("linux", "/home/user", "relative"), "/home/user/.config/tern");
   assert.equal(defaultConfigDir("darwin", "/Users/user", "/local/config"), "/Users/user/Library/Application Support/Tern");
-  const { root, repo, tp, json, show } = setup(context);
-  const source = repo("implicit"), slug = "implicit";
-  tp(["new", slug, "--repo", source]);
-  const thread = json<ThreadRecord>([...startArgs(slug, source, "implicit"), "--frontend", "tern"], { input: "Fixture task." });
-  await eventually(() => show(slug, thread.id).live.state === "idle");
-  const saved = join(root, slug, ".state", "views", "tern", thread.launch!.id), current = endpointKey({ socket: "", configDir: "" });
-  const old = join(saved, sha256("").slice(0, 16));
-  mkdirSync(old);
-  renameSync(join(saved, current, "view.json"), join(old, "view.json"));
-  writeFileSync(join(old, "other-data"), "preserve");
-  assert.equal(json<ViewRef[]>(["view", "list", slug, thread.id])[0].endpointKey, current);
-  tp(["thread", "attach", slug, thread.id, "--frontend", "tern"]);
-  assert.equal(existsSync(join(old, "view.json")), false);
-  assert.equal(existsSync(join(old, "other-data")), true);
 });
 
 test("#7 S1: a view that cannot be opened reports the full command that retries it", async (context) => {
   const { root, tp, json, exec, repo, runDirs, ternd, show } = setup(context);
   const source = repo("s1-repo");
-  tp(["new", "s1", "--repo", source]);
+  tp(["init", "s1", "--repo", source]);
   ternd.failNew(true);
   const start = exec([...startArgs("s1", source, "s1"), "--frontend", "tern", "--json"], { input: "Fixture task." });
   assert.equal(start.status, 1, start.stderr);
@@ -721,7 +572,7 @@ test("#7 S1: a view that cannot be opened reports the full command that retries 
 test("#7 S2: a lost pane reply still records the one view; a split that stays open fails resolve, which a retry completes", async (context) => {
   const { tp, json, fail, repo, ternd, show, tern } = setup(context);
   const source = repo("s2-repo");
-  tp(["new", "s2", "--repo", source]);
+  tp(["init", "s2", "--repo", source]);
   ternd.dropReply();
   const thread = json([...startArgs("s2", source, "s2"), "--frontend", "tern"], { input: "Fixture task." });
   const marker = `tp-launch-${thread.launch.id}`;
@@ -745,7 +596,7 @@ test("#7 S2: a lost pane reply still records the one view; a split that stays op
 test("attach rechecks a replaced launch and rolls back only its own confirmed creation", async (context) => {
   const { root, tp, json, background, repo, ternd, show } = setup(context);
   const source = repo("stale-attach-repo");
-  tp(["new", "stale-attach", "--repo", source]);
+  tp(["init", "stale-attach", "--repo", source]);
   for (const other of [false, true]) {
     const thread = json([...startArgs("stale-attach", source, other ? "other" : "own"), "--frontend", "cli"], { input: "Fixture task." });
     await eventually(() => show("stale-attach", thread.id).live.state === "idle");
@@ -774,7 +625,7 @@ test("attach rechecks a replaced launch and rolls back only its own confirmed cr
 test("manual resolve retries a view left at an offline endpoint after the thread was archived", async (context) => {
   const { tp, json, repo, ternd, show } = setup(context);
   const source = repo("offline-resolve-repo");
-  tp(["new", "offline-resolve", "--repo", source]);
+  tp(["init", "offline-resolve", "--repo", source]);
   const thread = json<ThreadRecord & { view: ViewRecord }>([...startArgs("offline-resolve", source, "resolve"), "--frontend", "tern"], { input: "Fixture task." });
   await eventually(() => show("offline-resolve", thread.id).live.state === "idle");
   const resolve = ["thread", "resolve", "offline-resolve", thread.id];

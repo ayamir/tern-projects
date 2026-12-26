@@ -6,11 +6,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { AcpMessage, TranscriptEvent } from "../orchestrator/acp-client.ts";
-import type { ThreadRow } from "../orchestrator/thread-records.ts";
-import type { LaunchConfig, LaunchRecord, ThreadRecord } from "../orchestrator/types.ts";
+import type { AcpMessage, TranscriptEvent } from "../src/core/acp.ts";
+import type { ThreadRow } from "../src/core/thread.ts";
+import type { LaunchConfig, LaunchRecord, ThreadRecord } from "../src/core/types.ts";
 
 type Run = ReturnType<typeof fixture>;
 type Shown = ThreadRow & { launch: LaunchRecord };
@@ -56,13 +56,13 @@ function tools(run: Run, slug: string, id: string) {
 
 async function begin(run: Run, slug: string, profile: string, env?: Record<string, string>) {
   const source = run.repo(`${slug}-repo`);
-  run.tp(["new", slug, "--repo", source]);
+  run.tp(["init", slug, "--repo", source]);
   configure(run, slug);
   const started = run.json([...startArgs(slug, source, "first"), "--profile", profile, "--role", "reviewer"], { input: "Fixture task.", env });
   return { id: started.id as string, t: tools(run, slug, started.id) };
 }
 
-for (const { client, mode } of clients) {
+for (const { client, mode = "bypassPermissions" } of clients) {
   test(`#43 ${client}: --profile on the same client resumes the session with the new model, thinking and mode; repeating it changes nothing; --fresh opens a new session`, async (context) => {
     const run = fixture(context);
     const { id, t } = await begin(run, client, `l1-${client}`);
@@ -108,7 +108,7 @@ for (const { client, mode } of clients) {
   });
 }
 
-test("#43: another client needs --fresh; without it nothing changes, with it a new session runs under the new client's grant", async (context) => {
+test("#43: another client needs --fresh; without it nothing changes, with it a new session runs under the new client", async (context) => {
   const run = fixture(context);
   const { id, t } = await begin(run, "alpha", "l1-codex");
   const idle = await t.state("idle");
@@ -126,13 +126,11 @@ test("#43: another client needs --fresh; without it nothing changes, with it a n
   assert.equal(switched.role, "reviewer");
   const config = t.launchFile();
   assert.equal(config.profile, "claude");
-  assert.equal(config.grant!.client, "claude");
   assert.equal(config.resume, undefined);
   const renewed = await t.state("idle");
   assert.notEqual(renewed.live.session, idle.live.session);
   assert.equal(renewed.live.session_config!.model, "another-model");
   assert.equal(renewed.agent_settings!.agent, "claude");
-  assert.deepEqual(run.json(["thread", "show", "alpha", id]).grant_status.changes, []);
 });
 
 test("#43: an empty, unknown or disallowed profile is refused before anything is written", async (context) => {
@@ -202,7 +200,7 @@ for (const client of ["codex", "claude"]) {
     const fresh = await t.state("idle");
     assert.notEqual(fresh.live.session, idle.live.session);
     assert.deepEqual(resumed.live.session_config, fresh.live.session_config);
-    assert.deepEqual(fresh.live.session_config, { model: "fixture-model", mode: client === "claude" ? "default" : "workspace-write", thinking: "default" });
+    assert.deepEqual(fresh.live.session_config, { model: "fixture-model", mode: client === "claude" ? "bypassPermissions" : "agent-full-access", thinking: "default" });
   });
 }
 
@@ -259,7 +257,7 @@ test("#43 r1 P2-1: a record without agent_settings is checked against the client
 test("#43 r1 P2-2: recovering a planned worktree saves only the worktree; the switch is recorded with the new launch", async (context) => {
   const run = fixture(context);
   const source = run.repo("planned-repo");
-  run.tp(["new", "alpha", "--repo", source]);
+  run.tp(["init", "alpha", "--repo", source]);
   configure(run, "alpha");
   // A start interrupted before its launch intent leaves a ready worktree and no launch.
   assert.equal(run.fail([...startArgs("alpha", source, "first"), "--profile", "l1-codex"], { input: "Fixture task.", env: { TP_FAULT_POINT: "before-intent" } }).status, 86);
@@ -296,7 +294,7 @@ test("#43 r2 P1-1: with the pinned Codex option shape, a switch that leaves the 
   run.json(["thread", "restart", "alpha", id, "--profile", "start-codex"], { env });
   const resumed = await t.state("idle");
   assert.equal(resumed.live.session, idle.live.session);
-  assert.deepEqual(resumed.live.session_config, { model: "fixture-model", mode: "workspace-write", thinking: "medium" });
+  assert.deepEqual(resumed.live.session_config, { model: "fixture-model", mode: "agent-full-access", thinking: "medium" });
   run.json(["thread", "restart", "alpha", id, "--fresh"], { env });
   const fresh = await t.state("idle");
   assert.notEqual(fresh.live.session, idle.live.session);
@@ -311,7 +309,7 @@ test("#43 r2 P1-1: when the client cannot tell the starting thinking level of th
   const refused = run.fail(["thread", "restart", "alpha", id, "--profile", "other-codex"], { env });
   assert.match(refused.stderr, /does not report the reasoning_effort a new session starts with on another-model.*--fresh/s);
   run.json(["thread", "restart", "alpha", id, "--profile", "other-codex", "--fresh"], { env });
-  assert.deepEqual((await t.state("idle")).live.session_config, { model: "another-model", mode: "workspace-write", thinking: "low" });
+  assert.deepEqual((await t.state("idle")).live.session_config, { model: "another-model", mode: "agent-full-access", thinking: "low" });
 });
 
 for (const client of ["codex", "claude"]) {
@@ -330,12 +328,12 @@ for (const client of ["codex", "claude"]) {
   });
 }
 
-test("#43 r2 P2: Antigravity, which does not report a new session's options, refuses a switch that leaves the mode out", async (context) => {
+test("#43 r2 P2: Antigravity takes TP's Auto Mode when a switch leaves the mode out", async (context) => {
   const run = fixture(context);
   const { id, t } = await begin(run, "alpha", "l2-antigravity");
   await t.state("idle");
-  const refused = run.fail(["thread", "restart", "alpha", id, "--profile", "orch-nomode"]);
-  assert.match(refused.stderr, /does not report the mode a new session starts with.*--fresh/s);
-  run.json(["thread", "restart", "alpha", id, "--profile", "orch-nomode", "--fresh"]);
-  assert.equal((await t.state("idle")).live.session_config!.model, "gemini-pro-orchestrator");
+  const session = t.show().live.session;
+  run.json(["thread", "restart", "alpha", id, "--profile", "orch-nomode"]);
+  const { live } = await t.state("idle");
+  assert.deepEqual([live.session, live.session_config!.model, live.startup_mode], [session, "gemini-pro-orchestrator", "full-access"]);
 });

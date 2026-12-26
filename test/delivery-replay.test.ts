@@ -4,12 +4,12 @@ import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../orchestrator/lib.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
-import type { PromptParams, SessionUpdate, TranscriptEvent } from "../orchestrator/acp-client.ts";
-import type { Delivery } from "../orchestrator/prompt-queue.ts";
-import type { EventPage } from "../orchestrator/snapshot.ts";
-import type { LaunchRecord, LiveState, RuntimeRecord, ThreadRecord } from "../orchestrator/types.ts";
+import type { PromptParams, SessionUpdate, TranscriptEvent } from "../src/core/acp.ts";
+import type { Delivery } from "../src/runtime/prompt-queue.ts";
+import type { EventPage } from "../src/frontends/snapshot.ts";
+import type { LaunchRecord, LiveState, RuntimeRecord, ThreadRecord } from "../src/core/types.ts";
 
 // What these tests read once a launch runs: tp thread show --json, delivery records whose turn
 // completion they assert, and event pages with the snapshot of a reset cursor.
@@ -35,7 +35,7 @@ test("#5: one queryable delivery per request ID; acceptance and turn completion 
   const run = fixture(context);
   const { tp, fail, repo } = run;
   const source = repo("alpha-repo");
-  tp(["new", "alpha", "--repo", source]);
+  tp(["init", "alpha", "--repo", source]);
   run.json(startArgs("alpha", source, "first"), { input: "Fixture task." });
   const { delivery, prompt, events, until, state, stop } = threadTools(run, "alpha");
   await state("idle");
@@ -85,7 +85,7 @@ test("#5: supported steering is accepted inside the running turn; an ordinary pr
   const run = fixture(context);
   const { tp, fail, repo, tools } = run;
   const source = repo("beta-repo");
-  tp(["new", "beta", "--repo", source]);
+  tp(["init", "beta", "--repo", source]);
   run.json(startArgs("beta", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-wait") } });
   const { show, delivery, prompt, events, until, state, stop } = threadTools(run, "beta");
   await state("blocked");
@@ -112,7 +112,7 @@ test("#5: supported steering is accepted inside the running turn; an ordinary pr
   assert.deepEqual(outbound(events().events, "steer as turn ends"), ["_session/steering", "session/prompt"]);
 
   // A client that does not declare steering: a follow-up during a turn is refused, not queued silently.
-  tp(["new", "gamma", "--repo", source]);
+  tp(["init", "gamma", "--repo", source]);
   run.json(startArgs("gamma", source, "first"), { input: "Fixture task.", env: { TP_CODEX_ACP: join(tools, "acp-nosteer") } });
   const gamma = threadTools(run, "gamma");
   await gamma.state("blocked");
@@ -126,7 +126,7 @@ test("#5: a runner that dies between handing a prompt to ACP and recording it is
   const run = fixture(context);
   const { tp, repo } = run;
   const source = repo("delta-repo");
-  tp(["new", "delta", "--repo", source]);
+  tp(["init", "delta", "--repo", source]);
   const slug = "delta";
 
   // No reply was recorded before the runner died: the delivery stays uncertain.
@@ -173,7 +173,7 @@ test("#5: a stale cursor or one from an earlier launch gets a snapshot and a new
   const run = fixture(context);
   const { tp, repo, root } = run;
   const source = repo("epsilon-repo");
-  tp(["new", "epsilon", "--repo", source]);
+  tp(["init", "epsilon", "--repo", source]);
   run.json(startArgs("epsilon", source, "first"), { input: "Fixture task.", env: { TP_EVENTS_LIMIT: "4096" } });
   const { show, delivery, prompt, events, until, state } = threadTools(run, "epsilon");
   await state("idle");

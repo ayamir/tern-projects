@@ -5,9 +5,9 @@ import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { TestContext } from "node:test";
-import { readJson, writeJson } from "../../orchestrator/lib.ts";
-import type { AcpMessage, InitializeResult, SessionUpdate } from "../../orchestrator/acp-client.ts";
-import type { ViewRecord } from "../../orchestrator/tern.ts";
+import { readJson, writeJson } from "../../src/core/lib.ts";
+import type { AcpMessage, InitializeResult, SessionUpdate } from "../../src/core/acp.ts";
+import type { ViewRecord } from "../../src/frontends/tern-views.ts";
 import { eventually } from "./runs.ts";
 
 // The stand-in's state file: its panes, session layout and the blocks it was asked to focus.

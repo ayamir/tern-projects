@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, readText, writeJson } from "../orchestrator/lib.ts";
-import { deliveries } from "../orchestrator/prompt-queue.ts";
-import type { LaunchRecord, LiveState, ThreadRecord } from "../orchestrator/types.ts";
+import { readJson, writeJson } from "../src/core/lib.ts";
+import { deliveries } from "../src/runtime/prompt-queue.ts";
+import type { LaunchRecord, LiveState, ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 type Status = LiveState & { enabled: boolean; profile: string; launch: LaunchRecord | null };
@@ -35,15 +35,15 @@ async function completeThread(run: Fixture, slug: string, repo: string, request:
 
 test("without a dispatcher an ordinary thread completion still nudges the coordinator", async (context) => {
   const run = fixture(context), slug = "legacy", repo = run.repo("worker");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   const coordinator = await readyCoordinator(run, slug);
   const id = await completeThread(run, slug, repo, "legacy");
   await eventually(() => nudges(run, slug, coordinator.launchId).some(({ completed, text }) => completed && text.includes(`${id} completed`)));
 });
 
-test("a project opts in to a separate, unsandboxed dispatcher and reuses its launch", async (context) => {
+test("a project opts in to a separate dispatcher and reuses its launch", async (context) => {
   const run = fixture(context), slug = "dispatch";
-  run.tp(["new", slug, "--coordinator-profile", "claude"]);
+  run.tp(["init", slug, "--coordinator-profile", "claude"]);
   const status = () => run.json<Status>(["dispatcher", "status", slug]);
   assert.deepEqual(status(), { enabled: false, profile: "claude", state: "unstarted", ended: false, launch: null });
 
@@ -55,17 +55,15 @@ test("a project opts in to a separate, unsandboxed dispatcher and reuses its lau
   });
   assert.equal(active.enabled, true);
   assert.ok(active.pid);
-  assert.equal(active.launch?.ui, "run");
   assert.equal(JSON.parse(first.stdout).launch.id, active.launch?.id);
   assert.equal(JSON.parse(second.stdout).launch.id, active.launch?.id);
   assert.deepEqual(run.runDirs(slug), [active.launch?.id]);
-  assert.equal(readText(run.sandboxLog), "");
   assert.equal(readJson(join(run.root, slug, ".state", "coordinator.json")), null);
 });
 
 test("the ticker delivers completion nudges only to the enabled dispatcher and falls back after stop", async (context) => {
   const run = fixture(context), slug = "routing", repo = run.repo("worker");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   const coordinator = await readyCoordinator(run, slug);
   const dispatcher = run.json<Status>(["dispatcher", "start", slug]);
   const status = () => run.json<Status>(["dispatcher", "status", slug]);
@@ -94,7 +92,7 @@ test("the ticker delivers completion nudges only to the enabled dispatcher and f
 
 test("re-enabling a dispatcher does not replay an undelivered nudge already handed to the coordinator", async (context) => {
   const run = fixture(context), slug = "handoff", repo = run.repo("worker");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   const coordinator = await readyCoordinator(run, slug);
   run.json(["dispatcher", "start", slug]);
   const status = () => run.json<Status>(["dispatcher", "status", slug]);
@@ -120,7 +118,7 @@ test("re-enabling a dispatcher does not replay an undelivered nudge already hand
 
 test("dispatcher prompt deduplicates input and restart fresh leaves the coordinator session intact", async (context) => {
   const run = fixture(context), slug = "sessions";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   writeJson(join(run.root, "config.json"), { profiles: { ops: { provider: "codex" }, review: { provider: "claude" } } });
   run.tp(["set", slug, "coordinator_profiles", "codex"]);
   run.tp(["set", slug, "thread_profiles", "review"]);
@@ -161,7 +159,7 @@ test("dispatcher prompt deduplicates input and restart fresh leaves the coordina
 
 test("an ended dispatcher keeps its Inbox pending until recovery resumes its session", async (context) => {
   const run = fixture(context), slug = "recovery", repo = run.repo("worker");
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   const coordinator = await readyCoordinator(run, slug);
   run.json(["dispatcher", "start", slug]);
   const status = () => run.json<Status>(["dispatcher", "status", slug]);
@@ -192,7 +190,7 @@ test("an ended dispatcher keeps its Inbox pending until recovery resumes its ses
 
 test("context shows the live dispatcher and pending gates", async (context) => {
   const run = fixture(context), slug = "blackboard";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   run.tp(["dispatcher", "start", slug]);
   await eventually(() => run.json<Status>(["dispatcher", "status", slug]).state === "idle");
   run.tp(["gate", "add", slug, "--kind", "merge", "--title", "测试发布", "--summary", "冻结候选版本", "--ref", "https://github.com/example/project/pull/8"]);

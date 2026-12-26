@@ -3,19 +3,19 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readEvents } from "../orchestrator/acp-client.ts";
-import { write as writeInbox } from "../orchestrator/inbox.ts";
-import { writeJson } from "../orchestrator/lib.ts";
-import { Project } from "../orchestrator/project.ts";
-import type { DashboardProject } from "../orchestrator/dashboard.ts";
-import type { InboxItem } from "../orchestrator/inbox.ts";
-import type { EventPage } from "../orchestrator/snapshot.ts";
+import { readEvents } from "../src/runtime/acp-client.ts";
+import { write as writeInbox } from "../src/core/inbox.ts";
+import { writeJson } from "../src/core/lib.ts";
+import { Project } from "../src/core/project.ts";
+import type { DashboardProject } from "../src/frontends/dashboard.ts";
+import type { InboxItem } from "../src/core/inbox.ts";
+import type { EventPage } from "../src/frontends/snapshot.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import { fakeTern, openView } from "./fixtures/tern.ts";
 
 test("闸门可省略摘要并保留行为变化、架构影响和风险，旧闸门照常可读", (context) => {
   const run = fixture(context), slug = "gate-details";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const add = (title: string, ...fields: string[]) =>
     run.json(["gate", "add", slug, "--kind", "merge", "--title", title, ...fields]);
   const legacy = add("查看旧记录", "--summary", "等候确认。");
@@ -46,8 +46,8 @@ test("闸门可省略摘要并保留行为变化、架构影响和风险，旧�
 
 test("外部声明按登记仓库 ID、目录名或路径认领，并发写入后可分别释放", async (context) => {
   const run = fixture(context), slug = "external-claims", repo = run.repo("fixture-repo");
-  run.tp(["new", slug, "--repo", repo]);
-  const project = join(run.root, slug, "PROJECT.md");
+  run.tp(["init", slug, "--repo", repo]);
+  const project = join(run.root, slug, "project.toml");
   writeFileSync(project, readFileSync(project, "utf8").replace("[[repos]]\n", '[[repos]]\nid = "source-id"\n'));
   const list = () => run.json(["claims", slug]);
   assert.deepEqual(list(), []);
@@ -88,10 +88,9 @@ test("外部声明按登记仓库 ID、目录名或路径认领，并发写入�
 test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针和占用信息", (context) => {
   const run = fixture(context), slug = "brief-demo", repo = run.repo("workspace-repo"), missing = run.repo("missing-repo");
   assert.equal(spawnSync("git", ["-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"]).status, 0);
-  run.tp(["new", slug, "--name", "交接项目", "--goal", "按分支安排复审", "--repo", repo, "--repo", missing]);
+  run.tp(["init", slug, "--name", "交接项目", "--goal", "按分支安排复审", "--repo", repo, "--repo", missing]);
   renameSync(missing, `${missing}-offline`);
-  run.tp(["set", slug, "local_test_runtime", "true"]);
-  const memory = join(run.root, slug, "agent", "records", "MEMORY.md");
+  const memory = join(run.root, slug, "memory", "MEMORY.md");
   writeFileSync(memory, "永久约定：先在隔离工作树验证。\n" + `${"继续核对🧪".repeat(48)}\n`.repeat(80));
   const thread = run.json(startArgs(slug, repo, "brief-worker"), { input: "Fixture task." });
   const claim = run.json(["claim", slug, "--repo", repo, "--branch", "external/check", "--note", "终端验收"]);
@@ -100,7 +99,7 @@ test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针�
   const brief = result.stdout;
   assert.ok(Buffer.byteLength(brief, "utf8") <= 4096);
   assert.doesNotMatch(brief, /\ufffd/);
-  for (const text of ["交接项目", "按分支安排复审", "--root", "永久约定", memory, "PROJECT.md", "tp-host-test",
+  for (const text of ["交接项目", "按分支安排复审", "--root", "永久约定", memory, "INSTRUCTIONS.md",
     "tp claim", "tp unclaim", "tp submit-pr", thread.id, thread.branch, "workspace-repo", claim.id, "external/check", "missing-repo"]) {
     assert.ok(brief.includes(text), `精简上下文包含 ${text}`);
   }
@@ -109,14 +108,13 @@ test("精简上下文在 4096 UTF-8 字节内保留项目记忆、分支指针�
   assert.match(brief, /已省略.*记忆/);
 });
 
-test("手工会话复用工作树、测试授权和 Tern 配置选项，默认静默完成", async (context) => {
+test("手工会话复用工作树和 Tern 配置选项，默认静默完成", async (context) => {
   const run = fixture(context), slug = "manual-chat", repo = run.repo("fixture-source");
   fakeTern(run);
-  run.tp(["new", slug, "--repo", repo]);
+  run.tp(["init", slug, "--repo", repo]);
   writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex/fixture-model" } } });
   run.tp(["set", slug, "thread_profiles", "codex,triage"]);
-  run.tp(["set", slug, "local_test_runtime", "true"]);
-  writeFileSync(join(run.root, slug, "agent", "records", "MEMORY.md"), "每次复审先核对提交。\n");
+  writeFileSync(join(run.root, slug, "memory", "MEMORY.md"), "每次复审先核对提交。\n");
   run.tp(["claim", slug, "--repo", repo, "--branch", "external/check", "--note", "终端验收"]);
   const { coordinator } = run.json(["open", slug, "--frontend", "cli", "--no-ticker"]);
   run.tp(["dispatcher", "start", slug]);
@@ -131,12 +129,11 @@ test("手工会话复用工作树、测试授权和 Tern 配置选项，默认�
   assert.equal(chat.role, "researcher");
   assert.equal(chat.profile, "triage");
   assert.equal(chat.kind, "worktree");
-  assert.equal(chat.sandbox, "safehouse");
   assert.notEqual(chat.cwd, repo);
   assert.equal(spawnSync("git", ["-C", chat.cwd, "branch", "--show-current"], { encoding: "utf8" }).stdout.trim(), chat.branch);
   assert.ok(chat.view?.block);
   const brief = readFileSync(join(chat.thread_dir, "brief.md"), "utf8");
-  for (const text of ["由用户手工驱动", "每次复审先核对提交", "MEMORY.md", "external/check", "tp submit-pr", "tp-host-test"]) assert.ok(brief.includes(text), text);
+  for (const text of ["由用户手工驱动", "每次复审先核对提交", "MEMORY.md", "external/check", "tp submit-pr"]) assert.ok(brief.includes(text), text);
   const show = () => run.json(["thread", "show", slug, chat.id, "--frontend", "cli"]);
   const ready = await eventually(() => {
     const row = show();
@@ -181,11 +178,11 @@ test("手工会话复用工作树、测试授权和 Tern 配置选项，默认�
 
 test("没有指定仓库时手工会话使用独立目录，允许使用默认档位和显式关闭静默", (context) => {
   const run = fixture(context), slug = "standalone-chat";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   writeJson(join(run.root, "config.json"), { profiles: { triage: { provider: "codex/fixture-model" } } });
   run.tp(["set", slug, "thread_profiles", "codex"]);
-  const chat = run.json(["chat", slug, "--no-quiet", "--unsandboxed"]);
-  assert.deepEqual([chat.title, chat.kind, chat.profile, chat.quiet, chat.unsandboxed], ["手工会话", "tab", "codex", false, true]);
+  const chat = run.json(["chat", slug, "--no-quiet"]);
+  assert.deepEqual([chat.title, chat.kind, chat.profile, chat.quiet], ["手工会话", "tab", "codex", false]);
   assert.equal(chat.repo, "");
   assert.equal(chat.branch, "");
   assert.equal(chat.interactive, true);
@@ -199,7 +196,7 @@ test("没有指定仓库时手工会话使用独立目录，允许使用默认�
 
 test("外部 PR 校验交接，优先唤醒后台调度员，停用时由前台协调者接收", async (context) => {
   const run = fixture(context), slug = "external-pr";
-  run.tp(["new", slug]);
+  run.tp(["init", slug]);
   const url = "https://github.com/Example/repo-name/pull/17";
   for (const bad of ["http://github.com/Example/repo-name/pull/17", url + "?a=1", url.replace("/pull/", "/issues/"),
     url.replace("github.com", "github.com.invalid"), url.replace("/17", "/0")]) {

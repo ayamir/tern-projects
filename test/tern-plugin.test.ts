@@ -954,6 +954,39 @@ assert_eq(tabs[2].color, "yellow")
 `);
 });
 
+test("看板采用快照下发的角色配色、优先级和新角色，未下发的角色沿用内建值", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+reset_env()
+local vm = make_vm({ context = "window" })
+local snapshot = vm.require("./snapshot")
+local cx = make_window_cx({ window_key = "", panes = {} })
+local tabs = { { id = 1 }, { id = 2 } }
+local tabs_by_block = { [10] = 1, [11] = 1, [12] = 2 }
+cx.session.tabs = function() return tabs end
+cx.session.tab_of = function(_, block) return tabs_by_block[block] end
+cx.layout.color_tab = function(_, id, color) tabs[id].color = color end
+vm.require("./window")
+vm.fire_timers(cx, 0)
+local request = table.remove(vm.pending_procs, 1)
+request.cb({ status = 0, stdout = real_tern.json.encode({
+	roles = {
+		{ id = "worker", color = "orange", priority = 9, tone = "warning" },
+		{ id = "auditor", color = "pink", priority = 2, tone = "error" },
+		{ id = "broken", color = 7 },
+	},
+	projects = { { coordinator = { block = 10 }, threads = {
+		{ id = "t-0001", role = "worker", block = 11 },
+		{ id = "t-0002", role = "auditor", block = 12 },
+	} } },
+}) }, cx)
+assert_eq(tabs[1].color, "orange")
+assert_eq(tabs[2].color, "pink")
+assert_eq(snapshot.role_badge("auditor").tone, "error")
+assert_eq(snapshot.role_color("coordinator"), "red")
+assert_eq(snapshot.role_color("broken"), "orange")
+`);
+});
+
 test("Dispatcher 看板徽章标青，独立与共享执行者标签页标青，与协调者共享沿用红色", { skip: !TERN_BIN }, async (context) => {
   await runBoardLuau(context, `
 reset_env()
