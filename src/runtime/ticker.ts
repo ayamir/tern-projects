@@ -194,7 +194,7 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
         writeJson(path, state, true);
       }
       if (!promptReceipt(launches.location(project, target), key)) {
-        launches.queue(project, target, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)}`, key);
+        launches.queue(project, target, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)} --active`, key);
       }
     }
     if (pollPrs) {

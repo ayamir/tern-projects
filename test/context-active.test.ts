@@ -8,7 +8,8 @@ import { write as writeInbox } from "../src/core/inbox.ts";
 import { writeJson } from "../src/core/lib.ts";
 import { Project, prefix } from "../src/core/project.ts";
 import { load } from "../src/core/thread.ts";
-import { base, fixture } from "./fixtures/runs.ts";
+import { readEvents } from "../src/runtime/acp-client.ts";
+import { base, eventually, fixture } from "./fixtures/runs.ts";
 
 const slug = "demo";
 
@@ -77,4 +78,16 @@ test("协调者和调度员的提示词用 --active 刷新，并说明如何查�
   const line = (name: string, number: number) => readFileSync(join(base, "prompts", name), "utf8").split("\n")[number - 1];
   assert.match(line("COORDINATOR.md", 5), /`tp context --active`.*`tp context <slug>`.*`tp thread show <slug> <id>`/);
   assert.match(line("DISPATCHER.md", 3), /`tp context <slug> --active`.*`tp context <slug>`.*`tp thread show <slug> <id>`/);
+});
+
+test("协调者和调度员启动时收到的首条提示用 --active 刷新", async (context) => {
+  const run = fixture(context);
+  run.tp(["init", slug]);
+  const { coordinator } = run.json(["open", slug, "--frontend", "cli", "--no-ticker"]);
+  const dispatcher = run.json(["dispatcher", "start", slug]);
+  const refresh = `Run ${prefix(run.root)} context ${slug} --active and follow`;
+  for (const [id, expected] of [[coordinator.launchId, refresh.replace("Run", "run")], [dispatcher.launch.id, refresh]]) {
+    const first = await eventually(() => readEvents(join(run.root, slug, ".state", "runs", id, "events.jsonl")).find(({ message }) => message.method === "session/prompt"));
+    assert.ok(JSON.stringify(first.message.params).includes(expected), expected);
+  }
 });

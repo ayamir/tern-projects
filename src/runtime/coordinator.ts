@@ -106,7 +106,7 @@ function openIntent(project: Project, fresh: boolean, requested?: string, afterR
     fresh_from: !resume && record?.launch ? { launch: record.launch.id, session: saved.session } : undefined,
     previous: resume ? record?.launch : undefined,
     previousLocation: resume && record?.launch ? launches.location(project, record.launch) : undefined,
-    prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} and follow those instructions.`,
+    prompt: `Read the project coordinator instructions by running ${command} skill. Then run ${command} context ${project.slug} --active and follow those instructions.`,
   });
 }
 

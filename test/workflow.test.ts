@@ -201,9 +201,10 @@ esac
   const receipt = readJson<{ text: string }>(join(location, "queue", `${sha256(`inbox:${hashIds([item])}`)}.json`))!;
   const [notice, followUp] = receipt.text.split("\n");
   assert.equal(notice, "[tp inbox] t-0001 completed");
-  assert.ok([launcher, relative(project.dir, launcher)].some(path => followUp === `Run ${quote(path)} context`));
-  const contextResult = run("/bin/sh", ["-c", `${followUp.slice("Run ".length)} --json`], { env, cwd: project.dir });
-  assert.equal(JSON.parse(contextResult).slug, "demo");
+  assert.ok([launcher, relative(project.dir, launcher)].some(path => followUp === `Run ${quote(path)} context --active`));
+  const refresh = followUp.slice("Run ".length);
+  assert.match(run("/bin/sh", ["-c", refresh], { env, cwd: project.dir }), /^# Demo · active\n[\s\S]*\n## Resolved\n- 无已结案历史\n/);
+  assert.equal(JSON.parse(run("/bin/sh", ["-c", refresh.replace(" --active", " --json")], { env, cwd: project.dir })).slug, "demo");
   assert.ok(readFileSync(project.path("AGENTS.md"), "utf8").includes(quote(launcher)));
 });
 

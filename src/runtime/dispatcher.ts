@@ -82,7 +82,7 @@ export function startIntent(project: Project, { fresh, profile: requested, resta
     previousLocation: resume && previous ? launches.location(project, previous) : undefined,
     // A stop hands undelivered Inbox items back to the ticker, which may already have rerouted them.
     keepQueuedPrompt: record?.enabled === false ? ({ key }) => !key?.startsWith("inbox:") : undefined,
-    prompt: `You are the project dispatcher. Read ${quote(promptFile("dispatcher"))} and ${quote(project.path(INSTRUCTIONS_FILE))}. Run ${command} context ${project.slug} and follow the dispatcher role.`,
+    prompt: `You are the project dispatcher. Read ${quote(promptFile("dispatcher"))} and ${quote(project.path(INSTRUCTIONS_FILE))}. Run ${command} context ${project.slug} --active and follow the dispatcher role.`,
   });
 }
 
