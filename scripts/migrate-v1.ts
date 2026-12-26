@@ -17,7 +17,9 @@ const retiredThreadFields = ["docker", "lark", "browser", "grant", "sandbox"];
 const threadId = /^t-\d{4,}$/;
 const layout = ["memory", "scripts", "routines", "threads", "activity", "gates", "inbox/done", "uploads", ".state/scratch/coordinator"];
 // Copied in this order: the v1 library archives files its thread directory still has.
-const areas = ["agent/records", "agent/threads", "threads", "activity", "gates", "inbox", "scripts", "uploads", "routines", "scratch", "library"];
+const areas = ["agent/records", "memory", "agent/threads", "threads", "activity", "gates", "inbox", "scripts", "uploads", "routines", "scratch", "library"];
+// Records kept in the project directory itself; elsewhere these are links into agent/records.
+const rootRecords = ["TASKS.md", "MEMORY.md", "queue.md"];
 const stateFiles = ["claims.json", "inbox-counter.json", "inbox-seen.json", "routines-approved.json", "tern.json"];
 
 // Where a file of the v1 project lives in v2, by its path in the project; null when v2 has no place for it.
@@ -174,29 +176,43 @@ function copyProject(places: Places, partial: string, result: MigrationResult): 
     count(category, statSync(out(to)).size, same);
     if (!same) result.failed.push({ path: relative(source, from), reason: "目标内容与源文件不同，可能在迁移期间被写入" });
   };
+  // New path → old path, and the links to make once every file has its place.
+  const origins = new Map<string, string>(), links: string[] = [];
+  const place = (path: string, area: string) => {
+    const rel = relative(source, path), to = mapPath(rel)!;
+    if (!existsSync(out(to))) { copy(path, to, area); origins.set(to, rel); }
+    else if (digest(path) === digest(out(to))) count(`${area}（与线程目录相同，已合并）`, statSync(path).size, true);
+    else copy(path, `${to}.v1-archive`, `${area}（与线程目录不同，以 .v1-archive 并存）`);
+  };
   for (const area of areas) {
     if (!lstatSync(join(source, area), { throwIfNoEntry: false })?.isDirectory()) continue;
     for (const { path, kind } of walk(join(source, area))) {
-      const rel = relative(source, path), to = mapPath(rel)!;
-      if (kind !== "file") {
-        // v1 linked library/<id> into its category; the files themselves are copied from there.
-        if (/^library\/t-\d+$/.test(rel)) continue;
-        const linked = kind === "link" && !isAbsolute(readlinkSync(path)) ? mapPath(posix.join(posix.dirname(rel), readlinkSync(path))) : null;
-        if (linked) symlinkSync(posix.relative(posix.dirname(to), linked), out(to));
-        else result.skipped.push({ path: rel, reason: kind === "link" ? "符号链接指向项目外" : "不是普通文件" });
-      } else if (!existsSync(out(to))) copy(path, to, area);
-      else if (digest(path) === digest(out(to))) count(`${area}（与线程目录相同，已合并）`, statSync(path).size, true);
-      else copy(path, `${to}.v1-archive`, `${area}（与线程目录不同，以 .v1-archive 并存）`);
+      const rel = relative(source, path);
+      if (kind === "file") place(path, area);
+      // v1 linked library/<id> into its category; the files themselves are copied from there.
+      else if (kind === "link" && !/^library\/t-\d+$/.test(rel)) links.push(rel);
+      else if (kind === "other") result.skipped.push({ path: rel, reason: "不是普通文件" });
+    }
+  }
+  for (const name of rootRecords) if (lstatSync(join(source, name), { throwIfNoEntry: false })?.isFile()) place(join(source, name), name);
+  for (const rel of links) {
+    const to = mapPath(rel)!, old = readlinkSync(join(source, rel));
+    const linked = isAbsolute(old) ? null : mapPath(posix.join(posix.dirname(rel), old));
+    if (!linked) result.skipped.push({ path: rel, reason: "符号链接指向项目外" });
+    else if (lstatSync(out(to), { throwIfNoEntry: false })) result.skipped.push({ path: rel, reason: "符号链接的位置已有同名文件" });
+    else {
+      mkdirSync(dirname(out(to)), { recursive: true });
+      symlinkSync(posix.relative(posix.dirname(to), linked), out(to));
     }
   }
   for (const name of stateFiles) if (existsSync(join(source, ".state", name))) copy(join(source, ".state", name), `.state/${name}`, ".state");
-  rewriteDocuments(places, partial, copy, result);
+  rewriteDocuments(places, partial, origins, copy, result);
   moveThreadRecords(places, partial, result);
   const { created = now() } = readJson<{ created?: string }>(join(source, ".state", "project.json"), {});
   writeJson(out(".state/project.json"), { owner: PROJECT_OWNER, schemaVersion: SCHEMA_VERSION, status: "archived", created });
   writeAtomic(out("AGENTS.md"), agentsFile(new Project(dirname(target), basename(target)), settings));
 
-  const handled = new Set([...areas.map((path) => path.split("/")[0]), "PROJECT.md", "AGENTS.md", "TASKS.md", "MEMORY.md", "queue.md", "memory"]);
+  const handled = new Set([...areas.map((path) => path.split("/")[0]), ...rootRecords, "PROJECT.md", "AGENTS.md"]);
   for (const name of readdirSync(source).filter((name) => !handled.has(name))) {
     result.skipped.push({ path: name, reason: name === ".state" ? "已结案线程的运行记录、视图、协调者和调度员会话；切换后重新启动" : "v2 布局没有对应位置，需要时手工复制" });
   }
@@ -204,12 +220,11 @@ function copyProject(places: Places, partial: string, result: MigrationResult): 
 }
 
 // Rewrites documents, and brings along the scratch files they link to.
-function rewriteDocuments(places: Places, partial: string, copy: Copy, result: MigrationResult): void {
+function rewriteDocuments(places: Places, partial: string, origins: ReadonlyMap<string, string>, copy: Copy, result: MigrationResult): void {
   const { source } = places;
-  const origins = new Map([...walk(join(source, "agent", "records"))].map(({ path }) => [mapPath(relative(source, path)), relative(source, path)]));
-  for (const { path } of [...walk(partial)]) {
+  for (const { path, kind } of [...walk(partial)]) {
     const rel = relative(partial, path);
-    if (rel !== INSTRUCTIONS_FILE && !rewritable(rel)) continue;
+    if (kind !== "file" || (rel !== INSTRUCTIONS_FILE && !rewritable(rel))) continue;
     let text = readText(path);
     if (rel !== INSTRUCTIONS_FILE) {
       const next = rewriteText(text, origins.get(rel) ?? rel, rel, places);

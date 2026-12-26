@@ -180,7 +180,7 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 | `gate.resolved` | `gateId`、`kind`、`decision`、`waitMs` |
 | `thread.resolved` | `role`、`profile`、`model`、`totalDurationMs`、`reworkCount`、`prMerged` |
 
-上游没有提供的数值记为 `null`。`meta` 是可选的附加字段。
+上游没有提供的数值记为 `null`，例如 Codex 不上报费用。会话费用是累计值，某一轮没有上报时，它的费用计入下一次上报的那一轮。`meta` 是可选的附加字段。
 
 三方各司其职：
 

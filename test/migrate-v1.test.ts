@@ -1,7 +1,7 @@
 // scripts/migrate-v1.ts: a v1 project directory becomes a v2 project, and the source stays as it was.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -92,6 +92,11 @@ test("a v1 project migrates with verified copies, readable records and an untouc
   chmodSync(join(source, "scripts/run.sh"), 0o755);
   symlinkSync("Work/t-0001", join(source, "library/t-0001"));
   symlinkSync("../agent/records/memory/rules.md", join(source, "scratch/rules.md"));
+  mkdirSync(join(source, "uploads/nested"), { recursive: true });
+  symlinkSync("../../agent/records/memory/rules.md", join(source, "uploads/nested/rules.md"));
+  symlinkSync("only.txt", join(source, "agent/threads/t-0001/library/linked.txt"));
+  put("library/Work/t-0001/linked.txt", "archived");
+  symlinkSync("../agent/scratch/coordinator/unused.md", join(source, "scratch/dangling.md"));
   put(".state/project.json", JSON.stringify({ owner: "tern-projects", schemaVersion: 2, status: "active", created: "2026-01-01T00:00:00.000Z" }));
   put(".state/runs/run-2/runtime.json", '{"session":"s"}');
   put(".state/runs/run-1/runtime.json", "{}");
@@ -133,7 +138,39 @@ test("a v1 project migrates with verified copies, readable records and an untouc
   const report = text("migration-report.md");
   for (const part of ["不一致 0 个", "retired = true", "`telemetry`", "t-0002 · open"]) assert.ok(report.includes(part), part);
 
+  // Links in a directory with no files of its own, and one the walk meets before the file it names.
+  assert.equal(readlinkSync(project.path("uploads/nested/rules.md")), "../../memory/rules.md");
+  assert.equal(text("uploads/nested/rules.md"), text("memory/rules.md"));
+  assert.equal(text("threads/t-0001/library/linked.txt"), "archived");
+  assert.equal(lstatSync(project.path("threads/t-0001/library/linked.txt")).isFile(), true);
+  assert.match(report, /agent\/threads\/t-0001\/library\/linked\.txt` · .*同名文件/);
+  assert.equal(readlinkSync(project.path("scratch/dangling.md")), "../.state/scratch/coordinator/unused.md");
+
   const again = run();
   assert.equal(again.status, 1);
   assert.match(again.stderr, /already exists/);
+});
+
+test("a v1 project that keeps its records in its own directory migrates them too", (context) => {
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), "tp-migrate-")));
+  context.after(() => rmSync(temp, { recursive: true, force: true }));
+  const source = join(temp, "v1", "demo"), root = join(temp, "v2");
+  mkdirSync(join(source, "memory"), { recursive: true });
+  for (const [path, text] of Object.entries({
+    "PROJECT.md": '+++\nname = "Demo"\n+++\n\n# Rules\n', "TASKS.md": "# Tasks\n\n见 [规则](memory/rules.md)\n",
+    "MEMORY.md": "[规则](memory/rules.md)\n", "queue.md": "Queue\n", "memory/rules.md": "[任务](../TASKS.md)\n",
+  })) writeFileSync(join(source, path), text);
+  const done = spawnSync(process.execPath, [script, source, "--root", root], { encoding: "utf8" });
+  assert.equal(done.status, 0, done.stderr);
+  const project = Project.open(root, "demo"), text = (path: string) => readFileSync(project.path(path), "utf8");
+  assert.deepEqual(["TASKS.md", "memory/MEMORY.md", "memory/rules.md", "memory/records/queue.md"].map(text),
+    ["# Tasks\n\n见 [规则](memory/rules.md)\n", "[规则](rules.md)\n", "[任务](../TASKS.md)\n", "Queue\n"]);
+  assert.deepEqual(checkGovernance(project), []);
+  assert.equal(board(project).threads.length, 0);
+
+  // Nothing but PROJECT.md is required.
+  const bare = join(temp, "v1", "bare");
+  mkdirSync(bare);
+  writeFileSync(join(bare, "PROJECT.md"), '+++\nname = "Bare"\n+++\n');
+  assert.equal(spawnSync(process.execPath, [script, bare, "--root", root]).status, 0);
 });

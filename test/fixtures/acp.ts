@@ -85,12 +85,12 @@ const configOptions = (current = { mode, model, effort }) => [
   ...(current.model === orchestrator ? [] : [select(thinkingId, "thought_level", "Effort", current.effort, efforts)]),
 ];
 
-// The session's running cost, as Claude reports it.
+// Every client reports its context use; only Claude adds the session's running cost.
 let cost = 0;
 function complete(stopReason = "end_turn", message = stopReason === "cancelled" ? "Fixture interrupted" : "Fixture done") {
   chunk(message);
   cost += 0.25;
-  emit({ method: "session/update", params: { sessionId, update: { sessionUpdate: "usage_update", used: 1, size: 2, cost: { amount: cost, currency: "USD" } } } });
+  update({ sessionUpdate: "usage_update", used: 1, size: 2, ...(profile === "claude" && { cost: { amount: cost, currency: "USD" } }) });
   reply(promptId, { stopReason, usage: { inputTokens: 1200, outputTokens: 34, cachedReadTokens: 1000, totalTokens: 2234 } });
   promptId = undefined;
   pending = undefined;

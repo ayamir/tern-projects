@@ -22,7 +22,8 @@ export function createTurns({ fresh }: { fresh: boolean }) {
   const prompts = new Map<Rpc, PromptEntry>();
   // Deliveries accepted into each turn, recorded as completed when that turn ends.
   const deliveries = new Map<string, string[]>();
-  let costBefore: number | null = fresh ? 0 : null, cost: number | null = costBefore;
+  // The session's cost at the last report, and the one reported since the last turn ended, if any.
+  let costBefore: number | null = fresh ? 0 : null, cost: number | null = null;
 
   return {
     prompts,
@@ -67,7 +68,9 @@ export function createTurns({ fresh }: { fresh: boolean }) {
         error: error ? error.message?.trim() || `ACP prompt failed (${error.code ?? "unspecified code"})`
           : stopReason && stopReason !== "cancelled" && !interrupted ? quotaTurnError(entry.output.text) : undefined,
       };
-      costBefore = cost;
+      // The cost of a turn without a report is part of the next report's difference.
+      costBefore = cost ?? costBefore;
+      cost = null;
       return outcome;
     },
   };
