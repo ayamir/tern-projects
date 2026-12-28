@@ -112,17 +112,17 @@ local function batch_table(project, track)
 		table.insert(rows, { id = batch.id, cells = {
 			{ text = { ui.span(batch.id .. "  ", "num muted"), ui.span(batch.title) }, title = batch.title },
 			{ badge = { text = status(batch), tone = tones[batch.state] } },
+			batch.thread and { button = { text = batch.thread, act = thread_action(project, batch.thread), variant = "quiet" } } or "",
 			pr and { text = { ui.link(string.format("#%.0f", pr.number), pr.url), ui.span(pr.sha and "  " .. pr.sha or "", "num muted") } } or "",
 			{ text = ui.span(note, "muted"), title = note },
-			batch.thread and { button = { text = batch.thread, act = thread_action(project, batch.thread), variant = "quiet" } } or "",
 		} })
 	end
 	return ui.table({
 		{ id = "batch", head = t("tracks.batch"), grow = 2, priority = 3 },
 		{ id = "state", head = t("column.status"), priority = 3 },
+		{ id = "thread", head = t("column.thread"), priority = 3 },
 		{ id = "pr", head = "PR", priority = 2 },
 		{ id = "note", head = t("tracks.note"), grow = 1, priority = 0 },
-		{ id = "thread", head = t("column.thread"), priority = 1 },
 	}, rows)
 end
 
