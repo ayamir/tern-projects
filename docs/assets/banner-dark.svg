@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="200" viewBox="0 0 900 200" role="img" aria-labelledby="title desc">
+  <title id="title">TP · Tern Project</title>
+  <desc id="desc">一位协调者把工作分给四条并行线程，再汇合到一道闸门</desc>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <text x="40" y="108" font-size="76" font-weight="700" letter-spacing="-2" fill="#f0f6fc">TP</text>
+    <text x="150" y="80" font-size="26" font-weight="600" fill="#f0f6fc">Tern Project</text>
+    <text x="150" y="108" font-size="17" fill="#9198a1">Coding Agent 的并行编排层</text>
+    <text x="42" y="150" font-size="15" fill="#9198a1">一个对话入口 · 多条独立线程 · 只把决定留给你</text>
+  </g>
+  <g fill="none" stroke-width="2.5" stroke-linecap="round">
+    <path d="M500 100 C540 100 540 46 580 46 H740 C780 46 780 100 820 100" stroke="#4493f8"/>
+    <path d="M500 100 C540 100 540 82 580 82 H740 C780 82 780 100 820 100" stroke="#3fb950"/>
+    <path d="M500 100 C540 100 540 118 580 118 H740 C780 118 780 100 820 100" stroke="#ab7df8"/>
+    <path d="M500 100 C540 100 540 154 580 154 H740 C780 154 780 100 820 100" stroke="#d29922"/>
+    <path d="M820 100 H862" stroke="#3d444d"/>
+  </g>
+  <g>
+    <circle cx="640" cy="46" r="5" fill="#4493f8"/>
+    <circle cx="690" cy="46" r="5" fill="#4493f8"/>
+    <circle cx="600" cy="82" r="5" fill="#3fb950"/>
+    <circle cx="720" cy="82" r="5" fill="#3fb950"/>
+    <circle cx="660" cy="118" r="5" fill="#ab7df8"/>
+    <circle cx="620" cy="154" r="5" fill="#d29922"/>
+    <circle cx="700" cy="154" r="5" fill="#d29922"/>
+    <circle cx="500" cy="100" r="9" fill="#f85149"/>
+    <rect x="816" y="76" width="8" height="48" rx="4" fill="#39c5cf"/>
+    <circle cx="862" cy="100" r="5" fill="#3d444d"/>
+  </g>
+</svg>
