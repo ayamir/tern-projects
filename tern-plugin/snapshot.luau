@@ -548,6 +548,8 @@ local function utc_seconds(stamp)
 	return days * 86400 + tonumber(hour) * 3600 + tonumber(minute) * 60 + tonumber(second)
 end
 
+snapshot.utc_seconds = utc_seconds
+
 function snapshot.local_time(stamp, options)
 	local seconds = utc_seconds(stamp)
 	if not seconds then

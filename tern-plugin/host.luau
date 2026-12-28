@@ -6,8 +6,9 @@ local quota = require("./quota")
 local repositories = require("./repositories")
 local governance = require("./governance")
 local gates = require("./gates")
+local tracks = require("./tracks")
 local board_runs = {}
-local pages = { "overview", "activity", "repositories", "quota" }
+local pages = { "overview", "tracks", "activity", "repositories", "quota" }
 
 local groups = {
 	{ id = "waiting-on-you", tone = "warning" },
@@ -176,6 +177,10 @@ local function switch_project(state, slug, cwd, opts)
 	state.activity_page = nil
 	state.activity_filter_focused = false
 	state.repo_editor = nil
+	state.tracks_expanded = {}
+	state.tracks_filter = nil
+	state.tracks_error = nil
+	state.tracks_attaching = nil
 	state.cx:save()
 	if opts.refresh ~= false then
 		refresh(state, true)
@@ -751,6 +756,7 @@ tern.block.define("board", {
 		end
 		local state = {
 			cx = cx,
+			tracks_expanded = saved and type(saved.tracks_expanded) == "table" and table.clone(saved.tracks_expanded) or {},
 			cwd = cwd,
 			slug = slug,
 			home_cwd = home_cwd,
@@ -797,16 +803,21 @@ tern.block.define("board", {
 		}
 		local tabs = {}
 		for _, page in pages do
-			table.insert(tabs, ui.button(translate("board." .. page), { key = page, on = state.page == page, actions = { click = page } }))
+			local label = page == "tracks" and tracks.tab_label(state.data) or translate("board." .. page)
+			table.insert(tabs, ui.button(label, { key = page, on = state.page == page, actions = { click = page } }))
 		end
 		table.insert(nodes, ui.row(tabs))
 		if on_quota then
 			quota.view(state, nodes)
 		elseif state.data then
 			if state.error then
-				table.insert(nodes, ui.text({ ui.span(translate("board.refresh_failed", { detail = state.error }), "error") }))
+				local failure = translate("board.refresh_failed", { detail = state.error })
+				if state.page == "tracks" and updated ~= "" then failure ..= "  " .. translate("tracks.stale", { time = updated }) end
+				table.insert(nodes, ui.text({ ui.span(failure, "error") }))
 			end
-			if state.page == "activity" then
+			if state.page == "tracks" then
+				tracks.view(state, nodes)
+			elseif state.page == "activity" then
 				local active_slug = state.data.slug or state.slug
 				activity.view(state, nodes, function(card, target_block)
 					return thread_cell(card, target_block, active_slug)
@@ -828,6 +839,7 @@ tern.block.define("board", {
 			schema = 2,
 			initialized = true,
 			page = state.page,
+			tracks_expanded = state.tracks_expanded,
 			cwd = state.cwd,
 			slug = state.slug,
 			home_cwd = state.home_cwd,
@@ -852,7 +864,9 @@ tern.block.define("board", {
 		return false
 	end,
 	event = function(state, ev, cx)
-		if state.page == "activity" then
+		if state.page == "tracks" then
+			if tracks.event(state, ev, cx, live, refresh) then return end
+		elseif state.page == "activity" then
 			activity.event(state, ev, cx, live, refresh)
 		elseif state.page == "repositories" and state.data and repositories.event(state, ev, cx, live) then
 			return

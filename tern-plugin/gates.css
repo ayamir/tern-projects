@@ -1,4 +1,4 @@
-[data-surface="plugin.tp-dashboard.board"] [data-role="tp.gates"] {
+[data-surface="plugin.tp-dashboard.board"] :is([data-role="tp.gates"], [data-role="tp.tracks.waiting"]) {
 	padding: 10px 12px;
 	border: 1px solid light-dark(#db817a, #87433e);
 	border-radius: 8px;
