@@ -1131,6 +1131,9 @@ for _, col in node.p.cols do
 	for _, row in node.p.rows do assert_ok(row.cells[col.id], row.id .. " has a cell for " .. col.id) end
 end
 assert_eq(table.concat(sortable, " "), "thread group updated", "sortable columns")
+local at = {}
+for index, col in node.p.cols do at[col.id] = index end
+assert_ok(at.updated > at.pr, "updated hides before PR")
 local dated, undated = node.p.rows[1].cells.updated, node.p.rows[6].cells.updated
 assert_ok(dated.text[1].t:match("^2026%-12%-2%d %d%d:%d%d$"), "updated cell")
 assert_ok(dated.title:match("UTC"), "updated cell title carries the zone")

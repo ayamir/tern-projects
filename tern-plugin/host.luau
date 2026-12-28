@@ -649,8 +649,8 @@ local function board_view(state, nodes)
 			thread_cell(thread, block, slug),
 			{ badge = role },
 			status_cell(translate("group." .. group.id), group.tone),
-			updated_cell(thread.updated),
 			thread_progress(thread), pr_links(thread),
+			updated_cell(thread.updated),
 			block and session_cell(translate("board.session"), block, slug)
 				or thread.research and thread.research.github and { ui.link("GitHub", thread.research.github) } or "",
 			detail ~= "" and { text = detail, title = detail } or "",
@@ -678,9 +678,10 @@ local function board_view(state, nodes)
 		{ id = "thread", head = translate("column.thread"), grow = 2, priority = 3 },
 		{ id = "role", head = translate("column.role"), priority = 3 },
 		{ id = "group", head = translate("column.status"), priority = 3 },
-		{ id = "updated", head = translate("column.updated"), align = "end", mono = true, priority = 2 },
 		{ id = "progress", head = translate("column.progress"), grow = 1, priority = 1 },
 		{ id = "pr", head = "PR", priority = 2 },
+		-- Right of PR: equal priorities hide right to left, so PR stays visible as narrow as before.
+		{ id = "updated", head = translate("column.updated"), align = "end", mono = true, priority = 2 },
 		{ id = "session", head = "", align = "end", priority = 3 },
 		{ id = "views", head = translate("board.views"), grow = 1, priority = 1 },
 	}
