@@ -73,7 +73,7 @@ flowchart TB
 
 ### 多模型并行，按额度选档
 
-- 指定仓库时默认使用独立 worktree 和分支，多个执行者可以同时推进。
+- 指定仓库时，执行者和研究者默认使用独立 worktree 和分支，多项任务可以同时推进。
 - Claude Code、Codex 和 Antigravity 可以在一个项目里混用。档位（profile）决定客户端、模型和思考强度。
 - `tp quota --json` 读取各订阅的剩余额度，`tp profile choose` 从你给出的候选档位里选额度更充裕的一个。
 
@@ -144,6 +144,10 @@ tp init demo-app --goal '发布 1.0' --repo ~/dev/demo-app --coordinator-profile
 ```sh
 tp dashboard install demo-app --frontend tern
 ```
+
+- **手机端**：连接宿主后，在命令面板搜索「TP 项目看板」。从工作树或主目录打开时，依次选择当前活跃项目、安装时指定的项目或唯一登记的项目。
+- **项目会话**：运行看板窗口插件的 Tern 会话进入 TP 项目时，会在后台添加看板标签页，不抢焦点。手机连接同一宿主会话后可以直接切过去。手动关闭后，可用「在当前会话打开 TP 看板」恢复。
+- **桌面端**：浮窗入口保留，名称是「TP 项目看板（浮窗）」。
 
 **3. 启动协调者**
 

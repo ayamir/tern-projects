@@ -73,7 +73,7 @@ The dispatcher is optional. Without it, the ticker wakes the coordinator directl
 
 ### Multiple models in parallel, chosen by quota
 
-- When a repository is specified, threads use their own worktree and branch by default, so several workers can make progress at once.
+- When a repository is specified, workers and researchers use their own worktree and branch by default, so several tasks can move forward at once.
 - Mix Claude Code, Codex, and Antigravity in one project. A profile sets the client, model, and reasoning effort.
 - `tp quota --json` reads what is left on each subscription, and `tp profile choose` picks the candidate profile with more quota to spare.
 
@@ -144,6 +144,10 @@ Write rules for the agents in `INSTRUCTIONS.md`, such as how to verify work and 
 ```sh
 tp dashboard install demo-app --frontend tern
 ```
+
+- **On your phone**: connect to the host and search for "TP Project Dashboard" in the command palette. When you open it from a worktree or your home directory, it picks the active project, then the project named at install time, then the only registered project.
+- **In a project session**: when a Tern session running the dashboard window plugin enters a TP project, it adds a dashboard tab in the background without taking focus. A phone connected to the same host session can switch straight to it. If you close the tab, bring it back with "Open TP Dashboard in Current Session".
+- **On the desktop**: the quick window is still available as "TP Project Dashboard (Quick Window)".
 
 **3. Start the coordinator**
 
