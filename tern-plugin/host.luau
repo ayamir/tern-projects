@@ -23,6 +23,36 @@ for index, group in groups do
 	group_order[group.id] = index
 end
 
+-- Sortable thread columns, each with the direction a first click gives it.
+local first_dir = { thread = "desc", updated = "desc", group = "asc" }
+
+local function parse_sort(value)
+	if type(value) == "table" and first_dir[value.col] and (value.dir == "asc" or value.dir == "desc") then
+		return { col = value.col, dir = value.dir }
+	end
+end
+
+-- Zero-padded, so t-10000 follows t-9999; an ID of another shape compares as text.
+local function id_key(id)
+	local number = id:match("^t%-(%d+)$")
+	return number and string.format("t-%012d", tonumber(number)) or id
+end
+
+-- Ties go newest first under Status, then highest ID first, whichever the direction.
+local function sort_threads(rows, sort)
+	table.sort(rows, function(first, second)
+		local a, b = first.keys[sort.col], second.keys[sort.col]
+		if a ~= b then
+			if sort.dir == "asc" then return a < b end
+			return a > b
+		end
+		if sort.col == "group" and first.keys.updated ~= second.keys.updated then
+			return first.keys.updated > second.keys.updated
+		end
+		return first.keys.thread > second.keys.thread
+	end)
+end
+
 local function state_label(state)
 	return translate("state." .. state, { default = state })
 end
@@ -438,6 +468,14 @@ local function status_cell(label, tone)
 	return { badge = { text = label, tone = tone } }
 end
 
+local function updated_cell(stamp)
+	local shown = snapshot.local_time(stamp, { date = true, offset = false })
+	if shown == "" then
+		return ui.span("—", "muted")
+	end
+	return { text = shown, title = snapshot.local_time(stamp, { date = true }) }
+end
+
 local function pr_links(thread)
 	local links = {}
 	for _, kind in { "pr", "reviewedPr" } do
@@ -606,10 +644,12 @@ local function board_view(state, nodes)
 			end
 		end
 		totals[rank] = (totals[rank] or 0) + 1
-		table.insert(threads, { id = thread.id, rank = rank, cells = {
+		local keys = { thread = id_key(thread.id), group = rank, updated = thread.updated or "" }
+		table.insert(threads, { id = thread.id, keys = keys, cells = {
 			thread_cell(thread, block, slug),
 			{ badge = role },
 			status_cell(translate("group." .. group.id), group.tone),
+			updated_cell(thread.updated),
 			thread_progress(thread), pr_links(thread),
 			block and session_cell(translate("board.session"), block, slug)
 				or thread.research and thread.research.github and { ui.link("GitHub", thread.research.github) } or "",
@@ -629,9 +669,7 @@ local function board_view(state, nodes)
 		})
 	end
 	table.insert(nodes, ui.stats(stats))
-	table.sort(threads, function(first, second)
-		return first.rank == second.rank and first.id < second.id or first.rank < second.rank
-	end)
+	sort_threads(threads, state.thread_sort)
 	table.sort(inbox, function(first, second)
 		return first.id > second.id
 	end)
@@ -640,6 +678,7 @@ local function board_view(state, nodes)
 		{ id = "thread", head = translate("column.thread"), grow = 2, priority = 3 },
 		{ id = "role", head = translate("column.role"), priority = 3 },
 		{ id = "group", head = translate("column.status"), priority = 3 },
+		{ id = "updated", head = translate("column.updated"), align = "end", mono = true, priority = 2 },
 		{ id = "progress", head = translate("column.progress"), grow = 1, priority = 1 },
 		{ id = "pr", head = "PR", priority = 2 },
 		{ id = "session", head = "", align = "end", priority = 3 },
@@ -651,6 +690,11 @@ local function board_view(state, nodes)
 	end
 	local thread_table = ui.table(columns, threads, { empty = translate("board.empty_threads") })
 	thread_table.p.role = "tp.thread.table"
+	-- ui.table drops `sortable` and takes no `sort`, so both go on the built node.
+	for _, col in thread_table.p.cols do
+		col.sortable = first_dir[col.id] ~= nil
+	end
+	thread_table.p.sort = state.thread_sort
 	table.insert(nodes, thread_table)
 	governance.view(state, nodes)
 	table.insert(nodes, section(translate("board.inbox"), #inbox))
@@ -769,6 +813,7 @@ tern.block.define("board", {
 			request_id = 0,
 			loading = false,
 			page = page,
+			thread_sort = parse_sort(type(saved) == "table" and saved.thread_sort) or { col = "updated", dir = "desc" },
 		}
 		board_runs[cx.pane] = state
 		sync_follow(state, false)
@@ -848,6 +893,7 @@ tern.block.define("board", {
 			followed_publish_id = state.followed_publish_id,
 			target_seq = state.target_seq,
 			legacy_target_seq = state.legacy_target_seq,
+			thread_sort = state.thread_sort,
 		}
 	end,
 	key = function(state, key, cx)
@@ -872,6 +918,20 @@ tern.block.define("board", {
 			return
 		end
 		if ev.ev ~= "action" then
+			return
+		end
+		if ev.act == "sort" then
+			local asked = parse_sort(ev.value)
+			if asked then
+				local current = state.thread_sort
+				-- Tern always asks for ascending on a new column; ours may start descending.
+				if asked.col ~= current.col then
+					asked.dir = first_dir[asked.col]
+				else
+					asked.dir = current.dir == "asc" and "desc" or "asc"
+				end
+				state.thread_sort = asked
+			end
 			return
 		end
 		if gates.event(state, ev.act, live, refresh) then return end

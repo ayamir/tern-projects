@@ -2,11 +2,30 @@ import assert from "node:assert/strict";
 import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { board } from "../src/frontends/presentation.ts";
 import { SNAPSHOT_VERSION } from "../src/frontends/snapshot.ts";
 import { quote, writeJson } from "../src/core/lib.ts";
 import { fixture, eventually, startArgs } from "./fixtures/runs.ts";
-import type { DashboardProject } from "../src/frontends/dashboard.ts";
+import { snapshot as dashboard, type DashboardProject } from "../src/frontends/dashboard.ts";
 import type { ThreadRecord } from "../src/core/types.ts";
+
+test("dashboard v1 dates each thread by the latest of its record and progress times", async (context) => {
+  const run = fixture(context), slug = "updated-contract";
+  run.tp(["init", slug]);
+  const at = (hour: number) => `2026-12-20T0${hour}:00:00.000Z`;
+  const row = (id: string, times: object) => ({ id, title: id, status: "open", group: "working", live: { state: "idle" }, ...times });
+  const progress = (hour: number) => ({ progress: { percent: 1, activity: "x", at: at(hour) } });
+  const rows = [
+    row("t-0001", { created: at(1), updated: at(2), last_state_change: at(3), last_report_change: at(4), ...progress(5) }),
+    row("t-0002", { created: at(1), updated: at(2), last_state_change: at(3), last_report_change: at(6), ...progress(5) }),
+    row("t-0003", { created: at(1), updated: at(2), last_state_change: at(7) }),
+    row("t-0004", { created: at(1), updated: at(8) }),
+    row("t-0005", { created: at(9) }),
+    row("t-0006", { updated: "", last_state_change: "not a time" }),
+  ];
+  const { project } = await dashboard(run.root, slug, async (current) => ({ ...await board(current), threads: rows as never }));
+  assert.deepEqual(project!.threads.map(({ updated }) => updated), [at(5), at(6), at(7), at(8), at(9), undefined]);
+});
 
 test("board, context, thread show, attach and dashboard keep their CLI JSON paths", async (context) => {
   const s = fixture(context), slug = "billing", repo = s.repo("billing");
