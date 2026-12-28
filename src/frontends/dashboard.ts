@@ -32,6 +32,7 @@ interface DashboardLaunch {
 interface DashboardThread extends DashboardLaunch {
   id: string; title: string; profile?: string; role: ThreadRole; group: BoardGroup;
   interactive?: boolean; repo?: string; branch?: string;
+  updated?: string;
   progress: Pick<Progress, "percent" | "activity"> | null | undefined; pr?: PullRequest; reviewedPr?: PullRequest;
   research: { github?: string; lastChecked?: string } | undefined;
 }
@@ -72,6 +73,12 @@ const roles = ROLES.map(({ id, label, color, priority, tone }) => ({ id, label, 
 type BoardSource = (project: Project) => ReturnType<typeof board>;
 type FrontendsSource = (project: Project) => Promise<{ frontends: DashboardFrontend[]; ternFrontend?: string }>;
 
+// The latest of the times that parse, in the one format the dashboard compares and shows.
+function latest(...stamps: (string | undefined)[]): string | undefined {
+  const times = stamps.map((stamp) => Date.parse(stamp ?? "")).filter(Number.isFinite);
+  if (times.length) return new Date(Math.max(...times)).toISOString();
+}
+
 function launch({ state, block, error, views = [], interactions = [] }: DisplayedLive): DashboardLaunch {
   return {
     state, block, error,
@@ -91,6 +98,8 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
       group: thread.group, ...launch(thread.live),
       ...(thread.interactive && { interactive: true, repo: thread.repo || undefined, branch: thread.branch || undefined }),
       progress: thread.progress && { percent: thread.progress.percent, activity: thread.progress.activity },
+      // Not `thread.updated`: every save bumps it, ticker bookkeeping included.
+      updated: latest(thread.progress?.at, thread.last_state_change, thread.last_report_change, thread.created),
       error: thread.error || thread.live.error || thread.sync_error,
       pr: pullRequest(thread.pr, thread.pr_state, thread.pr_review, thread.pr_merge_commit, thread.merged_at),
       reviewedPr: pullRequest(thread.reviewed_pr?.url || thread.reviews, thread.reviewed_pr?.state),

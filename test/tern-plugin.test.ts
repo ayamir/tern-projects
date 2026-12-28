@@ -1068,6 +1068,114 @@ assert_eq(vm.tab_title(tab), "t-0786 100%", "restoring the default restores the 
 `);
 });
 
+test("未结案线程表默认按更新时间倒序，点击列头切换排序并保存偏好", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+reset_env()
+local vm = make_vm({ context = "host", host_panes = { { pane = 42 } } })
+-- Real builders: ui.table turns cells into a map by column id and drops unknown column fields.
+vm.tern.ui = real_tern.ui
+vm.require("./host")
+local board = vm.block_defs.board
+local cx = { pane = 42, cwd = root .. "/demo", cols = 120, rows = 40, render = function() end, save = function() end, open = function() end, frame = function() end }
+
+local function thread(id, group, day)
+	return { id = id, title = "Title " .. id, role = "worker", group = group, state = "idle",
+		updated = day and "2026-12-" .. day .. "T08:00:00.000Z" }
+end
+local manual = thread("t-0007", "idle", "19")
+manual.interactive, manual.repo, manual.branch = true, "/work/app", "fix"
+local payload = real_tern.json.encode({ project = {
+	slug = "demo", name = "Demo", status = "active", coordinator = { state = "idle", profile = "codex" }, inbox = {}, activity = {},
+	threads = {
+		thread("t-0932", "ready-for-review", "20"), thread("t-9999", "working", "22"), thread("t-10000", "working", "21"),
+		manual, thread("t-0008", "idle", "19"), thread("t-0001", "waiting-on-you"),
+	},
+} })
+
+local state
+local function open(saved)
+	state = board.init(cx, {}, saved)
+	table.remove(vm.pending_procs).cb({ status = 0, stdout = payload, stderr = "", timed_out = false })
+end
+local function find(node)
+	if node.k == "table" and node.p.role == "tp.thread.table" then return node end
+	for _, child in node.c or {} do
+		local found = find(child)
+		if found then return found end
+	end
+end
+local function expect(sort, order, label)
+	local node = assert(find(board.view(state).main), "thread table")
+	local ids = {}
+	for _, row in node.p.rows do table.insert(ids, row.id) end
+	assert_eq(node.p.sort.col .. " " .. node.p.sort.dir, sort, label)
+	assert_eq(table.concat(ids, " "), order, label)
+end
+local function send(value)
+	board.event(state, { ev = "action", id = "main.threads", act = "sort", value = value }, cx)
+end
+-- Tern asks for ascending on a new column and the opposite direction on the sorted one.
+local function click(col)
+	local current = find(board.view(state).main).p.sort
+	send({ col = col, dir = current.col == col and current.dir == "asc" and "desc" or "asc" })
+end
+
+local newest = "t-9999 t-10000 t-0932 t-0008 t-0007 t-0001"
+open()
+expect("updated desc", newest, "default")
+
+local node = find(board.view(state).main)
+local sortable = {}
+for _, col in node.p.cols do
+	if col.sortable then table.insert(sortable, col.id) end
+	for _, row in node.p.rows do assert_ok(row.cells[col.id], row.id .. " has a cell for " .. col.id) end
+end
+assert_eq(table.concat(sortable, " "), "thread group updated", "sortable columns")
+-- Ties hide the rightmost first, so the last column at the lowest priority is the first to go.
+local last = node.p.cols[#node.p.cols]
+assert_eq(last.id .. " " .. last.priority, "updated 1", "updated hides before the older columns")
+local dated, undated = node.p.rows[1].cells.updated, node.p.rows[6].cells.updated
+assert_ok(dated.text[1].t:match("^2026%-12%-2%d %d%d:%d%d$"), "updated cell")
+assert_ok(dated.title:match("UTC"), "updated cell title carries the zone")
+assert_eq(undated[1].t, "—", "missing time")
+assert_eq(node.p.rows[5].cells.workspace.text[1].t, "app · fix", "workspace column stays aligned")
+
+click("updated")
+expect("updated asc", "t-0001 t-0008 t-0007 t-0932 t-10000 t-9999", "updated again")
+click("thread")
+expect("thread desc", "t-10000 t-9999 t-0932 t-0008 t-0007 t-0001", "first click on thread")
+click("thread")
+expect("thread asc", "t-0001 t-0007 t-0008 t-0932 t-9999 t-10000", "thread again")
+click("group")
+expect("group asc", "t-0001 t-0932 t-9999 t-10000 t-0008 t-0007", "first click on status")
+click("group")
+expect("group desc", "t-0008 t-0007 t-9999 t-10000 t-0932 t-0001", "status again")
+click("updated")
+expect("updated desc", newest, "first click on updated")
+
+click("thread")
+for _, value in { false, "thread", {}, { col = "pr", dir = "asc" }, { col = "thread", dir = "sideways" } } do
+	send(value or nil)
+end
+expect("thread desc", "t-10000 t-9999 t-0932 t-0008 t-0007 t-0001", "invalid sort events are ignored")
+for _, page in { "tracks", "activity", "repositories", "quota" } do
+	state.page = page
+	send({ col = "updated", dir = "asc" })
+	assert_eq(state.thread_sort.col .. " " .. state.thread_sort.dir, "thread desc", "sort event on " .. page)
+end
+state.page = "overview"
+
+local saved = real_tern.json.decode(real_tern.json.encode(board.save(state)))
+open(saved)
+expect("thread desc", "t-10000 t-9999 t-0932 t-0008 t-0007 t-0001", "restored")
+for _, broken in { false, "thread", {}, { col = "pr", dir = "desc" }, { col = "thread", dir = "up" } } do
+	saved.thread_sort = broken or nil
+	open(saved)
+	expect("updated desc", newest, "fallback for a broken preference")
+end
+`);
+});
+
 test("tern-plugin Luau session sync, Quick auto-follow, focus routing, and race protection", { skip: !TERN_BIN }, async (context) => {
   await runBoardLuau(context, `
 -- Test 1: Main window session sync, M1 (background startup/session_ended isolation & write-failure retry), M2 (ordinary open + source fallback), M3 (reload reuses publish_id)
