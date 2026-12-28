@@ -118,6 +118,22 @@ test("a pull request reviewed over several rounds counts once, and only a fix af
   assert.deepEqual([total.reworkFree, total.reworkRounds, total.reworkDistribution], [5, 4, { 0: 5, 1: 2, 2: 1 }]);
 });
 
+test("a thread is counted under the policy it was dispatched with, not one that appears later", (context) => {
+  const demo = project(context), later = { policyId: "mh1" };
+  // Dispatched before the project named a policy.
+  demo.started(0, { threadId: "t-0001" });
+  demo.turn(1, { threadId: "t-0001", ...later });
+  demo.started(2, { threadId: "t-0002" }, { role: "reviewer", profile: "strict", reviews: pr(1) });
+  demo.resolved(3, { threadId: "t-0001", ...later }, { prMerged: true, pr: pr(1) });
+  // A log that lost the dispatch record falls back to the first label it has.
+  demo.turn(4, { threadId: "t-0003", policyId: "mh2" });
+  demo.resolved(5, { threadId: "t-0003", ...later }, { prMerged: false, pr: pr(2) });
+
+  assert.deepEqual(demo.json().workers.byPolicy.map(({ key, merged, withPr, reviewed, firstReviewPassed }: any) => [key, merged, withPr, reviewed, firstReviewPassed]),
+    [["未标记", 1, 1, 1, 1], ["mh2", 0, 1, 0, 0]]);
+  assert.equal(demo.json("--policy", "mh1").threads, 0);
+});
+
 test("policies are compared side by side, and a filter keeps whole threads and their pairing", (context) => {
   const demo = project(context);
   for (const [index, policyId] of ["policy-a", "policy-b"].entries()) {

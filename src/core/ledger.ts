@@ -3,6 +3,8 @@
 // which act through the ordinary CLI and gates (docs/v2-architecture.md).
 import { closeSync, constants, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { readText } from "./lib.ts";
+import { parseSettings, SETTINGS_FILE } from "./settings.ts";
 
 // Counters the agent reported for one turn; null when it reported none.
 export interface TurnUsage {
@@ -56,11 +58,18 @@ export function elapsed(from: string | undefined, to: string | undefined): numbe
   return Number.isFinite(ms) ? Math.max(0, ms) : null;
 }
 
+// Read for each record: the writers are separate processes that share no environment.
+function projectPolicyId(dir: string): string | undefined {
+  try { return parseSettings(readText(join(dir, SETTINGS_FILE))).policy_id; }
+  catch { return undefined; }
+}
+
 // Best effort: a ledger that cannot be written never delays or fails the operation it describes.
 // O_NONBLOCK keeps a FIFO or a stalled device at this path from blocking the caller.
 export function record<E extends keyof LedgerEvents>(project: { dir: string; slug: string }, event: E, data: LedgerEvents[E], context: LedgerContext = {}): void {
   try {
-    const policyId = context.policyId ?? process.env.TP_POLICY_ID;
+    // An empty label counts as unset.
+    const policyId = context.policyId || process.env.TP_POLICY_ID || projectPolicyId(project.dir);
     const line = `${JSON.stringify(ledgerEntry(project.slug, event, data, { ...context, policyId }))}\n`;
     const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = constants;
     const fd = openSync(join(project.dir, "ledger.jsonl"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600);

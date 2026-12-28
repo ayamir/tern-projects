@@ -19,6 +19,7 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 **新增**
 
 - `[notify] command`：出现新闸门或新自检告警时运行本地命令，从标准输入传入 JSON。
+- `[workflow] policy_id`：给项目打策略标签，账本记录自动带上 `policyId`，不再依赖各进程的 `TP_POLICY_ID`（仍设置时以环境变量为准）。用 `tp set <slug> policy_id <id>` 设置，空串清除。更新 TP 后重启 ticker；已在运行的协调者、调度员和线程重启后，轮次记录才带标签。
 - `ledger.jsonl`：追加记录派工、轮次用量、返工、闸门决定和结案，供外部工具分析。
 - 账本的线程事件带 `launchId`，可以找到对应的 `events.jsonl`；派工和结案事件带 `reviews`，结案事件带 `pr`，用来配对同一 PR 的执行者和复审者。旧记录不受影响。更新 TP 后，已在运行的线程重启后才会在轮次记录里带上 `launchId`。
 - `node scripts/ledger-summary.ts <slug>`：只读汇总账本，按策略、档位和仓库比较合并率、首次复审通过率、返工、token、费用和闸门等待，并列出值得查看的线程。`--json` 供脚本使用。
@@ -28,6 +29,8 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 - 六个角色的通用提示词位于 `prompts/`。
 
 ### 其他
+
+- 账本不再把刚合并的 PR 记成未合并：`tp thread resolve` 结案前向 GitHub 查一次（最多等 10 秒），已合并时记 `prMerged: true`；查不到时记 `null`，不阻塞结案。`scripts/ledger-summary.ts` 按派工时的策略归组，后来的标签不再改变线程归属。已写入的账本不会改写。
 
 - 清理 Inbox 噪音与自动归档机制：`followOwnPr` 不再为自身账号评论或纯 `PR opened`/`PR updated` 写入 Inbox；手动 `resolve` 不再写入静默 `resolved` 条目并自动归档该线程名下的非待办项；`ticker` 自动将静默项及已读的非唤醒信息项移入 `inbox/done/`，防止堆积占用调度员上下文。更新 TP 后重启 ticker 生效。
 

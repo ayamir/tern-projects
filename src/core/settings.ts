@@ -34,6 +34,7 @@ export interface KnownSettings {
   nudge: boolean;
   mute: boolean;
   pr_checks: boolean;
+  policy_id: string;
   memory_max_bytes: number;
   tasks_max_bytes: number;
   rules_max_bytes: number;
@@ -49,7 +50,7 @@ export type SettingKey = keyof KnownSettings;
 export const DEFAULTS: Readonly<KnownSettings> = {
   name: "", goal: "", frontend: "", worktree_root: "",
   coordinator_profile: "codex", dispatcher_profile: "", thread_profile: "codex", coordinator_profiles: [], thread_profiles: [],
-  start_threads: "propose", max_parallel_threads: 10, auto_resolve_days: 7, max_pending_gates: 3, nudge: true, mute: false, pr_checks: true,
+  start_threads: "propose", max_parallel_threads: 10, auto_resolve_days: 7, max_pending_gates: 3, nudge: true, mute: false, pr_checks: true, policy_id: "",
   memory_max_bytes: 3072, tasks_max_bytes: 8192, rules_max_bytes: 10240,
   notify_command: [],
 };
@@ -61,7 +62,7 @@ const LOCATIONS: Readonly<Record<SettingKey, readonly [table: string | null, key
   coordinator_profiles: ["profiles", "allowed_coordinators"], thread_profiles: ["profiles", "allowed_threads"],
   start_threads: ["workflow", "start_threads"], max_parallel_threads: ["workflow", "max_parallel_threads"],
   auto_resolve_days: ["workflow", "auto_resolve_days"], max_pending_gates: ["workflow", "max_pending_gates"],
-  nudge: ["workflow", "nudge"], mute: ["workflow", "mute"], pr_checks: ["workflow", "pr_checks"],
+  nudge: ["workflow", "nudge"], mute: ["workflow", "mute"], pr_checks: ["workflow", "pr_checks"], policy_id: ["workflow", "policy_id"],
   memory_max_bytes: ["doctor", "memory_max_bytes"], tasks_max_bytes: ["doctor", "tasks_max_bytes"], rules_max_bytes: ["doctor", "rules_max_bytes"],
   notify_command: ["notify", "command"],
 };
@@ -75,6 +76,7 @@ const HINTS: Partial<Record<SettingKey, string>> = {
   frontend: '# frontend = "tern"               # 默认取 config.json 的 defaults.frontend',
   worktree_root: '# worktree_root = "/path/to/dir"  # worktree 的父目录，默认建在主仓旁',
   dispatcher_profile: '# dispatcher = "codex"            # 默认与 coordinator 相同',
+  policy_id: '# policy_id = "baseline"          # 账本记录上的策略标签',
   notify_command: '# command = ["bash", "./scripts/notify.sh"]  # 有告警或新闸门时执行，stdin 收到 JSON',
 };
 
@@ -87,6 +89,7 @@ function problemWith(key: SettingKey, value: unknown): string | undefined {
   if (typeof value !== typeof fallback) return `must be a ${typeof fallback}`;
   if (typeof value === "number" && value < (positive.has(key) ? 1 : 0)) return `must be ${positive.has(key) ? "positive" : "zero or more"}`;
   if (key === "start_threads" && !dispatchModes.includes(value as string)) return "takes propose or auto";
+  if (key === "policy_id" && !/^[A-Za-z0-9._-]{0,64}$/.test(value as string)) return "takes up to 64 letters, digits, dots, underscores or hyphens";
 }
 
 // Unknown keys are ignored here and kept in the file by editSettings.
