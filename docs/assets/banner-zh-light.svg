@@ -6,7 +6,7 @@
     <text x="40" y="108" font-size="76" font-weight="700" letter-spacing="-2" fill="#1f2328">TP</text>
     <text x="150" y="80" font-size="26" font-weight="600" fill="#1f2328">Tern Project</text>
     <text x="150" y="108" font-size="17" fill="#59636e">Coding Agent 的并行编排层</text>
-    <text x="42" y="150" font-size="15" fill="#59636e">一个对话入口 · 多条独立线程 · 只把决定留给你</text>
+    <text x="42" y="150" font-size="15" fill="#59636e">最大化并发度，最小化注意力损耗</text>
   </g>
   <g fill="none" stroke-width="2.5" stroke-linecap="round">
     <path d="M500 100 C540 100 540 46 580 46 H740 C780 46 780 100 820 100" stroke="#0969da"/>
