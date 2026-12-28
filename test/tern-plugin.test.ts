@@ -2813,7 +2813,7 @@ const TRACKS = [
   { id: "k-0009", state: "broken", file: "tracks/k-0009.json", error: "批次 A 指向的线程 t-9999 不存在" },
 ];
 
-const runTracksLuau = (context: TestContext, checks: string) => {
+const runTracksLuau = (context: TestContext, checks: string, realUi = false) => {
   const zh = Object.fromEntries(parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "zh-Hans.toml"), "utf8")));
   return runBoardLuau(context, `
 reset_env()
@@ -2826,10 +2826,10 @@ local zh = real_tern.json.decode([====[${JSON.stringify(zh)}]====])
 vm.tern.i18n.t = function(key, args)
   return (zh[key] or key):gsub("{(%w+)}", function(name) return args and tostring(args[name]) end)
 end
-vm.tern.ui.button = function(text, props)
+${realUi ? "vm.tern.ui = real_tern.ui" : `vm.tern.ui.button = function(text, props)
   props.text = text
   return { k = "button", p = props }
-end
+end`}
 vm.require("./host")
 local def = vm.block_defs.board
 local all_tracks = real_tern.json.decode([====[${JSON.stringify(TRACKS)}]====])
@@ -2912,17 +2912,22 @@ assert_ok(has("1/3", active.c[1]) and has("运行中 8%", active.c[1]), "progres
 assert_ok(has("切页 <200 ms", active) and has("先做 A+B", active), "goal and decision")
 local batches = find(active, function(node) return node.k == "table" end)
 assert_ok(has("#503  75a36c4a", batches) and has("A+B 复验后再排期", batches) and has("正在定方案", batches), "PR, SHA, reasons and activity")
-assert_eq(batches.p.rows[1].cells[3].text[1].href, "https://github.com/example/repo/pull/503", "PR link")
-local priority = {}
-for _, column in batches.p.cols do priority[column.id] = column.priority end
-assert_ok(priority.note < priority.thread and priority.thread < priority.pr and priority.pr < priority.batch and priority.pr < priority.state, "narrow windows drop note, then thread")
+assert_eq(batches.p.rows[1].cells[3].button.text, "t-0002", "third cell is the thread")
+assert_eq(batches.p.rows[1].cells[4].text[1].href, "https://github.com/example/repo/pull/503", "PR link")
+assert_eq(plain(batches.p.rows[3].cells[5].text), "A+B 复验后再排期", "last cell is the note")
+assert_eq(batches.p.rows[3].cells[3], "", "a batch without a thread keeps its empty cell")
+local columns = {}
+for _, column in batches.p.cols do table.insert(columns, column.id .. ":" .. column.priority) end
+assert_eq(table.concat(columns, " "), "batch:3 state:3 thread:3 pr:2 note:0", "column order and narrow-window priorities")
+assert_eq(batches.p.cols[1].grow, 2, "batch grows twice as much")
+assert_eq(batches.p.cols[5].grow, 1, "note uses spare width")
 
 local stray = keyed("k-0005")
 assert_ok(has("1/2", stray.c[1]) and has("合并状态未知", stray.c[1]), "an unknown merge is not counted as done")
 local meter = find(stray, function(node) return node.k == "meter" end)
 assert_eq(meter.p.parts[1].token .. meter.p.parts[1].value .. meter.p.parts[2].token, "success0.5error", "unknown merge has its own colour")
 local badge = find(stray, function(node) return node.k == "table" end).p.rows[1].cells
-assert_ok(badge[2].badge.tone == "error" and badge[3].text[1].t == "#318", "error badge keeps the PR link")
+assert_ok(badge[2].badge.tone == "error" and badge[4].text[1].t == "#318", "error badge keeps the PR link")
 assert_ok(has("没有运行中的批次 · R1  等样本积累", keyed("k-0006").c[1]), "first waiting condition")
 assert_ok(has("有快模型时", keyed("k-0007").c[1]) and has("延迟没有实测", keyed("k-0007")), "revisit condition stays on the folded line")
 assert_ok(has("1/1", keyed("k-0008").c[1]) and has("全部完成 · ", keyed("k-0008").c[1]), "finished track with its time")
@@ -2952,6 +2957,80 @@ end
 `);
 });
 
+test("专题批次表在宽窗和 560px 窄窗保留前三列，线程按钮完整可见且无横向溢出", { skip: !TERN_BIN }, async context => {
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "tp-tracks-layout-")));
+  context.after(() => rmSync(work, { recursive: true, force: true }));
+  const viewPath = join(work, "view.json");
+  await runTracksLuau(context, `
+board.project.name = "演示项目"
+board.project.tracks = { all_tracks[4] }
+board.project.tracks[1].batches[1].title = "列表刷新与交互性能复验"
+refresh(board)
+click("tracks")
+def.event(state, { ev = "toggle", key = "k-0004", collapsed = false }, cx)
+real_tern.fs.write(${JSON.stringify(viewPath)}, real_tern.json.encode(def.view(state)))
+`, true);
+  writeFileSync(join(work, "plugin.toml"), `schema = 1
+id = "tp-tracks-layout"
+name = "Tracks Layout Test"
+version = "0.1.0"
+host = "host.luau"
+window = "window.luau"
+[[blocks]]
+id = "board"
+title = "演示看板"
+fullscreen = true
+`);
+  writeFileSync(join(work, "host.luau"), `
+local view = tern.json.decode(tern.fs.read(${JSON.stringify(viewPath)}))
+tern.block.define("board", { font = "sans", init = function() return {} end, view = function() return view end })
+`);
+  writeFileSync(join(work, "window.luau"), `
+tern.command({ id = "open", title = "演示看板", run = function(cx)
+  cx.layout:new_tab({ block = "tp-tracks-layout.board", cwd = "/tmp" })
+end })
+`);
+  const scenario = join(work, "tracks.txt");
+  writeFileSync(scenario, `size 1200 640 2
+rename "演示终端"
+plugins load ${JSON.stringify(work)}
+plugins run plugin.tp-tracks-layout.open
+plugins expect "t-0001"
+wait 200
+shot wide
+size 560 640 2
+wait 200
+shot narrow
+`);
+  const shot = spawnSync(TERN_BIN!, ["shot", scenario, "--out", work, "--flat", "--theme", "light"], {
+    env: { ...process.env, TERN_CONFIG_DIR: join(work, "config"), TERN_DAEMON_SOCKET: join(work, "d.sock") },
+    cwd: work, encoding: "utf8", timeout: 30_000,
+  });
+  assert.equal(shot.status, 0, shot.error?.message || shot.stderr || shot.stdout);
+  for (const name of ["wide", "narrow"]) {
+    const layout = JSON.parse(readFileSync(join(work, `${name}.layout.json`), "utf8")) as {
+      viewport: { width: number; deviceScaleFactor: number };
+      elements: { path: string; visible: boolean; rect: number[] }[];
+    };
+    assert.equal(layout.viewport.width, name === "wide" ? 1200 : 560);
+    assert.equal(layout.viewport.deviceScaleFactor, 2);
+    const headers = layout.elements.filter(e => /sf-tbl-row\.head>div\.sf-tbl-h$/.test(e.path));
+    assert.equal(headers.length, name === "wide" ? 5 : 3, "wide: all columns; narrow: three essential columns");
+    assert.ok(headers.slice(0, name === "wide" ? 5 : 3).every(e => e.visible), `${name}: batch, state and thread remain visible`);
+    const buttons = layout.elements.filter(e => /sf-tbl-body>div\.sf-tbl-row[^>]*>div\.sf-tbl-c\.c-btn>button\.[^>]+$/.test(e.path));
+    assert.equal(buttons.length, 2, "running and resolved thread buttons");
+    const tables = layout.elements.filter(e => e.path.endsWith(">div.sf-tbl"));
+    assert.equal(tables.length, 1, "one expanded batch table");
+    for (const element of [...tables, ...headers, ...buttons].filter(e => e.visible)) {
+      const [x, , width] = element.rect;
+      assert.ok(x >= 0 && x + width <= layout.viewport.width, `${name}: ${element.path} fits the viewport`);
+    }
+    assert.ok(buttons.every(e => e.visible && e.rect[2] > 40), `${name}: both thread buttons are fully visible`);
+    const third = headers[2].rect;
+    assert.ok(buttons.every(e => e.rect[0] >= third[0] && e.rect[0] + e.rect[2] <= third[0] + third[2]), `${name}: thread buttons are in the third column`);
+  }
+});
+
 test("专题跳转：审批回概览、答复进协调者、运行线程切标签、结案线程看历史、报告和原型按路径打开", { skip: !TERN_BIN }, async context => {
   await runTracksLuau(context, `
 refresh(board)
@@ -2966,10 +3045,14 @@ assert_eq(#opened, 2, "a track without files opens nothing")
 
 press("看线程", keyed("card-k-0003"))
 assert_eq(opened[3], "tern://tp-dashboard/focus/21?project=tracks", "a live thread opens its tab")
-assert_eq(find(keyed("k-0004"), function(node) return node.k == "table" end).p.rows[2].cells[5].button.act, "focus:tracks:21", "thread cell")
+local running = find(keyed("k-0004"), function(node) return node.k == "table" end).p.rows[2].cells[3].button
+assert_eq(running.act, "focus:tracks:21", "third-column thread action")
+click(running.act)
+assert_eq(opened[4], "tern://tp-dashboard/focus/21?project=tracks", "the table action falls through tracks to the host focus route")
+assert_eq(state.page, "tracks", "focusing a running thread keeps the tracks page")
 
 press("进聊天答复", keyed("card-k-0001"))
-assert_eq(opened[4], "tern://tp-dashboard/focus/10?project=tracks", "answers go to the coordinator")
+assert_eq(opened[5], "tern://tp-dashboard/focus/10?project=tracks", "answers go to the coordinator")
 board.project.coordinator.block = nil
 click("refresh")
 refresh(board)
@@ -2980,7 +3063,7 @@ local attach = table.remove(vm.pending_procs, 1)
 assert_eq(attach.argv[4] .. " " .. attach.argv[5], "coordinator attach", "a hidden coordinator is attached first")
 attach.cb({ status = 1, stdout = "", stderr = "fixture attach failed" })
 assert_ok(has("打开协调者会话失败。fixture attach failed"), "attach failure is shown")
-assert_eq(#opened, 4, "a failed attach opens nothing")
+assert_eq(#opened, 5, "a failed attach opens nothing")
 
 press("去审批", keyed("card-k-0002"))
 assert_eq(state.page, "overview", "gates are decided on the overview only")
@@ -2988,7 +3071,8 @@ assert_eq(frames[#frames][1][1] .. " " .. frames[#frames][1][2], "reveal main.pa
 
 for _, case in { { track = "k-0004", row = 1, thread = "t-0002" }, { track = "k-0005", row = 1, thread = "t-0003" } } do
   click("tracks")
-  local cell = find(keyed(case.track), function(node) return node.k == "table" end).p.rows[case.row].cells[5]
+  local cell = find(keyed(case.track), function(node) return node.k == "table" end).p.rows[case.row].cells[3]
+  assert_eq(cell.button.act, "activity:" .. case.thread, "third-column history action")
   click(cell.button.act)
   assert_eq(state.page, "activity", "a resolved thread opens its history")
   local history = table.remove(vm.pending_procs, 1)
