@@ -162,6 +162,10 @@ test("tern-plugin manifest references existing entrypoints and styles", () => {
   for (const file of [host, windowEntry, ...styles]) {
     assert.ok(existsSync(join(PLUGIN_DIR, file)), `missing plugin asset: ${file}`);
   }
+  const board = manifest.split(/^\[\[blocks\]\]$/m).slice(1).find((entry) => /^id\s*=\s*"board"$/m.test(entry));
+  assert.ok(board, "board block is registered");
+  assert.match(board, /^palette\s*=\s*true$/m);
+  assert.match(board, /^fullscreen\s*=\s*true$/m);
   // Tern owns the side tab column: a plugin rule here overrides its default width and, in Rail, blocks drag resize.
   const css = styles.map((file) => readFileSync(join(PLUGIN_DIR, file), "utf8")).join("\n");
   assert.doesNotMatch(css, /--vt-w\b|#(?:tabbar|sidebar|panel)\b/);
@@ -812,7 +816,7 @@ local function make_window_cx(state)
 	end
 	cx.sessions = {
 		current = function()
-			return state.session_name and { id = 1, name = state.session_name, current = true } or nil
+			return state.session_name and { id = state.session_id or 1, name = state.session_name, current = true } or nil
 		end,
 		list = function()
 			return state.sessions_list or {}
@@ -833,8 +837,18 @@ local function make_window_cx(state)
 	}
 	cx.session = {
 		panes = function() return state.panes end,
-		tabs = function() return {} end,
-		tab_of = function() return nil end,
+		tabs = function()
+			local tabs = {}
+			for _, pane in state.panes do
+				if pane.tab then table.insert(tabs, { id = pane.tab, session = pane.session }) end
+			end
+			return tabs
+		end,
+		tab_of = function(_, id)
+			for _, pane in state.panes do
+				if pane.pane == id then return pane.tab end
+			end
+		end,
 		sessions = function() return state.sessions_list or {} end,
 		pane = function(_, target)
 			if target == "@focused" then
@@ -870,12 +884,15 @@ local function make_window_cx(state)
 				end
 			end
 		end,
-		new_tab = function(_, launch)
+		new_tab = function(_, launch, reveal)
 			state.next_pane = (state.next_pane or 100) + 1
-			local created = { pane = state.next_pane, block = launch.block, cwd = launch.cwd, args = launch.args }
+			local created = {
+				pane = state.next_pane, tab = state.next_pane, session = state.session_id or 1,
+				block = launch.block, cwd = launch.cwd, args = launch.args,
+			}
 			table.insert(state.panes, created)
 			table.insert(state.created_tabs, created)
-			state.focused = created
+			if not reveal or reveal.focus ~= false then state.focused = created end
 			return created.pane
 		end,
 		color_tab = function() end,
@@ -909,6 +926,17 @@ local function make_project_payload(slug, name, coord_block, thread_block)
 			},
 		},
 	})
+end
+
+local function open_project_board(vm, def, cx, saved)
+	local state = def.init(cx, {}, saved)
+	local request = vm.pending_procs[1]
+	if request and request.argv[4] == "list" then
+		local slug = assert(cx.cwd:match("/([^/]+)$"))
+		table.remove(vm.pending_procs, 1)
+		request.cb({ status = 0, stdout = real_tern.json.encode({ { slug = slug } }) })
+	end
+	return state
 end
 
 ${checks}
@@ -1094,7 +1122,7 @@ local payload = real_tern.json.encode({ project = {
 
 local state
 local function open(saved)
-	state = board.init(cx, {}, saved)
+	state = open_project_board(vm, board, cx, saved)
 	table.remove(vm.pending_procs).cb({ status = 0, stdout = payload, stderr = "", timed_out = false })
 end
 local function find(node)
@@ -1173,6 +1201,129 @@ for _, broken in { false, "thread", {}, { col = "pr", dir = "desc" }, { col = "t
 	open(saved)
 	expect("updated desc", newest, "fallback for a broken preference")
 end
+`);
+});
+
+test("命令面板看板从非项目目录打开时依次使用活跃、配置和唯一项目，并保存选择", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+local function check(label, entry, active, quick, catalog, expected, saved)
+	reset_env({ tp = "/usr/bin/tp", tern = "/usr/bin/tern", root = root,
+		quickProject = quick and { dir = root .. "/" .. quick } })
+	if active then write_state_channel("active-project", active_record(active, "pub")) end
+	local vm = make_vm({ context = "host", host_panes = { { pane = 82 } } })
+	vm.require("./host")
+	local def = vm.block_defs.board
+	local saves = 0
+	local cx = { pane = 82, cwd = entry, cols = 55, rows = 40, render = function() end,
+		save = function() saves += 1 end, open = function() end, frame = function() end }
+	local state = def.init(cx, {}, saved)
+	if not saved or next(saved) == nil then
+		local lookup = assert(table.remove(vm.pending_procs, 1), label .. ": lookup")
+		assert_eq(table.concat(lookup.argv, " ", 4), "list --all --json", label .. ": TP lists registered projects")
+		local projects = {}
+		for _, slug in catalog do table.insert(projects, { slug = slug }) end
+		lookup.cb({ status = 0, stdout = real_tern.json.encode(projects) })
+	end
+	if not expected then
+		assert_eq(#vm.pending_procs, 0, label .. ": no arbitrary project loaded")
+		assert_eq(state.error, "error.project_session", label .. ": clear error")
+		return
+	end
+	local function finish_refresh()
+		local job = assert(table.remove(vm.pending_procs, 1), label .. ": dashboard load")
+		assert_eq(table.concat(job.argv, " ", 4), "dashboard " .. expected .. " --json", label .. ": dashboard target")
+		job.cb({ status = 0, stdout = make_project_payload(expected, "Loaded", 1, 2) })
+		assert_eq(state.data and state.data.name, "Loaded", label .. ": snapshot shown")
+	end
+	finish_refresh()
+	local stored = def.save(state)
+	assert_eq(stored.home_slug, expected, label .. ": saved home slug")
+	assert_eq(stored.slug, expected, label .. ": saved display slug")
+	assert_eq(stored.home_cwd, root .. "/" .. expected, label .. ": saved home directory")
+	assert_eq(stored.cwd, stored.home_cwd, label .. ": saved display directory")
+	if not saved or next(saved) == nil then assert_ok(saves > 0, label .. ": persists resolved project") end
+	def.event(state, { ev = "action", act = "refresh" }, cx)
+	finish_refresh()
+	return stored
+end
+
+local restored = check("active above config", "/worktree", "active", "quick", { "active", "quick" }, "active")
+check("restored even after active changes", "/worktree", "quick", "quick", { "active", "quick" }, "active", restored)
+check("config without active", nil, nil, "quick", { "quick", "other" }, "quick", {})
+check("unique when active/config are stale", root .. "/unregistered", "stale", "gone", { "sole" }, "sole")
+check("registered working directory wins", root .. "/other/nested", "active", "active", { "active", "other" }, "other")
+check("ambiguous without a preference", "/worktree", nil, nil, { "first", "second" }, nil)
+`);
+});
+
+test("项目会话后台挂载看板，尊重手动关闭，并能用当前会话命令重新打开", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+reset_env()
+local home = { pane = 10, tab = 10, session = 1, cwd = "/worktree" }
+local outside_board = { pane = 20, tab = 20, session = 2, block = "tp-dashboard.board", cwd = root .. "/alpha" }
+local state = { window_key = "", session_name = "Default", session_id = 1, focused = home,
+	panes = { home, outside_board }, toasts = {}, switched_sessions = {}, sent_events = {}, focused_history = {}, created_tabs = {} }
+local vm = make_vm({ context = "window" })
+vm.require("./window")
+local cx = make_window_cx(state)
+local function fire(event, payload)
+	for _, fn in vm.events[event] do fn(payload, cx) end
+end
+local function focus() fire("focus", { pane = home.pane, tab = home.tab }) end
+
+focus()
+assert_eq(#state.created_tabs, 0, "ordinary session has no automatic board")
+state.session_name = project_session_name("alpha")
+focus()
+local first = assert(state.created_tabs[1], "project session gets a board")
+assert_eq(first.cwd, root .. "/alpha", "new tab uses project directory")
+assert_eq(first.session, 1, "board in another session does not count")
+assert_eq(state.focused, home, "background creation leaves the original pane focused")
+assert_eq(#state.focused_history, 0, "background creation needs no focus round trip")
+focus()
+vm.fire_timers(cx, 0)
+vm.fire_timers(cx, 1000)
+assert_eq(#state.created_tabs, 1, "focus and polling keep one board")
+
+assert_eq(vm.commands.open.title, "commands.open_quick", "Quick command has a distinct title")
+local open_tab = assert(vm.commands["open-tab"]).run
+open_tab(cx)
+assert_eq(state.focused, first, "explicit command focuses the existing board")
+assert_eq(#state.created_tabs, 1, "explicit command reuses the board")
+
+table.remove(state.panes, table.find(state.panes, first))
+state.focused = home
+fire("tab_closed", { tab = first.tab })
+focus()
+fire("pane_closed", { pane = first.pane })
+focus()
+vm.fire_timers(cx, 1000)
+state.session_name = "Default"
+focus()
+state.session_name = project_session_name("alpha")
+focus()
+assert_eq(#state.created_tabs, 1, "closing the tab suppresses recreation on polling and re-entry")
+
+open_tab(cx)
+local reopened = assert(state.created_tabs[2], "explicit command overrides the close")
+assert_eq(state.focused, reopened, "reopened board gets focus")
+open_tab(cx)
+assert_eq(#state.created_tabs, 2, "reopened board is also reused")
+
+local palette_board = { pane = 30, tab = 30, session = 3, block = "tp-dashboard.board", cwd = "/worktree" }
+table.insert(state.panes, palette_board)
+write_state_channel("board-display/30", { root = root, slug = "beta", cwd = root .. "/beta", pane = 30 })
+state.session_id = 3
+state.session_name = project_session_name("beta")
+focus()
+open_tab(cx)
+assert_eq(#state.created_tabs, 2, "existing palette board is matched by its resolved project")
+assert_eq(state.focused, palette_board, "explicit command focuses the palette board too")
+
+state.window_key = "quick"
+focus()
+open_tab(cx)
+assert_eq(#state.created_tabs, 2, "Quick is excluded from the session tab path")
 `);
 });
 
@@ -1917,7 +2068,7 @@ vm.tern.i18n.t = function(key, args)
 end
 vm.require("./host")
 local def = vm.block_defs.board
-local state = def.init(cx, {}, nil)
+local state = open_project_board(vm, def, cx)
 local function reply(proc, value)
 	proc.cb({ status = 0, stdout = real_tern.json.encode(value), stderr = "", timed_out = false })
 end
@@ -2014,7 +2165,7 @@ local vm = make_vm({ context = "host", host_panes = { { pane = cx.pane } } })
 vm.tern.i18n.t = function(key, args) return key .. (args and args.detail and (": " .. args.detail) or "") end
 vm.require("./host")
 local def = vm.block_defs.board
-local state = def.init(cx, {}, nil)
+local state = open_project_board(vm, def, cx)
 local board = real_tern.json.decode(make_project_payload(slug, "Gate Queue", nil, nil))
 local a = { id = "g-0001", kind = "merge", title = "A", summary = "A summary", options = { "批准", "打回" }, status = "pending" }
 local b = { id = "g-0002", kind = "merge", title = "B", summary = "B summary", options = { "批准", "打回" }, status = "pending" }
@@ -2233,7 +2384,7 @@ if not close then
   refresh()
 else
   vm.tern.pane.list = function() return { { pane = cx.pane } } end
-  state = def.init(cx, {}, nil)
+  state = open_project_board(vm, def, cx)
   board.project.pendingGates = { c }
   refresh()
   click(c.id)
@@ -2306,7 +2457,7 @@ vm.tern.i18n.t = function(key, args)
 end
 vm.require("./host")
 local def = vm.block_defs.board
-local state = def.init(cx, {}, nil)
+local state = open_project_board(vm, def, cx)
 local board = real_tern.json.decode(make_project_payload(slug, "Gate Demo", nil, nil))
 local function reply(proc, value)
   proc.cb({ status = 0, stdout = real_tern.json.encode(value), stderr = "", timed_out = false })
@@ -2875,7 +3026,7 @@ local function button(label, node)
   return find(node or main(), function(item) return item.k == "button" and item.p.text == label end)
 end
 local function press(label, node) click(assert(button(label, node), "button " .. label).p.actions.click) end
-state = def.init(cx, {}, nil)
+state = open_project_board(vm, def, cx)
 ${checks}`);
 };
 
@@ -2892,6 +3043,7 @@ refresh(board)
 assert_eq(tab_labels(), "概览|专题 3|项目动态|仓库|订阅额度", "badge counts the waiting tracks only")
 local tabs = find(main(), function(node) return node.k == "row" and node.c[1] and node.c[1].p.key == "overview" end)
 assert_eq(tabs.c[2].p.key, "tracks", "second tab")
+assert_eq(tabs.p.wrap, true, "all pages stay reachable when the board is narrow")
 
 click("tracks")
 local strip = keyed("track-filter")

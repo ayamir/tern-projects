@@ -1,6 +1,10 @@
 [manifest.blocks.board]
 title = "TP Project Dashboard"
 
+[commands]
+open_quick = "TP Project Dashboard (Quick Window)"
+open_tab = "Open TP Dashboard in Current Session"
+
 [board]
 claims = "External claims"
 activity = "Project Activity"

@@ -1,6 +1,10 @@
 [manifest.blocks.board]
 title = "TP 项目看板"
 
+[commands]
+open_quick = "TP 项目看板（浮窗）"
+open_tab = "在当前会话打开 TP 看板"
+
 [board]
 activity = "项目动态"
 claims = "外部手工声明"

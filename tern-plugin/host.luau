@@ -380,8 +380,11 @@ refresh = function(state, force)
 	local req_version = state.project_version
 	state.loading = true
 	local repos = state.data and state.data.repos
-	snapshot.load_project(req_cwd, function(data, err, updated)
-		if not live(state) or state.request_id ~= req_id or state.cwd ~= req_cwd or state.project_version ~= req_version then
+	local function current()
+		return live(state) and state.request_id == req_id and state.cwd == req_cwd and state.project_version == req_version
+	end
+	local function complete(data, err, updated)
+		if not current() then
 			return
 		end
 		state.loading = false
@@ -408,6 +411,21 @@ refresh = function(state, force)
 				refresh(state)
 			end
 		end)
+	end
+	if not state.resolve_home then
+		snapshot.load_project(req_cwd, complete)
+		return
+	end
+	snapshot.resolve_board_project(req_cwd, function(slug, cwd, err)
+		if not current() then return end
+		if not cwd then return complete(nil, err) end
+		state.resolve_home = nil
+		state.home_cwd, state.home_slug = cwd, slug
+		state.cwd, state.slug = cwd, slug
+		req_cwd = cwd
+		state.cx:save()
+		record_displayed_project(state)
+		snapshot.load_project(cwd, complete)
 	end)
 end
 
@@ -818,8 +836,11 @@ tern.block.define("board", {
 		}
 		board_runs[cx.pane] = state
 		sync_follow(state, false)
+		state.resolve_home = (args == nil or (type(args) == "table" and next(args) == nil))
+			and (saved == nil or (type(saved) == "table" and next(saved) == nil))
+			and not is_following(state)
 		refresh(state, true)
-		record_displayed_project(state, config)
+		if not state.resolve_home then record_displayed_project(state, config) end
 		schedule_follow(state)
 		return state
 	end,
@@ -852,7 +873,7 @@ tern.block.define("board", {
 			local label = page == "tracks" and tracks.tab_label(state.data) or translate("board." .. page)
 			table.insert(tabs, ui.button(label, { key = page, on = state.page == page, actions = { click = page } }))
 		end
-		table.insert(nodes, ui.row(tabs))
+		table.insert(nodes, ui.node("row", { key = "tabs", wrap = true }, tabs))
 		if on_quota then
 			quota.view(state, nodes)
 		elseif state.data then

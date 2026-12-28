@@ -1,7 +1,8 @@
 local translate = tern.i18n.t
 local snapshot = require("./snapshot")
 local alerts = require("./alerts")
-local block = "tp-dashboard.board"
+local session_board = require("./session-board")
+local block = snapshot.board_block
 local quick_window = "quick"
 local open_prefix = tern.plugin.data .. "/open-board/"
 local thread_tabs = {}
@@ -153,8 +154,9 @@ local function sync_main_window(cx, trigger, ev)
 				end
 			end
 		end
-		local slug = snapshot.session_project(config, session_name)
+		local slug, cwd = snapshot.session_project(config, session_name)
 		if slug then
+			session_board.ensure(cx, config, session.id, slug, cwd, false)
 			local ok
 			if ended_was_active then
 				ok = record_active_project(config, slug, win_key, "publish")
@@ -197,7 +199,7 @@ local function sync_main_window(cx, trigger, ev)
 		end
 		return
 	end
-	local slug = snapshot.session_project(config, session_name)
+	local slug, cwd = snapshot.session_project(config, session_name)
 	if not slug then
 		pending_focus_publish = nil
 		initialized_window = true
@@ -205,6 +207,7 @@ local function sync_main_window(cx, trigger, ev)
 		last_window_key = win_key
 		return
 	end
+	session_board.ensure(cx, config, session.id, slug, cwd, false)
 	local normalized_root = snapshot.normalize_dir(config.root)
 	if effective == "poll" and not session_changed and type(pending_focus_publish) == "table" then
 		local pending = pending_focus_publish
@@ -460,13 +463,16 @@ tern.on("tab_closed", function(_, cx)
 	end
 end)
 
-tern.on("pane_closed", function(_, cx)
+tern.on("pane_closed", function(ev, cx)
 	if cx:window_key() == quick_window then
 		sync_quick_board_panes(cx, false)
+	else
+		session_board.pane_closed(ev.pane)
 	end
 end)
 
 tern.on("session_ended", function(ev, cx)
+	session_board.session_ended(ev.session)
 	sync_main_window(cx, "session_ended", ev)
 end)
 
@@ -890,9 +896,26 @@ end
 local function register_commands()
 	tern.command({
 		id = "open",
-		title = translate("manifest.blocks.board.title"),
+		title = translate("commands.open_quick"),
 		icon = "table",
 		run = open_dashboard,
+	})
+	tern.command({
+		id = "open-tab",
+		title = translate("commands.open_tab"),
+		icon = "table",
+		run = function(cx)
+			if cx:window_key() == quick_window then return end
+			local config = read_config(cx)
+			if not config then return end
+			local session = cx.sessions:current()
+			local slug, cwd = snapshot.session_project(config, session and session.name)
+			if not cwd then
+				cx:toast("error", translate("error.open_board"), translate("error.switch_to_project"))
+			elseif not session_board.ensure(cx, config, session.id, slug, cwd, true) then
+				cx:toast("error", translate("error.open_board"), translate("error.missing_plugin"))
+			end
+		end,
 	})
 end
 
