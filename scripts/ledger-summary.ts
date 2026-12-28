@@ -59,14 +59,15 @@ function turnOf({ data }: EntryOf<"turn.completed">, role: string): Turn {
 // Lines written before a field existed lack it; the thread's own record then fills the gap.
 function threadOf(id: string, entries: Entry[], record: ThreadRecord | null): Thread {
   const of = <E extends keyof LedgerEvents>(event: E) => entries.filter((entry) => entry.event === event) as unknown as EntryOf<E>[];
-  const start = of("thread.started")[0]?.data, end = of("thread.resolved").at(-1)?.data, reworks = of("thread.reworked");
+  const dispatch = of("thread.started")[0], start = dispatch?.data, end = of("thread.resolved").at(-1)?.data, reworks = of("thread.reworked");
   const role = start?.role ?? end?.role ?? (record ? threadRole(record) : "unknown");
   const turns = of("turn.completed").map((entry) => turnOf(entry, role));
   const launches = [record?.launch?.fresh_from?.launch, ...entries.map(({ launchId }) => launchId), record?.launch?.id];
   return {
     id, role, profile: start?.profile ?? turns[0]?.profile ?? end?.profile ?? record?.profile ?? "", model: turns[0]?.model ?? start?.model ?? end?.model ?? null,
-    policy: entries.find(({ policyId }) => policyId)?.policyId ?? null, repo: start?.repo ?? (record?.repo || null), title: start?.title ?? record?.title ?? "",
-    startedAt: Date.parse(start ? of("thread.started")[0].ts : record?.created ?? entries[0].ts),
+    // The policy the work was dispatched under; only a log without that record takes a later label.
+    policy: (dispatch ? dispatch.policyId : entries.find(({ policyId }) => policyId)?.policyId) ?? null, repo: start?.repo ?? (record?.repo || null), title: start?.title ?? record?.title ?? "",
+    startedAt: Date.parse(dispatch ? dispatch.ts : record?.created ?? entries[0].ts),
     pr: end?.pr ?? (record?.pr || null), reviews: end?.reviews ?? start?.reviews ?? (record?.reviews || record?.reviewed_pr?.url || null),
     turns, reworkedAt: reworks.map(({ ts }) => Date.parse(ts)), reworkCount: Math.max(count(end?.reworkCount) ?? 0, reworks.length),
     resolved: end ? { durationMs: count(end.totalDurationMs), merged: end.prMerged ?? null } : null,

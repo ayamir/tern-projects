@@ -112,6 +112,7 @@ max_pending_gates = 3             # 看板上待决闸门的提醒阈值
 nudge = true                      # 有新事件时唤醒协调者或调度员
 mute = false                      # 停发 [notify] 通知
 pr_checks = true
+# policy_id = "baseline"          # 账本记录上的策略标签：最多 64 个字母、数字、点、下划线或连字符
 
 [doctor]
 memory_max_bytes = 3072
@@ -183,7 +184,8 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 线程事件和协调者、调度员的 `turn.completed` 带 `launchId`，对应的完整记录是 `.state/runs/<launchId>/events.jsonl`。它至少保留 14 天，之后 `tp gc` 可能清理已结案线程的旧记录。
 
 - `base` 是 worktree 起点的提交。
-- `pr` 是线程自己的 PR，节拍器还没跟进时取自报告首行。`prMerged` 是结案时已知的合并状态。
+- `pr` 是线程自己的 PR，节拍器还没跟进时取自报告首行。
+- `prMerged` 是结案时的合并状态。缓存里的 PR 还没到合并或关闭时，`tp thread resolve` 先向 GitHub 查一次，查到后同步写回线程记录；PR 的分支和仓库须与线程一致。查不到就记 `null`。
 - `reviews` 是线程复审的 PR。派工时没给 `--reviews` 的，在 `thread.resolved` 里取自报告的 `Reviewed-PR:` 行。Worker 的 `pr` 等于 Reviewer 的 `reviews`，两者由此配对。
 
 这些字段是后来增加的，仍是 `v: 1`。较早的记录没有它们，读取时按缺省处理。
@@ -196,7 +198,7 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 2. **带外观察者只读。** 统计脚本、离线评估或决策模型读取账本，按自己的节奏运行，不进入内核进程。
 3. **策略经闸门回流。** 观察者用 `tp gate add` 提出选档、派工或规则调整，由用户决定。采纳后通过 `tp set`、`config.json` 或 `INSTRUCTIONS.md` 生效。
 
-实验某个策略时，用环境变量 `TP_POLICY_ID` 启动 `tp`，由此写入的记录会带上 `policyId`，供事后比较不同策略。
+实验某个策略时，用 `tp set <slug> policy_id <id>` 给项目打标签（设为空串即清除），此后写入的记录带上 `policyId`，供事后比较不同策略。环境变量 `TP_POLICY_ID` 优先于项目设置。
 
 ### 汇总脚本
 
@@ -213,7 +215,7 @@ node scripts/ledger-summary.ts <slug> [--root DIR] [--policy ID] [--since ISO] [
 - 闸门的决定和等待时长。
 - 返工、报错、token 或耗时偏高的线程，以及它们的任务书、报告和仍保留的 `events.jsonl`。
 
-账本不记录复审结论，首次复审通过率由事实推算：PR 已合并，且第一个复审线程启动后没有再续派执行者。`--policy` 和 `--since` 按派工时的策略和时间选取整个线程。
+账本不记录复审结论，首次复审通过率由事实推算：PR 已合并，且第一个复审线程启动后没有再续派执行者。`--policy` 和 `--since` 按派工时的策略和时间选取整个线程，派工时没有标签的线程归为「未标记」。
 
 ## 前端
 
