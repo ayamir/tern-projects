@@ -108,6 +108,7 @@ allowed_threads = []
 start_threads = "propose"         # propose 先征得同意，auto 直接派工
 max_parallel_threads = 10
 auto_resolve_days = 7             # 0 表示不自动结案
+idle_grace_seconds = 45           # 空闲且无新报告时，多久后提醒停摆；0 表示立即
 max_pending_gates = 3             # 看板上待决闸门的提醒阈值
 nudge = true                      # 有新事件时唤醒协调者或调度员
 mute = false                      # 停发 [notify] 通知
@@ -154,6 +155,8 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 ## 事件与通知
 
 `tp ticker start` 启动节拍器。它约每 15 秒检查一次各项目，同步报告，每两分钟查询一次 PR，把变化写入 Inbox，并在协调者或调度员空闲时唤醒它们。
+
+非静默线程停下却没有新报告时，节拍器写 `stopped without report`。进程已退出时立即写；进程仍在、只是空闲时，先等 `idle_grace_seconds`，期间开始新一轮或交付报告则不提醒。需要结束本轮、等后台任务回调的线程，用 `tp report --waiting [--waiting-seconds N]` 声明等待（默认 900 秒，最长 3600），到期仍无报告才提醒。声明只对当前 launch 有效，之后不带 `--waiting` 的上报或新一轮会撤销它。
 
 `[notify] command` 在出现新闸门或新自检告警时执行，工作目录是项目目录，标准输入是一行 JSON：
 

@@ -15,6 +15,9 @@ export interface Progress {
   percent: number;
   activity: string;
   at: string;
+  // tp report --waiting: a background wait, declared for this launch only.
+  waiting_until?: string;
+  waiting_launch?: string;
 }
 
 // A board row: the thread record with its observed state, group and Next lines.

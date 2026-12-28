@@ -53,10 +53,12 @@ const commands: Readonly<Record<string, Command>> = {
   profile: profileCommand,
   ticker: tickerCommand,
   doctor: doctorCommand,
-  report({ args, openProject }) {
+  report({ args, rest, openProject }) {
+    // parseArgs takes `--waiting 600` as the flag plus a stray argument, which would wait 900 instead.
+    if (args.waiting && rest.length) throw new Error(`--waiting takes no value; use --waiting-seconds ${rest[0]}`);
     const [slug, id, extra] = requireOne(args.thread, "--thread <slug>/<id>").split("/");
     if (extra !== undefined) throw new Error("--thread expects <slug>/<id>");
-    threads.progress(openProject(slug), id, args.percent, args.activity);
+    threads.progress(openProject(slug), id, args.percent, args.activity, args["waiting-seconds"] ?? (args.waiting ? "900" : undefined));
   },
   interaction: interactionCommand,
   thread: ({ args, rest, openProject }) => threadCommand(openProject(rest[1]), rest[0], rest[2], args),

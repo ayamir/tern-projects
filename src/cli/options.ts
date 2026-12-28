@@ -9,7 +9,7 @@ export const options = {
   title: text, "task-file": text, "from-task": text, "request-id": text, kind: text, base: text,
   github: text, ref: text, revoke: flag,
   quiet: flag, "no-quiet": flag, "if-enabled": flag,
-  reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text,
+  reviews: text, role: text, profile: text, "coordinator-profile": text, "thread-profile": text, text, "text-file": text, thread: text, percent: text, activity: text, waiting: flag, "waiting-seconds": text,
   add: text, line: text, adapter: text, update: flag, all: flag, "dry-run": flag, "ignore-keep": flag, "no-ticker": flag, "ticker-token": text,
   frontend: text, settings: text, cursor: text, option: { ...text, multiple: true }, turn: text, "launch-id": text, "coordinator-only": flag,
   summary: text, behavior: text, architecture: text, risks: text, action: text, choice: text, note: text, branch: text, owner: text,

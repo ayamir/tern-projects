@@ -36,6 +36,9 @@ test("invalid files and values are refused with the setting's place in the file"
     ['schema_version = 2\n[doctor]\n[doctor]\n', /doctor is defined twice/],
     ['schema_version = 2\n[[repos]]\nid = "app"\n', /repos must be \[\[repos\]\] tables with a path/],
   ] as const) assert.throws(() => parseSettings(text), message);
+  assert.equal(parseSettings("schema_version = 2\n").idle_grace_seconds, 45);
+  assert.equal(settingValue("idle_grace_seconds", "0", profiles), 0);
+  for (const value of ["-1", "1.5", ""]) assert.throws(() => settingValue("idle_grace_seconds", value, profiles), /invalid project setting idle_grace_seconds/);
   assert.equal(settingValue("max_parallel_threads", "4", profiles), 4);
   assert.throws(() => settingValue("max_parallel_threads", "0", profiles), /invalid project setting/);
   assert.throws(() => settingValue("nudge", "maybe", profiles), /invalid project setting nudge=maybe/);

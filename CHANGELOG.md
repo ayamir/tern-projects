@@ -30,6 +30,8 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 
 ### 其他
 
+- 等后台任务的线程不再被立即误报停摆：进程仍在、空闲且没有新报告时，`stopped without report` 改为等 `[workflow] idle_grace_seconds`（默认 45 秒，已有项目同样生效，`tp set <slug> idle_grace_seconds 0` 恢复立即提醒）后再写；进程已退出仍立即提醒。线程可在进度命令上加 `--waiting`（默认 900 秒，`--waiting-seconds` 最长 3600）声明正在等待后台任务，到期仍无报告时提醒并注明超时。更新 TP 后重启 ticker 生效；已在运行的线程读的是旧提示词，重启后才按新约定使用 `--waiting`。
+
 - 调度员不再漏掉向协调者的转交：节拍器唤醒调度员时附一行可直接执行的 `coordinator prompt` 命令（发给协调者的消息不变）；调度员指引要求所有交回事项都用它主动唤醒协调者，并写明无 PR 线程完工、复审 `PASS` 但不能合并、复审 `BLOCK` 有分歧或超限时的处理。更新 TP 后重启 ticker，并在调度员空闲时运行 `tp dispatcher restart <slug>` 读取新指引。
 
 - 账本不再把刚合并的 PR 记成未合并：`tp thread resolve` 结案前向 GitHub 查一次（最多等 10 秒），已合并时记 `prMerged: true`；查不到时记 `null`，不阻塞结案。`scripts/ledger-summary.ts` 按派工时的策略归组，后来的标签不再改变线程归属。已写入的账本不会改写。
