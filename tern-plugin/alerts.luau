@@ -4,7 +4,6 @@
 local snapshot = require("./snapshot")
 local gates = require("./gates")
 local t = tern.i18n.t
-local board_block = "tp-dashboard.board"
 local resolved_ttl_s = 600 -- outlives any dashboard load still in flight
 local alerts = {}
 local known -- gates this window is done with; nil until its first successful load, the baseline
@@ -16,12 +15,7 @@ function alerts.slug_of(id)
 end
 
 local function shows(config, pane, slug)
-	if not pane or pane.block ~= board_block then
-		return false
-	end
-	-- A Quick board follows other projects without changing its cwd.
-	local ok, displayed = snapshot.get_board_display_status(config, pane.pane)
-	return (ok and displayed or snapshot.project_slug(config, pane.cwd)) == slug
+	return snapshot.board_pane_project(config, pane) == slug
 end
 
 function alerts.board_pane(cx, config, slug)

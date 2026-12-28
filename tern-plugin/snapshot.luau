@@ -1,4 +1,5 @@
 local snapshot = {
+	board_block = "tp-dashboard.board",
 	poll_ms = 30000,
 	follow_ms = 500,
 	idle_follow_ms = 2000,
@@ -506,6 +507,13 @@ function snapshot.get_board_display_status(config, pane_id)
 	return true, nil
 end
 
+function snapshot.board_pane_project(config, pane)
+	if pane and pane.block == snapshot.board_block then
+		local ok, displayed = snapshot.get_board_display_status(config, pane.pane)
+		return (ok and displayed) or snapshot.project_slug(config, pane.cwd)
+	end
+end
+
 function snapshot.set_board_display(pane_id, record)
 	local ok = snapshot.write_channel(board_display_channel(pane_id), record, "bd-" .. tostring(pane_id))
 	return ok
@@ -637,6 +645,32 @@ end
 
 local function version_supported(data)
 	return type(data) == "table" and (data.snapshotVersion == nil or data.snapshotVersion == 1)
+end
+
+function snapshot.resolve_board_project(cwd, done)
+	local config
+	request(function(cfg)
+		config = cfg
+		return { "list", "--all", "--json" }
+	end, function(projects, err)
+		if not projects then return done(nil, nil, err) end
+		local by_slug = {}
+		local normalized = snapshot.normalize_dir(cwd)
+		for _, project in projects do
+			local dir = snapshot.project_dir(config, project.slug)
+			if dir then
+				if normalized and (normalized == dir or normalized:sub(1, #dir + 1) == dir .. "/") then
+					return done(project.slug, dir)
+				end
+				by_slug[project.slug] = dir
+			end
+		end
+		local active = snapshot.active_project(config)
+		local quick = config.quickProject and snapshot.project_slug(config, config.quickProject.dir)
+		local slug = by_slug[active] and active or by_slug[quick] and quick or (#projects == 1 and projects[1].slug)
+		if slug and by_slug[slug] then return done(slug, by_slug[slug]) end
+		done(nil, nil, translate("error.project_session"))
+	end)
 end
 
 local function board_args(config, slug)

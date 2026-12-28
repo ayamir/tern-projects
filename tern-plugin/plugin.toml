@@ -11,5 +11,5 @@ styles = ["quota.css", "roles.css", "gates.css"]
 [[blocks]]
 id = "board"
 title = "TP Project Dashboard"
-palette = false
+palette = true
 fullscreen = true
