@@ -50,7 +50,8 @@ export function followOwnPr(project: Project, thread: ThreadRecord, settings: Pr
   }
   return threads.save(project, thread, {
     pr: url, pr_state: summary.state, pr_review: summary.review_decision, pr_summary: summary,
-    merged_at: summary.state === "MERGED" ? thread.merged_at || now() : "",
+    merged_at: summary.state === "MERGED" ? summary.merged_at || thread.merged_at || now() : "",
+    pr_merge_commit: summary.merge_commit,
     pr_sequence: sequence, pr_followups: followups,
   });
 }

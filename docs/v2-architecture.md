@@ -2,10 +2,11 @@
 
 TP 是架在 Claude Code、Codex、Antigravity 等 Coding Agent 之上的编排层。它让多个 Agent 并行工作，把需要人处理的事收拢成少量决定。它面向任何软件、研究或文档项目，自身不含具体项目的规则。
 
-吞吐量来自并行线程和角色分工。注意力由四个机制保护：
+吞吐量来自并行线程和角色分工。注意力由五个机制保护：
 
 - **调度员**处理通知、复审派工等机械步骤。
 - **闸门**把派工、合并和其他取舍整理成结构化的决定。
+- **专题**记录一件大事分几批、为什么停；进度和合入结果从线程、闸门和 PR 自动得出。
 - **Inbox** 归并 PR、CI、完工和阻塞事件。
 - **动态与 `library/`** 保存结论和证据，随时可查。
 
@@ -25,7 +26,7 @@ flowchart LR
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/core/` | 项目、角色、线程、worktree、闸门、Inbox、动态、额度、自检和账本 |
+| `src/core/` | 项目、角色、线程、worktree、闸门、专题、Inbox、动态、额度、自检和账本 |
 | `src/runtime/` | ACP 会话、独立执行进程、消息队列、协调者、调度员、节拍器、例行任务和通知命令 |
 | `src/frontends/` | `FrontendAdapter` 契约、CLI 与 Tern 适配器、看板快照 |
 | `src/cli/` | `tp` 命令、执行进程入口、Tern 挂载入口 |
@@ -80,6 +81,7 @@ Auto Mode 意味着 Agent 拥有当前用户的文件和网络权限。TP 用以
     ├── threads/         # 线程记录；threads/<id>/ 下是任务书、报告和 library/ 证据
     ├── activity/        # 结论、提问和决定
     ├── gates/           # 闸门
+    ├── tracks/          # 专题：分批推进的事，首次登记时创建
     ├── inbox/           # 事件，处理后移入 inbox/done/
     ├── uploads/         # 用户提供的只读资料
     ├── ledger.jsonl     # 账本，首次记录时创建

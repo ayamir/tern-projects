@@ -4,6 +4,7 @@ import { basename, dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { brief as contextBrief } from "../core/context.ts";
 import { readText } from "../core/lib.ts";
+import { listTracks } from "../core/track-view.ts";
 import { promptFile } from "../core/roles.ts";
 import { Project, rootOf } from "../core/project.ts";
 import { renderBoard } from "../frontends/presentation.ts";
@@ -14,6 +15,7 @@ import { nice, options, requireOne, type Command, type Invocation } from "./opti
 import { claimCommand, claimsCommand, gateCommand, gcCommand, inboxCommand, routineCommand, setCommand, submitPrCommand, unclaimCommand } from "./project.ts";
 import { dashboardCommand, doctorCommand, frontendCommand, initCommand, listCommand, profileCommand, quotaCommand, tickerCommand, viewCommand } from "./system.ts";
 import { activityCommand, chatCommand, interactionCommand, threadCommand } from "./thread.ts";
+import { trackCommand } from "./track.ts";
 import { board } from "./views.ts";
 
 type ProjectCommand = (project: Project, invocation: Invocation) => unknown;
@@ -71,13 +73,15 @@ const commands: Readonly<Record<string, Command>> = {
   coordinator: coordinatorCommand,
   inbox: inboxCommand,
   gate: gateCommand,
+  track: trackCommand,
   routine: routineCommand,
 };
 
 async function showBoard(project: Project, args: Invocation["args"], seen: boolean): Promise<void> {
   const data = await board(project, seen, args.frontend);
   if (args.json) nice(data);
-  else console.log(renderBoard(data, seen, seen && args.active));
+  else if (seen && args.active) console.log(renderBoard({ ...data, tracks: listTracks(project, data.threads) }, true, true));
+  else console.log(renderBoard(data, seen));
 }
 
 async function main(): Promise<void> {

@@ -11,6 +11,17 @@ export interface PrSummary {
   commenters: string[];
   activity: Record<string, number>;
   head_oid: string;
+  // Present only once merged, so summaries recorded before these fields still compare equal.
+  merge_commit?: string;
+  merged_at?: string;
+}
+
+// What GitHub said about one PR, and whether and how it merged.
+export interface PrStatus {
+  url: string;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  mergeCommit?: string;
+  mergedAt?: string;
 }
 
 export type PrLine = { url: string; note?: undefined } | { url: null; note?: string };
@@ -26,6 +37,8 @@ interface GhPrView {
   reviews?: { author?: { login?: unknown } }[];
   state?: unknown;
   reviewDecision?: unknown;
+  mergeCommit?: { oid?: unknown } | null;
+  mergedAt?: unknown;
 }
 
 const GH_TIMEOUT = 10_000;
@@ -75,6 +88,12 @@ function gh(host: string | undefined, args: string[]) {
 
 export const sanitize = (s: unknown): string => [...String(s ?? "")].filter((c) => !/[\u0000-\u001f\u007f-\u009f]/.test(c)).slice(0, NAME_LIMIT).join("").trim();
 
+function mergeFacts(v: GhPrView): Pick<PrSummary, "merge_commit" | "merged_at"> {
+  if (sanitize(v.state).toUpperCase() !== "MERGED") return {};
+  const oid = sanitize(v.mergeCommit?.oid), at = Date.parse(sanitize(v.mergedAt));
+  return { ...(/^[0-9a-f]{40,64}$/i.test(oid) && { merge_commit: oid }), ...(at && { merged_at: new Date(at).toISOString() }) };
+}
+
 const FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
 
 /**
@@ -102,11 +121,12 @@ export function reduce(json: string, branch: string | undefined, origin: unknown
     summary: {
       state: sanitize(v.state).toUpperCase(), review_decision: sanitize(v.reviewDecision).toUpperCase(),
       failing_checks: failing, comment_count: comments.length, commenters, activity, head_oid: sanitize(v.headRefOid),
+      ...mergeFacts(v),
     },
   };
 }
 
-const FIELDS = "state,reviewDecision,statusCheckRollup,comments,reviews,headRefName,headRefOid,headRepository,headRepositoryOwner";
+const FIELDS = "state,reviewDecision,statusCheckRollup,comments,reviews,headRefName,headRefOid,headRepository,headRepositoryOwner,mergeCommit,mergedAt";
 
 export function view(url: string, origin: unknown, fields = FIELDS): string {
   if (!validPrUrl(url)) throw new Error("not a pull request URL");
@@ -116,6 +136,31 @@ export function view(url: string, origin: unknown, fields = FIELDS): string {
   const r = gh(host, args);
   if (!r.ok) throw new Error(`gh pr view: ${r.out}`);
   return r.stdout;
+}
+
+/**
+ * One PR's state and merge, or undefined when GitHub cannot say (offline, timed out, unreadable).
+ * With `owner`, the PR must also come from that branch and repository, as in reduce().
+ */
+export function prStatus(url: string, owner?: { branch: string; origin: unknown }, gh = view): PrStatus | undefined {
+  try {
+    const fields = "state,mergeCommit,mergedAt";
+    const json = gh(url, owner?.origin, owner ? `${fields},headRefName,headRepository,headRepositoryOwner` : fields);
+    const v: GhPrView = JSON.parse(json);
+    if (owner && reduce(json, owner.branch, owner.origin).ignored) return;
+    const state = (["OPEN", "CLOSED", "MERGED"] as const).find((known) => known === sanitize(v.state).toUpperCase());
+    const { merge_commit, merged_at } = mergeFacts(v);
+    if (state) return { url, state, ...(merge_commit && { mergeCommit: merge_commit }), ...(merged_at && { mergedAt: merged_at }) };
+  } catch { /* Unknown. */ }
+}
+
+/** GitHub names are case-insensitive. */
+export const samePr = (a: string | undefined, b: string | undefined): boolean => Boolean(a && b) && a!.toLowerCase() === b!.toLowerCase();
+
+/** Whether `text` holds this PR's address; pull/34 is not found in pull/347. */
+export function mentionsPr(text: string | undefined, url: string): boolean {
+  const [, ...rest] = (text ?? "").toLowerCase().split(url.toLowerCase());
+  return rest.some((after) => !/^\d/.test(after));
 }
 
 export function reviewedState(url: string): "OPEN" | "CLOSED" | "MERGED" {

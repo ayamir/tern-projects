@@ -2,6 +2,7 @@ import { lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { elapsed, record } from "./ledger.ts";
 import { now, readJson, writeJson } from "./lib.ts";
 import type { Project } from "./project.ts";
+import { requireRef } from "./track.ts";
 
 const idPattern = /^g-[0-9]{4,}$/;
 const kinds = ["dispatch", "merge", "decision"] as const;
@@ -16,6 +17,8 @@ export interface Gate {
   architecture?: string;
   risks?: string;
   ref?: string;
+  // The track (k-0001) or batch (k-0001/A) this gate decides.
+  track?: string;
   options: string[];
   status: "pending" | typeof actions[keyof typeof actions];
   createdAt: string;
@@ -48,7 +51,7 @@ export function list(project: Project, all = false): Gate[] {
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id, "en", { numeric: true }));
 }
 
-type GateInput = Partial<Pick<Gate, "title" | "summary" | "behavior" | "architecture" | "risks" | "ref" | "options">> & { kind?: string };
+type GateInput = Partial<Pick<Gate, "title" | "summary" | "behavior" | "architecture" | "risks" | "ref" | "track" | "options">> & { kind?: string };
 
 function summarize(details: (string | undefined)[]): string {
   return details.filter((detail): detail is string => !!detail).map((detail) => {
@@ -76,10 +79,11 @@ export function add(project: Project, input: GateInput): Gate {
     throw new Error("每个 --option 需要填写不同的单行选项");
   }
   return project.lock(() => {
+    const track = input.track === undefined ? undefined : requireRef(project, input.track);
     const sequence = ids(project).reduce((last, id) => Math.max(last, Number(id.slice(2))), 0) + 1;
     if (!Number.isSafeInteger(sequence)) throw new Error("闸门编号超出可用范围");
     const id = `g-${String(sequence).padStart(4, "0")}`;
-    const gate: Gate = { id, kind, title, summary, behavior, architecture, risks, ref: input.ref?.trim() || undefined, options, status: "pending", createdAt: now() };
+    const gate: Gate = { id, kind, title, summary, behavior, architecture, risks, ref: input.ref?.trim() || undefined, track, options, status: "pending", createdAt: now() };
     mkdirSync(project.path("gates"), { recursive: true });
     writeJson(project.path("gates", `${id}.json`), gate, true);
     return gate;

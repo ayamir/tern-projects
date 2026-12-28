@@ -4,6 +4,8 @@ import * as launches from "../runtime/launches.ts";
 import * as snapshot from "./snapshot.ts";
 import * as records from "../core/thread.ts";
 import { reportText } from "../runtime/threads.ts";
+import { compact } from "../core/activity.ts";
+import { TRACK_LABELS, type BatchView, type BrokenTrack, type TrackView } from "../core/track-view.ts";
 import type { AttachedView, LaunchTarget, ViewIssue, ViewObservation, ViewRef } from "./types.ts";
 import type { Owner } from "../core/types.ts";
 import type { Project } from "../core/project.ts";
@@ -23,6 +25,7 @@ export interface DisplayedBoard extends Board {
   threads: DisplayedThread[];
   ternError?: string;
   viewErrors?: readonly ViewError[];
+  tracks?: readonly (TrackView | BrokenTrack)[];
 }
 
 export interface ViewError extends ViewIssue { adapter: string }
@@ -141,7 +144,22 @@ const otherViews = (live: DisplayedLive) => (live.views ?? []).filter((view) => 
 
 export const claimLine = ({ id, repo, branch, owner, note }: ClaimRecord): string => [id, repo, branch, owner, note].filter(Boolean).join(" · ");
 
-// `active` folds the resolved threads into one line; every other section stays as it is.
+const batchPart = ({ id, label, percent, gate, thread }: BatchView): string =>
+  [id, percent === undefined ? label : `${label} ${percent}%`, gate?.id ?? thread].filter(Boolean).join(" ");
+
+// Batches that move or need someone; the rest are only counted.
+const notable: readonly string[] = ["wait", "queued", "run", "review", "stray"] satisfies BatchView["state"][];
+
+export function trackLine(track: TrackView | BrokenTrack): string {
+  if (track.state === "broken") return `- ${track.id} · 读取失败 · ${track.file} · ${track.error.replace(/\s+/g, " ")}`;
+  const { id, title, state, batches, done, asks, shelved } = track;
+  const details = shelved ? [`重评：${compact(shelved.revisit, 40)}`]
+    : [...asks.map(({ gate, text }) => [gate, compact(text, 40)].filter(Boolean).join(" ")), ...batches.filter((batch) => notable.includes(batch.state)).map(batchPart)];
+  return `- ${[`${id} ${title}`, `${TRACK_LABELS[state]}${batches.length && !shelved ? ` ${done}/${batches.length}` : ""}`, ...details].join(" · ")}`;
+}
+
+// `active` folds the resolved threads into one line and adds the unfinished tracks when there are
+// any; every other section stays as it is.
 export function renderBoard(data: DisplayedBoard, details = false, active = false): string {
   const lines = [
     `# ${data.settings.name || data.slug} · ${data.status}`,
@@ -155,6 +173,8 @@ export function renderBoard(data: DisplayedBoard, details = false, active = fals
   ];
   if (data.pendingGates?.length) lines.push("", "## Pending Gates", ...data.pendingGates.map(({ id, kind, title, ref }) =>
     `- ${id} · ${kind} · ${title}${ref ? ` · ${ref}` : ""}`), "");
+  const tracks = active ? (data.tracks ?? []).filter(({ state }) => state !== "done") : [];
+  if (tracks.length) lines.push("", "## 专题", ...tracks.map(trackLine), "");
   if (details && data.claims?.length) lines.push("", "## 外部手工声明", ...data.claims.map((claim) => `- ${claimLine(claim)}`), "");
   if (details) lines.push(
     `Commands: ${data.command}`,

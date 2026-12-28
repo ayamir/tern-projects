@@ -44,7 +44,7 @@ tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile NAME] [--role ${THREAD_ROLES.join("|")}] [--from-task TITLE] [--reviews URL] [--request-id ID]
-    [--quiet | --no-quiet] [--frontend ID] [--json]
+    [--track TRACK/BATCH] [--quiet | --no-quiet] [--frontend ID] [--json]
 tp thread list <slug> [--frontend ID] [--json]
 tp thread show <slug> <id> [--frontend ID] [--json]
 tp thread focus <slug> <id> [--frontend ID] [--launch-id ID]
@@ -72,9 +72,15 @@ tp activity unpin <slug> <id> [--json]
 tp inbox list <slug>
 tp inbox done <slug> [id ... | --all] [--json]
 tp gate add <slug> --kind dispatch|merge|decision --title TITLE [--summary SUMMARY]
-    [--behavior TEXT] [--architecture TEXT] [--risks TEXT] [--ref REF] [--option TEXT ...] [--json]
+    [--behavior TEXT] [--architecture TEXT] [--risks TEXT] [--ref REF] [--track TRACK[/BATCH]] [--option TEXT ...] [--json]
 tp gate list <slug> [--all] [--json]
 tp gate resolve <slug> <id> --action approve|reject|defer|close [--choice TEXT] [--note TEXT] [--json]
+tp track add <slug> --title TITLE [--source THREAD] [--goal TEXT] [--json]
+tp track batch <slug> <track>/<batch> [--title TITLE] [--after BATCH,BATCH] [--thread THREAD] [--pr URL]
+    [--done TEXT | --hold TEXT | --resume] [--json]
+tp track shelve <slug> <track> --reason TEXT --revisit TEXT [--json]
+tp track resume <slug> <track> [--json]
+tp track list <slug> [--all] [--json]
 tp routine list <slug>
 tp routine approve <slug> <name>
 tp ticker start|status|stop|run
@@ -89,6 +95,10 @@ resolved threads into a count and keeps every other section. list --all includes
 archived projects. Use --root PATH to select a TP root.
 Use --task-file - or --text-file - to read multiline text from standard input.
 gate add takes --summary or at least one of --behavior, --architecture and --risks.
+track batch adds a batch (--title required) or updates an existing one. The
+state of a batch comes from its thread, gates and PR. --pr, and --thread with a
+resolved thread, ask GitHub once whether the PR merged; run it again to refresh.
+A track finishes when all its batches are done; list hides it without --all.
 thread prompt and next --line start a turn when idle and require steering
 support during an active turn. Check pending input with thread show or attach
 and submit a decision with interaction answer. Use --launch-id to guard an

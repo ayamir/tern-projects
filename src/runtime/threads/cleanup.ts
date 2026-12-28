@@ -3,7 +3,7 @@ import { now, readText } from "../../core/lib.ts";
 import { Project } from "../../core/project.ts";
 import * as launches from "../launches.ts";
 import { homeReportPath, isOpen, load } from "../../core/thread.ts";
-import { normalizeOrigin, prLine, reduce, reviewedPrLine, view } from "../../core/pr.ts";
+import { normalizeOrigin, prLine, prStatus, reviewedPrLine, view, type PrStatus } from "../../core/pr.ts";
 import * as inbox from "../../core/inbox.ts";
 import { worktreeDisposal } from "../../core/worktree/disposal.ts";
 import { lifecycleStdio } from "../../core/lock.ts";
@@ -85,24 +85,21 @@ export function cleanup(project: Project, id: string, preview = false, { ignoreK
   }, { root: true, readOnly: preview });
 }
 
-interface LivePr { url: string; state: string }
-
 // A merge is usually followed by resolve before the ticker polls again, so ask GitHub now, outside
 // the project lock. Anything that goes wrong leaves the answer unknown and never stops a resolution.
-function livePr(project: Project, id: string, gh: typeof view): LivePr | undefined {
+function livePr(project: Project, id: string, gh: typeof view): PrStatus | undefined {
   try {
     const thread = load(project, id);
     if (!isOpen(thread) || thread.pr_state === "MERGED" || thread.pr_state === "CLOSED") return;
     const url = thread.pr || prLine(reportText(project, thread)).url;
     if (!url || !thread.branch || !normalizeOrigin(thread.origin)) return;
     // The report is the agent's text, so its PR passes the same ownership check as the ticker's.
-    const state = reduce(gh(url, thread.origin, "state,headRefName,headRepository,headRepositoryOwner"), thread.branch, thread.origin).summary?.state;
-    if (state && ["OPEN", "CLOSED", "MERGED"].includes(state)) return { url, state };
-  } catch { /* Offline, or gh cannot say. */ }
+    return prStatus(url, thread, gh);
+  } catch { /* An unreadable record is the resolution's to report. */ }
 }
 
 // The locked part of resolve. Callers that hold the project lock clean up after releasing it.
-export function markResolved(project: Project, id: string, reason = "manual", afterRunClose?: AfterRunClose, live?: LivePr): ThreadRecord {
+export function markResolved(project: Project, id: string, reason = "manual", afterRunClose?: AfterRunClose, live?: PrStatus): ThreadRecord {
   return project.lock(() => {
     let thread = load(project, id);
     if (isOpen(thread)) {
@@ -117,7 +114,7 @@ export function markResolved(project: Project, id: string, reason = "manual", af
       thread = save(project, thread, {
         status: "resolved", archived_at: now(), resolved_reason: reason,
         ...(seen && { pr: seen.url, pr_state: seen.state }),
-        ...(seen?.state === "MERGED" && { merged_at: thread.merged_at || now() }),
+        ...(seen?.state === "MERGED" && { merged_at: seen.mergedAt || thread.merged_at || now(), pr_merge_commit: seen.mergeCommit }),
       });
       record(project, "thread.resolved", {
         role: threadRole(thread), profile: thread.profile ?? "codex", model: thread.agent_settings?.model ?? null,

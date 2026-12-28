@@ -7,6 +7,7 @@ import { SNAPSHOT_VERSION } from "./snapshot.ts";
 import { ROLES, threadRole } from "../core/roles.ts";
 import { isOpen } from "../runtime/threads.ts";
 import { checkGovernance, type GovernanceAlert } from "../core/doctor.ts";
+import { listTracks, type BrokenTrack, type TrackView } from "../core/track-view.ts";
 import type { ActivityCard } from "../core/activity.ts";
 import type { FrontendListing } from "./registry.ts";
 import type { ViewRef } from "./types.ts";
@@ -17,7 +18,7 @@ import type { ClaimRecord } from "../core/claims.ts";
 import type { RepoEntry } from "../core/settings.ts";
 import type { ThreadRole } from "../core/types.ts";
 
-interface PullRequest { url: string; state?: string; review?: string }
+interface PullRequest { url: string; state?: string; review?: string; mergeCommit?: string; mergedAt?: string }
 type Approval = Pick<Interaction, "id" | "kind" | "title" | "message" | "mode" | "options" | "schema">;
 type DashboardView = Pick<ViewRef, "adapter" | "frontendId" | "endpointKey" | "viewId"> & { kind: "native-chat" };
 export type DashboardFrontend = Omit<FrontendListing, "settings">;
@@ -58,10 +59,11 @@ export interface DashboardProject {
   pendingGates?: (Gate & { summaryDerived?: boolean })[];
   claims?: ClaimRecord[];
   wipLimit?: number;
+  tracks?: (TrackView | BrokenTrack)[];
 }
 
-function pullRequest(url: string | undefined, state?: string, review?: string): PullRequest | undefined {
-  if (validPrUrl(url)) return { url, state, review } as PullRequest;
+function pullRequest(url: string | undefined, state?: string, review?: string, mergeCommit?: string, mergedAt?: string): PullRequest | undefined {
+  if (validPrUrl(url)) return { url, state, review, mergeCommit, mergedAt: mergedAt || undefined } as PullRequest;
 }
 
 // Tab colors, badges and labels, so a dashboard needs no role table of its own.
@@ -90,7 +92,7 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
       ...(thread.interactive && { interactive: true, repo: thread.repo || undefined, branch: thread.branch || undefined }),
       progress: thread.progress && { percent: thread.progress.percent, activity: thread.progress.activity },
       error: thread.error || thread.live.error || thread.sync_error,
-      pr: pullRequest(thread.pr, thread.pr_state, thread.pr_review),
+      pr: pullRequest(thread.pr, thread.pr_state, thread.pr_review, thread.pr_merge_commit, thread.merged_at),
       reviewedPr: pullRequest(thread.reviewed_pr?.url || thread.reviews, thread.reviewed_pr?.state),
       research: thread.research && { github: thread.research.github, lastChecked: thread.research.last_checked ?? thread.research.baseline },
     });
@@ -108,6 +110,7 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
     pendingGates: listGates(project).map((gate) => summaryDerived(gate) ? { ...gate, summaryDerived: true } : gate),
     ...(data.claims?.length && { claims: data.claims }),
     wipLimit: data.settings.max_pending_gates,
+    tracks: listTracks(project, data.threads),
   };
 }
 

@@ -207,6 +207,19 @@ test("resolve asks GitHub about a pull request it does not know to be merged or 
   assert.deepEqual(facts("t-0010"), [true, pull, "MERGED", true]);
 });
 
+test("resolve keeps the merge commit and time GitHub reports", (context) => {
+  const { project, add, answer } = workers(context), oid = "75a36c4a".padEnd(40, "0");
+  const resolved = (id: string, facts: object) => {
+    const { pr_merge_commit, merged_at } = resolveThread(project, add(id, { pr: pull, pr_state: "OPEN" }), "manual", undefined, () => JSON.stringify({ ...JSON.parse(answer(id, "MERGED")), ...facts }));
+    return [pr_merge_commit, merged_at];
+  };
+  assert.deepEqual(resolved("t-0001", { mergeCommit: { oid }, mergedAt: "2026-12-28T07:21:00Z" }), [oid, "2026-12-28T07:21:00.000Z"]);
+  // Without a time from GitHub, the resolution's own is the closest one known.
+  const [commit, at] = resolved("t-0002", { mergeCommit: null, mergedAt: null });
+  assert.equal(commit, undefined);
+  assert.ok(Date.now() - Date.parse(at!) < 60_000);
+});
+
 test("a resolution claims no more than a final cached state or a current answer about the same PR", (context) => {
   const { project, add, answer, change, facts, resolve } = workers(context), open = { pr: pull, pr_state: "OPEN" };
   // The ticker resolves from its cache alone.

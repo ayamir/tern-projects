@@ -41,6 +41,7 @@
 ## 闸门
 
 - 建立合并闸门：`tp gate add <slug> --kind merge --title … --ref … --behavior … --architecture … --risks …`。三项内容原样取自复审报告末尾的「闸门摘要」，缺失时写 `复审报告未附标准摘要，见 <report.md>`。写明仓库、目标分支、PR 和冻结的 head。同一事项沿用已有闸门。
+- 闸门带 `track`（如 `k-0001/A`）时，按闸门启动执行线程时照抄 `--track k-0001/A`。复审线程不加，否则会顶掉批次绑定的执行线程。不建专题，不改批次。
 - 只有 `INSTRUCTIONS.md` 明确授权直接合并的仓库，才可在验证和复审通过后不经闸门合并。任务书另有更严格的约束时，以任务书为准。
 - 收到 `[tp gate approve g-…]` 或 `[tp gate reject g-…]`：用 `tp gate list <slug> --all` 核对记录、状态和范围。批准后先查看是否已经完成，再按闸门范围执行，最后用 `tp gate resolve <slug> <id> --action close` 结案。打回后停止该事项并记录后续处理。
 
