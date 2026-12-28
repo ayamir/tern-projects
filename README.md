@@ -35,36 +35,33 @@ TP 让多个 Coding Agent 在同一个项目里并行工作：你和协调者对
 ## 工作方式
 
 ```mermaid
-flowchart LR
+flowchart TB
     You(["你"]) <-->|"对话"| Coordinator["Coordinator<br/>协调者"]
     You <-->|"拍板"| Gates{{"Gates<br/>闸门"}}
-    Coordinator -->|"派工"| Threads
     Coordinator -->|"提请决定"| Gates
+    Coordinator -->|"派工"| Threads
     subgraph Threads["并行线程"]
-        Worker["Worker<br/>执行者"]
-        Reviewer["Reviewer<br/>复审者"]
-        Researcher["Researcher<br/>研究者"]
-        Triager["Triager<br/>排查员"]
+        direction LR
+        Worker["Worker<br/>执行者"] ~~~ Reviewer["Reviewer<br/>复审者"] ~~~ Researcher["Researcher<br/>研究者"] ~~~ Triager["Triager<br/>排查员"]
     end
-    Threads -->|"报告与 PR"| Ticker["Ticker<br/>节拍器"]
-    Ticker -->|"唤醒"| Dispatcher["Dispatcher<br/>调度员"]
+    Dispatcher["Dispatcher<br/>调度员"] -->|"提请合并"| Gates
     Dispatcher -->|"复审与返工"| Threads
-    Dispatcher -->|"提请合并"| Gates
-    Dispatcher -->|"转交分歧"| Coordinator
+    Threads -->|"报告与 PR"| Ticker["Ticker<br/>节拍器"]
+    Ticker -->|"唤醒"| Dispatcher
     Threads -.->|"进度"| Tracks[("Tracks<br/>专题")]
-    Gates -.->|"状态"| Tracks
     Threads -.->|"事实"| Ledger[("Ledger<br/>账本")]
-    Gates -.->|"决定"| Ledger
 ```
 
-| 角色 | 职责 | 默认工作区 |
-| --- | --- | --- |
-| 🔴 协调者 `coordinator` | 和你对话，拆任务、派工、汇报 | 项目目录 |
-| 🩵 调度员 `dispatcher` | 在后台处理通知、派复审、续派返工 | 项目目录 |
-| 🔵 执行者 `worker` | 完成任务，交付报告和 PR | 独立 Git worktree |
-| 🟢 复审者 `reviewer` | 独立复审 PR | 独立空目录 |
-| 🟣 研究者 `researcher` | 调研、设计和原型 | 有仓库时用独立 worktree |
-| 🟡 排查员 `triager` | 常驻排查问题，默认静默 | 独立空目录 |
+闸门的状态和决定也会进入专题与账本。调度员遇到规格分歧时转交协调者。
+
+| 角色 | 标签颜色 | 职责 | 默认工作区 |
+| --- | --- | --- | --- |
+| 协调者 `coordinator` | 红 | 和你对话，拆任务、派工、汇报 | 项目目录 |
+| 调度员 `dispatcher` | 青 | 在后台处理通知、派复审、续派返工 | 项目目录 |
+| 执行者 `worker` | 蓝 | 完成任务，交付报告和 PR | 独立 Git worktree |
+| 复审者 `reviewer` | 绿 | 独立复审 PR | 独立空目录 |
+| 研究者 `researcher` | 紫 | 调研、设计和原型 | 有仓库时用独立 worktree |
+| 排查员 `triager` | 黄 | 常驻排查问题，默认静默 | 独立空目录 |
 
 调度员可选。不启动时，节拍器直接唤醒协调者。
 
