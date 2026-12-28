@@ -58,9 +58,9 @@ flowchart TB
 | --- | --- | --- | --- |
 | 协调者 `coordinator` | 红 | 和你对话，拆任务、派工、汇报 | 项目目录 |
 | 调度员 `dispatcher` | 青 | 在后台处理通知、派复审、续派返工 | 项目目录 |
-| 执行者 `worker` | 蓝 | 完成任务，交付报告和 PR | 独立 Git worktree |
+| 执行者 `worker` | 蓝 | 完成任务，交付报告和 PR | 指定仓库时默认使用独立 worktree 和分支 |
 | 复审者 `reviewer` | 绿 | 独立复审 PR | 独立空目录 |
-| 研究者 `researcher` | 紫 | 调研、设计和原型 | 有仓库时用独立 worktree |
+| 研究者 `researcher` | 紫 | 调研、设计和原型 | 指定仓库时默认使用独立 worktree 和分支 |
 | 排查员 `triager` | 黄 | 常驻排查问题，默认静默 | 独立空目录 |
 
 调度员可选。不启动时，节拍器直接唤醒协调者。
@@ -69,7 +69,7 @@ flowchart TB
 
 ### 多模型并行，按额度选档
 
-- 每个执行者有自己的 worktree 和分支，可以同时推进多项任务。
+- 指定仓库时默认使用独立 worktree 和分支，多个执行者可以同时推进。
 - Claude Code、Codex 和 Antigravity 可以在一个项目里混用。档位（profile）决定客户端、模型和思考强度。
 - `tp quota --json` 读取各订阅的剩余额度，`tp profile choose` 从你给出的候选档位里选额度更充裕的一个。
 
@@ -101,7 +101,9 @@ flowchart TB
 
 ## 安装
 
-需要 [mise](https://mise.jdx.dev)、Git、Perl，以及至少一个已登录的 Agent 客户端。跟进 GitHub PR 还需要已登录的 `gh`。
+需要 [mise](https://mise.jdx.dev)、Git、Perl、`gh`，以及至少一个已登录的 Agent 客户端。跟进 GitHub PR 时 `gh` 也要登录。
+
+下面的示例默认使用 Codex。只用 Claude 时，把最后一行换成 `tp doctor --profile claude`；只用 Antigravity 时，换成 `tp doctor --profile antigravity`。
 
 ```sh
 git clone https://github.com/ayamir/tern-projects.git
@@ -123,7 +125,15 @@ tp doctor
 tp init demo-app --goal '发布 1.0' --repo ~/dev/demo-app
 ```
 
-项目创建在 `~/tp-projects/demo-app`，数据根可以用 `--root` 或 `TP_ROOT` 更换。在 `INSTRUCTIONS.md` 写下给 Agent 的规则，例如验证方式和发布要求。模型档位写在 `~/tp-projects/config.json`，不写就用客户端的默认模型。
+项目创建在 `~/tp-projects/demo-app`，数据根可以用 `--root` 或 `TP_ROOT` 更换。
+
+上面的命令让协调者和执行线程默认使用 Codex。只用 Claude 时改用下面这条，只用 Antigravity 时再把两处 `claude` 换成 `antigravity`：
+
+```sh
+tp init demo-app --goal '发布 1.0' --repo ~/dev/demo-app --coordinator-profile claude --thread-profile claude
+```
+
+在 `INSTRUCTIONS.md` 写下给 Agent 的规则，例如验证方式和发布要求。模型档位写在 `~/tp-projects/config.json`，不写就用客户端的默认模型。
 
 **2. 安装 Tern 看板**（只用 CLI 时跳过）
 
@@ -176,7 +186,7 @@ tp board demo-app
 | 指定角色 | 加 `--role worker\|reviewer\|researcher\|triager` |
 | 追加要求 | `tp thread prompt <slug> <id> --text TEXT` |
 | 换档并新开会话 | `tp thread restart <slug> <id> --profile NAME --fresh` |
-| 打开手工会话（需要 Tern） | `tp chat <slug> --repo PATH` |
+| 打开手工会话 | `tp chat <slug> --repo PATH` |
 | 结束线程 | `tp thread resolve <slug> <id>` |
 
 **决定与专题**

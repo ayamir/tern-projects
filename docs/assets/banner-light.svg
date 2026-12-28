@@ -1,6 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="200" viewBox="0 0 900 200" role="img" aria-labelledby="title desc">
   <title id="title">TP · Tern Project</title>
   <desc id="desc">一位协调者把工作分给四条并行线程，再汇合到一道闸门</desc>
+  <rect width="900" height="200" fill="#ffffff"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <text x="40" y="108" font-size="76" font-weight="700" letter-spacing="-2" fill="#1f2328">TP</text>
     <text x="150" y="80" font-size="26" font-weight="600" fill="#1f2328">Tern Project</text>
