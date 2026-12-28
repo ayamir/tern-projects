@@ -9,16 +9,24 @@ import { lifecycleStdio } from "../../core/lock.ts";
 import type { ThreadRecord } from "../../core/types.ts";
 import { save, verify } from "./record.ts";
 
-export function progress(project: Project, id: string, percent: string | undefined, activity: string | undefined): void {
+// `waiting` is how long, in seconds, the thread expects to sit idle until a background task wakes it.
+export function progress(project: Project, id: string, percent: string | undefined, activity: string | undefined, waiting?: string): void {
   if (!/^\d{1,3}$/.test(percent ?? "") || Number(percent) > 100 || !activity?.trim() || activity.length > 160) {
     throw new Error("report needs --percent 0..100 and --activity");
+  }
+  if (waiting !== undefined && !(/^\d+$/.test(waiting) && Number(waiting) >= 1 && Number(waiting) <= 3600)) {
+    throw new Error("--waiting-seconds takes 1..3600");
   }
   // Workers report without the project lock, so check the format here.
   project.assertWritable();
   const thread = load(project, id);
   if (!isOpen(thread)) throw new Error("thread is resolved");
   verify(thread);
-  writeJson(join(metadata(thread), "progress.json"), { percent: Number(percent), activity: activity.trim(), at: now() });
+  const at = now();
+  writeJson(join(metadata(thread), "progress.json"), {
+    percent: Number(percent), activity: activity.trim(), at,
+    ...(waiting !== undefined && { waiting_until: new Date(Date.parse(at) + Number(waiting) * 1000).toISOString(), waiting_launch: thread.launch?.id }),
+  });
 }
 
 export function addNext(project: Project, id: string, line: string): void {

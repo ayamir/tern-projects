@@ -130,6 +130,9 @@ export interface ThreadRecord {
   last_group?: string;
   last_state_launch?: string;
   state_sequence?: number;
+  // An idle stop not yet reported: inside its grace period or a declared wait (ticker/thread-update.ts).
+  // `report` is the report_hash at the time, so a later report withdraws it.
+  pending_stop?: { launch: string; sequence: number; since: string; report?: string };
   [key: string]: unknown;
 }
 

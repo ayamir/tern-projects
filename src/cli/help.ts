@@ -63,7 +63,7 @@ tp thread prompt <slug> <id> (--text TEXT | --text-file FILE) [--launch-id ID] [
 tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--launch-id ID] [--json]
 tp interaction show <slug> <interaction-id> [--json]
 tp thread next <slug> <id> [--add TEXT] [--line N [--launch-id ID] [--request-id ID]]
-tp report --thread <slug>/<id> --percent N --activity TEXT
+tp report --thread <slug>/<id> --percent N --activity TEXT [--waiting] [--waiting-seconds N]
 tp activity list <slug>
 tp activity show <slug> <id>
 tp activity note|ask|decide <slug> <id> (--text TEXT | --text-file FILE) [--request-id ID] [--json]
@@ -103,6 +103,11 @@ with; when it cannot tell, use --fresh); another
 client (or routing) needs --fresh. A running turn needs --revoke to end it now.
 thread restart --role changes the role and resumes the existing session.
 New Triager threads default to --quiet. Use --no-quiet to enable notifications.
+report --waiting is for a client that a background task wakes: declare it before
+ending the turn, and the stopped-without-report alert is held for 900 seconds, or
+--waiting-seconds (1..3600). A later report without it, a new turn or an exit ends
+the wait. A client that starts no turn of its own waits in the foreground instead.
+Without a declaration an idle thread is reported after idle_grace_seconds (45).
 coordinator restart gracefully closes an idle runner and reopens its session.
 While a turn is active, finish it before retrying.
 --fresh or a different --profile starts a new session.

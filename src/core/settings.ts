@@ -30,6 +30,7 @@ export interface KnownSettings {
   start_threads: StartThreads;
   max_parallel_threads: number;
   auto_resolve_days: number;
+  idle_grace_seconds: number;
   max_pending_gates: number;
   nudge: boolean;
   mute: boolean;
@@ -50,7 +51,7 @@ export type SettingKey = keyof KnownSettings;
 export const DEFAULTS: Readonly<KnownSettings> = {
   name: "", goal: "", frontend: "", worktree_root: "",
   coordinator_profile: "codex", dispatcher_profile: "", thread_profile: "codex", coordinator_profiles: [], thread_profiles: [],
-  start_threads: "propose", max_parallel_threads: 10, auto_resolve_days: 7, max_pending_gates: 3, nudge: true, mute: false, pr_checks: true, policy_id: "",
+  start_threads: "propose", max_parallel_threads: 10, auto_resolve_days: 7, idle_grace_seconds: 45, max_pending_gates: 3, nudge: true, mute: false, pr_checks: true, policy_id: "",
   memory_max_bytes: 3072, tasks_max_bytes: 8192, rules_max_bytes: 10240,
   notify_command: [],
 };
@@ -61,7 +62,8 @@ const LOCATIONS: Readonly<Record<SettingKey, readonly [table: string | null, key
   coordinator_profile: ["profiles", "coordinator"], dispatcher_profile: ["profiles", "dispatcher"], thread_profile: ["profiles", "default_thread"],
   coordinator_profiles: ["profiles", "allowed_coordinators"], thread_profiles: ["profiles", "allowed_threads"],
   start_threads: ["workflow", "start_threads"], max_parallel_threads: ["workflow", "max_parallel_threads"],
-  auto_resolve_days: ["workflow", "auto_resolve_days"], max_pending_gates: ["workflow", "max_pending_gates"],
+  auto_resolve_days: ["workflow", "auto_resolve_days"], idle_grace_seconds: ["workflow", "idle_grace_seconds"],
+  max_pending_gates: ["workflow", "max_pending_gates"],
   nudge: ["workflow", "nudge"], mute: ["workflow", "mute"], pr_checks: ["workflow", "pr_checks"], policy_id: ["workflow", "policy_id"],
   memory_max_bytes: ["doctor", "memory_max_bytes"], tasks_max_bytes: ["doctor", "tasks_max_bytes"], rules_max_bytes: ["doctor", "rules_max_bytes"],
   notify_command: ["notify", "command"],
