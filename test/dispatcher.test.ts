@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readJson, writeJson } from "../src/core/lib.ts";
+import { quote, readJson, writeJson } from "../src/core/lib.ts";
+import { prefix } from "../src/core/project.ts";
 import { deliveries } from "../src/runtime/prompt-queue.ts";
 import type { LaunchRecord, LiveState, ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
@@ -39,6 +42,7 @@ test("without a dispatcher an ordinary thread completion still nudges the coordi
   const coordinator = await readyCoordinator(run, slug);
   const id = await completeThread(run, slug, repo, "legacy");
   await eventually(() => nudges(run, slug, coordinator.launchId).some(({ completed, text }) => completed && text.includes(`${id} completed`)));
+  assert.doesNotMatch(nudges(run, slug, coordinator.launchId)[0].text, /coordinator prompt/);
 });
 
 test("a project opts in to a separate dispatcher and reuses its launch", async (context) => {
@@ -82,12 +86,23 @@ test("the ticker delivers completion nudges only to the enabled dispatcher and f
   assert.equal(received().length, 1, "the same completion is only queued once");
   assert.deepEqual(nudges(run, slug, coordinator.launchId), []);
 
+  // The handoff line is a command the dispatcher can run as printed, from the project directory.
+  const [, refresh, handoff] = received()[0].text.split("\n");
+  assert.match(refresh, /^Run .+ context --active$/);
+  assert.equal(handoff, `Handoff to coordinator: ${prefix(run.root)} coordinator prompt ${slug} --text …`);
+  writeFileSync(join(run.tools, "mise"), `#!/bin/sh\nprintf '%s\\n' ${quote(process.execPath)}\n`, { mode: 0o755 });
+  const sent = spawnSync("/bin/sh", ["-c", handoff.slice("Handoff to coordinator: ".length).replace("…", "from-dispatcher")],
+    { cwd: join(run.root, slug), env: run.env, encoding: "utf8" });
+  assert.equal(sent.status, 0, sent.stderr);
+  await eventually(() => deliveries(runPath(run, slug, coordinator.launchId), { write: false })
+    .some(({ completed, text }) => completed && text === "from-dispatcher"));
+
   const stopped = run.json<Status>(["dispatcher", "stop", slug]);
   assert.equal(stopped.enabled, false);
   assert.equal(stopped.ended, true);
   const next = await completeThread(run, slug, repo, "fallback");
   await eventually(() => nudges(run, slug, coordinator.launchId).some(({ completed, text }) => completed && text.includes(`${next} completed`)));
-  assert.doesNotMatch(nudges(run, slug, coordinator.launchId).map(({ text }) => text).join("\n"), new RegExp(`${id} completed`));
+  assert.doesNotMatch(nudges(run, slug, coordinator.launchId).map(({ text }) => text).join("\n"), new RegExp(`${id} completed|coordinator prompt`));
 });
 
 test("re-enabling a dispatcher does not replay an undelivered nudge already handed to the coordinator", async (context) => {

@@ -30,6 +30,8 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 
 ### 其他
 
+- 调度员不再漏掉向协调者的转交：节拍器唤醒调度员时附一行可直接执行的 `coordinator prompt` 命令（发给协调者的消息不变）；调度员指引要求所有交回事项都用它主动唤醒协调者，并写明无 PR 线程完工、复审 `PASS` 但不能合并、复审 `BLOCK` 有分歧或超限时的处理。更新 TP 后重启 ticker，并在调度员空闲时运行 `tp dispatcher restart <slug>` 读取新指引。
+
 - 账本不再把刚合并的 PR 记成未合并：`tp thread resolve` 结案前向 GitHub 查一次（最多等 10 秒），已合并时记 `prMerged: true`；查不到时记 `null`，不阻塞结案。`scripts/ledger-summary.ts` 按派工时的策略归组，后来的标签不再改变线程归属。已写入的账本不会改写。
 
 - 清理 Inbox 噪音与自动归档机制：`followOwnPr` 不再为自身账号评论或纯 `PR opened`/`PR updated` 写入 Inbox；手动 `resolve` 不再写入静默 `resolved` 条目并自动归档该线程名下的非待办项；`ticker` 自动将静默项及已读的非唤醒信息项移入 `inbox/done/`，防止堆积占用调度员上下文。更新 TP 后重启 ticker 生效。
