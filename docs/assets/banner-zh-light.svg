@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="200" viewBox="0 0 900 200" role="img" aria-labelledby="title desc">
+  <title id="title">TP · Tern Project</title>
+  <desc id="desc">一位协调者把工作分给四条并行线程，再汇合到一道闸门</desc>
+  <rect width="900" height="200" fill="#ffffff"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <text x="40" y="108" font-size="76" font-weight="700" letter-spacing="-2" fill="#1f2328">TP</text>
+    <text x="150" y="80" font-size="26" font-weight="600" fill="#1f2328">Tern Project</text>
+    <text x="150" y="108" font-size="17" fill="#59636e">Coding Agent 的并行编排层</text>
+    <text x="42" y="150" font-size="15" fill="#59636e">最大化并发度，最小化注意力损耗</text>
+  </g>
+  <g fill="none" stroke-width="2.5" stroke-linecap="round">
+    <path d="M500 100 C540 100 540 46 580 46 H740 C780 46 780 100 820 100" stroke="#0969da"/>
+    <path d="M500 100 C540 100 540 82 580 82 H740 C780 82 780 100 820 100" stroke="#1a7f37"/>
+    <path d="M500 100 C540 100 540 118 580 118 H740 C780 118 780 100 820 100" stroke="#8250df"/>
+    <path d="M500 100 C540 100 540 154 580 154 H740 C780 154 780 100 820 100" stroke="#9a6700"/>
+    <path d="M820 100 H862" stroke="#d1d9e0"/>
+  </g>
+  <g>
+    <circle cx="640" cy="46" r="5" fill="#0969da"/>
+    <circle cx="690" cy="46" r="5" fill="#0969da"/>
+    <circle cx="600" cy="82" r="5" fill="#1a7f37"/>
+    <circle cx="720" cy="82" r="5" fill="#1a7f37"/>
+    <circle cx="660" cy="118" r="5" fill="#8250df"/>
+    <circle cx="620" cy="154" r="5" fill="#9a6700"/>
+    <circle cx="700" cy="154" r="5" fill="#9a6700"/>
+    <circle cx="500" cy="100" r="9" fill="#cf222e"/>
+    <rect x="816" y="76" width="8" height="48" rx="4" fill="#0e7490"/>
+    <circle cx="862" cy="100" r="5" fill="#d1d9e0"/>
+  </g>
+</svg>

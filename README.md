@@ -1,83 +1,292 @@
-# TP（Tern Project）
+<div align="center">
 
-TP 让多个 Coding Agent 在同一个项目里并行工作。你和协调者对话，协调者把工作派给独立线程；每个线程有自己的分支、报告和证据。需要你决定的事会变成闸门，其余进展可以随时查看。
+English | [简体中文](README.zh-CN.md)
 
-支持 Claude Code、Codex 和 Google Antigravity，适用于任何软件、研究或文档项目。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-en-dark.svg">
+  <img src="docs/assets/banner-en-light.svg" width="900" alt="TP · Tern Project, parallel orchestration for coding agents">
+</picture>
 
-## 安装
+![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity-8250df?style=flat-square)
+![Frontends](https://img.shields.io/badge/Frontends-Tern%20Dashboard%20%C2%B7%20CLI-0e7490?style=flat-square)
+![Node](https://img.shields.io/badge/Node-%E2%89%A5%2024-1a7f37?style=flat-square)
+![TypeScript](https://img.shields.io/badge/TypeScript-strict-0969da?style=flat-square)
+[![License](https://img.shields.io/badge/License-MIT-59636e?style=flat-square)](LICENSE)
 
-需要 [mise](https://mise.jdx.dev)、Git、Perl，以及至少一个已登录的 Agent 客户端。跟进 GitHub PR 还需要已登录的 `gh`。
+**Maximize concurrency, minimize attention tax.**
+
+TP runs multiple coding agents side by side in one project. You talk to a coordinator, and it hands tasks to independent threads.<br>
+Anything that needs your decision becomes a gate; everything else rolls up to a dashboard. It works for any software, research, or documentation project.
+
+[Quick start](#quick-start-in-3-minutes) · [How it works](#how-it-works) · [Features](#features) · [Commands](#command-reference) · [Architecture (Chinese)](docs/v2-architecture.md)
+
+</div>
+
+## 60-second demo
+
+https://github.com/user-attachments/assets/681314df-d191-4781-971f-0101e422fa82
+
+<p align="center"><sub>Animated walkthrough of a fictional project, 1080p, no sound</sub></p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/board-overview-en-dark.png">
+  <img src="docs/assets/board-overview-en-light.png" alt="Overview page of the Tern dashboard: two pending gate cards above a table of open threads, most recently updated first">
+</picture>
+
+<p align="center"><sub><b>Overview</b>: the gates waiting for you come first, then each thread's role, status, progress, and PR</sub></p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/board-tracks-en-dark.png">
+  <img src="docs/assets/board-tracks-en-light.png" alt="Tracks page of the Tern dashboard: tracks that need you, in progress, shelved, and done, with a table of batches">
+</picture>
+
+<p align="center"><sub><b>Tracks</b>: how a larger effort is split into batches, how far it has got, and what it is waiting for<br>Both screenshots show a fictional project. Batch status labels are translated here; the app currently shows them in Chinese.</sub></p>
+
+## How it works
+
+```mermaid
+flowchart TB
+    You(["You"]) <-->|"chat"| Coordinator["Coordinator"]
+    You <-->|"decide"| Gates{{"Gates"}}
+    Coordinator -->|"asks for a decision"| Gates
+    Coordinator -->|"dispatches"| Threads
+    subgraph Threads["Parallel threads"]
+        direction LR
+        Worker["Worker"] ~~~ Reviewer["Reviewer"] ~~~ Researcher["Researcher"] ~~~ Triager["Triager"]
+    end
+    Dispatcher["Dispatcher"] -->|"proposes merges"| Gates
+    Dispatcher -->|"reviews and rework"| Threads
+    Threads -->|"reports and PRs"| Ticker["Ticker"]
+    Ticker -->|"wakes"| Dispatcher
+    Threads -.->|"progress"| Tracks[("Tracks")]
+    Threads -.->|"facts"| Ledger[("Ledger")]
+```
+
+Gate states and decisions also feed the tracks and the ledger. When a review raises a disagreement about the spec, the dispatcher passes it to the coordinator.
+
+| Role | Tab color | What it does | Default workspace |
+| --- | --- | --- | --- |
+| Coordinator `coordinator` | Red | Talks with you, breaks down work, dispatches it, and reports back | Project directory |
+| Dispatcher `dispatcher` | Cyan | Handles notifications in the background, arranges reviews, and sends rework back | Project directory |
+| Worker `worker` | Blue | Completes tasks and delivers a report and a PR | Its own worktree and branch by default when a repository is specified |
+| Reviewer `reviewer` | Green | Reviews PRs independently | Its own empty directory |
+| Researcher `researcher` | Purple | Research, design, and prototypes | Its own worktree and branch by default when a repository is specified |
+| Triager `triager` | Yellow | Stays on call to investigate issues, quiet by default | Its own empty directory |
+
+The dispatcher is optional. Without it, the ticker wakes the coordinator directly.
+
+## Features
+
+### Multiple models in parallel, chosen by quota
+
+- When a repository is specified, workers and researchers use their own worktree and branch by default, so several tasks can move forward at once.
+- Mix Claude Code, Codex, and Antigravity in one project. A profile sets the client, model, and reasoning effort.
+- `tp quota --json` reads what is left on each subscription, and `tp profile choose` picks the candidate profile with more quota to spare.
+
+### Spend attention only on decisions
+
+- **Gates** turn dispatches, merges, and other trade-offs into cards that state the behavior change, architecture impact, and risks.
+- **Tracks** follow work that takes several batches. Batch progress, reviews, gates, and merges are derived automatically, with nothing to update by hand.
+- The dashboard's Tracks page puts whatever needs you first. Open the prototype or report from there, or jump to the thread.
+
+### Tern dashboard and CLI
+
+- The thread table sorts by most recent update. Click the Thread, Status, or Updated header to change the order.
+- Role badges match the colors of the Tern tabs. Click a thread to jump to its session.
+- You can do everything without Tern: chatting, dispatching, approving, and checking progress all have commands.
+- Threads run independently of the interface, so closing a terminal or tab does not interrupt them.
+
+### Quiet background scheduling
+
+- The ticker follows reports and PRs, and wakes the dispatcher or coordinator when something new happens.
+- The dispatcher arranges an independent review of each PR by a different model family. If the review fails and the problems are within the original task, it sends the same thread back to fix them.
+- Idle threads get a grace period (45 seconds by default). A thread waiting on a background job declares it with `tp report --waiting`, so it is not reported as stalled.
+
+### Lean context, continuous review
+
+- `tp context --active` folds resolved threads into one line, so each refresh takes up less context.
+- `ledger.jsonl` records dispatches, usage, rework, gate decisions, and resolved threads. The core only writes it and never analyzes it.
+- Tag different strategies with `policy_id`, then compare merge rate, rework, tokens, and time with `scripts/ledger-summary.ts`.
+- `routines/` runs prompts, or commands you have approved, on a schedule. Use it for regular retrospectives.
+
+## Installation
+
+You need [mise](https://mise.jdx.dev), Git, Perl, `gh`, and at least one coding agent client that is signed in. To follow GitHub PRs, sign in to `gh` as well.
+
+The examples below use Codex by default. If you only use Claude, replace the last line with `tp doctor --profile claude`; if you only use Antigravity, replace it with `tp doctor --profile antigravity`.
 
 ```sh
+git clone https://github.com/ayamir/tern-projects.git
+cd tern-projects
 mise install
 mise exec -- npm ci
 ln -s "$PWD/bin/tp" ~/.local/bin/tp
 tp doctor
 ```
 
-## 新建项目
+> [!WARNING]
+> **TP is not a sandbox.** Agents run in each client's Auto Mode by default, with your file and network permissions. Separate worktrees keep threads out of each other's way, but do not stop an agent from accessing other files. Use TP only with repositories and machines you trust.
+
+## Quick start in 3 minutes
+
+**1. Create a project**
 
 ```sh
-tp init demo-app --goal '发布 1.0' --repo ~/dev/demo-app
+tp init demo-app --goal 'Ship 1.0' --repo ~/dev/demo-app
 ```
 
-项目创建在 `~/tp-projects/demo-app`。数据根可以用 `--root` 或 `TP_ROOT` 更换。
+The project is created in `~/tp-projects/demo-app`. Change the data root with `--root` or `TP_ROOT`.
 
-1. 在 `INSTRUCTIONS.md` 写下给 Agent 的规则，例如验证方式和发布要求。
-2. 按需调整 `project.toml`，并在 `~/tp-projects/config.json` 添加模型档位。
-3. 启动协调者：
+This command sets both the coordinator and new threads to use Codex by default. If you only use Claude, run the command below instead. If you only use Antigravity, also replace both occurrences of `claude` with `antigravity`:
 
 ```sh
-tp open demo-app
+tp init demo-app --goal 'Ship 1.0' --repo ~/dev/demo-app --coordinator-profile claude --thread-profile claude
 ```
 
-`tp open` 使用默认前端，同时启动节拍器。第一次使用数据根时，如果 Tern 正在运行，默认前端是 Tern，否则是 CLI。使用 CLI 时，用命令和协调者对话：
+Write rules for the agents in `INSTRUCTIONS.md`, such as how to verify work and what a release requires. Model profiles go in `~/tp-projects/config.json`; without one, each client uses its default model.
 
-```sh
-tp coordinator prompt demo-app --text '找出登录变慢的原因，提出修复方案。'
-tp board demo-app
-```
-
-安装 Tern 看板：
+**2. Install the Tern dashboard** (skip this if you only use the CLI)
 
 ```sh
 tp dashboard install demo-app --frontend tern
 ```
 
-手机连接宿主后，可在命令面板搜索「TP 项目看板」。从工作树或主目录打开时，依次选择当前活跃项目、安装时指定的项目或唯一登记的项目。
+- **On your phone**: connect to the host and search for "TP Project Dashboard" in the command palette. When you open it from a worktree or your home directory, it picks the active project, then the project named at install time, then the only registered project.
+- **In a project session**: when a Tern session running the dashboard window plugin enters a TP project, it adds a dashboard tab in the background without taking focus. A phone connected to the same host session can switch straight to it. If you close the tab, bring it back with "Open TP Dashboard in Current Session".
+- **On the desktop**: the quick window is still available as "TP Project Dashboard (Quick Window)".
 
-运行看板窗口插件的 Tern 会话进入 TP 项目时会在后台添加看板标签页。手机连接同一宿主会话后可以直接切过去。手动关闭后可用「在当前会话打开 TP 看板」恢复，桌面浮窗入口是「TP 项目看板（浮窗）」。
+**3. Start the coordinator**
 
-> [!WARNING]
-> Agent 默认以各客户端的 Auto Mode 运行，拥有你的文件和网络权限。线程使用独立 worktree，这能避免互相干扰，但不是沙箱。
+```sh
+tp open demo-app
+```
 
-## 日常使用
+This also starts the ticker. The first time you use a data root, the default frontend is Tern if it is running, otherwise the CLI. In Tern, chat with the coordinator directly and open TP Project Dashboard from the command palette. From the CLI, send messages with a command:
 
-| 目的 | 命令 |
+```sh
+tp coordinator prompt demo-app --text 'Find out why sign-in got slower and propose a fix.'
+```
+
+**4. Dispatch and approve**
+
+New projects ask for your approval before dispatching work. When the coordinator raises a gate, click Approve on the dashboard, or handle it with commands:
+
+```sh
+tp gate list demo-app
+tp gate resolve demo-app g-0001 --action approve
+tp board demo-app
+```
+
+After resolving a gate from the command line, tell the coordinator to continue. To have reviews and rework flow automatically, start the dispatcher too: `tp dispatcher start demo-app`.
+
+## Command reference
+
+`<slug>` is the project name and `<id>` is a thread number such as `t-0001`. `tp help` lists every command and option.
+
+**Check progress**
+
+| To | Run |
 | --- | --- |
-| 查看项目 | `tp board <slug>` |
-| 派出任务 | `tp thread start <slug> --title TITLE --repo PATH --task-file FILE` |
-| 指定角色 | 加 `--role worker\|reviewer\|researcher\|triager` |
-| 查看线程和报告 | `tp thread show <slug> <id>` |
-| 追加要求 | `tp thread prompt <slug> <id> --text TEXT` |
-| 处理待决事项 | `tp gate list <slug>`、`tp gate resolve <slug> <id> --action approve` |
-| 让调度员处理通知和复审 | `tp dispatcher start <slug>` |
-| 打开手工会话 | `tp chat <slug> --repo PATH` |
-| 结束线程 | `tp thread resolve <slug> <id>` |
-| 检查配置和文档 | `tp doctor <slug>` |
-| 预览可清理的内容 | `tp gc <slug> --dry-run` |
+| View the project board | `tp board <slug>` |
+| Refresh context with resolved threads folded | `tp context <slug> --active` |
+| View a thread and its report | `tp thread show <slug> <id>` |
+| View conclusions and questions | `tp activity list <slug>` |
 
-`tp help` 列出全部命令。
+**Dispatch and follow up**
 
-## 从 v1 迁移
+| To | Run |
+| --- | --- |
+| Dispatch a task | `tp thread start <slug> --title TITLE --repo PATH --task-file FILE` |
+| Choose a role | Add `--role worker\|reviewer\|researcher\|triager` |
+| Add a request | `tp thread prompt <slug> <id> --text TEXT` |
+| Switch profile in a fresh session | `tp thread restart <slug> <id> --profile NAME --fresh` |
+| Open a manual session | `tp chat <slug> --repo PATH` |
+| Close a thread | `tp thread resolve <slug> <id>` |
 
-旧项目用 `node scripts/migrate-v1.ts <旧根>/<slug>` 复制到新数据根，源目录不变。步骤见[架构文档](docs/v2-architecture.md#从-v1-迁移)。
+**Decisions and tracks**
 
-## 开发
+| To | Run |
+| --- | --- |
+| List pending gates | `tp gate list <slug>` |
+| Approve, send back, or defer | `tp gate resolve <slug> <gate> --action approve\|reject\|defer` |
+| Create a track | `tp track add <slug> --title TITLE --goal TEXT` |
+| Add a batch and bind a thread | `tp track batch <slug> k-0001/A --title TITLE --thread <id>` |
+| Shelve a track | `tp track shelve <slug> k-0001 --reason TEXT --revisit TEXT` |
+| List tracks | `tp track list <slug> --all` |
+
+**Quota and background work**
+
+| To | Run |
+| --- | --- |
+| Check subscription quota | `tp quota --json` |
+| Pick one of several profiles | `tp profile choose <slug> <name> <name>` |
+| Manage the dispatcher | `tp dispatcher start\|status\|restart\|stop <slug>` |
+| Manage the ticker | `tp ticker start\|status\|stop` |
+| Declare that a thread is waiting on a background job | `tp report --thread <slug>/<id> --percent N --activity TEXT --waiting` |
+
+**Maintenance and retrospectives**
+
+| To | Run |
+| --- | --- |
+| Check configuration and documents | `tp doctor <slug>` |
+| Preview what can be cleaned up | `tp gc <slug> --dry-run` |
+| Tag the current strategy | `tp set <slug> policy_id baseline` |
+| Summarize the ledger (run in this repository) | `node scripts/ledger-summary.ts <slug>` |
+| List and approve routines | `tp routine list <slug>`, `tp routine approve <slug> <name>` |
+
+<details>
+<summary><b>Directory layout and data files</b></summary>
+
+Project data:
+
+```text
+~/tp-projects/
+├── config.json          # Model profiles and default frontend, shared by all projects
+└── demo-app/
+    ├── project.toml     # Project configuration
+    ├── INSTRUCTIONS.md  # Rules for the agents
+    ├── TASKS.md         # Task board
+    ├── memory/          # Long-term facts and preferences
+    ├── routines/        # Scheduled routines
+    ├── threads/         # Thread records, briefs, reports, and evidence
+    ├── activity/        # Conclusions, questions, and decisions
+    ├── gates/           # Gates
+    ├── tracks/          # Tracks
+    ├── inbox/           # Events to process
+    ├── uploads/         # Read-only material you provide
+    ├── ledger.jsonl     # Ledger
+    └── .state/          # Runtime state and temporary files
+```
+
+This repository:
+
+```text
+src/core/        Data and rules
+src/runtime/     Agent processes, dispatcher, and ticker
+src/frontends/   CLI and Tern adapters
+src/cli/         The tp command
+tern-plugin/     Tern dashboard plugin
+prompts/         Prompts for the six roles
+scripts/         Ledger summary and v1 migration
+```
+
+Settings and fields are described in the [architecture document (Chinese)](docs/v2-architecture.md#数据根与项目目录).
+
+</details>
+
+## Migrating from v1
+
+This command copies an old project to the new data root and leaves the source directory unchanged. See the steps in the [architecture document (Chinese)](docs/v2-architecture.md#从-v1-迁移).
+
+```sh
+node scripts/migrate-v1.ts <old-root>/<slug>
+```
+
+## Development
 
 ```sh
 npm run typecheck && npm test
-npm run test:tern   # 需要正在运行的 Tern
+npm run test:tern   # Requires a running Tern
 ```
 
-[架构与配置](docs/v2-architecture.md) · [修改约定](AGENTS.md) · [变更记录](CHANGELOG.md)
+[Architecture and configuration](docs/v2-architecture.md) · [Contributing conventions](AGENTS.md) · [Changelog](CHANGELOG.md) (all in Chinese) · [MIT License](LICENSE)
