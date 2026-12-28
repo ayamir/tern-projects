@@ -22,6 +22,12 @@ TP 让多个 Coding Agent 在同一个项目里并行工作：你和协调者对
 
 </div>
 
+## 60 秒核心演示
+
+https://github.com/user-attachments/assets/f58d43e2-66fa-4484-9046-9f36be198439
+
+<p align="center"><sub>动画演示，内容为虚构项目，1080p，无声</sub></p>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/board-overview-zh-dark.png">
   <img src="docs/assets/board-overview-zh-light.png" alt="Tern 看板概览页：两张待我决策的闸门卡，下方是按更新时间倒序的未结案线程表">

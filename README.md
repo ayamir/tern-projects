@@ -22,6 +22,12 @@ Anything that needs your decision becomes a gate; everything else rolls up to a 
 
 </div>
 
+## 60-second demo
+
+https://github.com/user-attachments/assets/681314df-d191-4781-971f-0101e422fa82
+
+<p align="center"><sub>Animated walkthrough of a fictional project, 1080p, no sound</sub></p>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/board-overview-en-dark.png">
   <img src="docs/assets/board-overview-en-light.png" alt="Overview page of the Tern dashboard: two pending gate cards above a table of open threads, most recently updated first">
