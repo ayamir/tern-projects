@@ -58,7 +58,7 @@ export function gateCommand({ args, rest, openProject }: Invocation) {
   const project = openProject(rest[1]);
   if (rest[0] === "add") {
     const gate = gates.add(project, { kind: args.kind, title: args.title, summary: args.summary, behavior: args.behavior,
-      architecture: args.architecture, risks: args.risks, ref: args.ref, options: args.option });
+      architecture: args.architecture, risks: args.risks, ref: args.ref, track: args.track, options: args.option });
     if (args.json) nice(gate);
     else console.log(gate.id);
   } else if (rest[0] === "list") {
@@ -66,6 +66,7 @@ export function gateCommand({ args, rest, openProject }: Invocation) {
     if (args.json) nice(list);
     else if (list.length) console.log(list.map((gate) => [
       `${gate.id} · ${gate.kind} · ${gate.status} · ${gate.title}`,
+      ...(gate.track ? [`  专题 · ${gate.track}`] : []),
       ...(!gates.summaryDerived(gate) ? [`  ${gate.summary}`] : []),
       ...(gate.behavior ? [`  行为变化 · ${gate.behavior}`] : []),
       ...(gate.architecture ? [`  架构影响 · ${gate.architecture}`] : []),

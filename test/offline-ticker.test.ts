@@ -241,12 +241,13 @@ esac
   tern.offline(true);
   const scratch = project.path(".state", "scratch", thread.id);
   assert.ok(existsSync(thread.cwd) && existsSync(scratch));
-  writeJson(state, { ...pull, state: "MERGED", statusCheckRollup: [] });
+  writeJson(state, { ...pull, state: "MERGED", statusCheckRollup: [], mergeCommit: { oid: "75a36c4a".padEnd(40, "0") }, mergedAt: "2026-12-28T07:21:00Z" });
   tp(["report", "--thread", `alpha/${thread.id}`, "--percent", "100", "--activity", "Done"]);
   tp(["ticker", "tick", "alpha"]);
   const merged = json<ThreadRecord>(["thread", "show", "alpha", thread.id, "--frontend", "cli"]);
   assert.equal(merged.status, "resolved");
   assert.equal(merged.resolved_reason, "merged");
+  assert.deepEqual([merged.pr_state, merged.pr_merge_commit, merged.merged_at], ["MERGED", "75a36c4a".padEnd(40, "0"), "2026-12-28T07:21:00.000Z"]);
   assert.equal(merged.cleanup?.gone, true, JSON.stringify(merged.cleanup));
   assert.equal(merged.cleanup?.scratch?.gone, true);
   assert.equal(existsSync(thread.cwd), false);

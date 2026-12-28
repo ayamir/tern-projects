@@ -47,7 +47,7 @@ function save(project: Project, id: string, record: ActivityRecord): void {
   writeJson(statePath(project, id), record, true);
 }
 
-function compact(text: string, max: number): string {
+export function compact(text: string, max: number): string {
   const clean = text.replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim();
   return clean.length <= max ? clean : `${clean.slice(0, max).toWellFormed().trimEnd()}…`;
 }

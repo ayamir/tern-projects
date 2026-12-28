@@ -14,6 +14,7 @@ export const options = {
   frontend: text, settings: text, cursor: text, option: { ...text, multiple: true }, turn: text, "launch-id": text, "coordinator-only": flag,
   summary: text, behavior: text, architecture: text, risks: text, action: text, choice: text, note: text, branch: text, owner: text,
   "author-family": text,
+  track: text, source: text, after: text, pr: text, done: text, hold: text, resume: flag, reason: text, revisit: text,
 } satisfies ParseArgsOptionsConfig;
 
 export type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];

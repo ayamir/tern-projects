@@ -6,6 +6,7 @@ import { ternAdapter } from "../frontends/tern.ts";
 import * as presentation from "../frontends/presentation.ts";
 import * as launches from "../runtime/launches.ts";
 import * as activity from "../core/activity.ts";
+import * as tracks from "../core/track.ts";
 import * as interactions from "../runtime/interactions.ts";
 import type { Delivery } from "../runtime/prompt-queue.ts";
 import { contents, message, nice, requireOne, type Args, type Invocation } from "./options.ts";
@@ -18,6 +19,7 @@ export async function threadCommand(project: Project, action: string, id: string
   const quiet = args["no-quiet"] ? false : args.quiet;
   if (action === "start") {
     if (args.repo?.length! > 1) throw new Error("a thread takes one --repo");
+    if (args.track !== undefined) tracks.requireBatch(project, args.track);
     // Thread start requires the preferred frontend to be available before it dispatches.
     const selected = await frontends.select(project.root, args.frontend, { project: project.slug, fallback: false });
     const started = threads.start(project, {
@@ -25,6 +27,14 @@ export async function threadCommand(project: Project, action: string, id: string
       task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
       requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], quiet,
     });
+    if (args.track !== undefined) {
+      // The thread already runs, so a failed binding is reported and never hides it.
+      try { tracks.bindThread(project, args.track, started.id); }
+      catch (error) {
+        process.exitCode = 1;
+        console.error(`${started.id} 已启动，但没有绑定到 ${args.track}：${(error as Error).message}`);
+      }
+    }
     return showThread(await attachStartedThread(selected, project, started), args.json);
   }
   if (action === "list") {

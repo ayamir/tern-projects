@@ -66,6 +66,17 @@
 - `--risks`：受影响的现有行为和未闭环事项，没有就写 `无`。
 - 合并闸门写明仓库、目标分支、PR 和冻结的 head。head 或目标变化后重新复审、重新提请。
 
+## 专题
+
+拆成 2 批以上、等用户对方案拍板，或搁置后要重评的事，用专题记录。零散任务仍写进 `TASKS.md`。
+
+- 用户拍板后建专题和批次：`tp track add <slug> --title TITLE --source THREAD --goal TEXT`，再逐批运行 `tp track batch <slug> k-0001/A --title TITLE [--after B,C]`。`TASKS.md` 只留一行「标题 · k-0001」。
+- 等条件的批次用 `--hold 原因`，条件满足后用 `--resume`。没有线程和 PR 的工作完成后用 `--done 结果`。
+- 搁置用 `tp track shelve <slug> k-0001 --reason TEXT --revisit TEXT`，恢复用 `tp track resume <slug> k-0001`。
+- 派工时加 `--track k-0001/A`，线程会自动绑定到批次；复审线程不加。闸门同样加 `--track`，只针对整个专题时写 `k-0001`。
+- 进度、复审和合入状态自动得出，不要手工改。绑定已结案的线程用 `--thread`，没有 TP 线程的 PR 用 `--pr`；两者只查一次 GitHub，PR 合入后或显示「合并状态未知」时重跑同一命令。
+- 全部批次完成后专题自动收官。需要复验时，提前把复验也建成一批。
+
 ## 与调度员分工
 
 `tp context` 显示调度员已启用时，通知处理、独立复审和闸门执行由调度员机械完成，你专注于用户的问题。调度员交回的流程异常由你和用户决定。`tp dispatcher status` 查看状态，`tp dispatcher attach` 打开它的会话。

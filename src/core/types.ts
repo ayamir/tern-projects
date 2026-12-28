@@ -119,6 +119,7 @@ export interface ThreadRecord {
   pr_unknown?: boolean;
   pr_followups?: PrFollowup[];
   merged_at?: string;
+  pr_merge_commit?: string;
   reviewed_pr?: ReviewedPr;
   research?: ResearchRecord;
   recheck?: { commit: string } | undefined;
@@ -159,6 +160,8 @@ export interface PrSummaryRecord {
   commenters: string[];
   activity: Record<string, number>;
   head_oid: string;
+  merge_commit?: string;
+  merged_at?: string;
 }
 
 // A deferred research thread's record (threads.ts defer/recheck).
