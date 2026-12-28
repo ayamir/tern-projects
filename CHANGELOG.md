@@ -24,7 +24,8 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 - 账本的线程事件带 `launchId`，可以找到对应的 `events.jsonl`；派工和结案事件带 `reviews`，结案事件带 `pr`，用来配对同一 PR 的执行者和复审者。旧记录不受影响。更新 TP 后，已在运行的线程重启后才会在轮次记录里带上 `launchId`。
 - `node scripts/ledger-summary.ts <slug>`：只读汇总账本，按策略、档位和仓库比较合并率、首次复审通过率、返工、token、费用和闸门等待，并列出值得查看的线程。`--json` 供脚本使用。
 - `tp context [<slug>] --active`：把已结案线程折叠为一行数量和查询命令，其余栏目与全量输出一致，供协调者和调度员每轮刷新，两者的启动提示和节拍器的唤醒消息也改用它。新项目生成的 `AGENTS.md` 同样用它刷新；已有项目的 `AGENTS.md` 不会被改写，需要时在其中的 `context` 命令后加 `--active`。默认输出、`--brief` 和 `--json` 不变，`--active` 不能与后两者同用。更新 TP 后，重启 ticker、协调者和调度员以加载新的刷新命令。
-- 专题（`tp track add|batch|shelve|resume|list`）：把分几批做、或先搁置以后再看的事记成一条专题，保存在 `tracks/k-0001.json`。批次的进度、复审、闸门和合入结果自动得出，全部完成后自动收官。`tp thread start` 和 `tp gate add` 可加 `--track k-0001/A` 归到批次。`tp context --active` 在有未收官专题时多一段「专题」，没有专题的项目和其他输出不变；看板快照新增 `tracks` 字段，看板页签随后提供。更新 TP 后重启协调者和调度员以读取新指引。
+- 专题（`tp track add|batch|shelve|resume|list`）：把分几批做、或先搁置以后再看的事记成一条专题，保存在 `tracks/k-0001.json`。批次的进度、复审、闸门和合入结果自动得出，全部完成后自动收官。`tp thread start` 和 `tp gate add` 可加 `--track k-0001/A` 归到批次。`tp context --active` 在有未收官专题时多一段「专题」，没有专题的项目和其他输出不变；看板快照新增 `tracks` 字段。更新 TP 后重启协调者和调度员以读取新指引。
+- Tern 看板新增「专题」页签，排在概览之后：等你拍板的置顶并显示已等多久，推进中的显示完成数和当前批次，搁置的写明何时重评。有事等你时页签带数量。可从这里去审批、进聊天答复、看线程、看报告和原型；审批仍只在概览页进行。更新 TP 后重新加载 TP 看板插件生效。
 - 线程记录和看板快照保存 PR 的合入提交和 GitHub 给出的合入时间，结案后仍可查。已结案的旧线程不改写，绑定到专题时补查一次。更新 TP 后重启 ticker 生效。
 - `worktree_root` 指定 worktree 的父目录，`[[repos]] default_branch` 指定新 worktree 的起点。
 - 看板快照下发 `roles` 角色表，Tern 插件据此着色。更新后重新加载看板插件生效。

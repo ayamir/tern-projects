@@ -2657,3 +2657,281 @@ do
 end
 `);
 });
+
+const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+const TRACKS = [
+  {
+    id: "k-0001", title: "团队与权限", state: "waiting", source: "t-0009", report: "threads/t-0009/report.md", prototype: "threads/t-0009/library/a b.html",
+    waitingSince: ago(60 * 24 * 2.5), asks: [{ text: "请拍板 5 题", at: ago(60 * 24 * 2.5) }], batches: [], done: 0, updated: "2026-12-25T00:00:00Z",
+  },
+  {
+    id: "k-0002", title: "子任务界面", state: "waiting", waitingSince: ago(150), asks: [], done: 0, updated: "2026-12-25T00:00:00Z", batches: [
+      { id: "A", title: "授权", state: "wait", label: "待批合并", unmet: [], thread: "t-0001", gate: { id: "g-0007", kind: "merge", title: "合并授权改动", createdAt: "2026-12-25T00:00:00Z" } },
+    ],
+  },
+  {
+    id: "k-0003", title: "流水线", state: "waiting", waitingSince: ago(5.5), asks: [], done: 0, updated: "2026-12-25T00:00:00Z", batches: [
+      { id: "A", title: "构建", state: "wait", label: "等你处理", note: "执行进程意外退出", unmet: [], thread: "t-0001" },
+    ],
+  },
+  {
+    id: "k-0004", title: "性能优化", goal: "切页 <200 ms", state: "active", asks: [], done: 1, updated: "2026-12-25T00:00:00Z",
+    decision: { text: "先做 A+B", at: "2026-12-25T00:00:00Z" }, batches: [
+      { id: "A", title: "去重", state: "done", label: "已合入", unmet: [], thread: "t-0002", pr: { url: "https://github.com/example/repo/pull/503", number: 503, state: "MERGED", sha: "75a36c4a" } },
+      { id: "B", title: "摘要", state: "run", label: "运行中", unmet: [], thread: "t-0001", percent: 8, activity: "正在定方案" },
+      { id: "C", title: "列表", state: "hold", label: "等条件", note: "A+B 复验后再排期", unmet: [] },
+    ],
+  },
+  {
+    id: "k-0005", title: "自进化", state: "active", asks: [], done: 1, updated: "2026-12-25T00:00:00Z", batches: [
+      { id: "D1", title: "预检", state: "stray", label: "合并状态未知", unmet: [], thread: "t-0003", pr: { url: "https://github.com/example/repo/pull/318", number: 318 } },
+      { id: "D2", title: "查重", state: "done", label: "已完成", unmet: [] },
+    ],
+  },
+  {
+    id: "k-0006", title: "复盘", state: "active", asks: [], done: 0, updated: "2026-12-25T00:00:00Z", batches: [
+      { id: "R1", title: "首轮", state: "hold", label: "等条件", note: "等样本积累", unmet: [] },
+    ],
+  },
+  {
+    id: "k-0007", title: "行内补全", state: "shelved", asks: [], done: 0, updated: "2026-12-25T00:00:00Z", batches: [],
+    shelved: { reason: "延迟没有实测", revisit: "有快模型时", at: "2026-12-25T00:00:00Z" },
+  },
+  {
+    id: "k-0008", title: "组件统一", state: "done", asks: [], done: 1, updated: "2026-12-25T00:00:00Z", batches: [
+      { id: "P1", title: "底座", state: "done", label: "已完成", unmet: [] },
+    ],
+  },
+  { id: "k-0009", state: "broken", file: "tracks/k-0009.json", error: "批次 A 指向的线程 t-9999 不存在" },
+];
+
+const runTracksLuau = (context: TestContext, checks: string) => {
+  const zh = Object.fromEntries(parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "zh-Hans.toml"), "utf8")));
+  return runBoardLuau(context, `
+reset_env()
+local slug = "tracks"
+local opened, frames = {}, {}
+local cx = { pane = 7, cwd = root .. "/" .. slug, render = function() end, save = function() end,
+  open = function(_, url) table.insert(opened, url) end, frame = function(_, ops) table.insert(frames, ops) end }
+local vm = make_vm({ context = "host", host_panes = { { pane = cx.pane } } })
+local zh = real_tern.json.decode([====[${JSON.stringify(zh)}]====])
+vm.tern.i18n.t = function(key, args)
+  return (zh[key] or key):gsub("{(%w+)}", function(name) return args and tostring(args[name]) end)
+end
+vm.tern.ui.button = function(text, props)
+  props.text = text
+  return { k = "button", p = props }
+end
+vm.require("./host")
+local def = vm.block_defs.board
+local all_tracks = real_tern.json.decode([====[${JSON.stringify(TRACKS)}]====])
+local board = real_tern.json.decode(make_project_payload(slug, "Tracks Demo", 10, 21))
+board.project.tracks = all_tracks
+local function refresh(value)
+  local proc = assert(table.remove(vm.pending_procs, 1), "a refresh is pending")
+  assert_eq(proc.argv[4], "dashboard", "dashboard request")
+  if value then proc.cb({ status = 0, stdout = real_tern.json.encode(value), stderr = "" })
+  else proc.cb({ status = 1, stdout = "", stderr = "fixture offline" }) end
+end
+local function collect(node, predicate, found)
+  found = found or {}
+  if predicate(node) then table.insert(found, node) end
+  for _, child in node.c or {} do collect(child, predicate, found) end
+  return found
+end
+local function find(node, predicate) return collect(node, predicate)[1] end
+local function plain(value)
+  if type(value) ~= "table" then return tostring(value or "") end
+  local parts = {}
+  for _, span in value.t and { value } or value do table.insert(parts, type(span) == "table" and span.t or tostring(span)) end
+  return table.concat(parts)
+end
+local function node_text(node)
+  local parts = { plain(node.p.text), plain(node.p.spans), plain(node.p.label) }
+  for _, item in node.p.items or {} do table.insert(parts, plain(item.label)) end
+  for _, row in node.p.rows or {} do
+    for _, cell in row.cells do
+      local inner = type(cell) == "table" and (cell.badge or cell.button or cell) or cell
+      table.insert(parts, type(inner) == "table" and plain(inner.text or inner) or plain(inner))
+    end
+  end
+  for _, child in node.c or {} do table.insert(parts, node_text(child)) end
+  return table.concat(parts, "\\n")
+end
+local state
+local function main() return def.view(state).main end
+local function has(fragment, node) return node_text(node or main()):find(fragment, 1, true) ~= nil end
+local function keyed(key) return find(main(), function(node) return node.p.key == key end) end
+local function click(act) def.event(state, { ev = "action", act = act }, cx) end
+local function button(label, node)
+  return find(node or main(), function(item) return item.k == "button" and item.p.text == label end)
+end
+local function press(label, node) click(assert(button(label, node), "button " .. label).p.actions.click) end
+state = def.init(cx, {}, nil)
+${checks}`);
+};
+
+test("专题页签排第二并只在有事等人时带角标，筛选、分组、未知合并和损坏文件各自可见", { skip: !TERN_BIN }, async context => {
+  await runTracksLuau(context, `
+local function tab_labels()
+  local labels = {}
+  for _, key in { "overview", "tracks", "activity", "repositories", "quota" } do table.insert(labels, keyed(key).p.text) end
+  return table.concat(labels, "|")
+end
+assert_eq(state.page, "overview", "a new board opens the overview")
+assert_eq(tab_labels(), "概览|专题|项目动态|仓库|订阅额度", "no badge before the first snapshot")
+refresh(board)
+assert_eq(tab_labels(), "概览|专题 3|项目动态|仓库|订阅额度", "badge counts the waiting tracks only")
+local tabs = find(main(), function(node) return node.k == "row" and node.c[1] and node.c[1].p.key == "overview" end)
+assert_eq(tabs.c[2].p.key, "tracks", "second tab")
+
+click("tracks")
+local strip = keyed("track-filter")
+assert_eq(node_text(strip):gsub("\\n+", "|"), "|全部 9|等你拍板 3|推进中 3|已搁置和已收官 2", "filter counts, the unreadable one under all")
+local order = {}
+for _, node in collect(main(), function(node) return node.k == "section" or tostring(node.p.key):match("^card%-") end) do
+  if node.p.key ~= order[#order] then table.insert(order, node.p.key) end
+end
+assert_eq(table.concat(order, " "), "card-k-0001 card-k-0002 k-0002 card-k-0003 k-0003 k-0004 k-0005 k-0006 k-0007 k-0008", "groups keep the snapshot order")
+local card = keyed("card-k-0001")
+assert_eq(card.p.role, "tp.tracks.waiting", "waiting card is framed")
+assert_ok(has("请拍板 5 题", card) and has("已等 2 天", card), "reason and waiting time")
+assert_ok(has("合并授权改动", keyed("card-k-0002")) and has("已等 2 小时", keyed("card-k-0002")), "gate title")
+assert_ok(has("执行进程意外退出", keyed("card-k-0003")) and has("已等 5 分钟", keyed("card-k-0003")), "failure reason")
+
+local active = keyed("k-0004")
+assert_ok(has("1/3", active.c[1]) and has("运行中 8%", active.c[1]), "progress and running batch on the folded line")
+assert_ok(has("切页 <200 ms", active) and has("先做 A+B", active), "goal and decision")
+local batches = find(active, function(node) return node.k == "table" end)
+assert_ok(has("#503  75a36c4a", batches) and has("A+B 复验后再排期", batches) and has("正在定方案", batches), "PR, SHA, reasons and activity")
+assert_eq(batches.p.rows[1].cells[3].text[1].href, "https://github.com/example/repo/pull/503", "PR link")
+local priority = {}
+for _, column in batches.p.cols do priority[column.id] = column.priority end
+assert_ok(priority.note < priority.thread and priority.thread < priority.pr and priority.pr < priority.batch and priority.pr < priority.state, "narrow windows drop note, then thread")
+
+local stray = keyed("k-0005")
+assert_ok(has("1/2", stray.c[1]) and has("合并状态未知", stray.c[1]), "an unknown merge is not counted as done")
+local meter = find(stray, function(node) return node.k == "meter" end)
+assert_eq(meter.p.parts[1].token .. meter.p.parts[1].value .. meter.p.parts[2].token, "success0.5error", "unknown merge has its own colour")
+local badge = find(stray, function(node) return node.k == "table" end).p.rows[1].cells
+assert_ok(badge[2].badge.tone == "error" and badge[3].text[1].t == "#318", "error badge keeps the PR link")
+assert_ok(has("没有运行中的批次 · R1  等样本积累", keyed("k-0006").c[1]), "first waiting condition")
+assert_ok(has("有快模型时", keyed("k-0007").c[1]) and has("延迟没有实测", keyed("k-0007")), "revisit condition stays on the folded line")
+assert_ok(has("1/1", keyed("k-0008").c[1]) and has("全部完成 · ", keyed("k-0008").c[1]), "finished track with its time")
+local broken = keyed("broken-k-0009")
+assert_ok(has("读取失败", broken) and has("tracks/k-0009.json", broken) and has("t-9999 不存在", broken), "unreadable file is reported on its own")
+
+local function filter(id) def.event(state, { ev = "select", id = "main.page.track-filter", item = id }, cx) end
+filter("waiting")
+assert_ok(keyed("card-k-0001") and not keyed("k-0004") and not keyed("broken-k-0009"), "waiting filter")
+filter("rest")
+assert_ok(keyed("k-0007") and keyed("k-0008") and not keyed("k-0004"), "shelved and done filter")
+board.project.tracks = { all_tracks[4], all_tracks[9] }
+click("refresh")
+refresh(board)
+assert_eq(keyed("tracks").p.text, "专题", "no badge when nothing waits")
+assert_ok(has("没有已搁置或已收官的专题"), "empty filter says so")
+filter("waiting")
+assert_ok(has("没有事情等你拍板"), "nothing to decide")
+filter("active")
+assert_ok(keyed("k-0004"), "active filter")
+for _, none in { {}, false } do
+  board.project.tracks = none or nil
+  click("refresh")
+  refresh(board)
+  assert_ok(has("还没有专题") and has("会由协调者登记到这里") and not keyed("track-filter"), "empty state, also for an older snapshot")
+end
+`);
+});
+
+test("专题跳转：审批回概览、答复进协调者、运行线程切标签、结案线程看历史、报告和原型按路径打开", { skip: !TERN_BIN }, async context => {
+  await runTracksLuau(context, `
+refresh(board)
+click("tracks")
+press("看报告", keyed("card-k-0001"))
+press("看原型", keyed("card-k-0001"))
+assert_eq(opened[1], "file://" .. cx.cwd .. "/threads/t-0009/report.md", "report")
+assert_eq(opened[2], "file://" .. cx.cwd .. "/threads/t-0009/library/a b.html", "prototype")
+click("track-prototype:k-0002")
+click("track-report:k-0009")
+assert_eq(#opened, 2, "a track without files opens nothing")
+
+press("看线程", keyed("card-k-0003"))
+assert_eq(opened[3], "tern://tp-dashboard/focus/21?project=tracks", "a live thread opens its tab")
+assert_eq(find(keyed("k-0004"), function(node) return node.k == "table" end).p.rows[2].cells[5].button.act, "focus:tracks:21", "thread cell")
+
+press("进聊天答复", keyed("card-k-0001"))
+assert_eq(opened[4], "tern://tp-dashboard/focus/10?project=tracks", "answers go to the coordinator")
+board.project.coordinator.block = nil
+click("refresh")
+refresh(board)
+press("进聊天答复")
+press("进聊天答复")
+assert_eq(#vm.pending_procs, 1, "one attach at a time")
+local attach = table.remove(vm.pending_procs, 1)
+assert_eq(attach.argv[4] .. " " .. attach.argv[5], "coordinator attach", "a hidden coordinator is attached first")
+attach.cb({ status = 1, stdout = "", stderr = "fixture attach failed" })
+assert_ok(has("打开协调者会话失败。fixture attach failed"), "attach failure is shown")
+assert_eq(#opened, 4, "a failed attach opens nothing")
+
+press("去审批", keyed("card-k-0002"))
+assert_eq(state.page, "overview", "gates are decided on the overview only")
+assert_eq(frames[#frames][1][1] .. " " .. frames[#frames][1][2], "reveal main.page.gates.g-0007", "the gate scrolls into view")
+
+for _, case in { { track = "k-0004", row = 1, thread = "t-0002" }, { track = "k-0005", row = 1, thread = "t-0003" } } do
+  click("tracks")
+  local cell = find(keyed(case.track), function(node) return node.k == "table" end).p.rows[case.row].cells[5]
+  click(cell.button.act)
+  assert_eq(state.page, "activity", "a resolved thread opens its history")
+  local history = table.remove(vm.pending_procs, 1)
+  assert_eq(table.concat({ table.unpack(history.argv, 4, 7) }, " "), "activity show tracks " .. case.thread, "history of the thread")
+  history.cb({ status = 0, stdout = real_tern.json.encode({ id = case.thread, title = "已结案", role = "worker", status = "resolved", entries = {} }), stderr = "" })
+  assert_ok(has(case.thread .. "  已结案"), "history is shown")
+end
+`);
+});
+
+test("专题展开状态跨刷新、切页和重开保留，刷新失败保留旧数据，切换项目后清空", { skip: !TERN_BIN }, async context => {
+  await runTracksLuau(context, `
+refresh(board)
+click("tracks")
+for _, section in collect(main(), function(node) return node.k == "section" end) do
+  assert_ok(section.p.collapsible and section.p.collapsed, "folded by default")
+  assert_eq(find(section, function(node) return node.p.key == "head" end), section.c[1], "head is the first child")
+end
+assert_eq(keyed("k-0004").p.head, "main.page.k-0004.head", "row head id")
+assert_eq(keyed("k-0002").p.head, "main.page.card-k-0002.k-0002.head", "card head id")
+def.event(state, { ev = "toggle", id = "main.page.k-0004", key = "k-0004", collapsed = false }, cx)
+click("overview")
+click("tracks")
+click("refresh")
+refresh(board)
+assert_eq(keyed("k-0004").p.collapsed, false, "stays open")
+assert_eq(keyed("k-0005").p.collapsed, true, "others stay folded")
+
+click("refresh")
+refresh(nil)
+assert_ok(has("刷新失败 · fixture offline") and has("的数据，按 R 重试") and keyed("k-0004"), "failure, data time and old content together")
+assert_ok(def.key(state, { name = "r" }, cx), "R retries")
+refresh(board)
+assert_ok(not has("刷新失败"), "recovered")
+
+local saved = real_tern.json.decode(real_tern.json.encode(def.save(state)))
+state = def.init(cx, {}, saved)
+refresh(board)
+assert_eq(state.page, "tracks", "last tab is restored by name")
+assert_eq(keyed("k-0004").p.collapsed, false, "open tracks are restored")
+def.event(state, { ev = "toggle", id = "main.page.k-0004", key = "k-0004", collapsed = true }, cx)
+assert_eq(keyed("k-0004").p.collapsed, true, "folds again")
+state = def.init(cx, {}, { page = "activity" })
+assert_eq(state.page, "activity", "boards saved before this tab keep their page")
+
+table.clear(vm.pending_procs)
+state = def.init(cx, { "--follow" }, saved)
+refresh(board)
+write_state_channel("active-project", active_record("other", "pub-other"))
+vm.fire_timers(cx, 500)
+assert_eq(state.slug, "other", "board followed the project switch")
+assert_eq(next(state.tracks_expanded), nil, "track ids repeat across projects, so open state is dropped")
+`);
+});

@@ -174,6 +174,8 @@ local function focus_coordinator(state, cwd, current, done)
 	end)
 end
 
+gates.focus_coordinator = focus_coordinator
+
 function gates.event(state, act, live, refresh)
 	local slug, id, action = string.match(act or "", "^gate:([a-z0-9][a-z0-9-]*):(g%-%d+):([a-z0-9-]+)$")
 	if not slug then return false end
