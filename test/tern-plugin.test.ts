@@ -1131,9 +1131,9 @@ for _, col in node.p.cols do
 	for _, row in node.p.rows do assert_ok(row.cells[col.id], row.id .. " has a cell for " .. col.id) end
 end
 assert_eq(table.concat(sortable, " "), "thread group updated", "sortable columns")
-local at = {}
-for index, col in node.p.cols do at[col.id] = index end
-assert_ok(at.updated > at.pr, "updated hides before PR")
+-- Ties hide the rightmost first, so the last column at the lowest priority is the first to go.
+local last = node.p.cols[#node.p.cols]
+assert_eq(last.id .. " " .. last.priority, "updated 1", "updated hides before the older columns")
 local dated, undated = node.p.rows[1].cells.updated, node.p.rows[6].cells.updated
 assert_ok(dated.text[1].t:match("^2026%-12%-2%d %d%d:%d%d$"), "updated cell")
 assert_ok(dated.title:match("UTC"), "updated cell title carries the zone")
@@ -1158,6 +1158,12 @@ for _, value in { false, "thread", {}, { col = "pr", dir = "asc" }, { col = "thr
 	send(value or nil)
 end
 expect("thread desc", "t-10000 t-9999 t-0932 t-0008 t-0007 t-0001", "invalid sort events are ignored")
+for _, page in { "tracks", "activity", "repositories", "quota" } do
+	state.page = page
+	send({ col = "updated", dir = "asc" })
+	assert_eq(state.thread_sort.col .. " " .. state.thread_sort.dir, "thread desc", "sort event on " .. page)
+end
+state.page = "overview"
 
 local saved = real_tern.json.decode(real_tern.json.encode(board.save(state)))
 open(saved)

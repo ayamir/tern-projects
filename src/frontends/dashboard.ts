@@ -98,7 +98,8 @@ async function projectSnapshot(project: Project, display: BoardSource, probe: Fr
       group: thread.group, ...launch(thread.live),
       ...(thread.interactive && { interactive: true, repo: thread.repo || undefined, branch: thread.branch || undefined }),
       progress: thread.progress && { percent: thread.progress.percent, activity: thread.progress.activity },
-      updated: latest(thread.progress?.at, thread.last_state_change, thread.last_report_change, thread.updated, thread.created),
+      // Not `thread.updated`: every save bumps it, ticker bookkeeping included.
+      updated: latest(thread.progress?.at, thread.last_state_change, thread.last_report_change, thread.created),
       error: thread.error || thread.live.error || thread.sync_error,
       pr: pullRequest(thread.pr, thread.pr_state, thread.pr_review, thread.pr_merge_commit, thread.merged_at),
       reviewedPr: pullRequest(thread.reviewed_pr?.url || thread.reviews, thread.reviewed_pr?.state),

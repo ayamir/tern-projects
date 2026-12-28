@@ -650,10 +650,10 @@ local function board_view(state, nodes)
 			{ badge = role },
 			status_cell(translate("group." .. group.id), group.tone),
 			thread_progress(thread), pr_links(thread),
-			updated_cell(thread.updated),
 			block and session_cell(translate("board.session"), block, slug)
 				or thread.research and thread.research.github and { ui.link("GitHub", thread.research.github) } or "",
 			detail ~= "" and { text = detail, title = detail } or "",
+			updated_cell(thread.updated),
 		} })
 	end
 	for _, item in project.inbox do
@@ -680,10 +680,10 @@ local function board_view(state, nodes)
 		{ id = "group", head = translate("column.status"), priority = 3 },
 		{ id = "progress", head = translate("column.progress"), grow = 1, priority = 1 },
 		{ id = "pr", head = "PR", priority = 2 },
-		-- Right of PR: equal priorities hide right to left, so PR stays visible as narrow as before.
-		{ id = "updated", head = translate("column.updated"), align = "end", mono = true, priority = 2 },
 		{ id = "session", head = "", align = "end", priority = 3 },
 		{ id = "views", head = translate("board.views"), grow = 1, priority = 1 },
+		-- Last and lowest: equal priorities hide right to left, so no older column hides any earlier.
+		{ id = "updated", head = translate("column.updated"), align = "end", mono = true, priority = 1 },
 	}
 	if next(workspaces) then
 		table.insert(columns, 4, { id = "workspace", head = translate("board.workspace"), grow = 1, priority = 2 })
@@ -921,7 +921,7 @@ tern.block.define("board", {
 		if ev.ev ~= "action" then
 			return
 		end
-		if ev.act == "sort" then
+		if state.page == "overview" and ev.act == "sort" then
 			local asked = parse_sort(ev.value)
 			if asked then
 				local current = state.thread_sort
