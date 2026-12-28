@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { executable } from "../core/config.ts";
 import { TP_LAUNCHER, now, quote, readJson, secondsSince, sh, writeJson } from "../core/lib.ts";
 import { LifecycleBusy, withLifecycleLock } from "../core/lock.ts";
-import { Project, SCHEMA_VERSION, listSlugs } from "../core/project.ts";
+import { Project, SCHEMA_VERSION, listSlugs, prefix } from "../core/project.ts";
 import { promptReceipt } from "./prompt-queue.ts";
 import { live as liveOf, runPath } from "./runs.ts";
 import * as launches from "./launches.ts";
@@ -194,7 +194,9 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
         writeJson(path, state, true);
       }
       if (!promptReceipt(launches.location(project, target), key)) {
-        launches.queue(project, target, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)} --active`, key);
+        // A long dispatcher session forgets its prompt. Unlike context, coordinator prompt cannot infer the root from cwd.
+        const handoff = dispatcher?.enabled ? `\nHandoff to coordinator: ${prefix(project.root)} coordinator prompt ${project.slug} --text …` : "";
+        launches.queue(project, target, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)} --active${handoff}`, key);
       }
     }
     if (pollPrs) {
