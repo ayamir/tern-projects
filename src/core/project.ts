@@ -1,10 +1,10 @@
-import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { defaultRoot, namedProfile, readProfiles, type Profile, type ProfileDefaults } from "./config.ts";
 import { TP_LAUNCHER, git, humanize, now, quote, readJson, readText, validateSlug, writeAtomic, writeJson } from "./lib.ts";
 import { withLifecycleLock } from "./lock.ts";
-import { DEFAULTS, SETTINGS_FILE, editRepos, editSetting, isSetting, parseSettings, renderSettings, repoIds, settingValue, type ProjectSettings } from "./settings.ts";
+import { DEFAULTS, LOCAL_SETTINGS_FILE, SETTINGS_FILE, editRepos, editSetting, isSetting, parseLocalSettings, parseSettings, renderSettings, repoIds, settingValue, type ProjectSettings } from "./settings.ts";
 import type { CoordinatorRecord, DispatcherRecord } from "./types.ts";
 
 // .state/project.json: the registration record.
@@ -63,6 +63,27 @@ export const prefix = (root: string): string => `${quote(TP_LAUNCHER)} --root ${
 export const runPath = (project: Project, id: string, ...parts: string[]): string => project.path(".state", "runs", id, ...parts);
 export const runIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
+export class LocalSettingsError extends Error {}
+
+function readLocalSettings(dir: string) {
+  const path = join(dir, LOCAL_SETTINGS_FILE);
+  try {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return;
+    const text = readFileSync(path, "utf8");
+    return { text, overrides: parseLocalSettings(text) };
+  } catch (error) {
+    const message = (error as Error).message;
+    throw new LocalSettingsError(message.startsWith(`${LOCAL_SETTINGS_FILE}:`) ? message : `${LOCAL_SETTINGS_FILE}: ${message}`, { cause: error });
+  }
+}
+
+export function readProjectSettings(dir: string, defaults: ProfileDefaults = {}) {
+  const shared = readText(join(dir, SETTINGS_FILE));
+  const base = parseSettings(shared, defaults);
+  const local = readLocalSettings(dir);
+  return { settings: local ? { ...base, ...local.overrides } : base, shared, local };
+}
+
 export class Project {
   declare root: string;
   declare slug: string;
@@ -115,12 +136,15 @@ export class Project {
 
   read(): { settings: ProjectSettings; instructions: string; profiles: Map<string, Profile> } {
     const { profiles, defaults } = readProfiles(this.root);
-    return { ...this.readSettings(defaults), profiles };
+    const { settings, instructions } = this.readSettings(defaults);
+    return { settings, instructions, profiles };
   }
 
   // Diagnostics can still read the project registration when the root profiles are broken.
-  readSettings(defaults: ProfileDefaults = {}): { settings: ProjectSettings; instructions: string } {
-    try { return { settings: parseSettings(readText(this.path(SETTINGS_FILE)), defaults), instructions: readText(this.path(INSTRUCTIONS_FILE)).trim() }; }
+  readSettings(defaults: ProfileDefaults = {}) {
+    try {
+      return { ...readProjectSettings(this.dir, defaults), instructions: readText(this.path(INSTRUCTIONS_FILE)).trim() };
+    }
     catch (error) { throw new Error(`${this.slug}: ${(error as Error).message}`, { cause: error }); }
   }
 
@@ -201,27 +225,31 @@ export const agentsFile = (project: Project, settings: { name?: string }): strin
   `# ${project.displayName(settings)}\n\nYou are the coordinator. Run \`${prefix(project.root)} skill\` and follow the instructions. Start each turn with \`${prefix(project.root)} context ${project.slug} --active\`.\n`;
 
 export function set(project: Project, key: string, value: string | string[]): ProjectSettings {
+  const repoChange = key.startsWith("repos.");
   return project.lock(() => {
-    const { settings, profiles } = project.read();
+    const { profiles, defaults } = readProfiles(project.root);
+    const { settings, shared, local } = project.readSettings(defaults);
+    const useLocal = key === "branch_owner" || (local && Object.hasOwn(local.overrides, repoChange ? "repos" : key));
+    const where = useLocal ? LOCAL_SETTINGS_FILE : SETTINGS_FILE;
+    const before = useLocal ? local?.text ?? "" : shared;
     // `value` is a pair of paths only for repos.replace; every other key takes one string.
-    const file = project.path(SETTINGS_FILE), before = readText(file);
-    const next = key.startsWith("repos.") ? setRepos(settings, before, key, value)
-      : isSetting(key) ? editSetting(before, key, settingValue(key, value as string, profiles)) : undefined;
+    const next = repoChange ? setRepos(settings.repos, before, key, value, where)
+      : isSetting(key) ? editSetting(before, key, settingValue(key, value as string, profiles), where) : undefined;
     if (next === undefined) throw new Error(`invalid project setting ${key}=${value}`);
-    if (next !== before) writeAtomic(file, next, true);
+    if (next !== before) writeAtomic(project.path(where), next, true);
     return project.read().settings;
-  }, { root: key.startsWith("repos.") });
+  }, { root: repoChange });
 }
 
-function setRepos({ repos }: ProjectSettings, text: string, key: string, value: string | string[]): string | undefined {
+function setRepos(repos: ProjectSettings["repos"], text: string, key: string, value: string | string[], where: string): string | undefined {
   const at = (path: string) => repos.findIndex((repo) => repo.path === path);
   if (key === "repos.add") {
     const path = repoPath(value as string);
-    return at(path) === -1 ? editRepos(text, { add: { path } }) : text;
+    return at(path) === -1 ? editRepos(text, { add: { path } }, where) : text;
   }
   if (key === "repos.remove") {
     const index = at(resolveRepoPath(value as string));
-    return index === -1 ? text : editRepos(text, { remove: index });
+    return index === -1 ? text : editRepos(text, { remove: index }, where);
   }
   if (key !== "repos.replace") return;
   if (value.length !== 2 || !(value as string[]).every(Boolean)) throw new Error("repos.replace requires OLD_PATH and NEW_PATH");
@@ -230,5 +258,5 @@ function setRepos({ repos }: ProjectSettings, text: string, key: string, value: 
   const path = repoPath(value[1]);
   if (path === previous) return text;
   if (at(path) !== -1) throw new Error(`repository is already registered: ${path}`);
-  return editRepos(text, { move: index, path, id: repoIds(repos)[index] });
+  return editRepos(text, { move: index, path, id: repoIds(repos)[index] }, where);
 }

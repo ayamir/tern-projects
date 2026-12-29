@@ -21,13 +21,18 @@ function splitTop(text: string, separator = ","): { parts: string[]; depth: numb
 export type TomlValue = string | number | boolean | TomlValue[];
 export type TomlTable = Record<string, TomlValue | Record<string, TomlValue> | Record<string, TomlValue>[]>;
 
-function tomlValue(raw: string, where: string): TomlValue {
+function tomlValue(raw: string, where: string, strict: boolean): TomlValue {
   const value = raw.trim();
-  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1);
+  if (value.startsWith("'") && value.endsWith("'")) {
+    if (strict && !/^'[^']*'$/.test(value)) throw new Error(`${where}: invalid literal string`);
+    return value.slice(1, -1);
+  }
   if (value === "true" || value === "false") return value === "true";
   if (/^-?\d+$/.test(value) && Number.isSafeInteger(Number(value))) return Number(value);
   if (value.startsWith("[") && value.endsWith("]")) {
-    return splitTop(value.slice(1, -1)).parts.filter((part) => part.trim()).map((part) => tomlValue(part, where));
+    const { parts, depth, string } = splitTop(value.slice(1, -1));
+    if (strict && (depth !== 0 || string || parts.slice(0, -1).some((part) => !part.trim()))) throw new Error(`${where}: invalid array`);
+    return parts.filter((part) => part.trim()).map((part) => tomlValue(part, where, strict));
   }
   if (value.startsWith('"')) return JSON.parse(value);
   throw new Error(`${where}: unsupported value ${value}`);
@@ -75,18 +80,25 @@ export function scanToml(text: string, where = "front matter"): { lines: string[
   return { lines, items, comment: (index) => lines[index].slice(uncommented(lines[index]).length) };
 }
 
-export function parseToml(text: string, where = "front matter"): TomlTable {
+export function parseToml(text: string, where = "front matter", { strict = false } = {}): TomlTable {
   const out: TomlTable = Object.create(null);
   const targets = new Map<TomlTableItem | null, Record<string, TomlValue>>([[null, out as Record<string, TomlValue>]]);
+  const arrayTables = strict ? new Set<string>() : undefined;
   for (const item of scanToml(text, where).items) {
     if (item.type === "pair") {
-      targets.get(item.table)![item.key] = tomlValue(item.raw, `${where}: ${item.key}`);
+      const target = targets.get(item.table)!;
+      if (strict && Object.hasOwn(target, item.key)) throw new Error(`${where}: ${item.key} is defined twice`);
+      target[item.key] = tomlValue(item.raw, `${where}: ${item.key}`, strict);
       continue;
     }
     const target: Record<string, TomlValue> = Object.create(null), known = out[item.name];
-    if (known !== undefined && !(item.array && Array.isArray(known))) throw new Error(`${where}: ${item.name} is defined twice`);
-    if (item.array) out[item.name] = [...(known as Record<string, TomlValue>[] | undefined ?? []), target];
-    else out[item.name] = target;
+    if (known !== undefined && !(item.array && Array.isArray(known) && (!arrayTables || arrayTables.has(item.name)))) {
+      throw new Error(`${where}: ${item.name} is defined twice`);
+    }
+    if (item.array) {
+      arrayTables?.add(item.name);
+      out[item.name] = [...(known as Record<string, TomlValue>[] | undefined ?? []), target];
+    } else out[item.name] = target;
     targets.set(item, target);
   }
   return out;

@@ -201,8 +201,9 @@ test("resolve asks GitHub about a pull request it does not know to be merged or 
   assert.deepEqual(resolve(add("t-0008", {}, `PR: ${pull}\n`), github("t-0008", "MERGED", "someone-else")), [null, undefined, undefined, false]);
   assert.deepEqual(resolve(add("t-0009", open), github("t-0009", "")), [null, pull, "OPEN", false]);
   // The command itself asks `gh`.
-  add("t-0010", open);
-  writeFileSync(join(run.tools, "gh"), `#!/bin/sh\ncase "$*" in 'pr view '*) echo '${answer("t-0010", "MERGED")}' ;; *) exit 1 ;; esac\n`, { mode: 0o755 });
+  const branch = "tp-alice_7-alpha-t-0010";
+  add("t-0010", { ...open, branch });
+  writeFileSync(join(run.tools, "gh"), `#!/bin/sh\ncase "$*" in 'pr view '*) echo '${answer("t-0010", "MERGED", branch)}' ;; *) exit 1 ;; esac\n`, { mode: 0o755 });
   run.tp(["thread", "resolve", "alpha", "t-0010"]);
   assert.deepEqual(facts("t-0010"), [true, pull, "MERGED", true]);
 });
@@ -256,9 +257,13 @@ test("records carry the project's policy_id unless the caller or TP_POLICY_ID na
   assert.equal(label(), "none");
   policy("mh1");
   assert.deepEqual([label(), label("env"), label("env", "caller"), label("", "")], ["mh1", "env", "caller", "mh1"]);
+  const local = join(dir, "project.local.toml");
+  writeFileSync(local, '[workflow]\npolicy_id = "local"\n');
+  assert.equal(label(), "local");
+  writeFileSync(local, "# Share the project policy\n");
   policy("");
   assert.equal(label(""), "none");
-  assert.equal(read(dir).length, 7);
+  assert.equal(read(dir).length, 8);
 });
 
 test("tp set policy_id labels every kind of record from then on, and clearing it stops", async (context) => {

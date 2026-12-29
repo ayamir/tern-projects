@@ -3,8 +3,7 @@
 // which act through the ordinary CLI and gates (docs/v2-architecture.md).
 import { closeSync, constants, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { readText } from "./lib.ts";
-import { parseSettings, SETTINGS_FILE } from "./settings.ts";
+import { readProjectSettings } from "./project.ts";
 
 // Counters the agent reported for one turn; null when it reported none.
 export interface TurnUsage {
@@ -60,7 +59,7 @@ export function elapsed(from: string | undefined, to: string | undefined): numbe
 
 // Read for each record: the writers are separate processes that share no environment.
 function projectPolicyId(dir: string): string | undefined {
-  try { return parseSettings(readText(join(dir, SETTINGS_FILE))).policy_id; }
+  try { return readProjectSettings(dir).settings.policy_id; }
   catch { return undefined; }
 }
 

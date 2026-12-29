@@ -272,6 +272,13 @@ scripts/         账本汇总与 v1 迁移
 
 配置项和字段说明见[架构文档](docs/v2-architecture.md#数据根与项目目录)。
 
+将团队的 `project.toml` 提交到 Git，并在项目的 `.gitignore` 中添加 `/project.local.toml`。
+可选的本机文件覆写 `frontend`、`worktree_root` 以及 `[profiles]`、`[workflow]`、`[notify]` 中的单个键。
+本机的 `[[repos]]` 整表替换共享仓库列表。用顶层 `repos = []` 清空列表。
+`tp set <slug> branch_owner alice` 创建或更新 `project.local.toml`，新分支使用 `tp-alice-<项目>-t-xxxx`。
+用 `tp set <slug> branch_owner ""` 恢复原分支格式，即使共享文件已设置个人前缀。
+其余 `tp set` 命令编辑当前提供该键或仓库列表的文件。尚未设置的键和列表写入 `project.toml`。
+
 </details>
 
 ## 从 v1 迁移

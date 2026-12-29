@@ -108,7 +108,9 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
       if (running.length >= settings.max_parallel_threads) throw new Error("project parallel thread limit reached");
       const sequence = Number(threads.at(-1)?.id.slice(2) ?? 0) + 1;
       const id = `t-${String(sequence).padStart(4, "0")}`;
-      const branch = `tp-${project.slug}-${id}${slugify(title) ? `-${slugify(title)}` : ""}`;
+      const slug = slugify(title);
+      const owner = settings.branch_owner ? `${settings.branch_owner}-` : "";
+      const branch = `tp-${owner}${project.slug}-${id}${slug ? `-${slug}` : ""}`;
       const origin = repo ? host.shell("git remote get-url origin", repo, undefined, 5000).stdout.trim() : "";
       const base = kind === "worktree" ? worktree.gitBaseline(host, repo, options.base ?? registered?.default_branch ?? "HEAD") : "";
       const workingCopy = kind === "worktree" ? worktree.plan({ id, repo, branch, root: settings.worktree_root && realpathSync(resolveRepoPath(settings.worktree_root)) }, base) : null;
