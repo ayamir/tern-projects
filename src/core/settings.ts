@@ -221,7 +221,10 @@ export function editSetting(text: string, key: SettingKey, value: KnownSettings[
   const [table, name] = LOCATIONS[key], line = tomlLine(name, value);
   const found = pairs.find((item) => item.key === name && (item.table?.name ?? null) === table);
   const at = table === null ? pairs.filter((item) => !item.table).at(-1)?.end : tables.find((item) => item.name === table)?.end;
-  return apply(lines, [found ? replace(found, line) : at !== undefined ? { start: at, end: at, lines: [line] } : { start: end, end, lines: ["", `[${table}]`, line] }], where);
+  const edit = found ? replace(found, line)
+    : at !== undefined ? { start: at, end: at, lines: [line] }
+    : { start: end, end, lines: [...(end > 0 ? [""] : []), `[${table}]`, line] };
+  return apply(lines, [edit], where);
 }
 
 export type RepoChange = { add: RepoEntry } | { remove: number } | { move: number; path: string; id?: string };

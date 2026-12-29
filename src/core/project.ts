@@ -229,9 +229,9 @@ export function set(project: Project, key: string, value: string | string[]): Pr
   return project.lock(() => {
     const { profiles, defaults } = readProfiles(project.root);
     const { settings, shared, local } = project.readSettings(defaults);
-    const useLocal = local && Object.hasOwn(local.overrides, repoChange ? "repos" : key);
+    const useLocal = key === "branch_owner" || (local && Object.hasOwn(local.overrides, repoChange ? "repos" : key));
     const where = useLocal ? LOCAL_SETTINGS_FILE : SETTINGS_FILE;
-    const before = useLocal ? local.text : shared;
+    const before = useLocal ? local?.text ?? "" : shared;
     // `value` is a pair of paths only for repos.replace; every other key takes one string.
     const next = repoChange ? setRepos(settings.repos, before, key, value, where)
       : isSetting(key) ? editSetting(before, key, settingValue(key, value as string, profiles), where) : undefined;

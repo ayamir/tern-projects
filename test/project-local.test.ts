@@ -87,26 +87,43 @@ default_branch = "local-base"
   assert.equal(readFileSync(sharedFile, "utf8"), shared.replace('goal = "Ship"', 'goal = "Release"'));
 });
 
+test("tp set branch_owner creates a local override without changing shared settings", t => {
+  const s = fixture(t);
+  s.tp(["init", slug]);
+  const sharedFile = join(s.root, slug, "project.toml"), localFile = join(s.root, slug, "project.local.toml");
+  const shared = readFileSync(sharedFile, "utf8");
+  assert.match(s.fail(["set", slug, "branch_owner", "Alice"]).stderr, /invalid project setting branch_owner/);
+  assert.equal(existsSync(localFile), false);
+  assert.equal(s.json<ProjectSettings>(["set", slug, "branch_owner", "alice_7"]).branch_owner, "alice_7");
+  assert.equal(readFileSync(sharedFile, "utf8"), shared);
+  assert.equal(readFileSync(localFile, "utf8"), '[workflow]\nbranch_owner = "alice_7"\n');
+});
+
 test("repos can live entirely in project.local.toml and branch owners apply to titled and Chinese-only worktrees", t => {
   const s = fixture(t), repo = s.repo("source"), worktreeRoot = join(s.temp, "trees");
   mkdirSync(worktreeRoot);
   git(repo, "branch", "worktree-base");
   git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "advance main");
   s.tp(["init", slug]);
-  assert.equal(s.json<ProjectSettings>(["set", slug, "branch_owner", "shared-team"]).branch_owner, "shared-team");
   const sharedFile = join(s.root, slug, "project.toml"), localFile = join(s.root, slug, "project.local.toml");
-  const shared = readFileSync(sharedFile, "utf8");
-  assert.match(shared, /^branch_owner = "shared-team"$/m);
+  const shared = readFileSync(sharedFile, "utf8").replace("[workflow]\n", '[workflow]\nbranch_owner = "shared-team"\n');
+  writeFileSync(sharedFile, shared);
   assert.doesNotMatch(shared, /\[\[repos\]\]/);
-  writeFileSync(localFile, `worktree_root = ${JSON.stringify(worktreeRoot)}
+  const local = `worktree_root = ${JSON.stringify(worktreeRoot)}
 
 [workflow]
-branch_owner = "alice_7"
+nudge = false # local choice
 
 [[repos]]
 path = ${JSON.stringify(repo)}
 default_branch = "worktree-base"
-`);
+`;
+  writeFileSync(localFile, local);
+  const owner = (value: string) => s.json<ProjectSettings>(["set", slug, "branch_owner", value]).branch_owner;
+  assert.equal(s.json<{ settings: ProjectSettings }>(["context", slug]).settings.branch_owner, "shared-team");
+  assert.equal(owner("alice_7"), "alice_7");
+  assert.equal(readFileSync(localFile, "utf8"), local.replace("# local choice\n", '# local choice\nbranch_owner = "alice_7"\n'));
+  assert.equal(readFileSync(sharedFile, "utf8"), shared);
   const start = (title: string) => s.json<ThreadRecord>(["thread", "start", slug, "--repo", repo, "--title", title, "--task-file", "-"], { input: "task" });
   for (const [title, expected] of [["中文标题", "tp-alice_7-demo-t-0001"], ["Write Docs", "tp-alice_7-demo-t-0002-write-docs"]]) {
     const thread = start(title);
@@ -119,7 +136,9 @@ default_branch = "worktree-base"
     assert.equal(existsSync(thread.cwd), false);
     assert.equal(git(repo, "branch", "--list", expected), expected);
   }
-  s.tp(["set", slug, "branch_owner", ""]);
+  writeFileSync(localFile, local);
+  assert.equal(owner(""), "");
+  assert.equal(readFileSync(localFile, "utf8"), local.replace("# local choice\n", '# local choice\nbranch_owner = ""\n'));
   assert.equal(start("No Owner").branch, "tp-demo-t-0003-no-owner");
   assert.equal(readFileSync(sharedFile, "utf8"), shared);
 });

@@ -117,7 +117,7 @@ nudge = true                      # 有新事件时唤醒协调者或调度员
 mute = false                      # 停发 [notify] 通知
 pr_checks = true
 # policy_id = "baseline"          # 账本记录上的策略标签：最多 64 个字母、数字、点、下划线或连字符
-# branch_owner = "alice"          # 新线程分支的个人前缀，建议写在 project.local.toml
+# branch_owner = "alice"          # 新线程分支的个人前缀，tp set 写入本机文件
 
 [doctor]
 memory_max_bytes = 3072
@@ -137,9 +137,11 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 
 本机 `[[repos]]` 替换共享的整个仓库列表。可将仓库全部登记在本机文件，或用顶层 `repos = []` 覆写为空列表。`tp doctor` 会报告本机文件的语法及字段错误。
 
-`branch_owner` 可用 1–32 个小写字母、数字、`-` 或 `_`，首字符须为字母或数字。设为 `"alice"` 时，新分支格式为 `tp-alice-<项目>-t-xxxx[-标题]`。省略或设为 `""` 时使用 `tp-<项目>-t-xxxx[-标题]`。
+`branch_owner` 可用 1–32 个小写字母、数字、`-` 或 `_`，首字符须为字母或数字。`tp set <slug> branch_owner alice` 创建或更新本机文件的 `[workflow]`，新分支格式为 `tp-alice-<项目>-t-xxxx[-标题]`。
 
-`tp set <slug> KEY VALUE` 修改当前提供该键的文件并保留其余内容和注释。`repos.*` 修改当前提供列表的文件。没有本机覆写的键或列表写入 `project.toml`。键名如下，`[notify]` 直接编辑文件。
+`tp set <slug> branch_owner ""` 在本机写入空串，覆盖共享文件中已有的前缀，恢复 `tp-<项目>-t-xxxx[-标题]`。从本机文件删除这个键后，重新继承共享值。两个文件都省略此键时，同样使用原分支格式。
+
+其余 `tp set <slug> KEY VALUE` 命令修改当前提供该键的文件。`repos.*` 修改当前提供列表的文件。没有本机覆写的键或列表写入 `project.toml`。键名如下，`[notify]` 直接编辑文件。
 
 | 位置 | `tp set` 键名 |
 | --- | --- |

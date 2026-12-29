@@ -275,8 +275,9 @@ Settings and fields are described in the [architecture document (Chinese)](docs/
 Commit the team's `project.toml` and add `/project.local.toml` to the project's `.gitignore`.
 The optional local file overrides `frontend`, `worktree_root`, and individual keys in `[profiles]`, `[workflow]`, and `[notify]`.
 Local `[[repos]]` entries replace the entire shared list. Use top-level `repos = []` to clear it.
-`tp set` edits the file supplying the key or repo list. New keys and lists go in `project.toml`.
-Set `[workflow]` `branch_owner = "alice"` locally for `tp-alice-<project>-t-xxxx` branches. An empty value uses the usual prefix.
+`tp set <slug> branch_owner alice` creates or updates `project.local.toml` for `tp-alice-<project>-t-xxxx` branches.
+Use `tp set <slug> branch_owner ""` for the usual branch prefix, even if the shared file specifies an owner.
+Other `tp set` commands edit the file supplying the key or repo list. New keys and lists go in `project.toml`.
 
 </details>
 

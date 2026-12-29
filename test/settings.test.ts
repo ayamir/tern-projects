@@ -65,6 +65,12 @@ test("the optional branch owner uses the same validation in both TOML files and 
   assert.throws(() => local(123), /workflow\.branch_owner must be a string/);
 });
 
+test("an empty local settings file gets a workflow table even for an explicitly empty branch owner", () => {
+  const local = editSetting("", "branch_owner", "", "project.local.toml");
+  assert.equal(local, '[workflow]\nbranch_owner = ""\n');
+  assert.deepEqual(parseLocalSettings(local), { branch_owner: "" });
+});
+
 test("local TOML keeps omissions distinct from explicit empty values and rejects unsupported fields", () => {
   assert.deepEqual(parseLocalSettings("# empty override\n"), {});
   assert.deepEqual(parseLocalSettings('frontend = ""\nrepos = []\n[profiles]\nallowed_threads = []\n[workflow]\nnudge = false\n'),

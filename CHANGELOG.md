@@ -31,7 +31,7 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 - 手机端可从 Tern 命令面板打开 TP 项目看板，离开项目目录时自动选择项目；项目会话在后台添加看板标签页，关闭后可用命令重新打开。窄窗下看板页签会换行。更新 TP 后在宿主重新加载看板插件生效。
 - 线程记录和看板快照保存 PR 的合入提交和 GitHub 给出的合入时间，结案后仍可查。已结案的旧线程不改写，绑定到专题时补查一次。更新 TP 后重启 ticker 生效。
 - `worktree_root` 指定 worktree 的父目录，`[[repos]] default_branch` 指定新 worktree 的起点。
-- 团队可提交共享的 `project.toml`，在加入 `.gitignore` 的 `project.local.toml` 里设置本机路径、档位和通知等覆写。用 `[workflow] branch_owner` 给新线程分支加个人前缀，避免多人向同一远端推送时重名。
+- 团队可提交共享的 `project.toml`，在加入 `.gitignore` 的 `project.local.toml` 里设置本机路径、档位和通知等覆写。`tp set <slug> branch_owner <owner>` 把新线程分支的个人前缀写入本机文件，传入 `""` 可在本机停用共享配置里的前缀。
 - 看板快照下发 `roles` 角色表，Tern 插件据此着色。更新后重新加载看板插件生效。
 - 六个角色的通用提示词位于 `prompts/`。
 
