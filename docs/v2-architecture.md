@@ -71,7 +71,8 @@ Auto Mode 意味着 Agent 拥有当前用户的文件和网络权限。TP 用以
 ~/tp-projects/
 ├── config.json          # 档位、默认模式、默认前端，所有项目共用
 └── <slug>/
-    ├── project.toml     # 机器配置
+    ├── project.toml     # 项目配置，可提交到团队仓库
+    ├── project.local.toml # 可选的本机覆写，加入 .gitignore
     ├── INSTRUCTIONS.md  # 写给 Agent 的规则
     ├── AGENTS.md        # 告诉在此目录手工打开的 Agent 从哪里开始
     ├── TASKS.md         # 任务板
@@ -116,6 +117,7 @@ nudge = true                      # 有新事件时唤醒协调者或调度员
 mute = false                      # 停发 [notify] 通知
 pr_checks = true
 # policy_id = "baseline"          # 账本记录上的策略标签：最多 64 个字母、数字、点、下划线或连字符
+# branch_owner = "alice"          # 新线程分支的个人前缀，建议写在 project.local.toml
 
 [doctor]
 memory_max_bytes = 3072
@@ -131,7 +133,13 @@ path = "/path/to/app"
 default_branch = "main"           # 新 worktree 的起点，省略时取主仓当前提交
 ```
 
-`tp set <slug> KEY VALUE` 修改单项并保留其余内容和注释。键名如下，`[notify]` 直接编辑文件。
+把 `project.local.toml` 加入项目的 `.gitignore`。它可覆写顶层 `worktree_root`、`frontend`，以及 `[profiles]`、`[workflow]`、`[notify]` 的单个键。未写的键沿用共享配置，数组按整个值替换。`schema_version`、`name`、`goal` 和 `[doctor]` 写在共享文件。
+
+本机 `[[repos]]` 替换共享的整个仓库列表。可将仓库全部登记在本机文件，或用顶层 `repos = []` 覆写为空列表。`tp doctor` 会报告本机文件的语法及字段错误。
+
+`branch_owner` 可用 1–32 个小写字母、数字、`-` 或 `_`，首字符须为字母或数字。设为 `"alice"` 时，新分支格式为 `tp-alice-<项目>-t-xxxx[-标题]`。省略或设为 `""` 时使用 `tp-<项目>-t-xxxx[-标题]`。
+
+`tp set <slug> KEY VALUE` 修改当前提供该键的文件并保留其余内容和注释。`repos.*` 修改当前提供列表的文件。没有本机覆写的键或列表写入 `project.toml`。键名如下，`[notify]` 直接编辑文件。
 
 | 位置 | `tp set` 键名 |
 | --- | --- |

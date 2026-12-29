@@ -1,10 +1,10 @@
-// project.toml: the settings TP knows, where each one lives in the file, and edits that keep the
-// rest of the text as written. Pure: project.ts reads and writes the file.
+// Project settings, their locations in TOML, and edits that keep the rest of the text as written.
 import { basename } from "node:path";
 import { namedProfile, validateProfileName, type Profile, type ProfileDefaults } from "./config.ts";
-import { parseToml, scanToml, tomlLine, type TomlPairItem, type TomlTableItem } from "./toml.ts";
+import { parseToml, scanToml, tomlLine, type TomlPairItem, type TomlTable, type TomlTableItem } from "./toml.ts";
 
 export const SETTINGS_FILE = "project.toml";
+export const LOCAL_SETTINGS_FILE = "project.local.toml";
 export const SETTINGS_VERSION = 2;
 
 export type StartThreads = "propose" | "auto";
@@ -36,6 +36,7 @@ export interface KnownSettings {
   mute: boolean;
   pr_checks: boolean;
   policy_id: string;
+  branch_owner: string;
   memory_max_bytes: number;
   tasks_max_bytes: number;
   rules_max_bytes: number;
@@ -51,7 +52,7 @@ export type SettingKey = keyof KnownSettings;
 export const DEFAULTS: Readonly<KnownSettings> = {
   name: "", goal: "", frontend: "", worktree_root: "",
   coordinator_profile: "codex", dispatcher_profile: "", thread_profile: "codex", coordinator_profiles: [], thread_profiles: [],
-  start_threads: "propose", max_parallel_threads: 10, auto_resolve_days: 7, idle_grace_seconds: 45, max_pending_gates: 3, nudge: true, mute: false, pr_checks: true, policy_id: "",
+  start_threads: "propose", max_parallel_threads: 10, auto_resolve_days: 7, idle_grace_seconds: 45, max_pending_gates: 3, nudge: true, mute: false, pr_checks: true, policy_id: "", branch_owner: "",
   memory_max_bytes: 3072, tasks_max_bytes: 8192, rules_max_bytes: 10240,
   notify_command: [],
 };
@@ -65,6 +66,7 @@ const LOCATIONS: Readonly<Record<SettingKey, readonly [table: string | null, key
   auto_resolve_days: ["workflow", "auto_resolve_days"], idle_grace_seconds: ["workflow", "idle_grace_seconds"],
   max_pending_gates: ["workflow", "max_pending_gates"],
   nudge: ["workflow", "nudge"], mute: ["workflow", "mute"], pr_checks: ["workflow", "pr_checks"], policy_id: ["workflow", "policy_id"],
+  branch_owner: ["workflow", "branch_owner"],
   memory_max_bytes: ["doctor", "memory_max_bytes"], tasks_max_bytes: ["doctor", "tasks_max_bytes"], rules_max_bytes: ["doctor", "rules_max_bytes"],
   notify_command: ["notify", "command"],
 };
@@ -72,6 +74,8 @@ const keys = Object.keys(LOCATIONS) as SettingKey[];
 const positive = new Set<SettingKey>(["max_parallel_threads", "memory_max_bytes", "tasks_max_bytes", "rules_max_bytes"]);
 const profileLists = new Set<SettingKey>(["coordinator_profiles", "thread_profiles"]);
 const profileNames = new Set<SettingKey>(["coordinator_profile", "dispatcher_profile", "thread_profile"]);
+const localTables = ["profiles", "workflow", "notify"];
+const repoFields = ["id", "path", "default_branch"] as const;
 
 // What to put in an optional setting that is not set, shown as a comment in a new project.toml.
 const HINTS: Partial<Record<SettingKey, string>> = {
@@ -83,6 +87,7 @@ const HINTS: Partial<Record<SettingKey, string>> = {
 };
 
 const label = (key: SettingKey): string => LOCATIONS[key].filter(Boolean).join(".");
+const localFields = new Set(["frontend", "worktree_root", ...keys.filter((key) => localTables.includes(LOCATIONS[key][0] ?? "")).map(label)]);
 const isStringList = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string");
 
 function problemWith(key: SettingKey, value: unknown): string | undefined {
@@ -92,34 +97,67 @@ function problemWith(key: SettingKey, value: unknown): string | undefined {
   if (typeof value === "number" && value < (positive.has(key) ? 1 : 0)) return `must be ${positive.has(key) ? "positive" : "zero or more"}`;
   if (key === "start_threads" && !dispatchModes.includes(value as string)) return "takes propose or auto";
   if (key === "policy_id" && !/^[A-Za-z0-9._-]{0,64}$/.test(value as string)) return "takes up to 64 letters, digits, dots, underscores or hyphens";
+  if (key === "branch_owner" && value !== "" && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(value as string)) {
+    return "takes up to 32 lowercase letters, digits, underscores or hyphens, starting with a letter or digit";
+  }
 }
 
-// Unknown keys are ignored here and kept in the file by editSettings.
-export function parseSettings(text: string, defaults: ProfileDefaults = {}, where = SETTINGS_FILE): ProjectSettings {
-  const file = parseToml(text, where);
-  if (file.schema_version !== SETTINGS_VERSION) throw new Error(`${where}: schema_version must be ${SETTINGS_VERSION}`);
-  const fallbacks = { ...DEFAULTS, coordinator_profile: defaults.coordinator_profile ?? DEFAULTS.coordinator_profile, thread_profile: defaults.thread_profile ?? DEFAULTS.thread_profile };
+function parseFields(file: TomlTable, where: string, fallbacks?: KnownSettings): Partial<KnownSettings> {
   const settings: Record<string, unknown> = {};
   for (const key of keys) {
     const [table, name] = LOCATIONS[key];
     const source = table === null ? file : file[table] ?? {};
     if (typeof source !== "object" || Array.isArray(source)) throw new Error(`${where}: ${table} must be a [${table}] table`);
-    const value = (source as Record<string, unknown>)[name] ?? fallbacks[key];
+    const value = (source as Record<string, unknown>)[name] ?? fallbacks?.[key];
+    if (value === undefined) continue;
     const problem = problemWith(key, value);
     if (problem) throw new Error(`${where}: ${label(key)} ${problem}`);
     if (profileLists.has(key)) (value as string[]).forEach(validateProfileName);
     if (profileNames.has(key) && value) validateProfileName(value as string);
     settings[key] = value;
   }
-  const repos = file.repos ?? [];
+  return settings as Partial<KnownSettings>;
+}
+
+function parseRepos(repos: unknown, where: string): RepoEntry[] {
   const valid = (repo: unknown): repo is RepoEntry => {
     const { path, default_branch } = (repo ?? {}) as Partial<RepoEntry>;
     return typeof path === "string" && (default_branch === undefined || typeof default_branch === "string");
   };
-  if (!Array.isArray(repos) || !(repos as unknown[]).every(valid)) throw new Error(`${where}: repos must be [[repos]] tables with a path`);
-  try { repoIds(repos as unknown as RepoEntry[]); }
+  if (!Array.isArray(repos) || !repos.every(valid)) throw new Error(`${where}: repos must be [[repos]] tables with a path`);
+  try { repoIds(repos); }
   catch (error) { throw new Error(`${where}: ${(error as Error).message}`, { cause: error }); }
-  return { ...settings as unknown as KnownSettings, repos: repos as unknown as RepoEntry[] };
+  return repos;
+}
+
+// Unknown keys in the shared file are ignored and kept by the editors.
+export function parseSettings(text: string, defaults: ProfileDefaults = {}, where = SETTINGS_FILE): ProjectSettings {
+  const file = parseToml(text, where);
+  if (file.schema_version !== SETTINGS_VERSION) throw new Error(`${where}: schema_version must be ${SETTINGS_VERSION}`);
+  const fallbacks = { ...DEFAULTS, coordinator_profile: defaults.coordinator_profile ?? DEFAULTS.coordinator_profile, thread_profile: defaults.thread_profile ?? DEFAULTS.thread_profile };
+  return { ...parseFields(file, where, fallbacks) as KnownSettings, repos: parseRepos(file.repos ?? [], where) };
+}
+
+export function parseLocalSettings(text: string): Partial<ProjectSettings> {
+  const where = LOCAL_SETTINGS_FILE;
+  const file = parseToml(text, where, { strict: true });
+  const settings = parseFields(file, where);
+  const unknown = (field: string) => { throw new Error(`${where}: ${field} cannot be set here`); };
+  for (const [name, value] of Object.entries(file)) {
+    if (localTables.includes(name)) {
+      for (const key of Object.keys(value)) {
+        if (!localFields.has(`${name}.${key}`)) unknown(`${name}.${key}`);
+      }
+    } else if (name !== "repos" && !localFields.has(name)) unknown(name);
+  }
+  if (file.repos === undefined) return settings;
+  const repos = parseRepos(file.repos, where);
+  for (const repo of repos) {
+    for (const key of Object.keys(repo)) {
+      if (!repoFields.some((field) => field === key)) unknown(`repos.${key}`);
+    }
+  }
+  return { ...settings, repos };
 }
 
 // Settings tp set changes. A notification command is edited in the file.
@@ -137,7 +175,7 @@ export function settingValue(name: SettingKey, text: string, profiles: Map<strin
 }
 
 const repoLines = (repo: RepoEntry): string[] => ["", "[[repos]]",
-  ...(["id", "path", "default_branch"] as const).filter((key) => repo[key] !== undefined).map((key) => tomlLine(key, repo[key]))];
+  ...repoFields.filter((key) => repo[key] !== undefined).map((key) => tomlLine(key, repo[key]))];
 
 // The project.toml of a new project.
 export function renderSettings(settings: ProjectSettings): string {
@@ -145,6 +183,7 @@ export function renderSettings(settings: ProjectSettings): string {
   let current: string | null = null;
   for (const key of keys) {
     const [table, name] = LOCATIONS[key], value = settings[key];
+    if (key === "branch_owner" && !value) continue;
     if (table !== current) lines.push("", `[${current = table}]`);
     lines.push(HINTS[key] && !(value as string | string[]).length ? HINTS[key] : tomlLine(name, value));
   }
@@ -172,7 +211,8 @@ function apply(lines: readonly string[], edits: readonly Edit[], where: string):
   const next = [...lines];
   for (const { start, end, lines: added } of edits.toSorted((first, second) => second.start - first.start)) next.splice(start, end - start, ...added);
   const text = next.join("\n");
-  parseSettings(text, {}, where);
+  if (where === LOCAL_SETTINGS_FILE) parseLocalSettings(text);
+  else parseSettings(text, {}, where);
   return text;
 }
 
@@ -190,12 +230,24 @@ export type RepoChange = { add: RepoEntry } | { remove: number } | { move: numbe
 export function editRepos(text: string, change: RepoChange, where = SETTINGS_FILE): string {
   const { lines, end, pairs, tables, replace } = scan(text, where);
   const blocks = tables.filter(({ name }) => name === "repos");
+  const local = where === LOCAL_SETTINGS_FILE;
   if ("add" in change) {
     const at = blocks.at(-1)?.end ?? end;
-    return apply(lines, [{ start: at, end: at, lines: repoLines(change.add) }], where);
+    const edits: Edit[] = [{ start: at, end: at, lines: repoLines(change.add) }];
+    const empty = local && pairs.find((item) => !item.table && item.key === "repos");
+    if (empty) edits.push({ start: empty.start, end: empty.end, lines: [] });
+    return apply(lines, edits, where);
   }
   const block = blocks["remove" in change ? change.remove : change.move];
-  if ("remove" in change) return apply(lines, [{ start: block.start - (lines[block.start - 1] === "" ? 1 : 0), end: block.end, lines: [] }], where);
+  if ("remove" in change) {
+    const edits: Edit[] = [{ start: block.start - (lines[block.start - 1] === "" ? 1 : 0), end: block.end, lines: [] }];
+    // Keep replacing the shared list after removing the last local repository.
+    if (local && blocks.length === 1) {
+      const at = pairs.filter((item) => !item.table).at(-1)?.end ?? 0;
+      edits.push({ start: at, end: at, lines: ["repos = []"] });
+    }
+    return apply(lines, edits, where);
+  }
   const own = pairs.filter((item) => item.table === block);
   return apply(lines, [
     replace(own.find((item) => item.key === "path")!, tomlLine("path", change.path)),

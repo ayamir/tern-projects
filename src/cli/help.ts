@@ -40,6 +40,7 @@ tp dispatcher prompt <slug> (--text TEXT | --text-file PATH) [--request-id ID] [
 tp dispatcher attach <slug> [--frontend tern] [--json]
 tp set <slug> KEY VALUE [--json]
 tp set <slug> frontend ID|default
+tp set <slug> branch_owner OWNER
 tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
@@ -94,6 +95,9 @@ Run tp context from a project directory to omit the slug. context --active folds
 resolved threads into a count and keeps every other section. list --all includes
 archived projects. Use --root PATH to select a TP root.
 Use --task-file - or --text-file - to read multiline text from standard input.
+project.local.toml overrides local settings and may replace the entire repo
+list. tp set edits the file supplying the key or repo list, or project.toml
+for a new key or list. Use workflow.branch_owner for a personal branch prefix.
 gate add takes --summary or at least one of --behavior, --architecture and --risks.
 track batch adds a batch (--title required) or updates an existing one. The
 state of a batch comes from its thread, gates and PR. --pr, and --thread with a

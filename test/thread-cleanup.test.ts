@@ -43,6 +43,7 @@ function record(project: Project, thread: string, change: Partial<ThreadRecord> 
 test("resolve reclaims both the managed worktree and scratch, and preserves reports and Library", (context) => {
   const { project, tp, json, source } = projectFixture(context, true);
   const started = json<ThreadRecord>(["thread", "start", "alpha", "--repo", source!, "--title", "Worktree", "--task-file", "-"], { input: "task" });
+  assert.equal(started.branch, "tp-alpha-t-0001-worktree");
   const report = put(join(started.thread_dir, "report.md"), "Shipped");
   const library = put(join(started.thread_dir, "library", "evidence.txt"), "Evidence");
   put(join(scratch(project), "cache", "build"));
@@ -301,7 +302,7 @@ test("orphan GC refuses a replaced thread index", (context) => {
   assert.equal(readFileSync(active, "utf8"), "test data");
 });
 
-test("gc removes resolved tp-* remote branches while protecting open PRs, open threads, retention and non-tp branches", (context) => {
+test("gc removes resolved remote branches with and without branch owners and protects open PRs and untracked branches", (context) => {
   const { project, json, temp } = projectFixture(context);
   const origin = join(temp, "origin.git"), repo = join(temp, "repo");
   mkdirSync(origin);
@@ -316,21 +317,19 @@ test("gc removes resolved tp-* remote branches while protecting open PRs, open t
   git(repo, ["commit", "-m", "init"]);
   git(repo, ["push", "-u", "origin", "main"]);
 
-  const branches = [
-    "tp-alpha-t-0011-merged",
-    "tp-alpha-t-0012-open-pr",
-    "tp-alpha-t-0013-retained",
-    "tp-alpha-t-0014-active",
-    "manual-feature",
-  ];
+  const merged = "tp-alice_7-alpha-t-0011", openPr = "tp-alice_7-alpha-t-0012-open-pr";
+  const retained = "tp-alice_7-alpha-t-0013-retained", active = "tp-alice_7-alpha-t-0014-active";
+  const legacy = "tp-alpha-t-0016-legacy", untracked = "tp-bob-alpha-t-0011";
+  const branches = [merged, openPr, retained, active, "manual-feature", legacy, untracked];
   for (const name of branches) git(repo, ["push", "origin", `HEAD:refs/heads/${name}`]);
 
-  record(project, "t-0011", { status: "resolved", repo, branch: "tp-alpha-t-0011-merged", pr_state: "MERGED" });
-  record(project, "t-0012", { status: "resolved", repo, branch: "tp-alpha-t-0012-open-pr", pr_state: "OPEN" });
-  record(project, "t-0013", { status: "resolved", repo, branch: "tp-alpha-t-0013-retained", pr_state: "CLOSED" });
+  record(project, "t-0011", { status: "resolved", repo, branch: merged, pr_state: "MERGED" });
+  record(project, "t-0012", { status: "resolved", repo, branch: openPr, pr_state: "OPEN" });
+  record(project, "t-0013", { status: "resolved", repo, branch: retained, pr_state: "CLOSED" });
   writeJson(put(join(project.path("threads", "t-0013", "cleanup.json"))), { keep: ["branch"] });
-  record(project, "t-0014", { status: "open", repo, branch: "tp-alpha-t-0014-active" });
+  record(project, "t-0014", { status: "open", repo, branch: active });
   record(project, "t-0015", { status: "resolved", repo, branch: "manual-feature", pr_state: "MERGED" });
+  record(project, "t-0016", { status: "resolved", repo, branch: legacy, pr_state: "MERGED" });
 
   type RemoteGcReport = GcReport & { categories: { remote_branches: GcReport["categories"]["views"] } };
   const heads = () => new Set(
@@ -340,26 +339,17 @@ test("gc removes resolved tp-* remote branches while protecting open PRs, open t
     report.categories.remote_branches.items.find((entry) => entry.path === `${repo}:${branch}`);
 
   const preview = json<RemoteGcReport>(["gc", "alpha", "--dry-run"]);
-  assert.equal(item(preview, "tp-alpha-t-0011-merged")?.status, "would-remove");
-  assert.equal(item(preview, "tp-alpha-t-0012-open-pr")?.status, "blocked");
-  assert.equal(item(preview, "tp-alpha-t-0013-retained")?.status, "blocked");
-  assert.equal(item(preview, "tp-alpha-t-0014-active"), undefined);
-  assert.equal(item(preview, "manual-feature"), undefined);
-  assert.ok(heads().has("tp-alpha-t-0011-merged"));
+  for (const branch of [merged, legacy]) assert.equal(item(preview, branch)?.status, "would-remove");
+  for (const branch of [openPr, retained]) assert.equal(item(preview, branch)?.status, "blocked");
+  for (const branch of [active, untracked, "manual-feature"]) assert.equal(item(preview, branch), undefined);
+  assert.deepEqual(heads(), new Set(["main", ...branches]));
 
   const applied = json<RemoteGcReport>(["gc", "alpha"]);
-  assert.equal(item(applied, "tp-alpha-t-0011-merged")?.status, "removed");
-  assert.equal(item(applied, "tp-alpha-t-0012-open-pr")?.status, "blocked");
-  assert.equal(item(applied, "tp-alpha-t-0013-retained")?.status, "blocked");
-  assert.equal(heads().has("tp-alpha-t-0011-merged"), false);
-  for (const kept of ["main", "tp-alpha-t-0012-open-pr", "tp-alpha-t-0013-retained", "tp-alpha-t-0014-active", "manual-feature"]) {
-    assert.ok(heads().has(kept), kept);
-  }
+  for (const branch of [merged, legacy]) assert.equal(item(applied, branch)?.status, "removed");
+  for (const branch of [openPr, retained]) assert.equal(item(applied, branch)?.status, "blocked");
+  assert.deepEqual(heads(), new Set(["main", openPr, retained, active, untracked, "manual-feature"]));
 
   const forced = json<RemoteGcReport>(["gc", "alpha", "--ignore-keep"]);
-  assert.equal(item(forced, "tp-alpha-t-0013-retained")?.status, "removed");
-  assert.equal(heads().has("tp-alpha-t-0013-retained"), false);
-  assert.ok(heads().has("tp-alpha-t-0012-open-pr"));
-  assert.ok(heads().has("tp-alpha-t-0014-active"));
-  assert.ok(heads().has("manual-feature"));
+  assert.equal(item(forced, retained)?.status, "removed");
+  assert.deepEqual(heads(), new Set(["main", openPr, active, untracked, "manual-feature"]));
 });

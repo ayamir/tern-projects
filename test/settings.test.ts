@@ -1,7 +1,7 @@
 // project.toml: rendering, reading and single-setting edits.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULTS, editRepos, editSetting, parseSettings, renderSettings, settingValue } from "../src/core/settings.ts";
+import { DEFAULTS, editRepos, editSetting, parseLocalSettings, parseSettings, renderSettings, settingValue } from "../src/core/settings.ts";
 
 const base = { ...DEFAULTS, name: "Demo", repos: [{ id: "app", path: "/src/app", default_branch: "main" }] };
 
@@ -44,4 +44,42 @@ test("invalid files and values are refused with the setting's place in the file"
   assert.throws(() => settingValue("nudge", "maybe", profiles), /invalid project setting nudge=maybe/);
   for (const value of ["", "mh1", "A.b_c-9", "x".repeat(64)]) assert.equal(settingValue("policy_id", value, profiles), value);
   for (const value of ["a b", "mh1\n", "策略", "x".repeat(65)]) assert.throws(() => settingValue("policy_id", value, profiles), /invalid project setting policy_id/);
+});
+
+test("the optional branch owner uses the same validation in both TOML files and in tp set", () => {
+  const shared = (value: unknown) => parseSettings(`schema_version = 2\n[workflow]\nbranch_owner = ${JSON.stringify(value)}\n`).branch_owner;
+  const local = (value: unknown) => parseLocalSettings(`[workflow]\nbranch_owner = ${JSON.stringify(value)}\n`).branch_owner;
+  const profiles = new Map();
+  assert.equal(parseSettings("schema_version = 2\n").branch_owner, "");
+  assert.doesNotMatch(renderSettings(base), /branch_owner/);
+  for (const value of ["", "0", "alice_7-west", "a".repeat(32)]) {
+    assert.equal(shared(value), value);
+    assert.equal(local(value), value);
+    assert.equal(settingValue("branch_owner", value, profiles), value);
+  }
+  for (const value of ["Alice", "a/b", "a b", "a..b", "-alice", "_alice", "alice\n", "a".repeat(33)]) {
+    assert.throws(() => shared(value), /project\.toml: workflow\.branch_owner/);
+    assert.throws(() => local(value), /project\.local\.toml: workflow\.branch_owner/);
+    assert.throws(() => settingValue("branch_owner", value, profiles), /invalid project setting branch_owner/);
+  }
+  assert.throws(() => local(123), /workflow\.branch_owner must be a string/);
+});
+
+test("local TOML keeps omissions distinct from explicit empty values and rejects unsupported fields", () => {
+  assert.deepEqual(parseLocalSettings("# empty override\n"), {});
+  assert.deepEqual(parseLocalSettings('frontend = ""\nrepos = []\n[profiles]\nallowed_threads = []\n[workflow]\nnudge = false\n'),
+    { frontend: "", thread_profiles: [], nudge: false, repos: [] });
+  for (const [toml, detail] of [
+    ["schema_version = 2\n", /schema_version cannot be set here/],
+    ['name = "Other"\n', /name cannot be set here/],
+    ["[doctor]\n", /doctor cannot be set here/],
+    ["[[profiles]]\n", /profiles must be a \[profiles\] table/],
+    ['[profiles]\nallowed_threads = [, "claude"]\n', /invalid array/],
+    ['[workflow]\nbranch_owner = "alice"\nbranch_owner = "bob"\n', /branch_owner is defined twice/],
+    ['repos = []\n[[repos]]\npath = "/repo"\n', /repos is defined twice/],
+    ['[[repos]]\nid = "app"\n', /repos must be .* with a path/],
+    ['[[repos]]\npath = "/repo"\nbranch = "main"\n', /repos\.branch cannot be set here/],
+  ] as const) {
+    assert.throws(() => parseLocalSettings(toml), detail);
+  }
 });

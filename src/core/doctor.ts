@@ -2,8 +2,8 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { readProfiles, type Profile } from "./config.ts";
 import { readText, sha256 } from "./lib.ts";
-import { INSTRUCTIONS_FILE, resolveRepoPath, type Project } from "./project.ts";
-import { DEFAULTS, SETTINGS_FILE, type ProjectSettings } from "./settings.ts";
+import { INSTRUCTIONS_FILE, LocalSettingsError, resolveRepoPath, type Project } from "./project.ts";
+import { DEFAULTS, LOCAL_SETTINGS_FILE, SETTINGS_FILE, type ProjectSettings } from "./settings.ts";
 import { hasQuotaPool } from "./quota.ts";
 import { file as threadFile, load as loadThread } from "./thread.ts";
 import { markdownLines, markdownTargets, profileNamespaces, profileReferences } from "./markdown.ts";
@@ -24,23 +24,25 @@ const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === 
 const missingTarget = (error: unknown) => isMissing(error) || (error as NodeJS.ErrnoException).code === "ENOTDIR";
 type Report = (rule: Rule, path: string, title: string, detail: string, action: string, key?: string) => void;
 
-function checkRegistration(settings: ProjectSettings, report: Report) {
-  const repoAction = "核对仓库路径和仓库 ID，更新 project.toml 中对应的登记。";
+function checkRegistration(settings: ProjectSettings, file: string, report: Report) {
+  const repoAction = `核对仓库路径和仓库 ID，更新 ${file} 中对应的登记。`;
   for (const { path } of settings.repos) {
     try {
       if (!path.trim() || !statSync(resolveRepoPath(path), { throwIfNoEntry: false })?.isDirectory()) {
-        report("B1", SETTINGS_FILE, "登记的仓库目录不存在", path || "仓库路径为空", repoAction);
+        report("B1", file, "登记的仓库目录不存在", path || "仓库路径为空", repoAction);
       }
-    } catch (error) { report("B1", SETTINGS_FILE, "无法读取登记的仓库", (error as Error).message, repoAction, path); }
+    } catch (error) { report("B1", file, "无法读取登记的仓库", (error as Error).message, repoAction, path); }
   }
 }
 
-function checkProfiles(settings: ProjectSettings, profiles: Map<string, Profile>, configPath: string, report: Report) {
+function checkProfiles(settings: ProjectSettings, overrides: Partial<ProjectSettings> | undefined, profiles: Map<string, Profile>, configPath: string, report: Report) {
   const enabled = new Set([settings.coordinator_profile, settings.dispatcher_profile || settings.coordinator_profile, settings.thread_profile, ...settings.coordinator_profiles, ...settings.thread_profiles]);
+  const local = overrides && [overrides.coordinator_profile, overrides.dispatcher_profile, overrides.thread_profile,
+    ...(overrides.coordinator_profiles ?? []), ...(overrides.thread_profiles ?? [])];
   for (const name of enabled) {
     const profile = profiles.get(name);
     if (!profile) {
-      report("B2", SETTINGS_FILE, "启用的档位不存在", `${name} 未在 config.json 中登记`,
+      report("B2", local?.includes(name) ? LOCAL_SETTINGS_FILE : SETTINGS_FILE, "启用的档位不存在", `${name} 未在 config.json 中登记`,
         "从项目档位列表移除该名称，或在 config.json 中恢复正确的档位。", name);
       continue;
     }
@@ -147,14 +149,21 @@ export function checkGovernance(project: Project): GovernanceAlert[] {
       prompt: `[${rule}] ${title}\n文件：${path}\n问题：${detail}\n建议：${action}` });
   };
   const configPath = join(project.root, "config.json");
-  let config: ReturnType<typeof readProfiles> | undefined, settings: ProjectSettings | undefined;
+  let config: ReturnType<typeof readProfiles> | undefined, settings: ProjectSettings | undefined, overrides: Partial<ProjectSettings> | undefined;
   try { config = readProfiles(project.root); }
   catch (error) { report("B2", configPath, "无法读取档位配置", (error as Error).message, "修正 config.json 中的档位配置。", "config"); }
-  try { settings = project.readSettings(config?.defaults).settings; }
-  catch (error) { report("B1", SETTINGS_FILE, "无法读取项目配置", (error as Error).message, "修正 project.toml 的项目配置。", "settings"); }
+  try {
+    const current = project.readSettings(config?.defaults);
+    settings = current.settings;
+    overrides = current.local?.overrides;
+  }
+  catch (error) {
+    const file = (error as Error).cause instanceof LocalSettingsError ? LOCAL_SETTINGS_FILE : SETTINGS_FILE;
+    report("B1", file, "无法读取项目配置", (error as Error).message, `修正 ${file} 的项目配置。`, "settings");
+  }
   if (settings) {
-    checkRegistration(settings, report);
-    if (config) checkProfiles(settings, config.profiles, configPath, report);
+    checkRegistration(settings, overrides?.repos ? LOCAL_SETTINGS_FILE : SETTINGS_FILE, report);
+    if (config) checkProfiles(settings, overrides, config.profiles, configPath, report);
   }
   checkFiles(project, settings, config?.profiles, report);
   return [...alerts.values()].sort((first, second) => first.rule.localeCompare(second.rule));

@@ -272,6 +272,12 @@ scripts/         Ledger summary and v1 migration
 
 Settings and fields are described in the [architecture document (Chinese)](docs/v2-architecture.md#数据根与项目目录).
 
+Commit the team's `project.toml` and add `/project.local.toml` to the project's `.gitignore`.
+The optional local file overrides `frontend`, `worktree_root`, and individual keys in `[profiles]`, `[workflow]`, and `[notify]`.
+Local `[[repos]]` entries replace the entire shared list. Use top-level `repos = []` to clear it.
+`tp set` edits the file supplying the key or repo list. New keys and lists go in `project.toml`.
+Set `[workflow]` `branch_owner = "alice"` locally for `tp-alice-<project>-t-xxxx` branches. An empty value uses the usual prefix.
+
 </details>
 
 ## Migrating from v1
