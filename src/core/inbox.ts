@@ -105,7 +105,7 @@ export function unhandled(project: Project): InboxItem[] {
 export const seen = (project: Project): Set<string> => new Set(readJson<string[]>(project.path(".state", "inbox-seen.json"), []) ?? []);
 
 // Reading full context cannot consume these reminders before the ticker delivers them.
-export const needsDeliveryReceipt = (kind: string): boolean => kind === "thread-completion" || kind === "external-pr";
+export const needsDeliveryReceipt = (kind: string): boolean => kind === "thread-completion" || kind === "external-pr" || kind === "stage-ready";
 export const stoppedWithoutReport = "stopped without report";
 
 function needsNudge({ kind, event }: { kind: string; event: string }): boolean {

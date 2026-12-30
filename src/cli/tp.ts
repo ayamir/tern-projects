@@ -82,9 +82,11 @@ const commands: Readonly<Record<string, Command>> = {
 
 async function showBoard(project: Project, args: Invocation["args"], seen: boolean): Promise<void> {
   const data = await board(project, seen, args.frontend);
-  if (args.json) nice(data);
-  else if (seen && args.active) console.log(renderBoard({ ...data, tracks: listTracks(project, data.threads) }, true, true));
-  else console.log(renderBoard(data, seen));
+  const active = seen && args.active;
+  const tracks = seen ? listTracks(project, data.threads, { stagedOnly: !active }) : [];
+  const rendered = tracks.length ? { ...data, tracks } : data;
+  if (args.json) nice(rendered);
+  else console.log(renderBoard(rendered, seen, active));
 }
 
 async function main(): Promise<void> {

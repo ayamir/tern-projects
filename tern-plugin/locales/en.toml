@@ -196,10 +196,19 @@ report = "Report"
 review = "Review Gate"
 revisit = "Revisit when"
 source = "Source {id}"
+stage_progress = "Stage {index}/{total}"
 stale = "Showing data from {time}. Press R to retry."
 waited_days = "Waiting {count}d"
 waited_hours = "Waiting {count}h"
 waited_minutes = "Waiting {count}m"
+
+[tracks.stage_status]
+pending = "Ready to start"
+waiting-gate = "Awaiting approval"
+running = "Running"
+done = "Done"
+failed = "Failed"
+skipped = "Skipped"
 
 [tracks.filter]
 all = "All"

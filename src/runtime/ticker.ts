@@ -17,6 +17,7 @@ import { notify } from "./notify.ts";
 import * as activity from "../core/activity.ts";
 import { type CompletionNudge, type TickerState, runCommand, runRoutines, tickerState } from "./ticker/routine-runs.ts";
 import { updateThread } from "./ticker/thread-update.ts";
+import { advanceTracks } from "./ticker/track-stages.ts";
 
 // <root>/.ticker.json: the running ticker, and the project format it writes.
 export interface TickerRecord {
@@ -172,6 +173,7 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
         else threads.captureReport(project, thread);
       } catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${(error as Error).message}`); }
     }
+    if (active) advanceTracks(project);
     const filedReports = activity.fileReports(project, inbox.unhandled(project));
     if (filedReports.length) inbox.done(project, filedReports);
     inbox.archivePassive(project);

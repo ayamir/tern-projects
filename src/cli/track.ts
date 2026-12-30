@@ -7,9 +7,10 @@ import * as records from "../core/thread.ts";
 import { trackLine } from "../frontends/presentation.ts";
 import { live } from "../runtime/launches.ts";
 import { reportText } from "../runtime/threads.ts";
-import { nice, requireOne, type Args, type Invocation } from "./options.ts";
+import { updateStage } from "../runtime/ticker/track-stages.ts";
+import { contents, nice, requireOne, type Args, type Invocation } from "./options.ts";
 
-const usage = "请使用 tp track add|batch|shelve|resume|list <slug>，参数见 tp help";
+const usage = "请使用 tp track add|batch|stage|shelve|resume|list <slug>，参数见 tp help";
 
 // The ticker follows open threads only, so a PR given by address or through a resolved thread is
 // looked up once here, outside the project lock.
@@ -29,6 +30,7 @@ function updateBatch(project: Project, ref: string, args: Args): tracks.Track {
   const changes: tracks.BatchChanges = {
     title: args.title, after: args.after === undefined ? undefined : [...new Set(args.after.split(",").map((item) => item.trim()).filter(Boolean))],
     thread: args.thread, pr: args.pr, done: args.done, hold: args.hold, resume: args.resume,
+    stages: args["stages-file"] === undefined ? undefined : JSON.parse(contents(args["stages-file"])),
   };
   // Refuse a bad change before asking GitHub; the write checks it again under the lock.
   const track = tracks.load(project, id);
@@ -41,7 +43,7 @@ function updateBatch(project: Project, ref: string, args: Args): tracks.Track {
 
 export function trackCommand({ args, rest, openProject }: Invocation) {
   const [action, slug, ref] = rest;
-  const takesRef = ["batch", "shelve", "resume"].includes(action);
+  const takesRef = ["batch", "stage", "shelve", "resume"].includes(action);
   if (rest.length !== (takesRef ? 3 : 2) || !(takesRef || ["add", "list"].includes(action))) throw new Error(usage);
   const project = openProject(slug);
   if (action === "list") {
@@ -53,6 +55,7 @@ export function trackCommand({ args, rest, openProject }: Invocation) {
   }
   const track = action === "add" ? tracks.add(project, { title: requireOne(args.title, "--title"), goal: args.goal, source: args.source })
     : action === "batch" ? updateBatch(project, ref, args)
+    : action === "stage" ? updateStage(project, ref, { status: args.status, thread: args.thread, gateId: args.gate, note: args.note, advance: args.advance })
     : action === "shelve" ? tracks.shelve(project, ref, { reason: args.reason, revisit: args.revisit })
     : tracks.resume(project, ref);
   if (args.json) nice(track);

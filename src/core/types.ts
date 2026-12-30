@@ -43,6 +43,24 @@ export type ThreadKind = "worktree" | "tab" | "checkout";
 export type ThreadStatus = "starting" | "open" | "failed" | "deferred" | "resolved";
 export type ThreadRole = "worker" | "reviewer" | "researcher" | "triager";
 
+export type TrackStageStatus = "pending" | "waiting-gate" | "running" | "done" | "failed" | "skipped";
+
+export interface TrackStage {
+  id: string;
+  title: string;
+  profile?: string;
+  role?: ThreadRole;
+  repo?: string;
+  taskFile?: string;
+  prompt?: string;
+  gate?: { kind: "decision" | "dispatch" | "merge"; summary?: string };
+  status?: TrackStageStatus;
+  thread?: string;
+  gateId?: string;
+  note?: string;
+  updatedAt?: string;
+}
+
 // Filesystem identity of a managed worktree: "dev:ino" file IDs for a worktree TP created.
 export interface CreatedGitIdentity {
   git_dir: string;

@@ -8,11 +8,15 @@ import type { Project } from "./project.ts";
 import { threadRole } from "./roles.ts";
 import { homeReportPath, isOpen, type ThreadRow } from "./thread.ts";
 import { ids, load, type Batch, type Track } from "./track.ts";
-import type { LiveState } from "./types.ts";
+import { currentStage, stageAdmitted, stageGate } from "./track-stages.ts";
+import type { LiveState, TrackStage, TrackStageStatus } from "./types.ts";
 
 export type BatchState = "done" | "wait" | "queued" | "hold" | "blocked" | "ready" | "stray" | "run" | "review" | "idle";
 export type TrackState = "waiting" | "active" | "shelved" | "done";
 export const TRACK_LABELS: Readonly<Record<TrackState, string>> = { waiting: "等你拍板", active: "推进中", shelved: "已搁置", done: "已收官" };
+export const STAGE_LABELS: Readonly<Record<TrackStageStatus, string>> = {
+  pending: "待启动", "waiting-gate": "待审批", running: "运行中", done: "已完成", failed: "失败", skipped: "已跳过",
+};
 
 // A board row; `block` is present when a frontend shows the thread.
 export type TrackThread = ThreadRow & { live: LiveState & { block?: number } };
@@ -45,7 +49,11 @@ export interface BatchView {
   reviewer?: string;
   pr?: { url: string; number: number; state?: string; sha?: string; mergedAt?: string };
   gate?: Pick<Gate, "id" | "kind" | "title" | "createdAt">;
+  stages?: StageView[];
+  stageIndex?: number;
 }
+
+type StageView = Pick<TrackStage, "id" | "title" | "thread" | "gateId" | "note"> & { status: TrackStageStatus };
 
 export interface TrackView {
   id: string;
@@ -97,6 +105,18 @@ export function batchState(batch: Pick<Batch, "done" | "hold">, { thread, pr, ga
   return pr ? ["review", reviewer ? "复审已交" : "待复审"] : ["idle", "空闲"];
 }
 
+function stagedState(batch: Batch, { thread, gate, unmet }: BatchFacts, stage?: StageView, approval?: Gate): ReturnType<typeof batchState> {
+  if (!stage) return ["done", "已完成"];
+  if (stage.status === "failed") return ["hold", STAGE_LABELS.failed, stage.note ?? approval?.decisionNote];
+  if (gate) return ["wait", pendingLabel[gate.kind]];
+  if (batch.hold) return ["hold", "等条件", batch.hold];
+  if (unmet.length) return ["blocked", `等 ${unmet.join("、")}`];
+  if (stage.status === "waiting-gate") return ["hold", STAGE_LABELS[stage.status], approval?.decisionNote];
+  if (thread?.group === "waiting-on-you") return ["wait", "等你处理", stage.note];
+  if (stage.status === "running") return ["run", STAGE_LABELS.running, stage.note];
+  return approval?.status === "approved" ? ["queued", "已批，待启动", stage.note] : ["ready", "可启动", stage.note];
+}
+
 export function trackState(track: Pick<Track, "shelved">, batches: readonly Pick<BatchView, "state">[], asks: readonly unknown[]): TrackState {
   if (track.shelved) return "shelved";
   if (asks.length || batches.some(({ state }) => state === "wait")) return "waiting";
@@ -137,17 +157,31 @@ export function deriveTrack(track: Track, { threads, gates, entries = [], report
     const known = views.get(batch.id);
     if (known) return known;
     const unmet = (batch.after ?? []).filter((id) => view(track.batches.find((item) => item.id === id)!).state !== "done");
-    const thread = bound(batch.thread, `批次 ${batch.id}`);
-    const pr = batchPr(batch, thread, thread && !thread.pr ? reportedPr?.(thread.id) : undefined);
-    const own = gates.filter((gate) => gate.track !== undefined ? gate.track === `${track.id}/${batch.id}` : pr && mentionsPr(gate.ref, pr.url));
-    const gate = own.find(({ status }) => status === "pending");
+    const order = batch.stages?.length ? batch.stages : undefined;
+    const index = order ? currentStage(order) : -1;
+    const current = order?.[index], ref = `${track.id}/${batch.id}`;
+    const approval = current && stageGate(current, `${ref}/${current.id}`, gates);
+    const stages = order?.map(({ id, title, status = "pending", thread, gateId, note }, position): StageView => {
+      if (position === index && current && status !== "failed") {
+        if (approval?.status === "rejected") status = "failed";
+        else if (!stageAdmitted(current, approval)) status = "waiting-gate";
+        else if (status === "waiting-gate") status = "pending";
+      }
+      return { id, title, status, thread, gateId: position === index ? approval?.id ?? gateId : gateId, note };
+    });
+    const thread = order ? bound(current?.thread, `阶段 ${current?.id}`) : bound(batch.thread, `批次 ${batch.id}`);
+    const owner = thread ?? (order ? bound(batch.thread, `批次 ${batch.id}`) : undefined);
+    const pr = batchPr(batch, owner, owner && !owner.pr ? reportedPr?.(owner.id) : undefined);
+    const own = gates.filter((gate) => gate.track !== undefined ? gate.track === ref : pr && mentionsPr(gate.ref, pr.url));
+    const gate = approval?.status === "pending" ? approval : own.find(({ status }) => status === "pending");
     const decided = (kind: Gate["kind"]) => own.findLast((item) => item.kind === kind && item.status !== "pending");
     const reviewers = threads.filter((row) => pr && isOpen(row) && threadRole(row) === "reviewer" && samePr(row.reviewed_pr?.url || row.reviews, pr.url));
     const reviewer = reviewers.find(({ live }) => running(live.state)) ?? reviewers.at(-1);
-    const [state, label, note] = batchState(batch, { thread, pr, gate, dispatch: decided("dispatch"), merge: decided("merge"), reviewer, unmet });
+    const [state, label, note] = stages ? stagedState(batch, { thread, gate, unmet }, stages[index], approval)
+      : batchState(batch, { thread, pr, gate, dispatch: decided("dispatch"), merge: decided("merge"), reviewer, unmet });
     const active = state === "run" ? thread : state === "review" && running(reviewer?.live.state) ? reviewer : undefined;
     const failure = state === "wait" && !gate ? thread?.error || thread?.live.error || thread?.sync_error : undefined;
-    if (state === "wait") waits.push(gate?.createdAt ?? thread?.last_state_change ?? thread!.created);
+    if (state === "wait") waits.push(gate?.createdAt ?? thread?.last_state_change ?? thread?.created ?? current?.updatedAt ?? track.updatedAt ?? "");
     updates.push(pr?.mergedAt, active?.progress?.at);
     const result: BatchView = {
       id: batch.id, title: batch.title, state, label, note: note ?? failure, after: batch.after, unmet,
@@ -155,6 +189,7 @@ export function deriveTrack(track: Track, { threads, gates, entries = [], report
       thread: thread?.id, block: thread?.live.block, reviewer: reviewer?.id,
       pr: pr && { url: pr.url, number: Number(pr.url.split("/").at(-1)), state: pr.state || undefined, sha: pr.mergeCommit?.slice(0, 8), mergedAt: pr.mergedAt },
       gate: gate && { id: gate.id, kind: gate.kind, title: gate.title, createdAt: gate.createdAt },
+      ...(stages && { stages, ...(index >= 0 && { stageIndex: index + 1 }) }),
     };
     views.set(batch.id, result);
     return result;
@@ -188,21 +223,24 @@ function sourceFiles(project: Project, id: string): Pick<TrackView, "report" | "
 }
 
 // Every track of the project. One that cannot be read becomes an entry of its own, after the others.
-export function listTracks(project: Project, threads: readonly TrackThread[]): (TrackView | BrokenTrack)[] {
-  const known = ids(project);
-  if (!known.length) return [];
-  const gates = listGates(project, true);
+export function listTracks(project: Project, threads: readonly TrackThread[], { stagedOnly = false } = {}): (TrackView | BrokenTrack)[] {
+  let gates: Gate[] | undefined;
+  let known: string[];
+  try { known = ids(project); }
+  catch (error) { if (stagedOnly) return []; throw error; }
+  if (!stagedOnly && known.length) gates = listGates(project, true);
   const views: TrackView[] = [], broken: BrokenTrack[] = [];
   for (const id of known) {
     try {
       const track = load(project, id);
+      if (stagedOnly && !track.batches.some((batch) => batch.stages?.length)) continue;
       const source = threads.find((thread) => thread.id === track.source);
       views.push(deriveTrack(track, {
-        threads, gates, entries: source && activity.detail(project, source).entries, files: source && sourceFiles(project, source.id),
+        threads, gates: gates ??= listGates(project, true), entries: source && activity.detail(project, source).entries, files: source && sourceFiles(project, source.id),
         reportedPr: (thread) => prLine(readText(homeReportPath(project, thread))).url,
       }));
     } catch (error) {
-      broken.push({ id, state: "broken", file: `tracks/${id}.json`, error: (error as Error).message });
+      if (!stagedOnly) broken.push({ id, state: "broken", file: `tracks/${id}.json`, error: (error as Error).message });
     }
   }
   return [...views.sort(compareTracks), ...broken];

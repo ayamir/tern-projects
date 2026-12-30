@@ -17,7 +17,7 @@ export interface Gate {
   architecture?: string;
   risks?: string;
   ref?: string;
-  // The track (k-0001) or batch (k-0001/A) this gate decides.
+  // The track, batch or stage this gate decides.
   track?: string;
   options: string[];
   status: "pending" | typeof actions[keyof typeof actions];
