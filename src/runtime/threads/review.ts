@@ -36,23 +36,30 @@ export function archiveReport(thread: ThreadRecord): void {
   copyFileSync(report, join(thread.thread_dir, `report-r${round}.md`), constants.COPYFILE_EXCL);
 }
 
-function enter(project: Project, thread: ThreadRecord, text: string, reportHash: string, round: number, conclusion: ReviewConclusion): { thread: ThreadRecord; data: Verdict } {
-  const pr = thread.reviews || thread.reviewed_pr?.url || reviewedPrLine(text).url;
-  const data = { ...conclusion, thread: thread.id, pr, round, reportHash };
-  account(project, "review.verdict", data, { threadId: thread.id, launchId: thread.launch?.id });
-  return { thread: save(project, thread, { verdicts: [...thread.verdicts ?? [], { round, report: reportHash, verdict: conclusion.verdict }] }), data };
+const recordedAs = (thread: ThreadRecord, round: number, report: string) =>
+  thread.verdicts?.find((entry) => entry.round === round && entry.report === report);
+
+// The round a report closes: the one it names, the one it was entered or kept as, else the next,
+// or a later one that `asked` says it is.
+function roundOf(thread: ThreadRecord, kept: KeptReport[], hash: string, named: number | null | undefined, asked = 0): number {
+  return named ?? thread.verdicts?.find(({ report }) => report === hash)?.round ?? kept.find((copy) => copy.hash === hash)?.round ?? Math.max(nextRound(kept), asked);
 }
 
-// Enters the verdict of a finished round once per report. A report without a clear one leaves nothing.
+// Marks a verdict as recorded only once the ledger has it. Null when it could not be written.
+function enter(project: Project, thread: ThreadRecord, reportHash: string, round: number, conclusion: ReviewConclusion): ThreadRecord | null {
+  const pr = thread.reviews || thread.reviewed_pr?.url || reviewedPrLine(reportText(project, thread)).url;
+  const written = account(project, "review.verdict", { ...conclusion, thread: thread.id, pr, round, reportHash }, { threadId: thread.id, launchId: thread.launch?.id });
+  return written ? save(project, thread, { verdicts: [...thread.verdicts ?? [], { round, report: reportHash, verdict: conclusion.verdict }] }) : null;
+}
+
+// Enters the verdict of a finished round once per report. A report without a clear one leaves nothing,
+// and one the ledger could not take is tried again the next time.
 export function recordVerdict(project: Project, thread: ThreadRecord): ThreadRecord {
   if (threadRole(thread) !== "reviewer") return thread;
-  const text = reportText(project, thread), hash = sha256(text);
-  if (thread.verdicts?.some(({ report }) => report === hash)) return thread;
-  const conclusion = reviewConclusion(text);
+  const text = reportText(project, thread), conclusion = reviewConclusion(text);
   if (!conclusion) return thread;
-  const kept = keptReports(thread);
-  const round = conclusion.round ?? kept.find((copy) => copy.hash === hash)?.round ?? nextRound(kept);
-  return enter(project, thread, text, hash, round, conclusion).thread;
+  const hash = sha256(text), round = roundOf(thread, keptReports(thread), hash, conclusion.round);
+  return recordedAs(thread, round, hash) ? thread : enter(project, thread, hash, round, conclusion) ?? thread;
 }
 
 export interface ReviewFlags { round?: string; verdict?: string; score?: string; counts?: string; head?: string }
@@ -70,24 +77,35 @@ function flagged({ round, verdict, score, counts, head }: ReviewFlags): Partial<
   };
 }
 
+// The report of the round asked for, or the current one. Null when no report at hand is that round's:
+// another round's text is never taken for it.
+function reportOf(project: Project, thread: ThreadRecord, asked?: number): { round: number; hash: string; conclusion: ReviewConclusion | null } | null {
+  const kept = keptReports(thread), text = reportText(project, thread), hash = sha256(text), conclusion = reviewConclusion(text);
+  const round = roundOf(thread, kept, hash, conclusion?.round, asked);
+  if (text.trim() && (asked === undefined || asked === round)) return { round, hash, conclusion };
+  for (const copy of kept.toSorted((a, b) => b.round - a.round)) {
+    const conclusion = reviewConclusion(readFileSync(copy.path, "utf8"));
+    if ((conclusion?.round ?? copy.round) === asked) return { round: asked, hash: copy.hash, conclusion };
+  }
+  return null;
+}
+
 // tp review record: enters a verdict by hand.
 export function recordReview(project: Project, id: string, flags: ReviewFlags): { recorded: boolean } & Pick<Verdict, "round" | "verdict"> {
   const given = flagged(flags);
   return project.lock(() => {
     const thread = load(project, id);
     if (threadRole(thread) !== "reviewer") throw new Error(`${id} is not a reviewer thread`);
-    const kept = keptReports(thread), copy = kept.find(({ round }) => round === given.round);
-    const text = copy ? readFileSync(copy.path, "utf8") : reportText(project, thread), hash = sha256(text);
-    const read = reviewConclusion(text);
-    const round = given.round ?? read?.round ?? kept.find((entry) => entry.hash === hash)?.round ?? nextRound(kept);
-    // A report that says it closes another round is no source for this one.
-    const source = read?.round && read.round !== round ? null : read;
-    const verdict = given.verdict ?? source?.verdict;
-    if (!verdict) throw new Error(`the report gives no clear verdict for round ${round}; name it with --verdict PASS|BLOCK`);
-    const prior = thread.verdicts?.find((entry) => entry.round === round && entry.report === hash);
+    const report = reportOf(project, thread, given.round ?? undefined), round = given.round ?? report?.round, hash = report?.hash ?? sha256("");
+    if (!round) throw new Error("there is no report; name the round with --round and its verdict with --verdict");
+    const verdict = given.verdict ?? report?.conclusion?.verdict;
+    if (!verdict) throw new Error(`no report gives a clear verdict for round ${round}; name it with --verdict PASS|BLOCK`);
+    const prior = recordedAs(thread, round, hash);
     if (prior && prior.verdict !== verdict) throw new Error(`round ${round} of this report is already recorded as ${prior.verdict}; correct the report, then record it again`);
     if (prior) return { recorded: false, round, verdict };
-    const { data } = enter(project, thread, text, hash, round, { score: null, counts: null, head: null, ...source, ...given, verdict, round });
-    return { recorded: true, ...data };
+    if (!enter(project, thread, hash, round, { score: null, counts: null, head: null, ...report?.conclusion, ...given, verdict, round })) {
+      throw new Error("could not write ledger.jsonl; nothing was recorded");
+    }
+    return { recorded: true, round, verdict };
   });
 }

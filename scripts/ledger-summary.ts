@@ -5,8 +5,9 @@
 import { existsSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import type { LedgerEntry, LedgerEvents, TurnUsage } from "../src/core/ledger.ts";
+import { REWORK_REASONS, type LedgerEntry, type LedgerEvents, type TurnUsage } from "../src/core/ledger.ts";
 import { readJson, readText, validateSlug } from "../src/core/lib.ts";
+import { validPrUrl } from "../src/core/pr.ts";
 import { rootOf, runIdPattern } from "../src/core/project.ts";
 import { threadRole } from "../src/core/roles.ts";
 import { idPattern } from "../src/core/thread.ts";
@@ -74,7 +75,9 @@ function threadOf(id: string, entries: Entry[], record: ThreadRecord | null): Th
     // The policy the work was dispatched under; only a log without that record takes a later label.
     policy: (dispatch ? dispatch.policyId : entries.find(({ policyId }) => policyId)?.policyId) ?? null, repo: start?.repo ?? (record?.repo || null), title: start?.title ?? record?.title ?? "",
     startedAt: Date.parse(dispatch ? dispatch.ts : record?.created ?? entries[0].ts),
-    pr: end?.pr ?? (record?.pr || null), reviews: end?.reviews ?? start?.reviews ?? (record?.reviews || record?.reviewed_pr?.url || null),
+    pr: end?.pr ?? (record?.pr || null),
+    // A reviewer still open may have named its pull request only in the report its first verdict was read from.
+    reviews: end?.reviews ?? start?.reviews ?? (record?.reviews || record?.reviewed_pr?.url || (validPrUrl(first?.data.pr) ? first!.data.pr : null)),
     turns, reworkedAt: reworks.map(({ ts }) => Date.parse(ts)), reworkCount: Math.max(count(end?.reworkCount) ?? 0, reworks.length),
     firstVerdict: first?.data.verdict ?? null, reworkReasons: reworks.map(({ data }) => String(data.reason ?? "prompt")),
     resolved: end ? { durationMs: count(end.totalDurationMs), merged: end.prMerged ?? null } : null,
@@ -134,12 +137,10 @@ function outcome(key: string, workers: Thread[], pairOf: Map<string, Pair>) {
   };
 }
 
-const reworkReasons = ["review-block", "rebase", "stall", "user", "sync", "quota", "prompt"];
-
 // The reasons threads were sent back to work: every named one, then any other the ledger has.
 function reworksOf(threads: Thread[]) {
   const all = threads.flatMap(({ role, reworkReasons }) => reworkReasons.map((reason) => ({ role, reason })));
-  return [...new Set([...reworkReasons, ...all.map(({ reason }) => reason)])].map((reason) => {
+  return [...new Set([...REWORK_REASONS, "prompt", ...all.map(({ reason }) => reason)])].map((reason) => {
     const matching = all.filter((rework) => rework.reason === reason);
     return { reason, count: matching.length, workers: matching.filter(({ role }) => role === "worker").length };
   });

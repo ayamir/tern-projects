@@ -119,10 +119,11 @@ thread prompt --reason enters in the ledger why the thread goes on; without it t
 reason is prompt. Before a reviewer's next round TP keeps its report.md as
 report-r<n>.md beside it.
 A reviewer's verdict enters the ledger once its turn ends, read from the
-conclusion in its report. review record enters one that was missed, from
-report-r<N>.md if --round names a kept round, else from the current report;
-options replace or supply what the report does not say. The same report and
-round are entered once: to correct a verdict, correct the report first.
+conclusion in its report. review record enters one that was missed, from the
+current report or the kept one that closes round --round; options replace or
+supply what it does not say. A round whose report is gone needs --verdict. The
+same report and round are entered once: to correct a verdict, correct the
+report first. The command fails when the ledger cannot be written.
 thread restart --profile switches an open thread to another allowed profile
 in place (same thread, worktree, branch, scratch, library and report). The same
 client resumes its session with the new model, thinking setting and mode (those

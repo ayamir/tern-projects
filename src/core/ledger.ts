@@ -22,7 +22,7 @@ export interface LedgerEvents {
   "thread.started": { role: string; profile: string; agent: string; model: string | null; repo: string | null; title: string; base: string | null; reviews: string | null };
   "turn.completed": { profile: string; agent: string; model: string | null; durationMs: number; stopReason: string | null; error: boolean; usage: TurnUsage };
   "thread.reworked": { round: number; profile: string; model: string | null; reason: ReworkReason };
-  // `reportHash` is the SHA-256 of the report it was read from. A later record of the same round replaces an earlier one.
+  // `reportHash` is the SHA-256 of the report it was read from, that of empty text when the round's report is gone. A later record of the same round replaces an earlier one.
   "review.verdict": { thread: string; pr: string | null; round: number; reportHash: string } & Omit<ReviewConclusion, "round">;
   "gate.resolved": { gateId: string; kind: string; decision: string; waitMs: number | null };
   "thread.resolved": { role: string; profile: string; model: string | null; totalDurationMs: number | null; reworkCount: number; prMerged: boolean | null; pr: string | null; reviews: string | null };
@@ -72,13 +72,14 @@ function projectPolicyId(dir: string): string | undefined {
 
 // Best effort: a ledger that cannot be written never delays or fails the operation it describes.
 // O_NONBLOCK keeps a FIFO or a stalled device at this path from blocking the caller.
-export function record<E extends keyof LedgerEvents>(project: { dir: string; slug: string }, event: E, data: LedgerEvents[E], context: LedgerContext = {}): void {
+// Returns whether the whole record was written.
+export function record<E extends keyof LedgerEvents>(project: { dir: string; slug: string }, event: E, data: LedgerEvents[E], context: LedgerContext = {}): boolean {
   try {
     // An empty label counts as unset.
     const policyId = context.policyId || process.env.TP_POLICY_ID || projectPolicyId(project.dir);
     const line = `${JSON.stringify(ledgerEntry(project.slug, event, data, { ...context, policyId }))}\n`;
     const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = constants;
     const fd = openSync(join(project.dir, "ledger.jsonl"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600);
-    try { writeSync(fd, line); } finally { closeSync(fd); }
-  } catch { /* The ledger is an observation, never a condition. */ }
+    try { return writeSync(fd, line) === Buffer.byteLength(line); } finally { closeSync(fd); }
+  } catch { return false; /* The ledger is an observation, never a condition. */ }
 }

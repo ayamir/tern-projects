@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { REWORK_REASONS } from "../src/core/ledger.ts";
 
 const script = fileURLToPath(new URL("../scripts/ledger-summary.ts", import.meta.url));
 const pr = (number: number) => `https://github.com/demo/app/pull/${number}`;
@@ -167,12 +168,32 @@ test("recorded verdicts give the true first-round result beside the inferred one
   const brief = ({ key, reviewed, firstReviewPassed, firstVerdicts, firstVerdictsPassed }: any) => [key, reviewed, firstReviewPassed, firstVerdicts, firstVerdictsPassed];
   assert.deepEqual([workers.total, ...workers.byProfile].map(brief), [["total", 6, 3, 4, 3], ["fast / m1", 5, 3, 4, 3], ["old / m1", 1, 0, 0, 0]]);
   assert.deepEqual(reworks.filter(({ count }: any) => count), [{ reason: "review-block", count: 2, workers: 1 }, { reason: "rebase", count: 1, workers: 1 }, { reason: "prompt", count: 1, workers: 1 }]);
-  assert.deepEqual(reworks.map(({ reason }: any) => reason), ["review-block", "rebase", "stall", "user", "sync", "quota", "prompt"]);
+  assert.deepEqual(reworks.map(({ reason }: any) => reason), [...REWORK_REASONS, "prompt"]);
   const { stdout } = demo.run();
   assert.match(stdout, /首次复审通过率 \| 真实 R1 \|/);
   assert.ok(stdout.includes("| 50%（3/6） | 75%（3/4） |"));
   assert.match(stdout, /\| old \/ m1 \| 1 \| 100%（1\/1） \| 0%（0\/1） \| — \|/);
   assert.ok(stdout.includes("| review-block | 1 | 33.3%（1/3） | 2 | 50%（2/4） |"));
+});
+
+test("an open reviewer is paired by the pull request its first verdict names, unless something else names one", (context) => {
+  const demo = project(context), review = { role: "reviewer", profile: "strict", model: "m2" };
+  const verdict = (minute: number, threadId: string, round: number, named: string | null) =>
+    demo.add(minute, "review.verdict", { threadId }, { thread: threadId, pr: named, round, verdict: "BLOCK", score: null, counts: null, head: null, reportHash: "" });
+  for (const [index, worker] of ["t-0001", "t-0002", "t-0003", "t-0004"].entries()) {
+    demo.started(index, { threadId: worker });
+    demo.resolved(90, { threadId: worker }, { prMerged: true, pr: pr(index + 1) });
+  }
+  for (const reviewer of ["t-0011", "t-0012", "t-0013"]) demo.started(10, { threadId: reviewer }, review);
+  demo.started(10, { threadId: "t-0014" }, { ...review, reviews: pr(4) });
+  verdict(11, "t-0011", 1, pr(1));
+  // Not an address, a later round, and one that contradicts its dispatch.
+  verdict(11, "t-0012", 1, "7");
+  verdict(11, "t-0013", 2, pr(3));
+  verdict(11, "t-0014", 1, pr(3));
+  const { pairs, workers } = demo.json();
+  assert.deepEqual(pairs.map(({ pr, reviewers, firstVerdict }: any) => [pr, reviewers, firstVerdict]), [[pr(1), ["t-0011"], "BLOCK"], [pr(4), ["t-0014"], "BLOCK"]]);
+  assert.equal(workers.total.firstVerdicts, 2);
 });
 
 test("a thread is counted under the policy it was dispatched with, not one that appears later", (context) => {
