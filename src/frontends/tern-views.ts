@@ -130,8 +130,8 @@ export function attach(project: Project, target: LaunchTarget, frontendId: strin
     const file = join(dir, "view.json");
     let view = inspect(project, endpoint);
     let pane = matching(view, launchId);
-    // A pane whose view process exited shows nothing. Replace it.
-    if (pane && pane.exited != null) {
+    // Tern loses the custom agent's config directory when waking a hibernated pane.
+    if (pane && (pane.exited != null || pane.hibernated)) {
       view = closeBlock(project, pane.pane, endpoint);
       pane = undefined;
     }
@@ -213,7 +213,7 @@ export function closeView(project: Project, view: ViewRef, { withAttachments, sk
   }, ".view.lock", { wait });
 }
 
-export function focus(project: Project, target: LaunchTarget, frontendId: string, endpoint: TernEndpoint): ViewRef {
+export function focus(project: Project, target: LaunchTarget, frontendId: string, endpoint: TernEndpoint, bridge: string[]): ViewRef {
   const launch = targetLaunch(project, target);
   if (!launch || launch.id !== target.launchId) throw new Error("the launch has not started");
   const key = endpointKey(endpoint);
@@ -223,6 +223,8 @@ export function focus(project: Project, target: LaunchTarget, frontendId: string
     const action = target.owner.kind === "thread" ? "thread attach" : target.owner.kind === "dispatcher" ? "dispatcher attach" : "open";
     throw new Error(`no Tern view shows this launch; run tp ${action} --frontend ${frontendId} first`);
   }
-  command(project, ["focus", String(pane.pane)], endpoint);
-  return ref(target, key, { block: pane.pane, tab: tabFor(view, pane.pane)?.id, frontend: frontendId });
+  const focused = pane.hibernated ? attach(project, target, frontendId, endpoint, bridge).view
+    : ref(target, key, { block: pane.pane, tab: tabFor(view, pane.pane)?.id, frontend: frontendId });
+  command(project, ["focus", focused.viewId], endpoint);
+  return focused;
 }

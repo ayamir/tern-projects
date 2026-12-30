@@ -806,6 +806,13 @@ local function resolve_quick_focus_slug(config, source, link_slug)
 	return active_slug
 end
 
+local function attach_then_focus(config, slug, pane, cx, focus)
+	snapshot.attach_block(snapshot.project_dir(config, slug), pane, function(replacement, err)
+		if replacement then focus(replacement)
+		else cx:toast("error", translate("error.focus_session"), err) end
+	end)
+end
+
 tern.route.link(function(link, cx)
 	local pane, link_slug = focus_link_target(link.url)
 	if not pane then
@@ -813,20 +820,25 @@ tern.route.link(function(link, cx)
 	end
 	local source = cx.session:pane(link.pane or "@focused")
 	if source and source.block == block then
+		local config = read_config(cx)
+		local slug = resolve_quick_focus_slug(config, source, link_slug)
 		if cx:window_key() == quick_window then
-			local config = read_config(cx)
-			local slug = resolve_quick_focus_slug(config, source, link_slug)
 			if slug then
 				local ok_win, window = snapshot.get_board_window_status(config, slug)
 				if ok_win and type(window) == "string" then
-					run_command(cx, { "/bin/sh", "-c", [["$1" quick && exec "$@"]], "tp-dashboard",
-						config.tern, "focus", string.format("%.0f", pane), "--window", window }, translate("error.focus_session"))
+					attach_then_focus(config, slug, pane, cx, function(replacement)
+						run_command(cx, { "/bin/sh", "-c", [["$1" quick && exec "$@"]], "tp-dashboard",
+							config.tern, "focus", string.format("%.0f", replacement), "--window", window }, translate("error.focus_session"))
+					end)
 				else
 					cx:toast("error", translate("error.focus_session"), translate("error.switch_to_project"))
 				end
+			else
+				cx:toast("error", translate("error.focus_session"), translate("error.switch_to_project"))
 			end
 		elseif cx.session:pane(pane) then
-			cx.layout:focus(pane)
+			if slug then attach_then_focus(config, slug, pane, cx, function(replacement) cx.layout:focus(replacement) end)
+			else cx.layout:focus(pane) end
 		else
 			cx:toast("error", translate("state.gone"), translate("error.refresh_session"))
 		end

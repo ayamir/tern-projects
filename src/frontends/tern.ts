@@ -53,7 +53,7 @@ export const ternAdapter = {
   },
   focusView(ctx, target) {
     const project = targetProject(target, ctx);
-    return views.focus(project, target, ctx.frontendId, connection(project, ctx.settings));
+    return views.focus(project, target, ctx.frontendId, connection(project, ctx.settings), bridge(project, target));
   },
   closeView(view, options) {
     if (view.adapter !== this.id) throw new Error("view belongs to another adapter");

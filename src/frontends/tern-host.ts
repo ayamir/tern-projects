@@ -9,7 +9,7 @@ import type { Project } from "../core/project.ts";
 import type { LaunchConfig } from "../core/types.ts";
 
 // `tern inspect --json`: the daemon's pane inventory and session layout.
-export interface TernPane { pane: number; args?: string[]; exited?: number | null }
+export interface TernPane { pane: number; args?: string[]; exited?: number | null; hibernated?: boolean }
 export interface TernBlock { id: number; args?: string[]; pip?: { owner?: number } | null }
 export interface TernTab { id: number; name?: string; blocks: TernBlock[] }
 export interface TernSession { name: string; tabs?: TernTab[] }
@@ -70,7 +70,7 @@ export function command(project: Project | undefined, args: string[], endpoint: 
 export function inspect(project?: Project, endpoint?: TernEndpoint): TernView {
   const view = JSON.parse(command(project, ["inspect", "--json"], endpoint)) as TernView | null;
   if (!Array.isArray(view?.panes) || !Array.isArray(view.sessions)) throw new Error("Tern did not return pane inventory");
-  return view;
+  return { ...view, panes: view.panes.map((pane) => ({ ...pane, hibernated: pane.hibernated ?? false })) };
 }
 
 export const launchMarker = (id: string): string => `tp-launch-${id}`;

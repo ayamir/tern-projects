@@ -841,6 +841,41 @@ function snapshot.attach_dispatcher(cwd, done)
 	end, done)
 end
 
+function snapshot.attach_block(cwd, block, done)
+	snapshot.load_project(cwd, function(project, err)
+		if not project then return done(nil, err) end
+		local args, target
+		if project.coordinator and project.coordinator.block == block then
+			args = { "coordinator", "attach", project.slug }
+			target = project.coordinator
+		elseif project.dispatcher and project.dispatcher.block == block then
+			args = { "dispatcher", "attach", project.slug }
+			target = project.dispatcher
+		else
+			for _, thread in project.threads do
+				if thread.block == block then
+					args = { "thread", "attach", project.slug, thread.id }
+					target = thread
+					break
+				end
+			end
+		end
+		if not args then return done(nil, translate("error.refresh_session")) end
+		if target.state and target.state ~= "starting" and not ready_agent[target.state] then return done(block) end
+		request(function(config)
+			table.insert(args, "--frontend")
+			table.insert(args, config.frontend or "tern")
+			table.insert(args, "--json")
+			return args
+		end, function(data, attach_error)
+			local view = data and data.view
+			if type(view) == "table" and type(view.block) == "number" then done(view.block)
+			elseif data and not data.viewError and not attach_error then done(block)
+			else done(nil, attach_error or (data and data.viewError) or translate("error.focus_session")) end
+		end)
+	end)
+end
+
 function snapshot.resolve_gate(cwd, id, action, choice, done)
 	request(function(config)
 		local args = { "gate", "resolve", require_project(config, cwd), id, "--action", action }
