@@ -5,6 +5,7 @@ import { cliAdapter } from "../frontends/cli.ts";
 import { ternAdapter } from "../frontends/tern.ts";
 import * as presentation from "../frontends/presentation.ts";
 import * as launches from "../runtime/launches.ts";
+import { ownsCaller as coordinatorOwnsCaller } from "../runtime/coordinator.ts";
 import * as activity from "../core/activity.ts";
 import * as tracks from "../core/track.ts";
 import * as interactions from "../runtime/interactions.ts";
@@ -184,7 +185,7 @@ export function activityCommand(project: Project, action: string, id: string, ar
     case "ask":
     case "decide": {
       const kind = ({ note: "conclusion", ask: "question", decide: "decision" } as Record<string, string>)[action];
-      result = activity.note(project, thread, kind, message(args), args["request-id"]);
+      result = activity.note(project, thread, kind, message(args), args["request-id"], { fromCoordinator: action === "ask" && coordinatorOwnsCaller(project) });
       break;
     }
     case "pin": {

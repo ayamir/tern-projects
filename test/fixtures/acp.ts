@@ -108,7 +108,7 @@ function scriptedTurn({ chunks = [], toolAfterText, stopReason = "end_turn", err
   if (!release) return finish();
   const id = promptId;
   const gate = setInterval(() => {
-    if (promptId === id && !existsSync(join(detail, release))) return;
+    if (promptId === id && !existsSync(join(detail ?? process.cwd(), release))) return;
     clearInterval(gate);
     if (promptId === id) finish();
   }, 25);
@@ -145,9 +145,16 @@ function report(allowed: boolean): void {
   writeFileSync(join(detail, "report.md"), `## Report\n\n${allowed ? "Approved" : "Denied"} in fixture.\n\n## Next\n\n- Review the result\n\n## Remember\n\nKeep this lesson.\n`);
 }
 
+function projectCLI(args: string[], extraEnv: Record<string, string> = {}): void {
+  execFileSync(process.execPath, [process.env.TP_FIXTURE_CLI!, "--root", dirname(process.cwd()), ...args], {
+    env: { ...process.env, ...extraEnv },
+  });
+}
+
 createInterface({ input: process.stdin }).on("line", (line) => {
   const { method, params, id, result }: AcpMessage & { params: FixtureParams; result?: FixtureReply } = JSON.parse(line);
   if (method === "initialize") {
+    if (process.env.TP_FIXTURE_INITIAL_QUESTION) projectCLI(JSON.parse(process.env.TP_FIXTURE_INITIAL_QUESTION));
     capabilities = params.clientCapabilities;
     const _meta = antigravity ? { antigravity: { tier: true } }
       : process.env.TP_FIXTURE_NO_STEERING ? {} : { steering: { supported: true } };
@@ -245,6 +252,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       scriptedTurn(JSON.parse(process.env.TP_FIXTURE_LAUNCH_TURN));
     } else if (text.startsWith("play fixture turn ")) {
       scriptedTurn(JSON.parse(text.slice("play fixture turn ".length)));
+    } else if (text.startsWith("record fixture question ")) {
+      projectCLI(JSON.parse(text.slice("record fixture question ".length)));
+      complete();
+    } else if (text.startsWith("start fixture dispatcher ")) {
+      projectCLI(["dispatcher", "start", basename(process.cwd())], { TP_FIXTURE_INITIAL_QUESTION: text.slice("start fixture dispatcher ".length) });
+      complete();
     } else if (brief?.[2] === "perform" && autoComplete) {
       if (!process.env.TP_FIXTURE_STATE) {
         // Exercise the same progress entry point the generated brief gives a sandboxed worker.

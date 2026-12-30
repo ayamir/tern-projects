@@ -18,6 +18,8 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 
 **新增**
 
+- 无 PR 的调研或 PM 线程完工时，节拍器直接把报告路径、摘要和 `Next` 原文交给协调者，送达后结清通知并保留线程。外部 `tp activity ask` 也会直接唤醒协调者，协调者自己记录的问题只写入动态。更新 TP 后重启 ticker。
+- 调度员累计完成 40 次投递后，在空闲且没有待处理通知时自动开启新会话。用 `tp set <slug> dispatcher_fresh_after_turns <次数>` 调整阈值，设为 `0` 关闭。更新 TP 后重启 ticker。
 - 专题批次支持用 `tp track batch --stages-file` 声明有序阶段，使用 `tp track stage` 更新阶段或立即检查进度。线程结案后可接续下一阶段，配置了闸门的阶段获批后才会发出就绪通知。通过 `tp thread start --track TRACK/BATCH/STAGE` 显式启动，全部阶段完成或跳过后计为一个完成批次。`tp context`、`tp track list` 和 Tern 看板显示当前阶段，旧专题无需迁移。更新 TP 后重启 ticker，并重新安装和加载 Tern 插件。
 - `[notify] command`：出现新闸门或新自检告警时运行本地命令，从标准输入传入 JSON。
 - `[workflow] policy_id`：给项目打策略标签，账本记录自动带上 `policyId`，不再依赖各进程的 `TP_POLICY_ID`（仍设置时以环境变量为准）。用 `tp set <slug> policy_id <id>` 设置，空串清除。更新 TP 后重启 ticker；已在运行的协调者、调度员和线程重启后，轮次记录才带标签。

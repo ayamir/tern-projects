@@ -46,6 +46,16 @@ test("invalid files and values are refused with the setting's place in the file"
   for (const value of ["a b", "mh1\n", "策略", "x".repeat(65)]) assert.throws(() => settingValue("policy_id", value, profiles), /invalid project setting policy_id/);
 });
 
+test("dispatcher refresh has a default and can be disabled in shared or local workflow settings", () => {
+  assert.equal(parseSettings("schema_version = 2\n").dispatcher_fresh_after_turns, 40);
+  const disabled = "[workflow]\ndispatcher_fresh_after_turns = 0\n";
+  assert.equal(parseSettings(`schema_version = 2\n${disabled}`).dispatcher_fresh_after_turns, 0);
+  assert.equal(parseLocalSettings(disabled).dispatcher_fresh_after_turns, 0);
+  for (const value of [-1, 1.5]) {
+    assert.throws(() => parseLocalSettings(`[workflow]\ndispatcher_fresh_after_turns = ${value}\n`), /dispatcher_fresh_after_turns/);
+  }
+});
+
 test("the optional branch owner uses the same validation in both TOML files and in tp set", () => {
   const shared = (value: unknown) => parseSettings(`schema_version = 2\n[workflow]\nbranch_owner = ${JSON.stringify(value)}\n`).branch_owner;
   const local = (value: unknown) => parseLocalSettings(`[workflow]\nbranch_owner = ${JSON.stringify(value)}\n`).branch_owner;

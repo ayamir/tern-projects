@@ -13,6 +13,7 @@ export interface ActivityEntry {
   text: string;
   at: string;
   commit?: string;
+  pending_coordinator?: true;
 }
 
 // activity/<thread>.json
@@ -87,7 +88,7 @@ function present(project: Project, thread: ActivityThread, record: ActivityRecor
     updated: entries[0]?.at, count: entries.length,
     latest: latest && { kind: latest.kind, text: compact(latest.text, 220), at: latest.at },
     question: decision?.kind === "question" ? decision.text : undefined,
-    ...(history && { entries: entries.map((entry) => ({
+    ...(history && { entries: entries.map(({ pending_coordinator, ...entry }) => ({
       ...entry, source: entry.kind === "report" ? reportPath(project, thread.id, entry.id) : undefined,
     })) }),
   };
@@ -128,7 +129,7 @@ export function fileReports(project: Project, items: { id: string; kind?: unknow
     .map(({ id }) => id);
 }
 
-export function note(project: Project, thread: ActivityThread, kind: ActivityKind, text: string, requestId?: string): ActivityCard {
+export function note(project: Project, thread: ActivityThread, kind: ActivityKind, text: string, requestId?: string, { fromCoordinator = false } = {}): ActivityCard {
   const clean = text.trim();
   if (!clean || clean.length > 4000 || /[\u0000-\u0008\u000b-\u001f\u007f]/.test(clean.replace(/\r\n/g, "\n"))) {
     throw new Error("activity text must be nonempty and at most 4000 characters");
@@ -139,10 +140,26 @@ export function note(project: Project, thread: ActivityThread, kind: ActivityKin
     const prior = record.entries.find((entry) => entry.id === id);
     if (prior && (prior.kind !== kind || prior.text !== clean)) throw new Error("activity request ID already has different text");
     if (!prior) {
-      record.entries.unshift({ id, kind, text: clean, at: now() });
+      const entry: ActivityEntry = { id, kind, text: clean, at: now() };
+      if (kind === "question" && !fromCoordinator) entry.pending_coordinator = true;
+      record.entries.unshift(entry);
       save(project, thread.id, record);
     }
     return present(project, thread, record, true);
+  });
+}
+
+export function pendingQuestion(project: Project, thread: string): ActivityEntry | undefined {
+  return read(project, thread).entries.findLast((entry) => entry.pending_coordinator);
+}
+
+export function questionDelivered(project: Project, thread: string, id: string): void {
+  project.lock(() => {
+    const record = read(project, thread);
+    const entry = record.entries.find((item) => item.id === id);
+    if (!entry?.pending_coordinator) return;
+    delete entry.pending_coordinator;
+    save(project, thread, record);
   });
 }
 

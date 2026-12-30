@@ -31,6 +31,7 @@ export interface KnownSettings {
   max_parallel_threads: number;
   auto_resolve_days: number;
   idle_grace_seconds: number;
+  dispatcher_fresh_after_turns: number;
   max_pending_gates: number;
   nudge: boolean;
   mute: boolean;
@@ -53,6 +54,7 @@ export const DEFAULTS: Readonly<KnownSettings> = {
   name: "", goal: "", frontend: "", worktree_root: "",
   coordinator_profile: "codex", dispatcher_profile: "", thread_profile: "codex", coordinator_profiles: [], thread_profiles: [],
   start_threads: "propose", max_parallel_threads: 10, auto_resolve_days: 7, idle_grace_seconds: 45, max_pending_gates: 3, nudge: true, mute: false, pr_checks: true, policy_id: "", branch_owner: "",
+  dispatcher_fresh_after_turns: 40,
   memory_max_bytes: 3072, tasks_max_bytes: 8192, rules_max_bytes: 10240,
   notify_command: [],
 };
@@ -64,6 +66,7 @@ const LOCATIONS: Readonly<Record<SettingKey, readonly [table: string | null, key
   coordinator_profiles: ["profiles", "allowed_coordinators"], thread_profiles: ["profiles", "allowed_threads"],
   start_threads: ["workflow", "start_threads"], max_parallel_threads: ["workflow", "max_parallel_threads"],
   auto_resolve_days: ["workflow", "auto_resolve_days"], idle_grace_seconds: ["workflow", "idle_grace_seconds"],
+  dispatcher_fresh_after_turns: ["workflow", "dispatcher_fresh_after_turns"],
   max_pending_gates: ["workflow", "max_pending_gates"],
   nudge: ["workflow", "nudge"], mute: ["workflow", "mute"], pr_checks: ["workflow", "pr_checks"], policy_id: ["workflow", "policy_id"],
   branch_owner: ["workflow", "branch_owner"],

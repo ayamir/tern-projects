@@ -36,6 +36,7 @@ export const file = (project: Project, id: string, extension: string): string =>
 export const homeReportPath = (project: Project, id: string): string => file(project, id, "md");
 export const isOpen = (thread: { status?: string }): boolean => thread.status !== "resolved";
 export const isDeferred = (thread: { status?: string }): boolean => thread.status === "deferred";
+export const isResearchWithoutPr = (thread: ThreadRecord): boolean => !thread.pr && threadRole(thread) === "researcher";
 
 export function list(project: Project): ThreadRecord[] {
   assertDirectory(project.path("threads"));
@@ -101,12 +102,18 @@ export function row(project: Project, thread: ThreadRecord, observe: Observe = u
   return { ...thread, live, progress, group: boardGroup(thread, live, progress), next: nextLines(project, thread.id) };
 }
 
-export function nextLines(project: Project, id: string): string[] {
+export function reportNextLines(text: string): string[] {
   let inside = false;
   const lines: string[] = [];
-  for (const line of readText(homeReportPath(project, id)).split("\n")) {
+  for (const line of text.split("\n")) {
     if (line.startsWith("#")) inside = line.trim() === "## Next";
-    else if (inside && line.trim()) lines.push(line.trim().replace(/^(?:[-*] |\d+\. )/, ""));
+    else if (inside) lines.push(line);
   }
+  return lines;
+}
+
+export function nextLines(project: Project, id: string): string[] {
+  const lines = reportNextLines(readText(homeReportPath(project, id))).map((line) => line.trim()).filter(Boolean)
+    .map((line) => line.replace(/^(?:[-*] |\d+\. )/, ""));
   return lines.concat(readText(file(project, id, "next.md")).split("\n").map((line) => line.trim()).filter(Boolean));
 }
