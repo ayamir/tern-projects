@@ -833,9 +833,12 @@ tern.route.link(function(link, cx)
 				else
 					cx:toast("error", translate("error.focus_session"), translate("error.switch_to_project"))
 				end
+			else
+				cx:toast("error", translate("error.focus_session"), translate("error.switch_to_project"))
 			end
-		elseif slug and cx.session:pane(pane) then
-			attach_then_focus(config, slug, pane, cx, function(replacement) cx.layout:focus(replacement) end)
+		elseif cx.session:pane(pane) then
+			if slug then attach_then_focus(config, slug, pane, cx, function(replacement) cx.layout:focus(replacement) end)
+			else cx.layout:focus(pane) end
 		else
 			cx:toast("error", translate("state.gone"), translate("error.refresh_session"))
 		end

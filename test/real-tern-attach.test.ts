@@ -2,22 +2,23 @@
 // root, never the user's Tern). Workers launched from Tern keep running when their panes close and
 // Tern quits; the CLI observes, continues and approves them; reattaching shows the same launch in a
 // new native view, and native and CLI answers race to one decision. Every launch ID, decision and
-// report is written to TP_REAL_TERN_EVIDENCE when set. A second test keeps the legacy Tern-owned
-// ACP bridge (launches from before #7) working.
+// report is written to TP_REAL_TERN_EVIDENCE when set. A second test hibernates a view in its own
+// hidden window and records where its auxiliary panes remain after recovery.
 // TP_REAL_TERN_BIN names the tern program when PATH lookup cannot be used.
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { quote } from "../src/core/lib.ts";
+import { paneWords } from "../src/frontends/tern-host.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 import type { AcpMessage, InitializeResult, PromptParams, SessionUpdate, TurnResult } from "../src/core/acp.ts";
 import type { Delivery } from "../src/runtime/prompt-queue.ts";
-import type { TernPane } from "../src/frontends/tern-host.ts";
+import type { TernPane, TernView } from "../src/frontends/tern-host.ts";
 import type { DisplayedLive } from "../src/frontends/presentation.ts";
 
 // One line of the attach trace (TP_ATTACH_TRACE): a frame the view sent or received.
@@ -64,6 +65,27 @@ exec ${quote(ternBin)} "$@"
     return result.stdout;
   };
   let daemon: ChildProcess | undefined;
+  let closeWindow: (() => Promise<void>) | undefined;
+  const startWindow = async () => {
+    const control = join(temp, "control.sock");
+    const app = dirname(dirname(dirname(realpathSync(ternBin!))));
+    assert.ok(app.endsWith(".app"), "the real window test requires a Tern app bundle");
+    // Launch a separate hidden instance; never activate the user's Tern or reuse its daemon.
+    const child = spawn("/usr/bin/open", ["-g", "-j", "-n", "-W", "-a", app,
+      ...Object.entries({ ...ternEnv, ...endpoint, TERN_PANE: "", TERN_WINDOW_KEY: "" }).flatMap(([key, value]) => ["--env", `${key}=${value}`]),
+      "--args", "--control", control,
+    ], { stdio: "ignore" });
+    const closed = once(child, "close");
+    closeWindow = async () => {
+      spawnSync(ternBin!, ["ctl", "--control", control, "quit"], { env: { ...process.env, ...ternEnv, ...endpoint }, timeout: 15_000 });
+      await closed;
+    };
+    await eventually(() => {
+      assert.equal(child.exitCode, null, "isolated Tern window exited before opening its control endpoint");
+      return existsSync(control);
+    }, 20_000);
+    return (...args: string[]) => tern("ctl", "--control", control, ...args);
+  };
   const startTern = async () => {
     daemon = spawn(ternBin!, ["daemon", "--socket", socket], { env: { ...process.env, ...ternEnv, ...endpoint, TERN_PANE: "", TERN_WINDOW_KEY: "" }, stdio: "ignore" });
     await eventually(() => existsSync(socket));
@@ -73,6 +95,7 @@ exec ${quote(ternBin)} "$@"
     if (daemon!.exitCode === null && daemon!.signalCode === null) await once(daemon!, "exit");
   };
   context.after(async () => {
+    if (closeWindow) await closeWindow();
     if (daemon) await quitTern();
     rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
   });
@@ -91,7 +114,7 @@ exec ${quote(ternBin)} "$@"
   const submit = (block: number, text: string) => { tern("send", String(block), "text", text); tern("send", String(block), "keys", "Enter"); };
   const project = (slug: string, source: string) => tp(["init", slug, "--repo", source], { env: endpoint });
   return {
-    ...run, fixtureEnv: run.env, temp, socket, config, ternEnv, env, tp, project, json, fail, background, tern, startTern, quitTern, frames, shown, panes, panesOf, show, state, submit,
+    ...run, fixtureEnv: run.env, temp, socket, config, ternEnv, env, tp, project, json, fail, background, tern, startTern, startWindow, quitTern, frames, shown, panes, panesOf, show, state, submit,
     dropReply: () => writeFileSync(drop, ""), keepBlock: (block?: number) => block ? writeFileSync(keep, String(block)) : rmSync(keep, { force: true }),
   };
 }
@@ -252,5 +275,85 @@ test("#7 real Tern: close panes and quit Tern while working and awaiting approva
   assert.ok(left.includes(working.view.block));
   note("final", { reports: Object.fromEntries([blocked, working, denied, raced].map(({ id, launch }) => [id, { launchId: launch.id, report: show("chipos", id).report.split("\n").find((line: string) => /in fixture/.test(line)) }])) });
   if (process.env.TP_REAL_TERN_EVIDENCE) writeFileSync(process.env.TP_REAL_TERN_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`);
+});
+
+test("real Tern hibernate_pane: attach resumes the same Agent and records auxiliary pane placement", {
+  skip, timeout: 90_000,
+}, async (context) => {
+  const { root, tools, repo, runDirs, temp, config, env, tp, project, json, tern, startTern, startWindow, frames, panes, panesOf, show, state, submit } = realTern(context);
+  const probe = join(temp, "pane-probe"), paneInfo = join(temp, "pane-api.json"), focusTarget = join(temp, "focus-pane");
+  mkdirSync(probe);
+  mkdirSync(join(config, "plugins"));
+  writeFileSync(join(config, "plugins", "tp-pane-probe.path"), probe);
+  writeFileSync(join(probe, "plugin.toml"), 'schema = 1\nid = "tp-pane-probe"\nname = "Pane probe"\nversion = "0.1.0"\nwindow = "window.luau"\n');
+  writeFileSync(join(probe, "window.luau"), `tern.command({ id = "inspect", title = "Inspect test pane", run = function(cx)
+    local pane = assert(cx.session:pane(assert(cx.session:focused())))
+    tern.fs.write(${JSON.stringify(paneInfo)}, tern.json.encode({ pane = pane, hibernated_type = type(pane.hibernated) }))
+  end })
+  tern.command({ id = "focus", title = "Focus test pane", run = function(cx)
+    cx.layout:focus(assert(tonumber(tern.fs.read(${JSON.stringify(focusTarget)}))))
+  end })\n`);
+  await startTern();
+  const slug = "hibernate", source = repo("source");
+  project(slug, source);
+  const thread = json([...startArgs(slug, source, "hibernate"), "--frontend", "tern"], {
+    input: "Wait for approval.", ...env({ TP_CODEX_ACP: join(tools, "acp-wait") }),
+  });
+  await state(slug, thread.id, "blocked");
+  const ctl = await startWindow();
+  const old = thread.view.block;
+  const hold = ["--cwd", temp, "--json", "--keep-open", "--", "/bin/sh", "-c", "while IFS= read -r line; do :; done"];
+  const split = JSON.parse(tern("split", String(old), "right", ...hold)).block;
+  const pip = JSON.parse(tern("split", String(old), "down", ...hold)).block;
+  tern("pip", String(pip), "--over", String(old), "--json");
+  const layout = (): TernView => JSON.parse(tern("inspect", "--json"));
+  const auxiliary = () => {
+    const view = layout();
+    return [split, pip].map((id) => {
+      const tab = view.sessions.flatMap((item) => item.tabs ?? []).find((item) => item.blocks.some((block) => block.id === id));
+      return { id, exists: view.panes.some((pane) => pane.pane === id), tab: tab?.id, owner: tab?.blocks.find((block) => block.id === id)?.pip?.owner };
+    });
+  };
+  const before = show(slug, thread.id).live, runs = runDirs(slug), auxiliariesBefore = auxiliary();
+  const runtime = join(root, slug, ".state", "runs", thread.launch.id, "runtime.json");
+  const runtimeBefore = readFileSync(runtime, "utf8");
+  writeFileSync(focusTarget, String(old));
+  ctl("plugins", "run", "plugin.tp-pane-probe.focus");
+  await eventually(() => {
+    ctl("plugins", "run", "plugin.tp-pane-probe.inspect");
+    return JSON.parse(readFileSync(paneInfo, "utf8")).pane.pane === old;
+  }, 5_000);
+  ctl("plugins", "run", "hibernate_pane");
+  await eventually(() => layout().panes.find(({ pane }) => pane === old)?.hibernated === true, 15_000);
+  ctl("plugins", "run", "plugin.tp-pane-probe.inspect");
+  const api = JSON.parse(readFileSync(paneInfo, "utf8"));
+  const frameCount = frames(thread.launch.id).length;
+  const attached = json(["thread", "attach", slug, thread.id, "--frontend", "tern"]);
+  assert.equal(attached.view.reused, false);
+  assert.notEqual(attached.view.block, old);
+  assert.equal(panes().includes(old), false);
+  assert.deepEqual(panesOf(thread.launch.id), [attached.view.block]);
+  const pane = layout().panes.find(({ pane }) => pane === attached.view.block)!;
+  const words = paneWords(pane);
+  assert.ok(words.some((arg) => arg.startsWith("TERN_CONFIG_DIR=")));
+  assert.deepEqual(words.slice(words.indexOf("--resume")), ["--resume", before.session]);
+  const after = show(slug, thread.id).live;
+  assert.deepEqual([after.pid, after.session, after.turn, after.state], [before.pid, before.session, before.turn, before.state]);
+  assert.equal(readFileSync(runtime, "utf8"), runtimeBefore);
+  assert.deepEqual(runDirs(slug), runs);
+  process.kill(before.pid!, 0);
+  await eventually(() => frames(thread.launch.id).slice(frameCount).some(({ frame }) => frame.method === "session/request_permission"), 15_000);
+  tern("send", String(attached.view.block), "keys", "Enter");
+  await state(slug, thread.id, "idle");
+  assert.match(show(slug, thread.id).report, /Approved in fixture/);
+  submit(attached.view.block, "Summary");
+  await eventually(() => json<Delivery[]>(["thread", "delivery", slug, thread.id]).some(({ key, completed }) => key.startsWith("tern-") && completed), 15_000);
+  const auxiliariesAfter = auxiliary();
+  tp(["thread", "resolve", slug, thread.id]);
+  const evidence = { tern: tern("--version").trim(), old, replacement: attached.view.block, oldTab: thread.view.tab, newTab: attached.view.tab,
+    paneApi: api, auxiliariesBefore, auxiliariesAfter, auxiliariesAfterResolve: auxiliary(), hibernated: true, sessionPreserved: true, runtimeUnchanged: true };
+  console.log("hibernate_pane → attach", { hibernated: true, sessionPreserved: true, runtimeUnchanged: true,
+    paneApiHibernatedType: api.hibernated_type, oldTab: evidence.oldTab, newTab: evidence.newTab, auxiliariesAfterResolve: evidence.auxiliariesAfterResolve });
+  if (process.env.TP_REAL_TERN_HIBERNATION_EVIDENCE) writeFileSync(process.env.TP_REAL_TERN_HIBERNATION_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`);
 });
 

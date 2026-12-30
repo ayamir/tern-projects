@@ -1376,6 +1376,74 @@ assert_eq(state.toasts[1].sub, "fixture: attach failed", "surface the actual rec
 `);
 });
 
+test("已结束 Agent 的线程、协调者和调度员仍可从看板聚焦原窗格", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+for _, window in { "", "quick" } do
+  for _, owner in { "thread", "coordinator", "dispatcher" } do
+    for _, ended in { "gone", "exited", "error" } do
+      reset_env()
+      local slug, old = "acme", owner == "thread" and 11 or owner == "coordinator" and 10 or 12
+      write_state_channel(board_window_channel(slug), { root = root, slug = slug, window = "main" })
+      local board = { pane = 42, block = "tp-dashboard.board", cwd = root .. "/" .. slug }
+      local state = { window_key = window, session_name = project_session_name(slug), panes = { board, { pane = old } }, focused = board, toasts = {}, focused_history = {} }
+      local cx, vm = make_window_cx(state), make_vm({ context = "window" })
+      vm.require("./window")
+      vm.link_routes[1]({ url = "tern://tp-dashboard/focus/" .. old .. "?project=" .. slug, pane = 42 }, cx)
+      local payload = real_tern.json.decode(make_project_payload(slug, "Acme", 10, 11))
+      payload.project.coordinator.state = ended
+      payload.project.threads[1].state = ended
+      payload.project.dispatcher = { enabled = true, state = ended, block = 12 }
+      table.remove(vm.pending_procs, 1).cb({ status = 0, stdout = real_tern.json.encode(payload), stderr = "" }, cx)
+      local pending = table.remove(vm.pending_procs, 1)
+      if pending and pending.argv[5] == "attach" then
+        if owner == "dispatcher" then pending.cb({ status = 1, stderr = "start the dispatcher with tp dispatcher start acme" }, cx)
+        else pending.cb({ status = 0, stdout = real_tern.json.encode({ state = ended }), stderr = "" }, cx) end
+        pending = table.remove(vm.pending_procs, 1)
+      end
+      if window == "quick" then
+        assert_ok(pending, "ended " .. owner .. " still focuses from Quick")
+        assert_eq(pending.argv[7], tostring(old), "keep the original block")
+        assert_eq(pending.argv[9], "main", "keep the owning window")
+      else
+        assert_eq(state.focused_history[1], old, "ended " .. owner .. " still focuses from main")
+      end
+      assert_eq(#state.toasts, 0, "ended Agent is not a focus error")
+    end
+  end
+end
+-- A successful attach without view/viewError still permits inspecting its existing block.
+reset_env()
+local focused
+local vm = make_vm({ context = "window" })
+local snapshot = vm.require("./snapshot")
+snapshot.load_project = function(_, done) done({ slug = "acme", threads = { { id = "t-0001", block = 11, state = "idle" } } }) end
+snapshot.attach_block(root .. "/acme", 11, function(block) focused = block end)
+table.remove(vm.pending_procs, 1).cb({ status = 0, stdout = "{}", stderr = "" })
+assert_eq(focused, 11, "a launch ending during attach retains the old block")
+`);
+});
+
+test("无项目标识时主窗口直接聚焦原窗格，Quick 明确提示所属项目缺失", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+for _, window in { "", "quick" } do
+  reset_env({ root = root, tp = "/tp", tern = "/tern" })
+  local board = { pane = 42, block = "tp-dashboard.board", cwd = "/unrelated" }
+  local state = { window_key = window, session_name = "Default", panes = { board, { pane = 11 } }, focused = board, toasts = {}, focused_history = {} }
+  local cx, vm = make_window_cx(state), make_vm({ context = "window" })
+  vm.require("./window")
+  vm.link_routes[1]({ url = "tern://tp-dashboard/focus/11", pane = 42 }, cx)
+  assert_eq(#vm.pending_procs, 0, "missing project never starts an attach CLI")
+  if window == "" then
+    assert_eq(state.focused_history[1], 11, "main window can inspect the existing pane without a slug")
+    assert_eq(#state.toasts, 0, "a missing slug does not prevent local focus")
+  else
+    assert_eq(#state.focused_history, 0, "Quick cannot guess the owner window")
+    assert_eq(state.toasts[1].sub, vm.tern.i18n.t("error.switch_to_project"), "explain the missing project")
+  end
+end
+`);
+});
+
 test("tern-plugin Luau session sync, Quick auto-follow, focus routing, and race protection", { skip: !TERN_BIN }, async (context) => {
   await runBoardLuau(context, `
 -- Test 1: Main window session sync, M1 (background startup/session_ended isolation & write-failure retry), M2 (ordinary open + source fallback), M3 (reload reuses publish_id)
