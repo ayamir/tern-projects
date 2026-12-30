@@ -17,14 +17,17 @@ function facts(project: Project): Facts {
   return { gates: gates.list(project, true), threads: records.list(project) };
 }
 
+function trackView(project: Project, track: tracks.Track, source: Facts) {
+  return deriveTrack(track, { gates: source.gates, threads: source.threads.map((thread) => records.row(project, thread)),
+    reportedPr: (id) => prLine(readText(records.homeReportPath(project, id))).url });
+}
+
 function paused(project: Project, track: tracks.Track, batch: tracks.Batch, source: Facts): string | undefined {
   if (project.status !== "active") return "项目未启用";
   if (track.shelved) return "专题已搁置";
   if (batch.hold) return batch.hold;
   if (!batch.after?.length) return;
-  const view = deriveTrack(track, { gates: source.gates, threads: source.threads.map((thread) => records.row(project, thread)),
-    reportedPr: (id) => prLine(readText(records.homeReportPath(project, id))).url });
-  const unmet = view.batches.find(({ id }) => id === batch.id)!.unmet;
+  const unmet = trackView(project, track, source).batches.find(({ id }) => id === batch.id)!.unmet;
   if (unmet.length) return `前置批次尚未完成：${unmet.join("、")}`;
 }
 
@@ -68,6 +71,25 @@ function advanceBatch(project: Project, track: tracks.Track, batch: tracks.Batch
   return next.some((stage, index) => stage !== stages[index]) ? replaceBatch(track, batch, next) : track;
 }
 
+function notifyReadyBatches(project: Project, track: tracks.Track, candidates: readonly tracks.Batch[], source: Facts): void {
+  const views = new Map(trackView(project, track, source).batches.map((batch) => [batch.id, batch]));
+  for (const batch of candidates) {
+    if (views.get(batch.id)?.state !== "ready") continue;
+    const after = [...batch.after!].sort().map((id) => {
+      const { title, note, pr } = views.get(id)!;
+      return { id, title, done: note, merged: pr?.state === "MERGED" ? pr : undefined };
+    });
+    const subject = `${track.id}/${batch.id}`;
+    // The merged PR URL identifies its completion even if GitHub later fills in the SHA.
+    const key = JSON.stringify([subject, after.map(({ id, done, merged }) => [id, done, done ? undefined : merged?.url])]);
+    const body = JSON.stringify({
+      track: { id: track.id, title: track.title }, batch: { id: batch.id, title: batch.title },
+      after: after.map(({ id, title, merged }) => ({ id, title, pr: merged?.url })),
+    }, null, 2);
+    inbox.write(project, "batch-ready", subject, "batch-ready", `${subject} ${batch.title} 可启动，按项目规则接续`, body, key);
+  }
+}
+
 export function advanceTracks(project: Project): void {
   let source: Facts | undefined;
   let ids: string[];
@@ -78,13 +100,18 @@ export function advanceTracks(project: Project): void {
   }
   for (const id of ids) {
     try {
-      tracks.changeTrack(project, id, (track) => {
+      const track = tracks.changeTrack(project, id, (track) => {
+        if (track.shelved) return track;
         let next = track;
         for (const batch of track.batches) {
           if (batch.stages?.length && currentStage(batch.stages) !== -1) next = advanceBatch(project, next, batch, source ??= facts(project));
         }
         return next;
       });
+      if (track.shelved) continue;
+      const candidates = track.batches.filter(({ after, stages, done, hold, thread, pr }) =>
+        after?.length && !stages?.length && !done && !hold && !thread && !pr);
+      if (candidates.length) notifyReadyBatches(project, track, candidates, source ??= facts(project));
     } catch (error) { console.error(`${now()} ${project.slug}/${id}: ${(error as Error).message}`); }
   }
 }

@@ -104,7 +104,8 @@ test("research waits for a coordinator and each receipt acknowledges only its ow
     assert.equal(show().acked_report_hash, undefined);
   } finally { process.kill(-pid, "SIGCONT"); }
 
-  await eventually(() => received()[0]?.completed);
+  // The delivery receipt can be visible before the runner publishes its idle state.
+  await eventually(() => received()[0]?.completed && run.json<{ coordinator: LiveState }>(["board", slug]).coordinator.state === "idle");
   process.kill(-pid, "SIGSTOP");
   try {
     tickNow();

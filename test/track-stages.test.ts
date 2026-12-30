@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Gate } from "../src/core/gate.ts";
-import type { InboxItem } from "../src/core/inbox.ts";
+import { pendingNudges, type InboxItem } from "../src/core/inbox.ts";
+import { quote } from "../src/core/lib.ts";
 import { load } from "../src/core/track.ts";
 import { Project } from "../src/core/project.ts";
 import { advanceStages } from "../src/core/track-stages.ts";
 import type { TrackView } from "../src/core/track-view.ts";
-import type { ThreadRecord, TrackStage } from "../src/core/types.ts";
+import type { LaunchRecord, LiveState, ThreadRecord, TrackStage } from "../src/core/types.ts";
 import type { DashboardProject } from "../src/frontends/dashboard.ts";
-import { eventually, fixture } from "./fixtures/runs.ts";
+import { deliveries } from "../src/runtime/prompt-queue.ts";
+import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
 const slug = "demo", ref = "k-0001/A";
 
@@ -28,7 +31,7 @@ function setup(context: TestContext) {
   const states = () => load(project, "k-0001").batches.find(({ id }) => id === "A")!.stages!.map(({ status }) => status ?? "pending");
   const tick = () => run.tp(["ticker", "tick", slug]);
   const gates = () => run.json<Gate[]>(["gate", "list", slug, "--all"]);
-  const ready = () => run.json<InboxItem[]>(["inbox", "list", slug]).filter(({ event }) => event === "stage-ready");
+  const ready = (kind = "stage-ready") => run.json<InboxItem[]>(["inbox", "list", slug]).filter((item) => item.kind === kind);
   const resolve = (id: string, action: string) => run.tp(["gate", "resolve", slug, id, "--action", action]);
   return { run, project, stage, declare, states, tick, gates, ready, resolve };
 }
@@ -84,6 +87,125 @@ test("阶段按顺序绑定线程、等待审批并在最后一阶段完成时�
   const [track] = run.json<TrackView[]>(["track", "list", slug, "--all"]);
   assert.equal(track.done, 1);
   assert.equal(track.state, "done");
+});
+
+async function readyAgents(run: ReturnType<typeof fixture>) {
+  const { coordinator: { launchId } } = run.json<{ coordinator: { launchId: string } }>(["open", slug, "--frontend", "cli", "--no-ticker"]);
+  const { launch } = run.json<{ launch: LaunchRecord }>(["dispatcher", "start", slug]);
+  const status = () => run.json<{ coordinator: LiveState }>(["board", slug]).coordinator;
+  const pid = await eventually(() => { const live = status(); return live.state === "idle" && live.pid; });
+  await eventually(() => run.json<LiveState>(["dispatcher", "status", slug]).state === "idle");
+  const nudges = (id: string) => deliveries(join(run.root, slug, ".state", "runs", id), { write: false })
+    .filter(({ text }) => text.startsWith("[tp inbox]"));
+  return { status, pid, coordinator: () => nudges(launchId), dispatcher: () => nudges(launch.id) };
+}
+
+test("batch-ready reaches only the coordinator on the tick that polls a merged prerequisite PR", async (context) => {
+  const { run, project, tick, ready } = setup(context), repo = run.repo("source");
+  run.tp(["set", slug, "repos.add", repo]);
+  const origin = "https://github.com/fixture/source", pr = `${origin}/pull/1`;
+  assert.equal(spawnSync("git", ["-C", repo, "remote", "add", "origin", `${origin}.git`]).status, 0);
+  const answer = join(run.temp, "pr.json");
+  writeFileSync(join(run.tools, "gh"), `#!/bin/sh\ncase "$1 $2" in\n  'pr view') cat ${quote(answer)} ;;\n  'pr list') echo '[]' ;;\n  *) exit 1 ;;\nesac\n`, { mode: 0o755 });
+  const batch = (id: string, ...args: string[]) => run.tp(["track", "batch", slug, `k-0001/${id}`, ...args]);
+  batch("A", "--title", "准备发布");
+  batch("C", "--title", "发布确认");
+  batch("B", "--title", "正式发布", "--after", "A,C");
+  const { pid, coordinator, dispatcher } = await readyAgents(run);
+  const { id, branch, thread_dir } = run.json<ThreadRecord>([...startArgs(slug, repo, "pr"), "--track", ref, "--quiet"], { input: "Prepare release." });
+  await eventually(() => run.json(["thread", "show", slug, id]).live.state === "idle");
+  writeFileSync(join(thread_dir, "report.md"), `PR: ${pr}\n\n## Report\n\nReady to merge.\n`);
+  const showPr = (state: "OPEN" | "MERGED") => writeFileSync(answer, JSON.stringify({ state, headRefName: branch,
+    headRepository: { name: "source" }, headRepositoryOwner: { login: "fixture" },
+    ...(state === "MERGED" && { mergeCommit: { oid: "75a36c4a0123456789abcdef0123456789abcdef" }, mergedAt: new Date().toISOString() }) }));
+  const notices = () => ready("batch-ready");
+  showPr("OPEN");
+  tick();
+  batch("C", "--done", "确认完毕");
+  tick();
+  assert.deepEqual(notices(), [], "all prerequisites must be complete");
+  assert.deepEqual(coordinator(), []);
+  assert.deepEqual(dispatcher(), []);
+
+  showPr("MERGED");
+  process.kill(-pid, "SIGSTOP");
+  let archived: string;
+  try {
+    tick();
+    const items = notices();
+    assert.deepEqual(items.map(({ subject, event }) => [subject, event]), [["k-0001/B", "batch-ready"]]);
+    const [item] = items;
+    assert.deepEqual(JSON.parse(item.body), { track: { id: "k-0001", title: "发布准备" }, batch: { id: "B", title: "正式发布" },
+      after: [{ id: "A", title: "准备发布", pr }, { id: "C", title: "发布确认" }] });
+    assert.deepEqual(coordinator().map(({ state }) => state), ["queued"]);
+    assert.ok(coordinator()[0].text.includes(`${item.id}.md`));
+    run.tp(["context", slug, "--active"]);
+    assert.ok(pendingNudges(project).some(({ id }) => id === item.id));
+    tick();
+    assert.deepEqual(notices().map(({ id }) => id), [item.id]);
+    assert.deepEqual(dispatcher(), []);
+    archived = project.path("inbox", "done", `${item.id}.md`);
+    assert.ok(!existsSync(archived), "queued is not a delivery receipt");
+  } finally { process.kill(-pid, "SIGCONT"); }
+  await eventually(() => coordinator()[0]?.completed);
+  tick();
+  assert.ok(existsSync(archived));
+  const expired = new Date(Date.now() - 31 * 86_400_000);
+  utimesSync(archived, expired, expired);
+  batch("B", "--after", "C,A");
+  tick();
+  tick();
+  assert.ok(existsSync(archived), "the deduplication key survives Inbox pruning");
+  assert.deepEqual(notices(), []);
+  assert.equal(coordinator().length, 1);
+  assert.deepEqual(dispatcher(), []);
+});
+
+test("batch-ready after --done skips initial, held, done, bound, PR-linked and shelved work", (context) => {
+  const { run, tick, ready } = setup(context);
+  const batch = (id: string, ...args: string[]) => run.tp(["track", "batch", slug, id, ...args]);
+  batch(ref, "--title", "前置批次");
+  batch("k-0001/initial", "--title", "独立起点");
+  for (const id of ["next", "held", "done", "bound", "pr"]) batch(`k-0001/${id}`, "--title", id, "--after", "A");
+  batch("k-0001/held", "--hold", "等排期");
+  batch("k-0001/done", "--done", "已完成");
+  writeFileSync(join(run.tools, "gh"), "#!/bin/sh\necho '{\"state\":\"OPEN\"}'\n", { mode: 0o755 });
+  batch("k-0001/pr", "--pr", "https://github.com/fixture/source/pull/2");
+  batch(ref, "--done", "可继续");
+  run.tp(["thread", "start", slug, "--track", "k-0001/bound", "--title", "Bound", "--quiet", "--task-file", "-"], { input: "Already started." });
+  run.tp(["track", "add", slug, "--title", "搁置专题"]);
+  batch("k-0002/A", "--title", "已完成", "--done", "可继续");
+  batch("k-0002/B", "--title", "后继", "--after", "A");
+  run.tp(["track", "shelve", slug, "k-0002", "--reason", "等排期", "--revisit", "开始下一次发布"]);
+
+  tick();
+  const notices = ready("batch-ready");
+  assert.deepEqual(notices.map(({ subject }) => subject), ["k-0001/next"]);
+  tick();
+  assert.deepEqual(ready("batch-ready"), notices);
+});
+
+test("stage-ready waits for the coordinator even when the dispatcher is idle", async (context) => {
+  const { run, project, declare, tick, ready } = setup(context);
+  const { status, coordinator, dispatcher } = await readyAgents(run);
+  run.tp(["coordinator", "prompt", slug, "--text", 'play fixture turn {"release":"release-coordinator"}']);
+  await eventually(() => status().state === "working");
+  run.tp(declare([{ id: "execute", title: "准备", taskFile: "release.md" }]));
+  tick();
+  const stages = ready();
+  assert.deepEqual(stages.map(({ subject }) => subject), [`${ref}/execute`]);
+  assert.deepEqual(coordinator(), []);
+  assert.deepEqual(dispatcher(), []);
+
+  writeFileSync(project.path("release-coordinator"), "");
+  await eventually(() => status().state === "idle");
+  tick();
+  await eventually(() => coordinator()[0]?.completed);
+  tick();
+  assert.ok(existsSync(project.path("inbox", "done", `${stages[0].id}.md`)));
+  assert.deepEqual(ready(), []);
+  assert.equal(coordinator().length, 1);
+  assert.deepEqual(dispatcher(), []);
 });
 
 test("旧批次经 ticker 后仍按原样读写和渲染", (context) => {

@@ -42,12 +42,17 @@ function finishHandoff(project: Project, nudge: CoordinatorNudge): void {
     activity.questionDelivered(project, nudge.thread, nudge.question);
     return;
   }
-  const thread = threads.load(project, nudge.thread);
-  const { item, hash } = nudge.report;
-  if (hash && hash === thread.report_hash && hash !== thread.acked_report_hash) {
-    threads.save(project, thread, { acked_report_hash: hash });
+  if ("report" in nudge) {
+    const thread = threads.load(project, nudge.thread);
+    const { hash } = nudge.report;
+    if (hash && hash === thread.report_hash && hash !== thread.acked_report_hash) {
+      threads.save(project, thread, { acked_report_hash: hash });
+    }
   }
-  if (inbox.unhandled(project).some(({ id }) => id === item)) inbox.done(project, [item]);
+  const item = "item" in nudge ? nudge.item : nudge.report.item;
+  if (inbox.unhandled(project).some(({ id }) => id === item) && !inbox.done(project, [item])) {
+    throw new Error(`could not archive Inbox item ${item}`);
+  }
 }
 
 function queueHandoff(project: Project, state: TickerState, target: LaunchRecord, text: string, nudge: CoordinatorNudge): void {
@@ -58,7 +63,13 @@ function queueHandoff(project: Project, state: TickerState, target: LaunchRecord
 
 const handoffThread = (thread: ThreadRecord): string => `${thread.id} · ${thread.title}\nReport: threads/${thread.id}.md`;
 
-function sendCoordinatorNudge(project: Project, state: TickerState, target: LaunchRecord, research: ResearchCompletion | undefined, records: readonly ThreadRecord[]): void {
+function sendCoordinatorNudge(project: Project, state: TickerState, target: LaunchRecord, ready: inbox.InboxItem | undefined,
+  research: ResearchCompletion | undefined, records: readonly ThreadRecord[]): void {
+  if (ready) {
+    const text = `${inbox.nudgeText([ready])}\nRun ${contextCommand(project)} --active and handle this track handoff.\nRead inbox/${ready.id}.md or its archived copy at inbox/done/${ready.id}.md.`;
+    queueHandoff(project, state, target, text, { launch: target.id, key: `inbox:${inbox.hashIds([ready.id])}`, item: ready.id });
+    return;
+  }
   if (research) {
     const { item, thread } = research;
     // The report can change while this item waits. Deliver and acknowledge the version it names.
@@ -115,12 +126,19 @@ export function nudge(project: Project, state: TickerState, records: readonly Th
   const threadIds = new Set(records.map(({ id }) => id));
   const ordinary: inbox.InboxItem[] = [];
   let research: ResearchCompletion | undefined;
+  let ready: inbox.InboxItem | undefined;
   for (const item of inbox.pendingNudges(project, quietThreads)) {
-    if (item.kind === "thread-completion" && threadIds.has(item.subject) && !state.completion_nudge?.ids.includes(item.id)) {
-      const thread = threads.load(project, item.subject);
-      if (isResearchWithoutPr(thread)) {
-        research ??= { item, thread };
+    if (!state.completion_nudge?.ids.includes(item.id)) {
+      if (coordinator && inbox.isTrackReadyKind(item.kind)) {
+        ready ??= item;
         continue;
+      }
+      if (item.kind === "thread-completion" && threadIds.has(item.subject)) {
+        const thread = threads.load(project, item.subject);
+        if (isResearchWithoutPr(thread)) {
+          research ??= { item, thread };
+          continue;
+        }
       }
     }
     ordinary.push(item);
@@ -128,7 +146,7 @@ export function nudge(project: Project, state: TickerState, records: readonly Th
   if (enabled) {
     try {
       if (coordinator && !state.coordinator_nudge && live(project, coordinator).state === "idle") {
-        sendCoordinatorNudge(project, state, coordinator, research, records);
+        sendCoordinatorNudge(project, state, coordinator, ready, research, records);
       }
     } catch (error) { log("coordinator handoff", error); }
     try {

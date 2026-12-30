@@ -34,8 +34,10 @@ export interface CompletionNudge extends NudgeReceipt {
   ids: string[];
 }
 
-export type CoordinatorNudge = NudgeReceipt & { thread: string } & (
-  { report: { item: string; hash?: string } } | { question: string }
+export type CoordinatorNudge = NudgeReceipt & (
+  | { thread: string; report: { item: string; hash?: string } }
+  | { thread: string; question: string }
+  | { item: string }
 );
 
 // .state/ticker.json: per-project ticker state.
