@@ -50,6 +50,9 @@ export function hasKey(project: Project, kind: string, subject: string, key: str
   return false;
 }
 
+export const completionKey = (reportHash: string): string => `completed:${reportHash}`;
+export const matchesKey = (item: InboxItem, key: string): boolean => item.id.endsWith(`-${sha256(key)}`);
+
 /**
  * Writes one item: `<UTC stamp>-<n>-<kind>-<subject>`, `n` from a counter
  * under the project lock. `event` is a fixed phrase from this program (nudges

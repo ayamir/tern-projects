@@ -6,6 +6,7 @@ import { promptFile } from "../core/roles.ts";
 import * as launches from "./launches.ts";
 import { INSTRUCTIONS_FILE, prefix } from "../core/project.ts";
 import * as runs from "./runs.ts";
+import { deliveries } from "./prompt-queue.ts";
 import type { AfterRunClose, LaunchPromptOptions } from "./launches.ts";
 import type { Project } from "../core/project.ts";
 import type { ProjectSettings } from "../core/settings.ts";
@@ -20,6 +21,7 @@ interface StartOptions {
   profile?: string;
   restart?: boolean;
   ifEnabled?: boolean;
+  autoRefresh?: boolean;
   afterRunClose?: AfterRunClose;
 }
 
@@ -49,7 +51,7 @@ export function start(project: Project, options: StartOptions = {}): Status {
 }
 
 // Persist the intent under the project lock, then start or confirm its runner outside it.
-export function startIntent(project: Project, { fresh, profile: requested, restart, ifEnabled, afterRunClose }: StartOptions = {}): LaunchRecord {
+export function startIntent(project: Project, { fresh, profile: requested, restart, ifEnabled, autoRefresh, afterRunClose }: StartOptions = {}): LaunchRecord {
   if (project.status === "archived") throw new Error("project is archived");
   const record = project.dispatcher();
   if (ifEnabled && !record?.enabled) throw new Error("dispatcher is disabled");
@@ -72,7 +74,7 @@ export function startIntent(project: Project, { fresh, profile: requested, resta
   launches.close(project, previous, { ifIdle: live.state === "idle" }, afterRunClose);
   const saved = live.state === "idle" ? runs.live(project, previous) : live;
   const command = prefix(project.root);
-  return runs.dispatch(project, (launch) => project.setDispatcher({ enabled: true, profile, launch, agent_settings: agentSettings }), {
+  return runs.dispatch(project, (launch) => project.setDispatcher({ enabled: true, profile, launch, agent_settings: agentSettings, ...(autoRefresh && { refresh_pending: true }) }), {
     ...options,
     title: `${project.displayName(settings)} · dispatcher`, cwd, profile: agent, profile_name: profile, program,
     binding: { dispatcher: project.slug },
@@ -86,9 +88,24 @@ export function startIntent(project: Project, { fresh, profile: requested, resta
   });
 }
 
+export function refreshIntent(project: Project, limit: number, hasBacklog: boolean): LaunchRecord | undefined {
+  const record = project.dispatcher(), launch = record?.launch;
+  if (!record?.enabled || !launch) return;
+  if (record.refresh_pending) return launch;
+  if (!limit || hasBacklog) return;
+  const live = runs.live(project, launch);
+  if (live.state !== "idle" || live.stopping) return;
+  // Receipts carried on resume count toward the same session. A fresh launch starts without them.
+  const turns = deliveries(launches.location(project, launch), { write: false }).filter(({ key, completed }) => key !== "launch" && completed);
+  if (turns.length >= limit) return startIntent(project, { fresh: true, restart: true, ifEnabled: true, autoRefresh: true });
+}
+
 export function settle(project: Project, launch: LaunchRecord | null | undefined): void {
   runs.settle(project, launch, () => project.dispatcher(), (record, change) => {
-    if (change.launch) project.setDispatcher({ ...record, launch: change.launch });
+    if (change.launch) {
+      const { refresh_pending, ...current } = record;
+      project.setDispatcher({ ...current, launch: change.launch });
+    }
   }, "dispatcher");
 }
 

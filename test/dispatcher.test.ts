@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { quote, readJson, writeJson } from "../src/core/lib.ts";
-import { prefix } from "../src/core/project.ts";
+import { prefix, Project } from "../src/core/project.ts";
+import * as inbox from "../src/core/inbox.ts";
 import { deliveries } from "../src/runtime/prompt-queue.ts";
+import { tick } from "../src/runtime/ticker.ts";
 import type { LaunchRecord, LiveState, ThreadRecord } from "../src/core/types.ts";
 import { eventually, fixture, startArgs } from "./fixtures/runs.ts";
 
@@ -25,8 +27,8 @@ async function readyCoordinator(run: Fixture, slug: string) {
   return { launchId, session: idle.session };
 }
 
-async function completeThread(run: Fixture, slug: string, repo: string, request: string) {
-  const { id } = run.json<ThreadRecord>(startArgs(slug, repo, request), { input: "Fixture work." });
+async function completeThread(run: Fixture, slug: string, repo: string, request: string, options: string[] = []) {
+  const { id } = run.json<ThreadRecord>([...startArgs(slug, repo, request), ...options], { input: "Fixture work." });
   await eventually(() => {
     const { live, report } = run.json(["thread", "show", slug, id]);
     return live.state === "idle" && /Approved in fixture/.test(report ?? "");
@@ -35,6 +37,214 @@ async function completeThread(run: Fixture, slug: string, repo: string, request:
   run.tp(["ticker", "tick", slug]);
   return id;
 }
+
+test("a researcher report reaches only the coordinator while the dispatcher is blocked", async (context) => {
+  const run = fixture(context), slug = "research", repo = run.repo("source");
+  run.tp(["init", slug, "--repo", repo]);
+  const coordinator = await readyCoordinator(run, slug);
+  const { launch } = run.json<Status>(["dispatcher", "start", slug]);
+  run.tp(["dispatcher", "prompt", slug, "--text", "ask structured"]);
+  const status = () => run.json<Status>(["dispatcher", "status", slug]);
+  await eventually(() => status().state === "blocked");
+
+  const id = await completeThread(run, slug, repo, "research", ["--role", "researcher", "--title", "Timing study"]);
+  const project = Project.open(run.root, slug);
+  const completion = inbox.unhandled(project).find(({ kind, subject }) => kind === "thread-completion" && subject === id)!;
+  const received = () => nudges(run, slug, coordinator.launchId);
+  const delivery = await eventually(() => received().find(({ completed }) => completed), 5_000);
+  assert.ok(delivery.text.includes(`${id} · Timing study`));
+  assert.ok(delivery.text.includes(`threads/${id}.md`));
+  assert.ok(delivery.text.includes("Approved in fixture."));
+  assert.match(delivery.text, /## Next\n\n- Review the result/);
+
+  const worker = await completeThread(run, slug, repo, "also-pending");
+  assert.deepEqual(nudges(run, slug, launch!.id), []);
+  assert.equal(status().state, "blocked");
+  assert.ok(existsSync(project.path("inbox", "done", `${completion.id}.md`)));
+  assert.ok(!inbox.unhandled(project).some((item) => item.id === completion.id));
+  const later = Date.now() + 8 * 86_400_000;
+  tick(project, { at: later, started: "2026-01-01T00:00:00.000Z" });
+  const thread = run.json<ThreadRecord>(["thread", "show", slug, id]);
+  assert.equal(thread.acked_report_hash, thread.report_hash);
+  assert.equal(thread.status, "open");
+  assert.equal(received().length, 1);
+
+  const input = status().interactions![0] as { id: string };
+  run.tp(["interaction", "answer", slug, input.id, "--text", "yaml"]);
+  await eventually(() => status().state === "idle");
+  run.tp(["ticker", "tick", slug]);
+  const sent = await eventually(() => nudges(run, slug, launch!.id).find(({ completed }) => completed));
+  assert.match(sent.text, new RegExp(`${worker} completed`));
+  assert.ok(!sent.text.includes(id));
+});
+
+test("research waits for a coordinator and each receipt acknowledges only its own report", async (context) => {
+  const run = fixture(context), slug = "research-versions", repo = run.repo("source");
+  run.tp(["init", slug, "--repo", repo]);
+  const dispatcher = run.json<Status>(["dispatcher", "start", slug]);
+  const id = await completeThread(run, slug, repo, "versions", ["--role", "researcher"]);
+  const project = Project.open(run.root, slug);
+  const completions = () => inbox.unhandled(project).filter(({ kind }) => kind === "thread-completion");
+  assert.equal(completions().length, 1);
+  assert.deepEqual(nudges(run, slug, dispatcher.launch!.id), []);
+
+  const coordinator = await readyCoordinator(run, slug);
+  const pid = run.json<{ coordinator: LiveState }>(["board", slug]).coordinator.pid!;
+  const received = () => nudges(run, slug, coordinator.launchId);
+  const show = () => run.json<ThreadRecord>(["thread", "show", slug, id]);
+  const tickNow = () => run.tp(["ticker", "tick", slug]);
+  process.kill(-pid, "SIGSTOP");
+  try {
+    tickNow();
+    assert.deepEqual(received().map(({ state }) => state), ["queued"]);
+    const thread = show();
+    writeFileSync(join(thread.thread_dir, "report.md"), "## Report\n\nUpdated results.\n\n## Next\n\n1. Check again\n");
+    tickNow();
+    assert.equal(completions().length, 2);
+    assert.equal(show().acked_report_hash, undefined);
+  } finally { process.kill(-pid, "SIGCONT"); }
+
+  await eventually(() => received()[0]?.completed);
+  process.kill(-pid, "SIGSTOP");
+  try {
+    tickNow();
+    assert.equal(completions().length, 1);
+    assert.notEqual(show().acked_report_hash, show().report_hash);
+    assert.match(received()[0].text, /Approved in fixture\./);
+    assert.match(received()[1].text, /Updated results\.[\s\S]*1\. Check again/);
+  } finally { process.kill(-pid, "SIGCONT"); }
+
+  await eventually(() => received()[1]?.completed);
+  tickNow();
+  assert.equal(show().acked_report_hash, show().report_hash);
+  assert.equal(completions().length, 0);
+  assert.deepEqual(nudges(run, slug, dispatcher.launch!.id), []);
+});
+
+test("with the coordinator busy, worker and reviewer PR reports still reach the dispatcher", async (context) => {
+  const run = fixture(context), slug = "pr-routing", repo = run.repo("source");
+  run.tp(["init", slug, "--repo", repo]);
+  assert.equal(spawnSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/fixture/source.git"]).status, 0);
+  const prData = join(run.temp, "pr.json");
+  writeFileSync(join(run.tools, "gh"), `#!/bin/sh
+case "$*" in
+  'pr view '*) cat ${quote(prData)} ;;
+  'pr list '*) echo '[]' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const pr = "https://github.com/fixture/source/pull/1";
+  const coordinator = await readyCoordinator(run, slug);
+  const { launch } = run.json<Status>(["dispatcher", "start", slug]);
+  run.tp(["coordinator", "prompt", slug, "--text", "wait for interrupt"]);
+  await eventually(() => run.json(["board", slug]).coordinator.state === "working");
+
+  for (const role of ["worker", "reviewer"]) {
+    const { id, thread_dir, branch } = run.json<ThreadRecord>([...startArgs(slug, repo, role), "--role", role,
+      ...(role === "reviewer" ? ["--reviews", pr] : [])], { input: "Fixture PR work." });
+    await eventually(() => run.json(["thread", "show", slug, id]).live.state === "idle");
+    if (role === "worker") writeFileSync(join(thread_dir, "report.md"), `PR: ${pr}\n\n## Report\n\nCandidate change.\n`);
+    writeJson(prData, { state: "OPEN", headRefName: branch, headRepositoryOwner: { login: "fixture" }, headRepository: { name: "source" } });
+    run.tp(["ticker", "tick", slug]);
+    await eventually(() => nudges(run, slug, launch!.id).some(({ completed, text }) => completed && text.includes(`${id} completed`)));
+    const thread = run.json<ThreadRecord>(["thread", "show", slug, id]);
+    assert.equal(role === "worker" ? thread.pr : thread.reviewed_pr?.url, pr);
+  }
+  assert.deepEqual(nudges(run, slug, coordinator.launchId), []);
+});
+
+test("external activity ask reaches the coordinator once and the coordinator's own ask stays quiet", async (context) => {
+  const run = fixture(context), slug = "questions", repo = run.repo("source");
+  run.tp(["init", slug, "--repo", repo]);
+  const id = await completeThread(run, slug, repo, "question", ["--title", "Rollout decision", "--quiet"]);
+  const question = "Enable the pilot?\n- Region A\n- Region B";
+  const ask = (text: string, key: string) => ["activity", "ask", slug, id, "--request-id", key, "--text", text];
+  run.tp(ask(question, "pilot"));
+  run.tp(["ticker", "tick", slug]);
+  const coordinator = await readyCoordinator(run, slug);
+  const received = () => deliveries(runPath(run, slug, coordinator.launchId), { write: false });
+  const fromCoordinator = (command: string, key: string, args: string[]) => {
+    run.tp(["coordinator", "prompt", slug, "--request-id", key, "--text", `${command} ${JSON.stringify(args)}`]);
+    return eventually(() => received().some((entry) => entry.key === key && entry.completed));
+  };
+  await fromCoordinator("record fixture question", "fixture-self", ask("Which date works for you?", "user-date"));
+  // The dispatcher asks before its start command returns, while it is still a descendant of the coordinator.
+  await fromCoordinator("start fixture dispatcher", "fixture-dispatcher", ask("Who owns the rollout?", "owner"));
+  const handoffs = () => received().filter(({ key }) => !["launch", "fixture-self", "fixture-dispatcher"].includes(key));
+  for (const text of [question, "Who owns the rollout?"]) {
+    await eventually(() => {
+      run.tp(["ticker", "tick", slug]);
+      return handoffs().some((entry) => entry.completed && entry.text.includes(text));
+    }, 5_000);
+  }
+
+  run.tp(ask(question, "pilot"));
+  run.tp(ask("Which date works for you?", "user-date"));
+  for (let i = 0; i < 3; i++) run.tp(["ticker", "tick", slug]);
+  assert.equal(handoffs().length, 2);
+  for (const { text } of handoffs()) {
+    assert.ok(text.includes(`${id} · Rollout decision`));
+    assert.ok(text.includes(`threads/${id}.md`));
+  }
+  assert.ok(!handoffs().some(({ text }) => text.includes("Which date works for you?")));
+  const entries = run.json<{ entries: { text: string }[] }>(["activity", "show", slug, id]).entries;
+  assert.equal(entries.filter(({ text }) => [question, "Who owns the rollout?", "Which date works for you?"].includes(text)).length, 3);
+});
+
+test("the dispatcher refreshes after its turn limit once idle and its Inbox is drained", async (context) => {
+  const run = fixture(context), slug = "refresh";
+  run.tp(["init", slug]);
+  run.tp(["set", slug, "dispatcher_fresh_after_turns", "1"]);
+  const coordinator = await readyCoordinator(run, slug);
+  const command = (action: string, ...args: string[]) => run.json<Status>(["dispatcher", action, slug, ...args]);
+  const { launch } = command("start");
+  const initial = await eventually(() => {
+    const status = command("status");
+    return status.state === "idle" && status;
+  });
+  const tickNow = () => run.tp(["ticker", "tick", slug]);
+  tickNow();
+  assert.equal(command("status").launch?.id, launch!.id, "the bootstrap does not count");
+
+  command("prompt", "--text", "First completed turn");
+  await eventually(() => deliveries(runPath(run, slug, launch!.id), { write: false }).some(({ completed, text }) => completed && text === "First completed turn"));
+  const hold = 'play fixture turn {"release":"release-turn"}';
+  command("prompt", "--text", hold);
+  await eventually(() => {
+    const turns = deliveries(runPath(run, slug, launch!.id), { write: false });
+    return command("status").state === "working" && turns.some(({ state, text }) => state === "accepted" && text === hold);
+  });
+  tickNow();
+  assert.equal(command("status").launch?.id, launch!.id, "an active turn is never interrupted");
+
+  const project = Project.open(run.root, slug);
+  inbox.submitPr(project, "https://github.com/fixture/source/pull/1", {});
+  writeFileSync(project.path("release-turn"), "");
+  await eventually(() => command("status").state === "idle");
+  tickNow();
+  assert.equal(command("status").launch?.id, launch!.id, "the pending Inbox goes first");
+  await eventually(() => nudges(run, slug, launch!.id).some(({ completed }) => completed));
+
+  run.tp(["set", slug, "dispatcher_fresh_after_turns", "0"]);
+  tickNow();
+  assert.equal(command("status").launch?.id, launch!.id, "zero disables automatic refresh");
+  run.tp(["set", slug, "dispatcher_fresh_after_turns", "1"]);
+  const interrupted = run.fail(["ticker", "tick", slug], { env: { TP_FAULT_POINT: "after-intent" } });
+  assert.equal(interrupted.status, 86);
+  const intent = command("status").launch!;
+  assert.equal(intent.fresh_from?.launch, launch!.id);
+  assert.equal(intent.confirmed, false);
+  tickNow();
+  const refreshed = await eventually(() => {
+    const status = command("status");
+    return status.state === "idle" && status.launch?.id !== launch!.id && status;
+  }, 5_000);
+  assert.equal(refreshed.launch?.id, intent.id);
+  assert.ok(refreshed.session && refreshed.session !== initial.session);
+  tickNow();
+  assert.equal(command("status").launch?.id, refreshed.launch?.id);
+  assert.deepEqual(await readyCoordinator(run, slug), coordinator);
+});
 
 test("without a dispatcher an ordinary thread completion still nudges the coordinator", async (context) => {
   const run = fixture(context), slug = "legacy", repo = run.repo("worker");

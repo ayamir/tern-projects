@@ -25,17 +25,25 @@ export interface RoutineRun extends RoutineState {
 }
 
 // A nudge tied to the launch selected when queued, until that prompt is delivered.
-export interface CompletionNudge {
+export interface NudgeReceipt {
   launch: string;
   key: string;
+}
+
+export interface CompletionNudge extends NudgeReceipt {
   ids: string[];
 }
+
+export type CoordinatorNudge = NudgeReceipt & { thread: string } & (
+  { report: { item: string; hash?: string } } | { question: string }
+);
 
 // .state/ticker.json: per-project ticker state.
 export interface TickerState {
   routines: Record<string, RoutineRun>;
   last_pr_poll?: string;
   completion_nudge?: CompletionNudge;
+  coordinator_nudge?: CoordinatorNudge;
 }
 
 // A routine run that still needs attention (tp routine list).

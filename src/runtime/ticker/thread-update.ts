@@ -4,7 +4,7 @@ import type { Project } from "../../core/project.ts";
 import type { ProjectSettings } from "../../core/settings.ts";
 import { live as liveOf, runPath } from "../runs.ts";
 import { deliveries } from "../prompt-queue.ts";
-import { boardGroup, row as threadRow, type Progress } from "../../core/thread.ts";
+import { boardGroup, isResearchWithoutPr, row as threadRow, type Progress } from "../../core/thread.ts";
 import { threadRole } from "../../core/roles.ts";
 import * as threads from "../threads.ts";
 import * as inbox from "../../core/inbox.ts";
@@ -73,7 +73,7 @@ export function updateThread(project: Project, thread: ThreadRecord, { pollPrs, 
     && ["ready-for-review", "landing", "idle"].includes(row.group)
     && Boolean(thread.report_hash && thread.activity_report_hash === thread.report_hash
       && thread.acked_report_hash !== thread.report_hash && thread.quiet_report_hash !== thread.report_hash
-      && !inbox.hasKey(project, "thread-completion", thread.id, `completed:${thread.report_hash}`));
+      && !inbox.hasKey(project, "thread-completion", thread.id, inbox.completionKey(thread.report_hash)));
   const quietCompleted = Boolean(thread.report_hash && thread.quiet_report_hash === thread.report_hash && row.progress?.percent === 100);
   // Halted with nothing delivered. "gone" is a runner that died without recording an exit.
   const unreported = thread.quiet !== true && thread.status === "open" && threadRole(thread) !== "triager" && !completed && !quietCompleted
@@ -106,7 +106,7 @@ export function updateThread(project: Project, thread: ThreadRecord, { pollPrs, 
     // Keep the report available for review without replaying its reminder when quiet is disabled.
     if (thread.quiet === true) thread = threads.save(project, thread, { quiet_report_hash: thread.report_hash });
     else inbox.write(project, "thread-completion", thread.id, "completed",
-      `${thread.id} completed. Review threads/${thread.id}.md.`, "", `completed:${thread.report_hash}`);
+      `${thread.id} completed. Review threads/${thread.id}.md.`, "", inbox.completionKey(thread.report_hash));
   }
   let prUnknown = false;
   if (pollPrs) {
@@ -125,7 +125,7 @@ export function updateThread(project: Project, thread: ThreadRecord, { pollPrs, 
   const requested = thread.pr_followups?.length;
   if (active) thread = followups(project, thread);
   if (thread.pr_unknown || states.has(state) || row.group === "waiting-on-you" || requested || thread.status !== "open" || thread.research) return;
-  if (threadRole(thread) === "triager") return;
+  if (threadRole(thread) === "triager" || isResearchWithoutPr(thread)) return;
   const ownMerged = thread.pr_state === "MERGED";
   const reviewedMerged = thread.reviewed_pr?.state === "MERGED" && (!thread.pr || ownMerged);
   const mergedAt = ownMerged ? thread.merged_at : reviewedMerged ? thread.reviewed_pr!.merged_at : "";

@@ -37,6 +37,7 @@ export interface DispatcherRecord {
   profile: string;
   launch?: LaunchRecord | null;
   agent_settings?: ProfileSettings;
+  refresh_pending?: true;
 }
 
 export type ThreadKind = "worktree" | "tab" | "checkout";

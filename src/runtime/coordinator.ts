@@ -1,8 +1,9 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { profileSettings, requireAllowedProfile } from "../core/config.ts";
+import { readText, sh } from "../core/lib.ts";
 import { agentAdapter, agentExecutable } from "./adapters/index.ts";
 import * as dispatcher from "./dispatcher.ts";
-import { prefix } from "../core/project.ts";
+import { prefix, runIdPattern } from "../core/project.ts";
 import * as launches from "./launches.ts";
 import * as runs from "./runs.ts";
 import * as threads from "./threads.ts";
@@ -27,6 +28,31 @@ export interface RecoverResult {
 type LaunchError = Error & { busy?: boolean; pending?: boolean; state?: string };
 
 const active: string[] = ["starting", "working", "blocked", "idle"];
+
+// Use the nearest runner: a coordinator can start another agent before its own CLI call exits.
+export function ownsCaller(project: Project): boolean {
+  const launch = project.coordinator()?.launch;
+  if (!launch) return false;
+  const pid = Number(readText(runs.runPath(project, launch.id, "started")));
+  if (!pid) return false;
+  const listing = sh(["ps", "-axww", "-o", "pid=,ppid=,command="], undefined, undefined, { timeout: 2000 });
+  if (!listing.ok) throw new Error(`could not identify the activity caller with ps: ${listing.stderr.trim() || listing.code}`);
+  const parents = new Map<number, { parent: number; marker?: string }>();
+  for (const row of listing.stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(row);
+    if (!match) continue;
+    const [, child, parent, command] = match;
+    const marker = / tp-launch-(\S+)$/.exec(command)?.[1];
+    parents.set(Number(child), { parent: Number(parent), marker });
+  }
+  for (let child = process.ppid; child > 1;) {
+    const ancestor = parents.get(child);
+    if (!ancestor) break;
+    if (ancestor.marker && runIdPattern.test(ancestor.marker)) return child === pid && ancestor.marker === launch.id;
+    child = ancestor.parent;
+  }
+  return false;
+}
 
 // Opens or reuses the project's coordinator, started outside the project lock. A frontend attaches its own view afterwards.
 export function open(project: Project, fresh = false, requested?: string, afterRunClose?: AfterRunClose): { record: CoordinatorRecord; live: LiveState } {

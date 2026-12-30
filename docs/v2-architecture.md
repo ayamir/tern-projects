@@ -112,6 +112,7 @@ start_threads = "propose"         # propose 先征得同意，auto 直接派工
 max_parallel_threads = 10
 auto_resolve_days = 7             # 0 表示不自动结案
 idle_grace_seconds = 45           # 空闲且无新报告时，多久后提醒停摆；0 表示立即
+dispatcher_fresh_after_turns = 40 # 调度员达到此投递次数后在空闲且无积压时换新会话；0 关闭
 max_pending_gates = 3             # 看板上待决闸门的提醒阈值
 nudge = true                      # 有新事件时唤醒协调者或调度员
 mute = false                      # 停发 [notify] 通知
@@ -167,6 +168,8 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 ## 事件与通知
 
 `tp ticker start` 启动节拍器。它约每 15 秒检查一次各项目，同步报告，每两分钟查询一次 PR，把变化写入 Inbox，并在协调者或调度员空闲时唤醒它们。
+
+启用 `nudge` 时，无 PR 的调研完工及外部通过 `tp activity ask` 写入的新问题等协调者空闲时直达协调者。调研报告送达后会确认该版本并结清对应的 Inbox 通知，线程继续保留。调度员启用时接收其余 Inbox 通知。`dispatcher_fresh_after_turns` 按当前会话已完成的非启动投递计数，调度员空闲且没有积压时才开启新会话。
 
 非静默线程停下却没有新报告时，节拍器写 `stopped without report`。进程已退出时立即写；进程仍在、只是空闲时，先等 `idle_grace_seconds`，期间开始新一轮或交付报告则不提醒。需要结束本轮、等后台任务回调的线程，用 `tp report --waiting [--waiting-seconds N]` 声明等待（默认 900 秒，最长 3600），到期仍无报告才提醒。声明只对当前 launch 有效，之后不带 `--waiting` 的上报或新一轮会撤销它。
 

@@ -1,23 +1,22 @@
 // The background process of a root: it advances every project from its run records.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, realpathSync, rmSync } from "node:fs";
-import { join, relative } from "node:path";
+import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { executable } from "../core/config.ts";
-import { TP_LAUNCHER, now, quote, readJson, secondsSince, sh, writeJson } from "../core/lib.ts";
+import { TP_LAUNCHER, now, readJson, secondsSince, sh, writeJson } from "../core/lib.ts";
 import { LifecycleBusy, withLifecycleLock } from "../core/lock.ts";
-import { Project, SCHEMA_VERSION, listSlugs, prefix } from "../core/project.ts";
-import { promptReceipt } from "./prompt-queue.ts";
-import { live as liveOf, runPath } from "./runs.ts";
-import * as launches from "./launches.ts";
+import { Project, SCHEMA_VERSION, listSlugs } from "../core/project.ts";
+import type { LaunchRecord } from "../core/types.ts";
+import * as dispatcher from "./dispatcher.ts";
 import * as threads from "./threads.ts";
 import * as inbox from "../core/inbox.ts";
 import { notify } from "./notify.ts";
 import * as activity from "../core/activity.ts";
-import { type CompletionNudge, type TickerState, runCommand, runRoutines, tickerState } from "./ticker/routine-runs.ts";
+import { type TickerState, runCommand, runRoutines, tickerState } from "./ticker/routine-runs.ts";
 import { updateThread } from "./ticker/thread-update.ts";
 import { advanceTracks } from "./ticker/track-stages.ts";
+import { nudge } from "./ticker/nudges.ts";
 
 // <root>/.ticker.json: the running ticker, and the project format it writes.
 export interface TickerRecord {
@@ -34,15 +33,6 @@ export interface TickOptions {
 }
 
 const tickerPath = (root: string, suffix: string): string => join(root, `.ticker.${suffix}`);
-
-function contextCommand(project: Project): string {
-  try {
-    if (realpathSync(executable("tp")) === realpathSync(TP_LAUNCHER)) return "tp context";
-  } catch {}
-  const local = relative(project.dir, TP_LAUNCHER);
-  const command = local.startsWith(".") ? local : `./${local}`;
-  return `${quote(command.length < TP_LAUNCHER.length ? command : TP_LAUNCHER)} context`;
-}
 
 export function status(root: string): TickerRecord | null {
   const record = readJson<TickerRecord>(tickerPath(root, "json"));
@@ -124,22 +114,14 @@ export async function run(root: string, token: string): Promise<void> {
   }, ".ticker.lock", { wait: 2_000 }); // outlasts a timed-out start() checking its record under the lock
 }
 
-function completionNudgePending(project: Project, batch: CompletionNudge, activeLaunch: string | undefined): boolean {
-  for (const launch of new Set([batch.launch, activeLaunch].filter(Boolean) as string[])) {
-    if (promptReceipt(runPath(project, launch), batch.key, { sentOnly: true })) {
-      inbox.markSeen(project, batch.ids);
-      return false;
-    }
-  }
-  return Boolean(activeLaunch && promptReceipt(runPath(project, activeLaunch), batch.key));
-}
-
 // One pass over a project from its run records and receipts. It asks no frontend, so a project
 // advances with none running.
 export function tick(project: Project, options: TickOptions = {}): void {
   const at = options.at ?? Date.now();
-  const commands = tickRecords(project, { ...options, at });
-  if (!commands) return;
+  const result = tickRecords(project, { ...options, at });
+  if (!result) return;
+  try { dispatcher.settle(project, result.refresh); }
+  catch (error) { console.error(`${now()} ${project.slug}/dispatcher: ${(error as Error).message}`); }
   // Final cleanup takes the root lock before the project lock, so it runs after tickRecords.
   for (const thread of threads.list(project)) {
     const last = thread.cleanup;
@@ -147,7 +129,7 @@ export function tick(project: Project, options: TickOptions = {}): void {
     try { threads.cleanup(project, thread.id); }
     catch (error) { console.error(`${now()} ${project.slug}/${thread.id}: ${(error as Error).message}`); }
   }
-  for (const name of commands) {
+  for (const name of result.commands) {
     try { runCommand(project, name, at); }
     catch (error) { console.error(`${now()} ${project.slug}/routine ${name}: ${(error as Error).message}`); }
   }
@@ -157,7 +139,7 @@ export function tick(project: Project, options: TickOptions = {}): void {
   }
 }
 
-function tickRecords(project: Project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() }: TickOptions = {}): string[] | undefined {
+function tickRecords(project: Project, { forcePr = false, at = Date.now(), started = new Date(at).toISOString() }: TickOptions = {}): { commands: string[]; refresh?: LaunchRecord } | undefined {
   return project.lock(() => {
     if (project.status === "archived") return;
     const path = tickerState(project);
@@ -178,34 +160,15 @@ function tickRecords(project: Project, { forcePr = false, at = Date.now(), start
     if (filedReports.length) inbox.done(project, filedReports);
     inbox.archivePassive(project);
     const due = active ? runRoutines(project, state, at) : [];
-    const dispatcher = project.dispatcher();
-    const target = dispatcher?.enabled ? dispatcher.launch : project.coordinator()?.launch;
-    const targetState = liveOf(project, target).state;
-    if (state.completion_nudge && !completionNudgePending(project, state.completion_nudge, target?.id)) {
-      delete state.completion_nudge;
-    }
-    const quietThreads = new Set(records.filter(({ quiet }) => quiet === true).map(({ id }) => id));
-    const messages = settings.nudge && active && !state.completion_nudge ? inbox.pendingNudges(project, quietThreads) : [];
-    if (messages.length && target && targetState === "idle") {
-      const ids = messages.map(({ id }) => id);
-      const key = `inbox:${inbox.hashIds(ids)}`;
-      // The dispatcher owns its Inbox receipts even if the coordinator reads the shared context.
-      const receiptIds = dispatcher?.enabled ? ids : messages.filter(({ kind }) => inbox.needsDeliveryReceipt(kind)).map(({ id }) => id);
-      if (receiptIds.length) {
-        state.completion_nudge = { launch: target.id, key, ids: receiptIds };
-        writeJson(path, state, true);
-      }
-      if (!promptReceipt(launches.location(project, target), key)) {
-        // A long dispatcher session forgets its prompt. Unlike context, coordinator prompt cannot infer the root from cwd.
-        const handoff = dispatcher?.enabled ? `\nHandoff to coordinator: ${prefix(project.root)} coordinator prompt ${project.slug} --text …` : "";
-        launches.queue(project, target, `${inbox.nudgeText(messages)}\nRun ${contextCommand(project)} --active${handoff}`, key);
-      }
-    }
+    const hasBacklog = nudge(project, state, records, settings.nudge && active);
     if (pollPrs) {
       state.last_pr_poll = new Date(at).toISOString();
       inbox.pruneDone(project, 30);
     }
     writeJson(path, state, true);
-    return due;
+    let refresh: LaunchRecord | undefined;
+    try { if (active) refresh = dispatcher.refreshIntent(project, settings.dispatcher_fresh_after_turns, hasBacklog); }
+    catch (error) { console.error(`${now()} ${project.slug}/dispatcher: ${(error as Error).message}`); }
+    return { commands: due, refresh };
   });
 }
