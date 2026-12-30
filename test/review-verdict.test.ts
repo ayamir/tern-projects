@@ -228,6 +228,7 @@ test("a report that names no round keeps the one it was entered as", async (cont
 
 test("a report that names no round is entered as the later round it is said to close, and only as that", async (context) => {
   const { run, slug, verdicts, start, write, tick } = reviewer(context), id = await start();
+  write(id, "");
   assert.match(run.fail(["review", "record", slug, id, "--verdict", "PASS"]).stderr, /there is no report; name the round/);
   write(id, report("结论：PASS（评分 97%）"));
   assert.equal(run.json(["review", "record", slug, id, "--round", "2"]).recorded, true);
