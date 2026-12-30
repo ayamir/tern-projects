@@ -4,6 +4,7 @@
 import { closeSync, constants, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { readProjectSettings } from "./project.ts";
+import type { ReviewConclusion } from "./review.ts";
 
 // Counters the agent reported for one turn; null when it reported none.
 export interface TurnUsage {
@@ -13,10 +14,16 @@ export interface TurnUsage {
   readonly costUsd: number | null;
 }
 
+// Why a thread was sent back to work, as tp thread prompt --reason names it.
+export const REWORK_REASONS = ["review-block", "rebase", "stall", "user", "sync", "quota"] as const;
+export type ReworkReason = typeof REWORK_REASONS[number] | "prompt" | "restart" | "recheck";
+
 export interface LedgerEvents {
   "thread.started": { role: string; profile: string; agent: string; model: string | null; repo: string | null; title: string; base: string | null; reviews: string | null };
   "turn.completed": { profile: string; agent: string; model: string | null; durationMs: number; stopReason: string | null; error: boolean; usage: TurnUsage };
-  "thread.reworked": { round: number; profile: string; model: string | null; reason: "prompt" | "restart" | "recheck" };
+  "thread.reworked": { round: number; profile: string; model: string | null; reason: ReworkReason };
+  // `reportHash` is the SHA-256 of the report it was read from. A later record of the same round replaces an earlier one.
+  "review.verdict": { thread: string; pr: string | null; round: number; reportHash: string } & Omit<ReviewConclusion, "round">;
   "gate.resolved": { gateId: string; kind: string; decision: string; waitMs: number | null };
   "thread.resolved": { role: string; profile: string; model: string | null; totalDurationMs: number | null; reworkCount: number; prMerged: boolean | null; pr: string | null; reviews: string | null };
 }

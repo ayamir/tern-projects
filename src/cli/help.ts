@@ -1,3 +1,4 @@
+import { REWORK_REASONS } from "../core/ledger.ts";
 import { THREAD_ROLES } from "../core/roles.ts";
 import { adapters } from "./views.ts";
 
@@ -61,6 +62,9 @@ tp thread resolve <slug> <id> [--json]
 tp thread cleanup <slug> <id> [--dry-run] [--ignore-keep]
 tp gc <slug> [--dry-run] [--ignore-keep] [--json]
 tp thread prompt <slug> <id> (--text TEXT | --text-file FILE) [--launch-id ID] [--request-id ID] [--json]
+    [--reason ${REWORK_REASONS.join("|")}]
+tp review record <slug> <id> [--round N] [--verdict PASS|APPROVE|BLOCK] [--score N]
+    [--counts P0,P1,P2,P3] [--head SHA] [--json]
 tp interaction answer <slug> <interaction-id> (--option ID | --text TEXT) [--launch-id ID] [--json]
 tp interaction show <slug> <interaction-id> [--json]
 tp thread next <slug> <id> [--add TEXT] [--line N [--launch-id ID] [--request-id ID]]
@@ -111,6 +115,14 @@ and submit a decision with interaction answer. Use --launch-id to guard an
 action against a replaced launch. view list and close can target old launch IDs
 when an owner is supplied. thread stop interrupts the active turn (or checks
 the specified --turn). The launch keeps its session for the next prompt.
+thread prompt --reason enters in the ledger why the thread goes on; without it the
+reason is prompt. Before a reviewer's next round TP keeps its report.md as
+report-r<n>.md beside it.
+A reviewer's verdict enters the ledger once its turn ends, read from the
+conclusion in its report. review record enters one that was missed, from
+report-r<N>.md if --round names a kept round, else from the current report;
+options replace or supply what the report does not say. The same report and
+round are entered once: to correct a verdict, correct the report first.
 thread restart --profile switches an open thread to another allowed profile
 in place (same thread, worktree, branch, scratch, library and report). The same
 client resumes its session with the new model, thinking setting and mode (those

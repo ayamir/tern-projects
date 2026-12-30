@@ -109,6 +109,8 @@ export interface ThreadRecord {
   quiet_report_hash?: string;
   // Rounds of work after the first: follow-up prompts, restarts and rechecks.
   rework_count?: number;
+  // A reviewer's verdicts already in the ledger, which TP itself never reads back.
+  verdicts?: { round: number; report: string; verdict: string }[];
   activity_report_hash?: string;
   last_report_change?: string;
   pr?: string;

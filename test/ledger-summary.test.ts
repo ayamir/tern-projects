@@ -36,11 +36,13 @@ function project(context: TestContext) {
     add(minute, "thread.started", context, { role: "worker", profile: "fast", agent: "codex", model: "m1", repo: "/repos/app", title: "Work", ...data });
   const turn = (minute: number, context: object, data: object = {}) =>
     add(minute, "turn.completed", context, { profile: "fast", agent: "codex", model: "m1", durationMs: 1000, stopReason: "end_turn", error: false, usage: usage(10, 20, 30, null), ...data });
-  const reworked = (minute: number, context: object, round: number) =>
-    add(minute, "thread.reworked", context, { round, profile: "fast", model: "m1", reason: "prompt" });
+  const reworked = (minute: number, context: object, round: number, reason = "prompt") =>
+    add(minute, "thread.reworked", context, { round, profile: "fast", model: "m1", reason });
+  const concluded = (minute: number, threadId: string, round: number, verdict: string) =>
+    add(minute, "review.verdict", { threadId }, { thread: threadId, pr: null, round, verdict, score: null, counts: null, head: null, reportHash: String(minute) });
   const resolved = (minute: number, context: object, data: object = {}) =>
     add(minute, "thread.resolved", context, { role: "worker", profile: "fast", model: "m1", totalDurationMs: 60_000, reworkCount: 0, prMerged: null, ...data });
-  return { root, dir, lines, write, add, run, json, usage, started, turn, reworked, resolved };
+  return { root, dir, lines, write, add, run, json, usage, started, turn, reworked, concluded, resolved };
 }
 
 test("old and new lines, a damaged line, and unknown and zero costs add up", (context) => {
@@ -116,6 +118,61 @@ test("a pull request reviewed over several rounds counts once, and only a fix af
     [[1, 1, 1, 2, false], [2, 1, 2, 2, true], [3, 2, 1, 1, false], [4, 1, 1, 1, false], [6, 1, 1, 1, null], [7, 1, 1, 1, null]]);
   assert.deepEqual([total.resolved, total.withPr, total.merged, total.reviewed, total.firstReviewPassed], [8, 7, 6, 4, 1]);
   assert.deepEqual([total.reworkFree, total.reworkRounds, total.reworkDistribution], [5, 4, { 0: 5, 1: 2, 2: 1 }]);
+});
+
+test("recorded verdicts give the true first-round result beside the inferred one, and reasons are counted", (context) => {
+  const demo = project(context), review = { role: "reviewer", profile: "strict", model: "m2" };
+  // One reviewed pull request: `between` happens after its first reviewer started.
+  const pair = (number: number, between: (worker: string, reviewer: string, minute: number) => void, profile = "fast") => {
+    const worker = `t-1${String(number).padStart(3, "0")}`, reviewer = `t-2${String(number).padStart(3, "0")}`, minute = number * 10;
+    demo.started(minute, { threadId: worker }, { profile });
+    demo.started(minute + 1, { threadId: reviewer }, { ...review, reviews: pr(number) });
+    between(worker, reviewer, minute + 2);
+    demo.resolved(minute + 9, { threadId: worker }, { profile, prMerged: true, pr: pr(number) });
+  };
+  // Passed, then sent back only to rebase: inferred as failed.
+  pair(1, (worker, reviewer, minute) => {
+    demo.concluded(minute, reviewer, 1, "PASS");
+    demo.reworked(minute + 1, { threadId: worker }, 1, "rebase");
+    demo.concluded(minute + 2, reviewer, 2, "PASS");
+  });
+  // Closed without a verdict: inferred as passed.
+  pair(2, () => {});
+  // Blocked, and its second round is no first one.
+  pair(3, (worker, reviewer, minute) => {
+    demo.concluded(minute, reviewer, 1, "BLOCK");
+    demo.reworked(minute + 1, { threadId: worker }, 1, "review-block");
+    demo.reworked(minute + 1, { threadId: reviewer }, 1, "review-block");
+    demo.concluded(minute + 2, reviewer, 2, "PASS");
+  });
+  // Its report corrected within the round; a second reviewer's own first round does not count.
+  pair(4, (_, reviewer, minute) => {
+    demo.concluded(minute, reviewer, 1, "BLOCK");
+    demo.concluded(minute + 1, reviewer, 1, "PASS");
+    demo.started(minute + 2, { threadId: "t-3004" }, { ...review, reviews: pr(4) });
+    demo.concluded(minute + 3, "t-3004", 1, "BLOCK");
+  });
+  // Written before verdicts and reasons were recorded, by another profile.
+  pair(5, (worker, _, minute) => demo.reworked(minute, { threadId: worker }, 1), "old");
+  // A replacement for a reviewer that concluded nothing, and a verdict no one can read.
+  pair(6, (_, reviewer, minute) => {
+    demo.concluded(minute, reviewer, 1, "MAYBE");
+    demo.started(minute + 1, { threadId: "t-3006" }, { ...review, reviews: pr(6) });
+    demo.concluded(minute + 2, "t-3006", 1, "PASS");
+  });
+
+  const { workers, pairs, reworks } = demo.json();
+  assert.deepEqual(pairs.map(({ firstReviewPassed, firstVerdict }: any) => [firstReviewPassed, firstVerdict]),
+    [[false, "PASS"], [true, null], [false, "BLOCK"], [true, "PASS"], [false, null], [true, "PASS"]]);
+  const brief = ({ key, reviewed, firstReviewPassed, firstVerdicts, firstVerdictsPassed }: any) => [key, reviewed, firstReviewPassed, firstVerdicts, firstVerdictsPassed];
+  assert.deepEqual([workers.total, ...workers.byProfile].map(brief), [["total", 6, 3, 4, 3], ["fast / m1", 5, 3, 4, 3], ["old / m1", 1, 0, 0, 0]]);
+  assert.deepEqual(reworks.filter(({ count }: any) => count), [{ reason: "review-block", count: 2, workers: 1 }, { reason: "rebase", count: 1, workers: 1 }, { reason: "prompt", count: 1, workers: 1 }]);
+  assert.deepEqual(reworks.map(({ reason }: any) => reason), ["review-block", "rebase", "stall", "user", "sync", "quota", "prompt"]);
+  const { stdout } = demo.run();
+  assert.match(stdout, /首次复审通过率 \| 真实 R1 \|/);
+  assert.ok(stdout.includes("| 50%（3/6） | 75%（3/4） |"));
+  assert.match(stdout, /\| old \/ m1 \| 1 \| 100%（1\/1） \| 0%（0\/1） \| — \|/);
+  assert.ok(stdout.includes("| review-block | 1 | 33.3%（1/3） | 2 | 50%（2/4） |"));
 });
 
 test("a thread is counted under the policy it was dispatched with, not one that appears later", (context) => {

@@ -23,6 +23,10 @@ TP 重构为面向任何项目的编排层。旧项目用 `node scripts/migrate-
 - `ledger.jsonl`：追加记录派工、轮次用量、返工、闸门决定和结案，供外部工具分析。
 - 账本的线程事件带 `launchId`，可以找到对应的 `events.jsonl`；派工和结案事件带 `reviews`，结案事件带 `pr`，用来配对同一 PR 的执行者和复审者。旧记录不受影响。更新 TP 后，已在运行的线程重启后才会在轮次记录里带上 `launchId`。
 - `node scripts/ledger-summary.ts <slug>`：只读汇总账本，按策略、档位和仓库比较合并率、首次复审通过率、返工、token、费用和闸门等待，并列出值得查看的线程。`--json` 供脚本使用。
+- 账本新增 `review.verdict`：复审者结束一轮后，自动从报告的结论行记下判词、轮次、评分、P0–P3 计数和受审 head，没有明确判词就不记。漏记时用 `tp review record <slug> <id>` 补，同一报告和轮次不重复写入。更新 TP 后重启 ticker 生效。
+- `tp thread prompt --reason review-block|rebase|stall|user|sync|quota`：把续派原因写入账本的 `thread.reworked`，不传仍记 `prompt`。更新 TP 后重启协调者和调度员以读取新指引。
+- 续派空闲的复审者之前，自动把当前 `report.md` 另存为同目录的 `report-r<n>.md`，后续轮次不再覆盖首轮报告。
+- `ledger-summary.ts` 新增「真实 R1」列和「续派原因分布」表，原「首次复审通过率」保留作对照，旧账本没有判词时显示「—」。
 - `tp context [<slug>] --active`：把已结案线程折叠为一行数量和查询命令，其余栏目与全量输出一致，供协调者和调度员每轮刷新，两者的启动提示和节拍器的唤醒消息也改用它。新项目生成的 `AGENTS.md` 同样用它刷新；已有项目的 `AGENTS.md` 不会被改写，需要时在其中的 `context` 命令后加 `--active`。默认输出、`--brief` 和 `--json` 不变，`--active` 不能与后两者同用。更新 TP 后，重启 ticker、协调者和调度员以加载新的刷新命令。
 - 专题（`tp track add|batch|shelve|resume|list`）：把分几批做、或先搁置以后再看的事记成一条专题，保存在 `tracks/k-0001.json`。批次的进度、复审、闸门和合入结果自动得出，全部完成后自动收官。`tp thread start` 和 `tp gate add` 可加 `--track k-0001/A` 归到批次。`tp context --active` 在有未收官专题时多一段「专题」，没有专题的项目和其他输出不变；看板快照新增 `tracks` 字段。更新 TP 后重启协调者和调度员以读取新指引。
 - Tern 看板新增「专题」页签，排在概览之后：等你拍板的置顶并显示已等多久，推进中的显示完成数和当前批次，搁置的写明何时重评。有事等你时页签带数量。可从这里去审批、进聊天答复、看线程、看报告和原型；审批仍只在概览页进行。更新 TP 后重新加载 TP 看板插件生效。

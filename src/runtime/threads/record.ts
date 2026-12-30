@@ -1,7 +1,7 @@
 // Thread records as the runtime reads and saves them.
 import { join } from "node:path";
 import { host, now, readJson, readText, secondsSince, writeJson } from "../../core/lib.ts";
-import { record as account } from "../../core/ledger.ts";
+import { record as account, type ReworkReason } from "../../core/ledger.ts";
 import { Project } from "../../core/project.ts";
 import * as launches from "../launches.ts";
 import * as worktree from "../../core/worktree.ts";
@@ -43,7 +43,7 @@ export function idleFor(thread: ThreadRecord, at?: number): number {
 }
 
 // Counts one more round of work on a thread that already ran, and enters it in the ledger.
-export function rework(project: Project, thread: ThreadRecord, reason: "prompt" | "restart" | "recheck"): ThreadRecord {
+export function rework(project: Project, thread: ThreadRecord, reason: ReworkReason): ThreadRecord {
   const round = (thread.rework_count ?? 0) + 1;
   account(project, "thread.reworked", { round, profile: thread.profile ?? "codex", model: thread.agent_settings?.model ?? null, reason }, { threadId: thread.id, launchId: thread.launch?.id });
   return save(project, thread, { rework_count: round });

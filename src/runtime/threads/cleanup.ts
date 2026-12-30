@@ -16,6 +16,7 @@ import { elapsed, record } from "../../core/ledger.ts";
 import { threadRole } from "../../core/roles.ts";
 import { reportText, save, verify } from "./record.ts";
 import { captureReport, sync } from "./report.ts";
+import { recordVerdict } from "./review.ts";
 
 function checkClosed(project: Project, thread: ThreadRecord): void {
   if (isOpen(thread)) throw new Error("the thread is open; resolve the thread before cleanup");
@@ -106,7 +107,7 @@ export function markResolved(project: Project, id: string, reason = "manual", af
       if (thread.directory) thread = sync(project, thread, false, true);
       launches.close(project, thread.launch, { withAttachments: true }, afterRunClose);
       if (thread.directory) thread = sync(project, thread, true, true);
-      thread = captureReport(project, thread);
+      thread = recordVerdict(project, captureReport(project, thread));
       // A PR the ticker has not followed yet is known only from the report.
       const report = readText(homeReportPath(project, id));
       // MERGED is final, so a cache that says so outranks an answer asked for before the lock.
