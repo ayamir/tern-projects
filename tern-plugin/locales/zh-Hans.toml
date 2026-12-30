@@ -24,7 +24,7 @@ session = "会话"
 threads = "未结案线程"
 tracks = "专题"
 updated = "{time} 更新"
-views = "视图与待决输入"
+pending_input = "待决输入"
 workspace = "仓库 / 分支"
 
 [governance]
@@ -77,10 +77,6 @@ attach = "查看"
 disabled = "调度员已停用，请刷新看板。"
 unready = "调度员还在启动，请就绪后重试。"
 attach_failed = "打开调度员会话失败。{detail}"
-
-[view]
-native-chat = "原生对话"
-terminal = "终端"
 
 [interaction]
 permission = "审批"

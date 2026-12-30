@@ -2677,6 +2677,31 @@ for index, column in table_node.p.cols do
   end
 end
 assert_ok(scope_written, "an occupied manual workspace has a column")
+board.project.coordinator.views = { { frontendId = "tern", kind = "native-chat", viewId = "40484361732098" } }
+thread.views = { { frontendId = "tern", kind = "native-chat", viewId = "41416369635330" } }
+thread.interactions = {}
+click("refresh")
+refresh()
+assert_ok(not text("40484361732098") and not text("41416369635330"), "native chat view IDs are omitted from overview")
+local quiet_table = find(def.view(state).main, function(node) return node.p.role == "tp.thread.table" end)
+for _, column in quiet_table.p.cols do
+  assert_ok(column.id ~= "views" and column.id ~= "pending", "no view or pending column when no thread awaits input")
+end
+thread.interactions = { { id = "req-1", kind = "permission", title = "Allow shell command" } }
+click("refresh")
+refresh()
+local pending_table = find(def.view(state).main, function(node) return node.p.role == "tp.thread.table" end)
+local pending_col = nil
+for index, column in pending_table.p.cols do
+  if column.id == "pending" then
+    pending_col = index
+    assert_eq(pending_table.p.rows[1].cells[index].text, "审批 · Allow shell command", "pending input renders without view IDs")
+  end
+end
+assert_eq(pending_col, #pending_table.p.cols - 1, "pending input column appears before updated")
+thread.interactions = {}
+click("refresh")
+refresh()
 assert_ok(not text("积压较多"), "equal to limit stays quiet")
 board.project.wipLimit = nil
 click("refresh")

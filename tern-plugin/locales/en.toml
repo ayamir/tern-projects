@@ -24,7 +24,7 @@ session = "Session"
 threads = "Open Threads"
 tracks = "Tracks"
 updated = "Updated {time}"
-views = "Views and pending input"
+pending_input = "Pending input"
 workspace = "Repository / branch"
 
 [governance]
@@ -77,10 +77,6 @@ attach = "View"
 disabled = "The dispatcher is disabled. Refresh the dashboard."
 unready = "The dispatcher is still starting. Try again when it is ready."
 attach_failed = "Could not open the dispatcher session · {detail}"
-
-[view]
-native-chat = "Native chat"
-terminal = "Terminal"
 
 [interaction]
 permission = "Approval"

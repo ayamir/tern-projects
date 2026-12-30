@@ -533,11 +533,6 @@ end
 
 local function launch_detail(launch)
 	local lines = {}
-	for _, view in type(launch.views) == "table" and launch.views or {} do
-		if type(view) == "table" and type(view.frontendId) == "string" and type(view.viewId) == "string" and type(view.kind) == "string" then
-			table.insert(lines, view.frontendId .. " · " .. translate("view." .. view.kind, { default = view.kind }) .. " " .. view.viewId)
-		end
-	end
 	for _, request in type(launch.interactions) == "table" and launch.interactions or {} do
 		if type(request) == "table" then
 			local description = request.title or request.message or request.id
@@ -648,12 +643,13 @@ local function board_view(state, nodes)
 		table.insert(nodes, ui.text({ ui.span(coordinator.error, "error") }))
 	end
 
-	local threads, inbox, totals, workspaces = {}, {}, {}, {}
+	local threads, inbox, totals, workspaces, pending = {}, {}, {}, {}, {}
 	for _, thread in project.threads do
 		local rank = group_order[thread.group] or #groups
 		local group = groups[rank]
 		local block = snapshot.focus_block(project, thread)
 		local detail = launch_detail(thread)
+		if detail ~= "" then pending[thread.id] = { text = detail, title = detail } end
 		local role = snapshot.role_badge(thread.role)
 		if thread.interactive == true then
 			role.text = translate("board.interactive")
@@ -670,7 +666,6 @@ local function board_view(state, nodes)
 			thread_progress(thread), pr_links(thread),
 			block and session_cell(translate("board.session"), block, slug)
 				or thread.research and thread.research.github and { ui.link("GitHub", thread.research.github) } or "",
-			detail ~= "" and { text = detail, title = detail } or "",
 			updated_cell(thread.updated),
 		} })
 	end
@@ -699,13 +694,17 @@ local function board_view(state, nodes)
 		{ id = "progress", head = translate("column.progress"), grow = 1, priority = 1 },
 		{ id = "pr", head = "PR", priority = 2 },
 		{ id = "session", head = "", align = "end", priority = 3 },
-		{ id = "views", head = translate("board.views"), grow = 1, priority = 1 },
 		-- Last and lowest: equal priorities hide right to left, so no older column hides any earlier.
 		{ id = "updated", head = translate("column.updated"), align = "end", mono = true, priority = 1 },
 	}
 	if next(workspaces) then
 		table.insert(columns, 4, { id = "workspace", head = translate("board.workspace"), grow = 1, priority = 2 })
 		for _, row in threads do table.insert(row.cells, 4, workspaces[row.id] or "") end
+	end
+	if next(pending) then
+		local pos = #columns
+		table.insert(columns, pos, { id = "pending", head = translate("board.pending_input"), grow = 1, priority = 1 })
+		for _, row in threads do table.insert(row.cells, pos, pending[row.id] or "") end
 	end
 	local thread_table = ui.table(columns, threads, { empty = translate("board.empty_threads") })
 	thread_table.p.role = "tp.thread.table"
