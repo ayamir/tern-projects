@@ -14,7 +14,7 @@ import { help } from "./help.ts";
 import { nice, options, requireOne, type Command, type Invocation } from "./options.ts";
 import { claimCommand, claimsCommand, gateCommand, gcCommand, inboxCommand, routineCommand, setCommand, submitPrCommand, unclaimCommand } from "./project.ts";
 import { dashboardCommand, doctorCommand, frontendCommand, initCommand, listCommand, profileCommand, quotaCommand, tickerCommand, viewCommand } from "./system.ts";
-import { activityCommand, chatCommand, interactionCommand, threadCommand } from "./thread.ts";
+import { activityCommand, chatCommand, interactionCommand, reviewCommand, threadCommand } from "./thread.ts";
 import { trackCommand } from "./track.ts";
 import { board } from "./views.ts";
 
@@ -63,6 +63,7 @@ const commands: Readonly<Record<string, Command>> = {
     threads.progress(openProject(slug), id, args.percent, args.activity, args["waiting-seconds"] ?? (args.waiting ? "900" : undefined));
   },
   interaction: interactionCommand,
+  review: reviewCommand,
   thread: ({ args, rest, openProject }) => threadCommand(openProject(rest[1]), rest[0], rest[2], args),
   gc: gcCommand,
   activity: ({ args, rest, openProject }) => activityCommand(openProject(rest[1]), rest[0], rest[2], args),

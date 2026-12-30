@@ -26,15 +26,17 @@
 
 **复审 `BLOCK`**：
 
-- 问题在原任务书范围内且未超过轮次上限（项目未规定时为 3 轮），直接用 `tp thread prompt` 把复审报告路径和问题清单转给原 Worker 线程，不必再建派工闸门。
-- 保留原 Reviewer 线程。新 head 冻结后，让它继续复审，核对完整差异和回归。额度耗尽、会话异常或需要换档时才另派。
+- 问题在原任务书范围内且未超过轮次上限（项目未规定时为 3 轮），直接用 `tp thread prompt … --reason review-block` 把复审报告路径和问题清单转给原 Worker 线程，不必再建派工闸门。
+- 保留原 Reviewer 线程。新 head 冻结后，用 `--reason review-block` 续派它继续复审，核对完整差异和回归。额度耗尽、会话异常或需要换档时才另派。
 - 有规格分歧、报告标出需要协调者或用户确认的事项，或超过轮次上限：停止续派，立即用 `tp coordinator prompt` 原文转交协调者。
 
 **停止但没有报告，或因额度等待**：先看 `tp thread show <slug> <id> --json` 和 `tp quota --json`。
 
 - 线程已恢复或已交付：记录状态并结清通知。
-- 确认当前档位额度耗尽，且有获准、同角色、有额度的替代档位：运行 `tp thread restart <slug> <id> --profile ALT --fresh`，再用 `tp thread prompt` 发送任务书路径、当前进度和续跑点。同一条通知只切换一次。
+- 确认当前档位额度耗尽，且有获准、同角色、有额度的替代档位：运行 `tp thread restart <slug> <id> --profile ALT --fresh`，再用 `tp thread prompt … --reason quota` 发送任务书路径、当前进度和续跑点。同一条通知只切换一次。
 - 其他情况：记录实测状态和原因，转交协调者。
+
+其他续派同样加 `--reason`：变基或解冲突 `rebase`，唤醒停摆 `stall`，用户追加要求 `user`，同步信息 `sync`。
 
 **`external-pr`**：从 `tp inbox list <slug>` 读取 PR 地址、作者家族和说明，核对仓库、目标分支、当前 head、已有复审和闸门。作者家族缺失时先从记录核实，仍不清楚就请协调者向提交者确认。随后派跨家族复审，通过后建立合并闸门并结清通知。
 

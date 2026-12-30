@@ -5,8 +5,9 @@
 import { existsSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import type { LedgerEntry, LedgerEvents, TurnUsage } from "../src/core/ledger.ts";
+import { REWORK_REASONS, type LedgerEntry, type LedgerEvents, type TurnUsage } from "../src/core/ledger.ts";
 import { readJson, readText, validateSlug } from "../src/core/lib.ts";
+import { validPrUrl } from "../src/core/pr.ts";
 import { rootOf, runIdPattern } from "../src/core/project.ts";
 import { threadRole } from "../src/core/roles.ts";
 import { idPattern } from "../src/core/thread.ts";
@@ -20,10 +21,14 @@ interface Turn { role: string; profile: string; model: string | null; error: boo
 interface Thread {
   id: string; role: string; profile: string; model: string | null; policy: string | null; repo: string | null; title: string;
   startedAt: number; pr: string | null; reviews: string | null; turns: Turn[]; reworkedAt: number[]; reworkCount: number;
+  // What a reviewer concluded in round 1, and why the thread was sent back to work.
+  firstVerdict: Verdict | null; reworkReasons: string[];
   resolved: { durationMs: number | null; merged: boolean | null } | null; launches: string[];
 }
-// One pull request with the threads that wrote and reviewed it. `firstReviewPassed` is null while unknown.
-interface Pair { pr: string; workers: string[]; reviewers: string[]; reviewRounds: number; firstReviewPassed: boolean | null }
+type Verdict = "PASS" | "BLOCK";
+// One pull request with the threads that wrote and reviewed it. `firstReviewPassed` is an inference, null while
+// unknown; `firstVerdict` is what the first reviewer to conclude round 1 recorded, null without a record.
+interface Pair { pr: string; workers: string[]; reviewers: string[]; reviewRounds: number; firstReviewPassed: boolean | null; firstVerdict: Verdict | null }
 
 const count = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 const known = (values: (number | null)[]): number[] => values.filter((value) => value !== null);
@@ -60,6 +65,8 @@ function turnOf({ data }: EntryOf<"turn.completed">, role: string): Turn {
 function threadOf(id: string, entries: Entry[], record: ThreadRecord | null): Thread {
   const of = <E extends keyof LedgerEvents>(event: E) => entries.filter((entry) => entry.event === event) as unknown as EntryOf<E>[];
   const dispatch = of("thread.started")[0], start = dispatch?.data, end = of("thread.resolved").at(-1)?.data, reworks = of("thread.reworked");
+  // A corrected report enters its round again, and the last entry stands.
+  const first = of("review.verdict").findLast(({ data }) => data.round === 1 && (data.verdict === "PASS" || data.verdict === "BLOCK"));
   const role = start?.role ?? end?.role ?? (record ? threadRole(record) : "unknown");
   const turns = of("turn.completed").map((entry) => turnOf(entry, role));
   const launches = [record?.launch?.fresh_from?.launch, ...entries.map(({ launchId }) => launchId), record?.launch?.id];
@@ -68,8 +75,11 @@ function threadOf(id: string, entries: Entry[], record: ThreadRecord | null): Th
     // The policy the work was dispatched under; only a log without that record takes a later label.
     policy: (dispatch ? dispatch.policyId : entries.find(({ policyId }) => policyId)?.policyId) ?? null, repo: start?.repo ?? (record?.repo || null), title: start?.title ?? record?.title ?? "",
     startedAt: Date.parse(dispatch ? dispatch.ts : record?.created ?? entries[0].ts),
-    pr: end?.pr ?? (record?.pr || null), reviews: end?.reviews ?? start?.reviews ?? (record?.reviews || record?.reviewed_pr?.url || null),
+    pr: end?.pr ?? (record?.pr || null),
+    // A reviewer still open may have named its pull request only in the report its first verdict was read from.
+    reviews: end?.reviews ?? start?.reviews ?? (record?.reviews || record?.reviewed_pr?.url || (validPrUrl(first?.data.pr) ? first!.data.pr : null)),
     turns, reworkedAt: reworks.map(({ ts }) => Date.parse(ts)), reworkCount: Math.max(count(end?.reworkCount) ?? 0, reworks.length),
+    firstVerdict: first?.data.verdict ?? null, reworkReasons: reworks.map(({ data }) => String(data.reason ?? "prompt")),
     resolved: end ? { durationMs: count(end.totalDurationMs), merged: end.prMerged ?? null } : null,
     launches: [...new Set(launches)].filter((launch) => launch !== undefined && runIdPattern.test(launch)) as string[],
   };
@@ -77,8 +87,8 @@ function threadOf(id: string, entries: Entry[], record: ThreadRecord | null): Th
 
 const prKey = (url: string): string => url.toLowerCase().replace(/\/0+(?=\d+$)/, "/");
 
-// The ledger holds no verdicts. A first review passed when the pull request was merged and no
-// worker was sent back to it after the first reviewer started.
+// Older ledgers hold no verdicts, so a first review is also inferred to have passed when the pull
+// request was merged and no worker was sent back to it after the first reviewer started.
 function pairsOf(threads: Thread[]): Pair[] {
   const reviewersOf = Map.groupBy(threads.filter(({ role, reviews }) => role === "reviewer" && reviews), ({ reviews }) => prKey(reviews!));
   const workersOf = Map.groupBy(threads.filter(({ role, pr }) => role === "worker" && pr), ({ pr }) => prKey(pr!));
@@ -94,6 +104,7 @@ function pairsOf(threads: Thread[]): Pair[] {
       pr, workers: workers.map(({ id }) => id), reviewers: reviewers.map(({ id }) => id),
       reviewRounds: reviewers.reduce((total, { reworkCount }) => total + 1 + reworkCount, 0),
       firstReviewPassed: unknown ? null : !sentBack && merged,
+      firstVerdict: reviewers.toSorted((a, b) => a.startedAt - b.startedAt).find(({ firstVerdict }) => firstVerdict)?.firstVerdict ?? null,
     };
   });
 }
@@ -111,17 +122,28 @@ const costs = (turns: Turn[]) => ({
   costUsd: sum(turns.map(({ usage }) => usage.costUsd)), costUnknownTurns: turns.filter(({ usage }) => usage.costUsd === null).length,
 });
 
-function outcome(key: string, workers: Thread[], verdicts: Map<string, boolean>) {
+function outcome(key: string, workers: Thread[], pairOf: Map<string, Pair>) {
   const resolved = workers.filter((thread) => thread.resolved), reworks = resolved.map(({ reworkCount }) => reworkCount);
-  const reviewed = resolved.filter(({ id }) => verdicts.has(id));
+  const pairs = resolved.map(({ id }) => pairOf.get(id)).filter((pair) => pair !== undefined);
+  const reviewed = pairs.filter(({ firstReviewPassed }) => firstReviewPassed !== null), concluded = pairs.filter(({ firstVerdict }) => firstVerdict);
   return {
     key, resolved: resolved.length,
     withPr: resolved.filter(({ resolved }) => resolved!.merged !== null).length, merged: resolved.filter(({ resolved }) => resolved!.merged === true).length,
-    reviewed: reviewed.length, firstReviewPassed: reviewed.filter(({ id }) => verdicts.get(id)).length,
+    reviewed: reviewed.length, firstReviewPassed: reviewed.filter(({ firstReviewPassed }) => firstReviewPassed).length,
+    firstVerdicts: concluded.length, firstVerdictsPassed: concluded.filter(({ firstVerdict }) => firstVerdict === "PASS").length,
     reworkFree: reworks.filter((rounds) => !rounds).length, reworkRounds: sum(reworks) ?? 0, averageRework: mean(reworks),
     reworkDistribution: Object.fromEntries([...Map.groupBy(reworks, (rounds) => rounds)].map(([rounds, { length }]) => [rounds, length])),
     ...efficiency(workers), ...costs(workers.flatMap(({ turns }) => turns)),
   };
+}
+
+// The reasons threads were sent back to work: every named one, then any other the ledger has.
+function reworksOf(threads: Thread[]) {
+  const all = threads.flatMap(({ role, reworkReasons }) => reworkReasons.map((reason) => ({ role, reason })));
+  return [...new Set([...REWORK_REASONS, "prompt", ...all.map(({ reason }) => reason)])].map((reason) => {
+    const matching = all.filter((rework) => rework.reason === reason);
+    return { reason, count: matching.length, workers: matching.filter(({ role }) => role === "worker").length };
+  });
 }
 
 function usageOf(turns: Turn[], threads: Thread[]) {
@@ -178,9 +200,9 @@ export function summarize(dir: string, { policy, since }: Filter = {}) {
   const threads = all.filter(({ policy, startedAt }) => selected(policy, startedAt)), ids = new Set(threads.map(({ id }) => id));
   const loose = entries.filter((entry) => !entry.threadId && selected(entry.policyId ?? null, Date.parse(entry.ts)));
   const pairs = pairsOf(all).filter(({ workers }) => ids.has(workers[0]));
-  const verdicts = new Map(pairs.flatMap(({ workers, firstReviewPassed }) => firstReviewPassed === null ? [] : [[workers[0], firstReviewPassed] as const]));
+  const pairOf = new Map(pairs.map((pair) => [pair.workers[0], pair]));
   const workers = threads.filter(({ role }) => role === "worker");
-  const by = (keyOf: (thread: Thread) => string) => [...Map.groupBy(workers, keyOf)].map(([key, group]) => outcome(key, group, verdicts));
+  const by = (keyOf: (thread: Thread) => string) => [...Map.groupBy(workers, keyOf)].map(([key, group]) => outcome(key, group, pairOf));
   const control = loose.filter((entry) => entry.event === "turn.completed").map((entry) => turnOf(entry, "control"));
   const gates = loose.filter((entry) => entry.event === "gate.resolved");
   const statusOf = (id: string) => /^g-\d{4,}$/.test(id) ? readRecord<{ status?: string }>(join(dir, "gates", `${id}.json`))?.status : undefined;
@@ -188,10 +210,10 @@ export function summarize(dir: string, { policy, since }: Filter = {}) {
     v: 1, project: basename(dir), dir, filter: { policy: policy ?? null, since: since ?? null },
     entries: entries.length, threads: threads.length, warnings: { badLines: lines.length - entries.length },
     workers: {
-      total: outcome("total", workers, verdicts), byPolicy: by(({ policy }) => policy ?? "未标记"),
+      total: outcome("total", workers, pairOf), byPolicy: by(({ policy }) => policy ?? "未标记"),
       byProfile: by(({ profile, model }) => `${profile} / ${model ?? "默认模型"}`), byRepo: by(({ repo }) => repo ?? "无仓库"),
     },
-    pairs, usage: usageOf([...threads.flatMap(({ turns }) => turns), ...control], threads),
+    reworks: reworksOf(threads), pairs, usage: usageOf([...threads.flatMap(({ turns }) => turns), ...control], threads),
     gates: { total: gatesOf("total", gates, statusOf), byKind: [...Map.groupBy(gates, ({ data }) => data.kind)].map(([kind, group]) => gatesOf(kind, group, statusOf)) },
     anomalies: anomaliesOf(threads, dir),
   };
@@ -213,13 +235,14 @@ const roleLabel = (role: string): string => Object.hasOwn(roles, role) ? roles[r
 const kinds: Record<string, string> = { total: "全部", dispatch: "派工", merge: "合并", decision: "决策" };
 const reasonLabels: Record<string, string> = { rework: "返工", error: "报错", tokens: "token 高", duration: "耗时高" };
 
-export function render({ project, filter, entries, threads, warnings, workers, usage, gates, anomalies }: Summary): string {
+export function render({ project, filter, entries, threads, warnings, workers, reworks, usage, gates, anomalies }: Summary): string {
   const outcomes = (label: string, rows: Summary["workers"]["byPolicy"]) => table(
-    [label, "已结案", "PR 合并率", "首次复审通过率", "零返工", "平均返工", "平均 token", "平均耗时", "费用"],
-    rows.map((row) => [row.key === "total" ? "全部" : row.key, row.resolved, share(row.merged, row.withPr), share(row.firstReviewPassed, row.reviewed),
+    [label, "已结案", "PR 合并率", "首次复审通过率", "真实 R1", "零返工", "平均返工", "平均 token", "平均耗时", "费用"],
+    rows.map((row) => [row.key === "total" ? "全部" : row.key, row.resolved, share(row.merged, row.withPr), share(row.firstReviewPassed, row.reviewed), share(row.firstVerdictsPassed, row.firstVerdicts),
       share(row.reworkFree, row.resolved), number(row.averageRework, 2), number(row.averageTokens), duration(row.averageDurationMs), money(row)]));
   const filters = [filter.policy !== null && `策略 \`${filter.policy}\``, filter.since !== null && `${filter.since} 起派工的线程`].filter(Boolean).join("，");
   const distribution = Object.entries(workers.total.reworkDistribution).map(([rounds, threads]) => `${rounds} 轮 ${threads} 个`).join("，");
+  const reworked = sum(reworks.map(({ count }) => count)) ?? 0, workersReworked = sum(reworks.map(({ workers }) => workers)) ?? 0;
   return [
     `# 账本汇总 · ${project}`, "", `- 范围：${filters || "全部记录"}，${threads} 个线程`,
     ...(entries ? [] : ["- 没有可汇总的记录。"]),
@@ -228,7 +251,11 @@ export function render({ project, filter, entries, threads, warnings, workers, u
     ...outcomes("范围", [workers.total]), "", ...outcomes("策略", workers.byPolicy), "", ...outcomes("档位 / 模型", workers.byProfile), "", ...outcomes("仓库", workers.byRepo), "",
     `- 返工分布：${distribution || "无"}，共 ${workers.total.reworkRounds} 轮。`,
     "- 首次复审通过：PR 已合并，且第一个复审线程启动后没有再续派执行者。同一 PR 只计一次，返工时间或合并状态不明的不计。复审后因其他原因续派也算未通过。",
+    "- 真实 R1：取第一位给出第 1 轮判词的复审者，按账本的 `review.verdict` 计。没有判词的空复审不计入，「—」表示账本没有这类记录。",
     "- 平均 token 和平均耗时只算成功结案的线程：PR 已合并，或没有 PR。耗时从派工算到结案，包含等待。",
+    "", "## 续派原因分布", "",
+    ...table(["原因", "执行者", "占比", "全部角色", "占比"], reworked ? reworks.map(({ reason, count, workers }) =>
+      [reason, workers, share(workers, workersReworked), count, share(count, reworked)]) : []),
     "", "## 用量与费用", "",
     ...table(["角色", "档位 / 模型", "轮次", "报错", "输入", "输出", "缓存读取", "缓存命中率", "平均 token", "平均耗时", "费用"], usage.map((row) => [
       roleLabel(row.role), `${row.profile} / ${row.model ?? "默认模型"}`, row.turns, row.errorTurns, number(row.inputTokens), number(row.outputTokens), number(row.cachedTokens),

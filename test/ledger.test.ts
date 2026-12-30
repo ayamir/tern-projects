@@ -62,16 +62,16 @@ test("a turn's cost is what the agent reported during it, and null when it repor
 
 test("records append private JSON lines, and a ledger that cannot be written changes nothing for the caller", (context) => {
   const dir = temporary(context), project = { dir, slug: "demo" };
-  record(project, "gate.resolved", { ...gate, decision: "两行\n选项" });
+  assert.equal(record(project, "gate.resolved", { ...gate, decision: "两行\n选项" }), true);
   record(project, "gate.resolved", gate, { policyId: "p1" });
   assert.deepEqual(read(dir).map(({ data, policyId }) => [(data as typeof gate).decision, policyId]), [["两行\n选项", undefined], ["批准", "p1"]]);
   assert.equal(statSync(join(dir, "ledger.jsonl")).mode & 0o777, 0o600);
 
-  record({ dir: join(dir, "missing"), slug: "demo" }, "gate.resolved", gate);
+  assert.equal(record({ dir: join(dir, "missing"), slug: "demo" }, "gate.resolved", gate), false);
   const blocked = join(dir, "blocked"), linked = join(dir, "linked"), piped = join(dir, "piped");
   for (const path of [blocked, linked, piped]) mkdirSync(path);
   mkdirSync(join(blocked, "ledger.jsonl"));
-  record({ dir: blocked, slug: "demo" }, "gate.resolved", gate);
+  assert.equal(record({ dir: blocked, slug: "demo" }, "gate.resolved", gate), false);
   writeFileSync(join(dir, "elsewhere"), "");
   symlinkSync(join(dir, "elsewhere"), join(linked, "ledger.jsonl"));
   record({ dir: linked, slug: "demo" }, "gate.resolved", gate);

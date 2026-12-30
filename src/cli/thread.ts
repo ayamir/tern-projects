@@ -99,7 +99,8 @@ export async function threadCommand(project: Project, action: string, id: string
       break;
     }
     case "prompt": {
-      const record = threads.prompt(project, id, message(args), args["request-id"], { steer: true, expectedLaunchId: args["launch-id"] });
+      const record = threads.prompt(project, id, message(args), args["request-id"],
+        { steer: true, expectedLaunchId: args["launch-id"], reason: args.reason });
       if (args.json) nice(record);
       else console.log(`${id} follow-up submitted: ${deliveryLine(record!)}`);
       break;
@@ -161,6 +162,13 @@ export async function threadCommand(project: Project, action: string, id: string
     }
     default: throw new Error(`unknown thread action ${action}`);
   }
+}
+
+export function reviewCommand({ args, rest, openProject }: Invocation) {
+  if (rest[0] !== "record" || rest.length !== 3) throw new Error("use tp review record <slug> <id> [--round N] [--verdict PASS|APPROVE|BLOCK] [--score N] [--counts P0,P1,P2,P3] [--head SHA]");
+  const { recorded, ...entry } = threads.recordReview(openProject(rest[1]), rest[2], args);
+  if (args.json) nice({ recorded, ...entry });
+  else console.log(`${rest[2]} R${entry.round} ${entry.verdict} ${recorded ? "recorded" : "was already recorded"}`);
 }
 
 export function activityCommand(project: Project, action: string, id: string, args: Args) {

@@ -62,6 +62,7 @@ export function updateThread(project: Project, thread: ThreadRecord, { pollPrs, 
   thread = threads.captureReport(project, thread);
   const row = threadRow(project, thread, () => live);
   const state = live.turn_error ? "error" : live.state;
+  if (["idle", "exited"].includes(state)) thread = threads.recordVerdict(project, thread);
   const launchId = thread.launch?.id;
   const lastLaunchId = thread.last_state_launch;
   const newLaunch = launchId !== undefined && launchId !== lastLaunchId

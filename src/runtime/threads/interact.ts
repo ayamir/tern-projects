@@ -9,11 +9,13 @@ import * as runs from "../runs.ts";
 import * as queue from "../prompt-queue.ts";
 import * as interactions from "../interactions.ts";
 import { file, isDeferred, isOpen, list, load } from "../../core/thread.ts";
+import { REWORK_REASONS, type ReworkReason } from "../../core/ledger.ts";
 import type { Interaction } from "../interactions.ts";
 import type { LaunchPromptOptions } from "../launches.ts";
 import type { Delivery } from "../prompt-queue.ts";
 import type { LaunchRecord, ThreadRecord } from "../../core/types.ts";
 import { liveStates, rework } from "./record.ts";
+import { archiveReport, recordVerdict } from "./review.ts";
 
 // How tp interaction answer decides a request: CLI flags or a frontend's native ACP reply.
 export interface AnswerFlags {
@@ -34,10 +36,13 @@ interface FoundInteraction {
 }
 
 export function prompt(project: Project, id: string, text: string, key: string = randomUUID(), {
-  steer = false, expectedLaunchId, prompt,
-}: LaunchPromptOptions = {}): Delivery | null {
+  steer = false, expectedLaunchId, prompt, reason,
+}: LaunchPromptOptions & { reason?: string } = {}): Delivery | null {
+  if (reason !== undefined && !REWORK_REASONS.includes(reason as typeof REWORK_REASONS[number])) {
+    throw new Error(`--reason takes ${REWORK_REASONS.join(", ")}`);
+  }
   return project.lock(() => {
-    const thread = load(project, id);
+    let thread = load(project, id);
     launches.requireExpected(thread.launch, expectedLaunchId);
     if (isDeferred(thread)) throw new Error("use thread recheck --ref REF for a deferred thread");
     if (!isOpen(thread)) throw new Error("thread is resolved");
@@ -59,8 +64,13 @@ export function prompt(project: Project, id: string, text: string, key: string =
       const followUp = text.trim() || "[ACP attachment]";
       writeAtomic(taskFile, `${task.trimEnd()}${task.includes("\n## Follow-ups\n") ? "" : "\n\n## Follow-ups"}\n\n${marker}\n\n${followUp}\n`, true);
     }
+    // Input for a running turn belongs to its round. Otherwise a new round starts, whose report replaces this one.
+    if (!turn) {
+      thread = recordVerdict(project, thread);
+      archiveReport(thread);
+    }
     launches.queue(project, thread.launch, text, key, { steer, prompt });
-    rework(project, thread, "prompt");
+    rework(project, thread, reason as ReworkReason | undefined ?? "prompt");
     return queue.delivery(location!, key);
   });
 }

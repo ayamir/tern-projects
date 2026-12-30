@@ -39,6 +39,8 @@
 
 - `tp board <slug>` 看全局，`tp thread show <slug> <id>` 看单个线程和完整报告。
 - `tp thread prompt <slug> <id> --text-file -` 追加要求，`tp thread next <slug> <id> --line N` 提交报告里的下一步。空闲线程会开始新一轮，运行中的线程需要客户端支持插话。
+- 续派时加 `--reason`，账本据此统计返工原因：`review-block` 复审打回及其复核，`rebase` 变基或解冲突，`stall` 唤醒停摆，`user` 用户追加要求，`sync` 同步信息，`quota` 额度切档后续跑。都不符合就省略。
+- 复审者的判词在它结束一轮后自动记入账本。报告没有明确判词而你已核实结论时，用 `tp review record <slug> <id> --round N --verdict PASS|BLOCK` 补记。
 - 待答请求在看板的 `live.interactions` 里。先转给用户决定，再运行 `tp interaction answer <slug> <interaction-id> --launch-id ID --option ID`，或用 `--text TEXT`。任何连接先作出的决定生效。
 - 线程独立于界面运行。关闭 Tern 标签或终端不影响执行，`tp thread attach` 可随时重新连接。`tp frontend list --json` 列出可用前端。
 

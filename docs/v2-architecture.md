@@ -89,7 +89,7 @@ Auto Mode 意味着 Agent 拥有当前用户的文件和网络权限。TP 用以
     └── .state/          # 锁、启动记录、视图和 scratch
 ```
 
-`threads/<id>/` 永久保留，结案不会清理它。
+`threads/<id>/` 永久保留，结案不会清理它。复审者空闲时被 `tp thread prompt` 续派，TP 先把当前 `report.md` 复制为同目录的 `report-r<n>.md`，内容相同的不重复保存。
 
 ### project.toml
 
@@ -193,6 +193,7 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 | `thread.started` | `role`、`profile`、`agent`、`model`、`repo`、`title`、`base`、`reviews` |
 | `turn.completed` | `profile`、`agent`、`model`、`durationMs`、`stopReason`、`error`、`usage`（`inputTokens`、`outputTokens`、`cachedTokens`、`costUsd`） |
 | `thread.reworked` | `round`、`profile`、`model`、`reason` |
+| `review.verdict` | `thread`、`pr`、`round`、`verdict`（`PASS` 或 `BLOCK`）、`score`、`counts`（`p0`、`p1`、`p2`、`p3`）、`head`、`reportHash` |
 | `gate.resolved` | `gateId`、`kind`、`decision`、`waitMs` |
 | `thread.resolved` | `role`、`profile`、`model`、`totalDurationMs`、`reworkCount`、`prMerged`、`pr`、`reviews` |
 
@@ -203,7 +204,11 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 - `prMerged` 是结案时的合并状态。缓存里的 PR 还没到合并或关闭时，`tp thread resolve` 先向 GitHub 查一次，查到后同步写回线程记录；PR 的分支和仓库须与线程一致。查不到就记 `null`。
 - `reviews` 是线程复审的 PR。派工时没给 `--reviews` 的，在 `thread.resolved` 里取自报告的 `Reviewed-PR:` 行。Worker 的 `pr` 等于 Reviewer 的 `reviews`，两者由此配对。
 
-这些字段是后来增加的，仍是 `v: 1`。较早的记录没有它们，读取时按缺省处理。
+- `reason` 是续派原因。`tp thread prompt --reason` 可取 `review-block`、`rebase`、`stall`、`user`、`sync`、`quota`，不传时记 `prompt`。重启和复查记 `restart`、`recheck`。
+- `review.verdict` 在复审者结束一轮后写入，由节拍器、下一次续派或结案触发，内容取自 `report.md` 开头的结论行，`APPROVE` 记为 `PASS`。没有明确判词就不写。结论没写 `R<n>` 时，先用这份报告已登记的轮次，再按已有的 `report-r<n>.md` 推算。报告没给出的分数、计数和 head 记 `null`。引用、表格、代码块和进度描述不算判词，分行重复列出历轮结论时取最新一轮，同一行并列多轮判词或仍有冲突就不写。引用、代码块和写明属于其他轮次的 head 也不采用。
+- 同一线程、轮次和报告（`reportHash`，SHA-256）只记一次，去重依据存在线程记录里。同一轮的报告改过后会再记一条，以最后一条为准。账本写入失败时不留去重标记，下次触发会重试。漏记时用 `tp review record` 补，写入失败会报错。补记的轮次找不到对应报告时，须给出 `--verdict`，`reportHash` 记空文本的 SHA-256。
+
+这些字段和事件是后来增加的，仍是 `v: 1`。较早的记录没有它们，读取时按缺省处理。
 
 上游没有提供的数值记为 `null`，例如 Codex 不上报费用。会话费用是累计值，某一轮没有上报时，它的费用计入下一次上报的那一轮。`meta` 是可选的附加字段。
 
@@ -225,12 +230,13 @@ node scripts/ledger-summary.ts <slug> [--root DIR] [--policy ID] [--since ISO] [
 
 `<slug>` 也可以换成项目目录的路径。默认输出 Markdown，`--json` 供 Agent 和脚本使用。内容包括：
 
-- 执行者的合并率、首次复审通过率、返工、平均 token 和耗时，按策略、档位和仓库分组。
+- 执行者的合并率、首次复审通过率、真实 R1、返工、平均 token 和耗时，按策略、档位和仓库分组。
+- 续派原因分布。
 - 各角色、档位和模型的 token、缓存命中率和费用，没有上报的单独计数。
 - 闸门的决定和等待时长。
 - 返工、报错、token 或耗时偏高的线程，以及它们的任务书、报告和仍保留的 `events.jsonl`。
 
-账本不记录复审结论，首次复审通过率由事实推算：PR 已合并，且第一个复审线程启动后没有再续派执行者。`--policy` 和 `--since` 按派工时的策略和时间选取整个线程，派工时没有标签的线程归为「未标记」。
+「真实 R1」取第一位给出第 1 轮判词的复审者，按 `review.verdict` 计算，空复审不计入，旧账本没有这类记录时显示「—」。「首次复审通过率」保留作对照，由事实推算：PR 已合并，且第一个复审线程启动后没有再续派执行者。`--policy` 和 `--since` 按派工时的策略和时间选取整个线程，派工时没有标签的线程归为「未标记」。
 
 ## 前端
 

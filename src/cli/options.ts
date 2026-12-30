@@ -15,6 +15,7 @@ export const options = {
   summary: text, behavior: text, architecture: text, risks: text, action: text, choice: text, note: text, branch: text, owner: text,
   "author-family": text,
   track: text, source: text, after: text, pr: text, done: text, hold: text, resume: flag, reason: text, revisit: text,
+  round: text, verdict: text, score: text, counts: text, head: text,
 } satisfies ParseArgsOptionsConfig;
 
 export type Args = ReturnType<typeof parseArgs<{ options: typeof options; allowPositionals: true; strict: true }>>["values"];

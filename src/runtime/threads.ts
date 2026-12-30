@@ -6,4 +6,5 @@ export * from "./threads/restart.ts";
 export * from "./threads/recheck.ts";
 export * from "./threads/interact.ts";
 export * from "./threads/report.ts";
+export * from "./threads/review.ts";
 export * from "./threads/cleanup.ts";
