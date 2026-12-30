@@ -3108,7 +3108,8 @@ const TRACKS = [
 ];
 
 const runTracksLuau = (context: TestContext, checks: string, realUi = false) => {
-  const zh = Object.fromEntries(parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", "zh-Hans.toml"), "utf8")));
+  const locales = Object.fromEntries(["en", "zh-Hans"].map((locale) =>
+    [locale, Object.fromEntries(parseFlatToml(readFileSync(join(PLUGIN_DIR, "locales", `${locale}.toml`), "utf8")))]));
   return runBoardLuau(context, `
 reset_env()
 local slug = "tracks"
@@ -3116,9 +3117,10 @@ local opened, frames = {}, {}
 local cx = { pane = 7, cwd = root .. "/" .. slug, render = function() end, save = function() end,
   open = function(_, url) table.insert(opened, url) end, frame = function(_, ops) table.insert(frames, ops) end }
 local vm = make_vm({ context = "host", host_panes = { { pane = cx.pane } } })
-local zh = real_tern.json.decode([====[${JSON.stringify(zh)}]====])
+local locales = real_tern.json.decode([====[${JSON.stringify(locales)}]====])
+local locale = "zh-Hans"
 vm.tern.i18n.t = function(key, args)
-  return (zh[key] or key):gsub("{(%w+)}", function(name) return args and tostring(args[name]) end)
+  return (locales[locale][key] or key):gsub("{(%w+)}", function(name) return args and tostring(args[name]) end)
 end
 ${realUi ? "vm.tern.ui = real_tern.ui" : `vm.tern.ui.button = function(text, props)
   props.text = text
@@ -3172,6 +3174,32 @@ local function press(label, node) click(assert(button(label, node), "button " ..
 state = open_project_board(vm, def, cx)
 ${checks}`);
 };
+
+test("专题进度在真实 Luau 看板上使用双语阶段文案，单线程批次渲染保持原样", { skip: !TERN_BIN }, async context => {
+  await runTracksLuau(context, `
+refresh(board)
+click("tracks")
+local legacy = node_text(keyed("k-0005"))
+local current = board.project.tracks[4].batches[2]
+current.stages = { { id = "execute", status = "done" }, { id = "review", status = "running" }, { id = "verify", status = "pending" } }
+current.stageIndex = 2
+click("refresh")
+refresh(board)
+local section = keyed("k-0004")
+assert_ok(has("阶段 2/3 · review 运行中", section.c[1]), "folded progress in Chinese")
+assert_ok(has("阶段 2/3 · review 运行中", find(section, function(node) return node.k == "table" end)), "stage in the batch row")
+assert_eq(node_text(keyed("k-0005")), legacy, "legacy batch render is unchanged")
+locale = "en"
+assert_ok(has("Stage 2/3 · review Running", keyed("k-0004")), "progress in English")
+current.stages[2].status = "done"
+current.stages[3].status = "skipped"
+current.stageIndex = nil
+current.state, current.label = "done", "已完成"
+click("refresh")
+refresh(board)
+assert_ok(has("Stage 3/3 · Done", keyed("k-0004")), "a finished batch shows the total")
+`);
+});
 
 test("专题页签排第二并只在有事等人时带角标，筛选、分组、未知合并和损坏文件各自可见", { skip: !TERN_BIN }, async context => {
   await runTracksLuau(context, `

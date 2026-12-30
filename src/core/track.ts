@@ -1,10 +1,11 @@
-// Tracks: work split into batches. A file keeps only what a person decides; progress, review,
-// gates and merges are derived from the existing records (track-view.ts).
+// Tracks: work split into batches, with optional ordered stages inside a batch.
 import { lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { now, readJson, writeJson } from "./lib.ts";
 import { validPrUrl, type PrStatus } from "./pr.ts";
 import type { Project } from "./project.ts";
 import { idPattern as threadIdPattern, load as loadThread } from "./thread.ts";
+import { declareStages, stageIdPattern, validateStages } from "./track-stages.ts";
+import type { TrackStage } from "./types.ts";
 
 export interface Batch {
   id: string;
@@ -14,6 +15,7 @@ export interface Batch {
   pr?: string;
   hold?: string;
   done?: string;
+  stages?: TrackStage[];
   // What GitHub last said about this batch's PR; ignored once the batch points at another PR.
   prStatus?: PrStatus;
 }
@@ -40,6 +42,7 @@ export interface BatchChanges {
   done?: string;
   resume?: boolean;
   prStatus?: PrStatus;
+  stages?: unknown;
 }
 
 const idPattern = /^k-[0-9]{4,}$/;
@@ -86,6 +89,7 @@ function validate(track: Track, id: string): Track {
     if (batch.after !== undefined && !Array.isArray(batch.after)) throw new Error(`批次 ${batch.id} 的 after 必须是数组`);
     if (batch.thread !== undefined && !threadIdPattern.test(batch.thread)) throw new Error(`批次 ${batch.id} 的 thread 需要线程编号`);
     if (batch.pr !== undefined && !validPrUrl(batch.pr)) throw new Error(`批次 ${batch.id} 的 pr 需要完整的 GitHub PR 地址`);
+    if (batch.stages !== undefined) validateStages(batch.stages);
   }
   if (new Set(track.batches.map((batch) => batch.id)).size !== track.batches.length) throw new Error("批次编号重复");
   assertAcyclic(track.batches);
@@ -129,14 +133,36 @@ function parseBatchRef(ref: string | undefined): { id: string; batchId: string }
   return { id, batchId };
 }
 
+export function parseStageRef(ref: string | undefined): { id: string; batchId: string; stageId: string } {
+  const [id, batchId, stageId, extra] = (ref ?? "").split("/");
+  if (!idPattern.test(id) || !batchId || !stageId || !stageIdPattern.test(stageId) || extra !== undefined) {
+    throw new Error("需要写明阶段，例如 k-0001/A/execute");
+  }
+  return { id, batchId, stageId };
+}
+
+export const isStageRef = (ref: string): boolean => ref.split("/").length > 2;
+
 function findBatch(track: Track, batchId: string): Batch {
   const batch = track.batches.find((item) => item.id === batchId);
   if (!batch) throw new Error(`专题 ${track.id} 没有批次 ${batchId}`);
   return batch;
 }
 
-// `ref` names an existing track, and its batch when it has one.
+export function findStage(track: Track, batchId: string, stageId: string): { batch: Batch & { stages: TrackStage[] }; stage: TrackStage } {
+  const batch = findBatch(track, batchId);
+  const stage = batch.stages?.find(({ id }) => id === stageId);
+  if (!stage) throw new Error(`批次 ${track.id}/${batchId} 没有阶段 ${stageId}`);
+  return { batch: batch as Batch & { stages: TrackStage[] }, stage };
+}
+
+// A gate can name a whole track, a batch, or a stage.
 export function requireRef(project: Project, ref: string): string {
+  if (isStageRef(ref)) {
+    const { id, batchId, stageId } = parseStageRef(ref);
+    findStage(load(project, id), batchId, stageId);
+    return ref;
+  }
   const { id, batchId } = parseRef(ref);
   const track = load(project, id);
   if (batchId) findBatch(track, batchId);
@@ -159,15 +185,18 @@ export function add(project: Project, input: { title?: string; goal?: string; so
 
 // A new batch needs a title; an existing one keeps every field that is not named.
 export function applyBatch(track: Track, batchId: string, changes: BatchChanges): Track {
-  const { resume, ...fields } = changes;
+  const { resume, stages, ...fields } = changes;
   if ([fields.done !== undefined, fields.hold !== undefined, resume].filter(Boolean).length > 1) throw new Error("--done、--hold 和 --resume 只能用一个");
   const named = Object.fromEntries(Object.entries({
     ...fields, title: optional(fields.title, "--title"), hold: optional(fields.hold, "--hold"), done: optional(fields.done, "--done"),
   }).filter(([, value]) => value !== undefined));
-  if (!resume && !Object.keys(named).length) throw new Error("没有要修改的内容");
+  if (!resume && stages === undefined && !Object.keys(named).length) throw new Error("没有要修改的内容");
   const existing = track.batches.find((batch) => batch.id === batchId);
   if (!existing && !named.title) throw new Error(`专题 ${track.id} 没有批次 ${batchId}；新增批次需要 --title`);
   const batch = { ...existing, id: batchId, ...named } as Batch;
+  if (stages !== undefined) batch.stages = declareStages(stages, existing?.stages);
+  if (!batch.stages?.length) delete batch.stages;
+  else if (fields.thread !== undefined || fields.done !== undefined) throw new Error("多阶段批次请用 tp track stage 绑定线程或更新状态");
   if (resume || fields.done !== undefined) delete batch.hold;
   if (resume || fields.hold !== undefined) delete batch.done;
   if (!batch.after?.length) delete batch.after;
@@ -176,9 +205,16 @@ export function applyBatch(track: Track, batchId: string, changes: BatchChanges)
 
 export function updateBatch(project: Project, ref: string | undefined, changes: BatchChanges): Track {
   const { id, batchId } = parseBatchRef(ref);
-  return project.lock(() => {
+  return changeTrack(project, id, (track) => {
     if (changes.thread !== undefined) loadThread(project, changes.thread);
-    return save(project, { ...applyBatch(load(project, id), batchId, changes), updatedAt: now() });
+    return applyBatch(track, batchId, changes);
+  });
+}
+
+export function changeTrack(project: Project, id: string, update: (track: Track) => Track): Track {
+  return project.lock(() => {
+    const track = load(project, id), next = update(track);
+    return next === track ? track : save(project, { ...next, updatedAt: now() });
   });
 }
 
@@ -187,6 +223,7 @@ export function bindThread(project: Project, ref: string, thread: string): Track
   const { id, batchId } = parseBatchRef(ref);
   return project.lock(() => {
     const track = load(project, id), { hold: _hold, ...batch } = findBatch(track, batchId);
+    if (batch.stages?.length) throw new Error("需要写明阶段，例如 k-0001/A/execute");
     return save(project, { ...track, batches: track.batches.map((item) => item.id === batchId ? { ...batch, thread } : item), updatedAt: now() });
   });
 }

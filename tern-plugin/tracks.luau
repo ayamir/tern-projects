@@ -39,7 +39,13 @@ local function waited(stamp)
 end
 
 local function status(batch)
-	return batch.label .. (batch.percent and string.format(" %.0f%%", batch.percent) or "")
+	local label = batch.label
+	if batch.stages and #batch.stages > 0 then
+		local stage = batch.stageIndex and batch.stages[batch.stageIndex]
+		local progress = t("tracks.stage_progress", { index = batch.stageIndex or #batch.stages, total = #batch.stages })
+		label = progress .. " · " .. (stage and stage.id .. " " .. t("tracks.stage_status." .. stage.status) or t("tracks.stage_status.done"))
+	end
+	return label .. (batch.percent and string.format(" %.0f%%", batch.percent) or "")
 end
 
 -- An open thread shown in Tern has a tab to go to; any other one has its history.
@@ -83,7 +89,7 @@ local function summary(track)
 	end
 	local named, waiting = {}, nil
 	for _, batch in track.batches do
-		if current[batch.state] then table.insert(named, batch)
+		if current[batch.state] or (batch.stageIndex and batch.state ~= "done") then table.insert(named, batch)
 		elseif batch.state ~= "done" then waiting = waiting or batch end
 	end
 	local spans = {}

@@ -46,7 +46,7 @@ tp set <slug> repos.replace OLD_PATH NEW_PATH [--json]
 tp pause|resume|archive|unarchive <slug>
 tp thread start <slug> --title TITLE --task-file FILE [--repo PATH] [--base REF]
     [--kind worktree|tab|checkout] [--profile NAME] [--role ${THREAD_ROLES.join("|")}] [--from-task TITLE] [--reviews URL] [--request-id ID]
-    [--track TRACK/BATCH] [--quiet | --no-quiet] [--frontend ID] [--json]
+    [--track TRACK/BATCH[/STAGE]] [--quiet | --no-quiet] [--frontend ID] [--json]
 tp thread list <slug> [--frontend ID] [--json]
 tp thread show <slug> <id> [--frontend ID] [--json]
 tp thread focus <slug> <id> [--frontend ID] [--launch-id ID]
@@ -77,12 +77,14 @@ tp activity unpin <slug> <id> [--json]
 tp inbox list <slug>
 tp inbox done <slug> [id ... | --all] [--json]
 tp gate add <slug> --kind dispatch|merge|decision --title TITLE [--summary SUMMARY]
-    [--behavior TEXT] [--architecture TEXT] [--risks TEXT] [--ref REF] [--track TRACK[/BATCH]] [--option TEXT ...] [--json]
+    [--behavior TEXT] [--architecture TEXT] [--risks TEXT] [--ref REF] [--track TRACK[/BATCH[/STAGE]]] [--option TEXT ...] [--json]
 tp gate list <slug> [--all] [--json]
 tp gate resolve <slug> <id> --action approve|reject|defer|close [--choice TEXT] [--note TEXT] [--json]
 tp track add <slug> --title TITLE [--source THREAD] [--goal TEXT] [--json]
 tp track batch <slug> <track>/<batch> [--title TITLE] [--after BATCH,BATCH] [--thread THREAD] [--pr URL]
-    [--done TEXT | --hold TEXT | --resume] [--json]
+    [--stages-file FILE] [--done TEXT | --hold TEXT | --resume] [--json]
+tp track stage <slug> <track>/<batch>/<stage> [--status pending|running|done|failed|skipped]
+    [--thread ID] [--gate ID] [--note TEXT] [--advance] [--json]
 tp track shelve <slug> <track> --reason TEXT --revisit TEXT [--json]
 tp track resume <slug> <track> [--json]
 tp track list <slug> [--all] [--json]
@@ -108,6 +110,13 @@ gate add takes --summary or at least one of --behavior, --architecture and --ris
 track batch adds a batch (--title required) or updates an existing one. The
 state of a batch comes from its thread, gates and PR. --pr, and --thread with a
 resolved thread, ask GitHub once whether the PR merged; run it again to refresh.
+--stages-file reads an ordered JSON array of stage definitions. Each needs an
+id and title. Optional gate.kind takes decision, dispatch or merge and requires
+approval before entering the stage. --advance checks the batch now; the ticker
+also checks it. Approval makes the stage ready in the Inbox. Start it explicitly
+with thread start --track TRACK/BATCH/STAGE. It takes title, role, profile, repo
+and taskFile or prompt defaults from the stage. Relative taskFile paths start at
+the project directory. An explicit --gate must identify a gate for that stage.
 A track finishes when all its batches are done; list hides it without --all.
 thread prompt and next --line start a turn when idle and require steering
 support during an active turn. Check pending input with thread show or attach

@@ -19,15 +19,18 @@ export async function threadCommand(project: Project, action: string, id: string
   const quiet = args["no-quiet"] ? false : args.quiet;
   if (action === "start") {
     if (args.repo?.length! > 1) throw new Error("a thread takes one --repo");
-    if (args.track !== undefined) tracks.requireBatch(project, args.track);
+    const stage = args.track !== undefined && tracks.isStageRef(args.track) ? args.track : undefined;
+    if (args.track !== undefined && !stage && tracks.requireBatch(project, args.track).stages?.length) {
+      throw new Error("需要写明阶段，例如 k-0001/A/execute");
+    }
     // Thread start requires the preferred frontend to be available before it dispatches.
     const selected = await frontends.select(project.root, args.frontend, { project: project.slug, fallback: false });
     const started = threads.start(project, {
       title: args.title, repo: args.repo?.[0], base: args.base, kind: args.kind,
-      task: contents(requireOne(args["task-file"], "--task-file")), profile: args.profile,
-      requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], quiet,
+      task: args["task-file"] !== undefined || !stage ? contents(requireOne(args["task-file"], "--task-file")) : undefined, profile: args.profile,
+      requestId: args["request-id"], reviews: args.reviews, role: args.role, fromTask: args["from-task"], quiet, stage,
     });
-    if (args.track !== undefined) {
+    if (args.track !== undefined && !stage) {
       // The thread already runs, so a failed binding is reported and never hides it.
       try { tracks.bindThread(project, args.track, started.id); }
       catch (error) {

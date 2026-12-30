@@ -196,10 +196,19 @@ report = "看报告"
 review = "去审批"
 revisit = "何时重评"
 source = "来源 {id}"
+stage_progress = "阶段 {index}/{total}"
 stale = "下面是 {time} 的数据，按 R 重试。"
 waited_days = "已等 {count} 天"
 waited_hours = "已等 {count} 小时"
 waited_minutes = "已等 {count} 分钟"
+
+[tracks.stage_status]
+pending = "待启动"
+waiting-gate = "待审批"
+running = "运行中"
+done = "已完成"
+failed = "失败"
+skipped = "已跳过"
 
 [tracks.filter]
 all = "全部"

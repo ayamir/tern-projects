@@ -1,7 +1,7 @@
 // tp thread start and tp chat: a new thread.
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { basename } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename, resolve } from "node:path";
 import { host, now, readText, slugify, writeAtomic, sha256 } from "../../core/lib.ts";
 import { profileSettings, requireAllowedProfile } from "../../core/config.ts";
 import { agentExecutable } from "../adapters/index.ts";
@@ -15,7 +15,9 @@ import { file, isDeferred, isOpen, list, load } from "../../core/thread.ts";
 import { scratchPath } from "../../core/reclamation.ts";
 import { record } from "../../core/ledger.ts";
 import { THREAD_ROLES, isThreadRole, roleOf, threadRole } from "../../core/roles.ts";
+import { findStage, load as loadTrack, parseStageRef } from "../../core/track.ts";
 import type { ThreadKind, ThreadRecord } from "../../core/types.ts";
+import { requireStageStart, updateStage } from "../ticker/track-stages.ts";
 import { prepare, settle, startLaunch } from "./launch.ts";
 import { save } from "./record.ts";
 
@@ -33,6 +35,7 @@ export interface StartOptions {
   requestId?: string;
   quiet?: boolean;
   interactive?: boolean;
+  stage?: string;
 }
 
 export function startChat(project: Project, options: Pick<StartOptions, "repo" | "title" | "profile" | "quiet">): ThreadRecord {
@@ -50,9 +53,16 @@ export function startChat(project: Project, options: Pick<StartOptions, "repo" |
 }
 
 // A new thread's repository and directory are references other projects' cleanup reads.
-export function start(project: Project, options: StartOptions): ThreadRecord {
+export function start(project: Project, input: StartOptions): ThreadRecord {
   return settle(project, project.lock((): ThreadRecord => {
     if (project.status !== "active") throw new Error(`project is ${project.status}`);
+    let options = input;
+    if (input.stage !== undefined) {
+      const { id, batchId, stageId } = parseStageRef(input.stage);
+      const { stage } = findStage(loadTrack(project, id), batchId, stageId);
+      options = { ...input, title: input.title ?? stage.title, profile: input.profile ?? stage.profile, role: input.role ?? stage.role,
+        repo: input.repo ?? stage.repo, task: input.task ?? (stage.taskFile ? readFileSync(resolve(project.dir, stage.taskFile), "utf8") : stage.prompt) };
+    }
     const { settings, profiles } = project.read();
     const title = options.title?.trim();
     let task = options.task?.trim();
@@ -88,11 +98,13 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
     // Keep retries of earlier requests stable while distinguishing the opt-out of a quiet role.
     if (options.quiet === true || (quietRole && options.quiet === false)) inputs.push({ quiet: options.quiet });
     if (options.interactive) inputs.push({ interactive: true });
+    if (options.stage) inputs.push({ stage: options.stage });
     const fingerprint = sha256(JSON.stringify(inputs));
     if (!options.requestId) thread = threads.find((item) => isOpen(item) && item.fingerprint === fingerprint);
     if (thread && ((thread.profile ?? "codex") !== profile || (thread.fingerprint && thread.fingerprint !== fingerprint))) {
       throw new Error(`request ID already belongs to ${thread.id} with different inputs`);
     }
+    if (options.stage) requireStageStart(project, options.stage, thread);
     // An unconfirmed launch is settled outside the lock.
     if (thread?.launch || thread?.status === "resolved" || (thread && isDeferred(thread))) return thread;
     requireAllowedProfile(settings, "thread", profile);
@@ -127,6 +139,7 @@ export function start(project: Project, options: StartOptions): ThreadRecord {
       thread = save(project, thread);
     }
     try {
+      if (options.stage) updateStage(project, options.stage, { thread: thread.id });
       thread = startLaunch(project, prepare(project, thread, settings.repos), { program, agentSettings });
       record(project, "thread.started", {
         role, profile, agent: agentSettings.agent, model: agentSettings.model ?? null, repo: repo || null, title,
