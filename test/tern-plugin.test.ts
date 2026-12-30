@@ -1327,6 +1327,55 @@ assert_eq(#state.created_tabs, 2, "Quick is excluded from the session tab path")
 `);
 });
 
+test("看板在主窗口和 Quick 中先续接视图，再聚焦返回的窗格；失败保留当前焦点", { skip: !TERN_BIN }, async (context) => {
+  await runBoardLuau(context, `
+for _, window in { "", "quick" } do
+  for _, owner in { "thread", "coordinator", "dispatcher" } do
+    for _, replaced in { false, true } do
+      reset_env()
+      local slug = "acme"
+      write_state_channel(board_window_channel(slug), { root = root, slug = slug, window = "main" })
+      local old = owner == "thread" and 11 or owner == "coordinator" and 10 or 12
+      local board = { pane = 42, block = "tp-dashboard.board", cwd = root .. "/" .. slug }
+      local state = { window_key = window, session_name = project_session_name(slug), panes = { board, { pane = old } }, focused = board, toasts = {}, focused_history = {} }
+      local cx, vm = make_window_cx(state), make_vm({ context = "window" })
+      vm.require("./window")
+      vm.link_routes[1]({ url = "tern://tp-dashboard/focus/" .. old .. "?project=" .. slug, pane = 42 }, cx)
+      assert_eq(#state.focused_history, 0, "do not wake the old pane before attach")
+      local lookup = assert(table.remove(vm.pending_procs, 1), "focus must resolve the live view through TP")
+      assert_eq(lookup.argv[4], "dashboard", "read the current target")
+      local payload = real_tern.json.decode(make_project_payload(slug, "Acme", 10, 11))
+      payload.project.dispatcher = { enabled = true, state = "idle", block = 12 }
+      lookup.cb({ status = 0, stdout = real_tern.json.encode(payload), stderr = "" }, cx)
+      local attach = assert(table.remove(vm.pending_procs, 1))
+      assert_eq(attach.argv[4], owner, "attach the clicked owner")
+      assert_eq(attach.argv[5], "attach", "reuse TP's view recovery")
+      assert_eq(attach.argv[6], slug, "keep the selected project")
+      local replacement = replaced and 77 or old
+      attach.cb({ status = 0, stdout = real_tern.json.encode({ view = { block = replacement } }), stderr = "" }, cx)
+      if window == "quick" then
+        local focus = assert(table.remove(vm.pending_procs, 1))
+        assert_eq(focus.argv[7], tostring(replacement), "Quick focuses the returned block")
+        assert_eq(focus.argv[9], "main", "Quick keeps the owning window")
+      else
+        assert_eq(state.focused_history[1], replacement, "main window focuses the returned block")
+      end
+    end
+  end
+end
+reset_env()
+local board = { pane = 42, block = "tp-dashboard.board", cwd = root .. "/acme" }
+local state = { window_key = "", session_name = project_session_name("acme"), panes = { board, { pane = 11 } }, focused = board, toasts = {}, focused_history = {} }
+local cx, vm = make_window_cx(state), make_vm({ context = "window" })
+vm.require("./window")
+vm.link_routes[1]({ url = "tern://tp-dashboard/focus/11?project=acme", pane = 42 }, cx)
+table.remove(vm.pending_procs, 1).cb({ status = 0, stdout = make_project_payload("acme", "Acme", 10, 11), stderr = "" }, cx)
+table.remove(vm.pending_procs, 1).cb({ status = 1, stderr = "fixture: attach failed" }, cx)
+assert_eq(#state.focused_history, 0, "a failed attach never wakes the broken view")
+assert_eq(state.toasts[1].sub, "fixture: attach failed", "surface the actual recovery error")
+`);
+});
+
 test("tern-plugin Luau session sync, Quick auto-follow, focus routing, and race protection", { skip: !TERN_BIN }, async (context) => {
   await runBoardLuau(context, `
 -- Test 1: Main window session sync, M1 (background startup/session_ended isolation & write-failure retry), M2 (ordinary open + source fallback), M3 (reload reuses publish_id)
@@ -1484,6 +1533,7 @@ do
 	local quick_cx = make_window_cx(quick_state)
 	local quick_vm = make_vm({ context = "window" })
 	quick_vm.require("./window")
+	quick_vm.require("./snapshot").attach_block = function(_, pane, done) done(pane) end
 	quick_vm.fire_timers(quick_cx, 0)
 	assert_eq(read_state_channel("quick-panes").panes["42"], true, "legacy Quick board pane registered")
 

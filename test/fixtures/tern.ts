@@ -12,7 +12,7 @@ import { eventually } from "./runs.ts";
 
 // The stand-in's state file: its panes, session layout and the blocks it was asked to focus.
 interface FakeTernState {
-  panes: { pane: number; args: string[]; env?: string }[];
+  panes: { pane: number; args: string[]; env?: string; hibernated?: boolean }[];
   sessions: unknown[];
   focused: number[];
   name?: string;
@@ -108,6 +108,11 @@ else process.exit(1);
 `, { mode: 0o755 });
   return {
     read: (configDir?: string) => readJson<FakeTernState>(configDir ? join(configDir, "daemon.sock.fixture.json") : state, fresh),
+    hibernate: (block: number, hibernated = true) => {
+      const view = readJson<FakeTernState>(state)!;
+      view.panes.find(({ pane }) => pane === block)!.hibernated = hibernated;
+      writeJson(state, view);
+    },
     quit: () => writeFileSync(down, ""), start: () => rmSync(down, { force: true }),
     failNew: (failing?: boolean) => failing ? writeFileSync(failNew, "") : rmSync(failNew, { force: true }),
     dropReply: (other = false) => writeFileSync(dropReply, other ? "other" : "lost"),
