@@ -107,8 +107,10 @@ export function unhandled(project: Project): InboxItem[] {
 
 export const seen = (project: Project): Set<string> => new Set(readJson<string[]>(project.path(".state", "inbox-seen.json"), []) ?? []);
 
+export const isTrackReadyKind = (kind: string): boolean => kind === "batch-ready" || kind === "stage-ready";
+
 // Reading full context cannot consume these reminders before the ticker delivers them.
-export const needsDeliveryReceipt = (kind: string): boolean => kind === "thread-completion" || kind === "external-pr" || kind === "stage-ready";
+export const needsDeliveryReceipt = (kind: string): boolean => kind === "thread-completion" || kind === "external-pr" || isTrackReadyKind(kind);
 export const stoppedWithoutReport = "stopped without report";
 
 function needsNudge({ kind, event }: { kind: string; event: string }): boolean {
@@ -171,6 +173,8 @@ export function pruneDone(project: Project, days: number): void {
   try { names = readdirSync(d); } catch { return; }
   for (const n of names) {
     if (/-(?:cleanup|thread-completion)-t-\d{4,}-[a-f0-9]{64}\.md$/.test(n)) continue;
+    // A still-ready batch is discovered every tick, so its archived key must survive pruning.
+    if (/^\d{8}T\d{6}Z-\d+-batch-ready-.*-[a-f0-9]{64}\.md$/.test(n)) continue;
     try { if (Date.now() - statSync(join(d, n)).mtimeMs > days * 86_400_000) rmSync(join(d, n)); } catch {}
   }
 }
