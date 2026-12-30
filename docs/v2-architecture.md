@@ -205,7 +205,7 @@ default_branch = "main"           # 新 worktree 的起点，省略时取主仓�
 - `reviews` 是线程复审的 PR。派工时没给 `--reviews` 的，在 `thread.resolved` 里取自报告的 `Reviewed-PR:` 行。Worker 的 `pr` 等于 Reviewer 的 `reviews`，两者由此配对。
 
 - `reason` 是续派原因。`tp thread prompt --reason` 可取 `review-block`、`rebase`、`stall`、`user`、`sync`、`quota`，不传时记 `prompt`。重启和复查记 `restart`、`recheck`。
-- `review.verdict` 在复审者结束一轮后写入，由节拍器、下一次续派或结案触发，内容取自 `report.md` 开头的结论行，`APPROVE` 记为 `PASS`。没有明确判词就不写。结论没写 `R<n>` 时，轮次按已有的 `report-r<n>.md` 推算。报告没给出的分数、计数和 head 记 `null`。引用、表格、代码块和进度描述不算判词，重复列出历轮结论时取最新一轮，仍有冲突就不写。
+- `review.verdict` 在复审者结束一轮后写入，由节拍器、下一次续派或结案触发，内容取自 `report.md` 开头的结论行，`APPROVE` 记为 `PASS`。没有明确判词就不写。结论没写 `R<n>` 时，先用这份报告已登记的轮次，再按已有的 `report-r<n>.md` 推算。报告没给出的分数、计数和 head 记 `null`。引用、表格、代码块和进度描述不算判词，分行重复列出历轮结论时取最新一轮，同一行并列多轮判词或仍有冲突就不写。引用、代码块和写明属于其他轮次的 head 也不采用。
 - 同一线程、轮次和报告（`reportHash`，SHA-256）只记一次，去重依据存在线程记录里。同一轮的报告改过后会再记一条，以最后一条为准。账本写入失败时不留去重标记，下次触发会重试。漏记时用 `tp review record` 补，写入失败会报错。补记的轮次找不到对应报告时，须给出 `--verdict`，`reportHash` 记空文本的 SHA-256。
 
 这些字段和事件是后来增加的，仍是 `v: 1`。较早的记录没有它们，读取时按缺省处理。

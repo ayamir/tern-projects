@@ -37,17 +37,28 @@ test("a conclusion is read from the formats reviewers write", () => {
     [report("结论：PASS（R2，评分 99%）", "- R1：BLOCK（评分 80%）"), ["PASS", 2, 99, null]],
     [report("上一轮结论：BLOCK（评分 80%）", "本轮结论：PASS（R2，评分 99%）"), ["PASS", 2, 99, null]],
     [report("R1 BLOCK 的三项均已复验。", "", "结论：PASS（R2，评分 95%）"), ["PASS", 2, 95, null]],
+    // A line that sums up several rounds gives way to the conclusion of a later one, and a comparison is no such line.
+    [report("R1：BLOCK（80%）；R2：PASS（99%）", "结论：PASS（R3，评分 97%）"), ["PASS", 3, 97, null]],
+    [report("PASS（R2，94%）（较 R1 48% BLOCK 提升 +46%）"), ["PASS", 2, 94, null]],
+    [report("结论：BLOCK（R1，72%）。R2 需全部 PASS 才可合并。"), ["BLOCK", 1, 72, null]],
   ] as const) assert.deepEqual(read(text), expected, text);
 
   assert.equal(reviewConclusion(report("结论：PASS（R1）", "", `| 冻结 HEAD | \`${head}\` |`))!.head, head);
   assert.equal(reviewConclusion(report("结论：PASS（R1）", "", `| 旧基线 → 旧 HEAD | \`${head}\` |`))!.head, null);
+  // An earlier round's commit is not this one's, quoted or not.
+  const earlier = "e927f326".padEnd(40, "0"), current = `| 冻结 HEAD | \`${head}\` |`;
+  for (const [before, after, expected] of [
+    [["> 结论：BLOCK（R1）", `> 冻结 HEAD：\`${earlier}\``], [current], head], [["```", `冻结 HEAD：\`${earlier}\``, "```"], [current], head],
+    [[], [`R1 受审头为 \`${earlier}\`。`, current], head], [[], [`> 冻结 HEAD：\`${earlier}\``], null], [[], [`R1 受审头为 \`${earlier}\`。`], null],
+  ] as const) assert.equal(reviewConclusion(report(...before, "", "结论：PASS（R2）", "", ...after))!.head, expected, after.join());
 });
 
 test("a report without a clear verdict concludes nothing", () => {
   for (const text of ["", "\n\n", report("复审刚开始，尚未得出结论。"), report("复审未完成，不能给出 PASS。"), report("R1 复审进度：CI PASS，尚未给出结论。"),
     report("R1 复审进度：PASS 3 项，剩 2 项。"), report("R1 复审 PASS，尚未得出最终结论。"), report("R1 复审：CI PASS"), report("> 结论：BLOCK（R1，评分 80%）"),
     report("PASS 的条件是没有阻塞问题。"), report("结论：PASS（待 CI 通过）"), report("R1 BLOCK（已关闭）"), report("结论：PASS（评分 98%）", "结论：BLOCK（评分 70%）"), report("结论：待定，将给出 PASS 或 BLOCK。"),
-    report("结论：PASS / BLOCK"), report("PR 状态为 BLOCKED，等待 CI。"), report("作者自测 PASS，仍需核对。"), report("R1 BLOCK 已关闭，本轮仍在进行。"),
+    report("结论：PASS / BLOCK"), report("R1：PASS，R2：BLOCK"), report("R1 PASS / R2 BLOCK"), report("BLOCK（R1）、PASS（R2）"), report("R1：PASS（80%），R2：PASS（99%）"),
+    report("第 1 轮：PASS，第 2 轮：BLOCK"), report("BLOCK（R1，72%），本轮 PASS"), report("结论：PASS（R1）", "R1：PASS，R2：BLOCK"), report("PR 状态为 BLOCKED，等待 CI。"), report("作者自测 PASS，仍需核对。"), report("R1 BLOCK 已关闭，本轮仍在进行。"),
     report("| 审查轴 | 结论 |", "| 正确性 | PASS |"), report("```", "PASS", "```"), report("CI 正在运行。", ...Array.from({ length: 9 }, (_, index) => `第 ${index} 项检查。`), "结论：PASS")]) {
     assert.equal(reviewConclusion(text), null, text);
   }
@@ -216,6 +227,15 @@ test("entering a round whose report is gone leaves the current one to be entered
   assert.deepEqual(verdicts().map(({ round, verdict, reportHash }) => [round, verdict, reportHash]), [[1, "BLOCK", sha256("")], [2, "PASS", sha256(current)]]);
 });
 
+test("a report that names no round follows one entered without its report", async (context) => {
+  const { run, slug, verdicts, start, write, tick } = reviewer(context), id = await start();
+  write(id, "");
+  run.json(["review", "record", slug, id, "--round", "1", "--verdict", "BLOCK"]);
+  write(id, report("结论：PASS"));
+  tick();
+  assert.deepEqual(verdicts().map(({ round, verdict }) => [round, verdict]), [[1, "BLOCK"], [2, "PASS"]]);
+});
+
 test("a report that names no round keeps the one it was entered as", async (context) => {
   const { verdicts, start, write, tick } = reviewer(context), id = await start();
   write(id, report("结论：BLOCK"));
@@ -234,6 +254,44 @@ test("a report that names no round is entered as the later round it is said to c
   assert.equal(run.json(["review", "record", slug, id, "--round", "2"]).recorded, true);
   tick();
   assert.deepEqual(verdicts().map(({ round, score }) => [round, score]), [[2, 97]]);
+  // Corrected before it is kept, it still closes that round.
+  write(id, report("结论：PASS（评分 96%）"));
+  tick();
+  assert.deepEqual(verdicts().map(({ round, score }) => [round, score]), [[2, 97], [2, 96]]);
+});
+
+test("a round told by hand holds when its report is kept, read back and corrected", async (context) => {
+  const { run, slug, verdicts, start, idle, write, kept, prompt, tick } = reviewer(context), id = await start();
+  const record = ["review", "record", slug, id], entered = () => verdicts().map(({ round, verdict, score }) => [round, verdict, score]);
+  const second = report("结论：BLOCK（评分 80%）"), corrected = report("结论：BLOCK（评分 78%）"), third = report("结论：PASS（评分 99%）");
+  write(id, second);
+  assert.equal(run.json([...record, "--round", "2"]).recorded, true);
+  tick();
+  prompt(id, "question");
+  await idle(id, 2);
+  assert.deepEqual(kept(id), { "report-r2.md": second });
+  write(id, third);
+  tick();
+  assert.match(run.fail([...record, "--round", "1"]).stderr, /no report gives a clear verdict for round 1/);
+  assert.equal(run.json([...record, "--round", "2"]).recorded, false);
+  assert.deepEqual(entered(), [[2, "BLOCK", 80], [3, "PASS", 99]]);
+  // Corrected before the next prompt, it is still the third round.
+  write(id, corrected);
+  tick();
+  assert.deepEqual(entered().slice(2), [[3, "BLOCK", 78]]);
+});
+
+test("a kept report's verdict is entered with the PR that report names", async (context) => {
+  const { run, slug, verdicts, write, idle } = reviewer(context), other = pr.replace(/7$/, "8");
+  const { id } = run.json<{ id: string }>(["thread", "start", slug, "--title", "unassigned", "--role", "reviewer", "--task-file", "-"], { input: "Fixture task." });
+  await idle(id, 1);
+  write(id, report("结论：BLOCK（R1，评分 80%）"), "report-r1.md");
+  write(id, "## Report\nR2 复审进行中，等待 CI。\n");
+  run.json(["review", "record", slug, id, "--round", "1"]);
+  // With no report of the round at hand, no other report's PR is taken for it.
+  write(id, report("结论：PASS（R3）").replace(pr, other));
+  run.json(["review", "record", slug, id, "--round", "2", "--verdict", "BLOCK"]);
+  assert.deepEqual(verdicts().map(({ round, verdict, score, pr }) => [round, verdict, score, pr]), [[1, "BLOCK", 80, pr], [2, "BLOCK", null, null]]);
 });
 
 test("a follow-up enters why it was sent, and an unknown reason is refused before anything is queued", async (context) => {
